@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SSH Remote Studio Tauri</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header><h1>SSH Remote Studio Tauri</h1><p>Tauri production baseline</p></header>
+  <main>
+    <section>
+      <h2>Application contract</h2>
+      <p>Versioned commands, structured errors, event envelopes and credential boundaries.</p>
+      <div class="row"><button id="check-contract">Check IPC contract</button><span id="status" class="status">baseline ready</span></div>
+      <pre id="output">Tauri baseline ready.</pre>
+    </section>
+  </main>
+  <script src="contract.generated.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>

@@ -1,0 +1,180 @@
+'use strict';
+
+globalThis.SRS_TAURI_CONTRACT = Object.freeze({
+  "schemaVersion": 1,
+  "app": {
+    "productName": "SSH Remote Studio Tauri",
+    "identifier": "com.sshremotestudio.tauri"
+  },
+  "commands": [
+    {
+      "name": "app_info",
+      "domain": "app",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "contract_info",
+      "domain": "app",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "ssh_connect",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": [
+        "password"
+      ]
+    },
+    {
+      "name": "ssh_disconnect",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_list",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_read",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_write",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "tunnel_start",
+      "domain": "forward",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "tunnel_stop",
+      "domain": "forward",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "credential_set",
+      "domain": "credential",
+      "status": "implemented",
+      "sensitiveInputs": [
+        "value"
+      ]
+    },
+    {
+      "name": "credential_delete",
+      "domain": "credential",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "credential_exists",
+      "domain": "credential",
+      "status": "implemented",
+      "sensitiveInputs": []
+    }
+  ],
+  "events": [
+    {
+      "name": "session:state",
+      "status": "reserved"
+    },
+    {
+      "name": "session:error",
+      "status": "reserved"
+    },
+    {
+      "name": "session:ready",
+      "status": "reserved"
+    },
+    {
+      "name": "session:reconnect",
+      "status": "reserved"
+    },
+    {
+      "name": "hostkey:new",
+      "status": "reserved"
+    },
+    {
+      "name": "hostkey:mismatch",
+      "status": "reserved"
+    },
+    {
+      "name": "forward:added",
+      "status": "reserved"
+    },
+    {
+      "name": "forward:removed",
+      "status": "reserved"
+    },
+    {
+      "name": "forward:error",
+      "status": "reserved"
+    },
+    {
+      "name": "forward:health",
+      "status": "reserved"
+    },
+    {
+      "name": "forward:changed",
+      "status": "reserved"
+    }
+  ],
+  "eventEnvelope": {
+    "fields": [
+      "name",
+      "connectionId",
+      "generation",
+      "occurredAt",
+      "payload"
+    ],
+    "generation": "monotonic per connection; zero only for app-wide events",
+    "occurredAt": "UTC RFC3339 string"
+  },
+  "error": {
+    "fields": [
+      "code",
+      "message",
+      "details"
+    ],
+    "codes": [
+      "validation",
+      "not_found",
+      "authentication",
+      "host_key",
+      "credential",
+      "sftp",
+      "forward",
+      "cancelled",
+      "internal"
+    ],
+    "details": "optional JSON object; must not contain passwords, private keys or credential values"
+  },
+  "credentialBoundary": {
+    "rendererMayReadStoredValue": false,
+    "rendererMayPersistPlaintext": false,
+    "ephemeralPasswordInputAllowed": true,
+    "storedCredentialLookupByReferenceOnly": true,
+    "logsAndSnapshotsMustRedact": [
+      "password",
+      "privateKey",
+      "credentialValue"
+    ]
+  },
+  "lifecycle": {
+    "connectionId": "opaque backend-issued string",
+    "forwardId": "opaque backend-issued string",
+    "generation": "required on all future session and forward events",
+    "cancellation": "required on all future long-running operations"
+  }
+});

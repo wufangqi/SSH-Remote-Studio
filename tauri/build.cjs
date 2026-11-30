@@ -1,0 +1,84 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+
+const root = __dirname;
+const repoRoot = path.resolve(root, '..');
+const configPath = path.join(root, 'src-tauri', 'tauri.conf.json');
+const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+const cargoManifest = fs.readFileSync(path.join(root, 'src-tauri', 'Cargo.toml'), 'utf8');
+const packageName = cargoManifest.match(/^name\s*=\s*"([^"]+)"/m)?.[1];
+if (!packageName) throw new Error('Cargo package name not found');
+const target = 'x86_64-pc-windows-msvc';
+const toolchain = `stable-${target}`;
+const releaseDir = path.join(root, 'src-tauri', 'target', target, 'release');
+
+const contractCheck = spawnSync(process.execPath, [path.join(root, 'scripts', 'sync-contract.cjs'), '--check'], {
+  cwd: root,
+  stdio: 'inherit',
+});
+if (contractCheck.error) throw contractCheck.error;
+if (contractCheck.status !== 0) process.exit(contractCheck.status || 1);
+
+fs.mkdirSync(releaseDir, { recursive: true });
+
+function ensureMediumIntegrity(file, inherit = false) {
+  const inspection = spawnSync('icacls.exe', [file], { encoding: 'utf8' });
+  if (inspection.error) throw inspection.error;
+  if (inspection.status !== 0) throw new Error(`icacls inspection failed for ${file}: ${inspection.stdout || inspection.stderr}`);
+  const output = inspection.stdout || '';
+  const medium = !/Mandatory Label\\/i.test(output)
+    || /Mandatory Label\\Medium Mandatory Level|S-1-16-8192/i.test(output);
+  if (medium) return;
+  const result = spawnSync('icacls.exe', [file, '/setintegritylevel', inherit ? '(CI)M' : 'M'], { encoding: 'utf8' });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`Output inherited Low Integrity; use a clean Medium workspace. icacls exited ${result.status}: ${result.stdout || result.stderr}`);
+  }
+}
+
+ensureMediumIntegrity(releaseDir, true);
+
+const cargo = path.join(process.env.USERPROFILE, '.rustup', 'toolchains', toolchain, 'bin', 'cargo.exe');
+const cli = require.resolve('@tauri-apps/cli/tauri.js', {
+  paths: [root, path.join(repoRoot, 'release-size-audit', 'tauri-poc')],
+});
+fs.rmSync(path.join(releaseDir, 'smoke.exe'), { force: true });
+const result = spawnSync(process.execPath, [cli, 'build', '--target', target, '--runner', cargo, '--bundles', 'nsis', '--ci'], {
+  cwd: path.join(root, 'src-tauri'),
+  env: { ...process.env, RUSTUP_TOOLCHAIN: toolchain },
+  stdio: 'inherit',
+});
+if (result.error) throw result.error;
+if (result.status !== 0) process.exit(result.status === null ? 1 : result.status);
+
+const canonical = path.join(releaseDir, `${packageName}.exe`);
+const installer = path.join(releaseDir, 'bundle', 'nsis', `${config.productName}_${config.version}_x64-setup.exe`);
+const sevenZip = path.join(repoRoot, 'node_modules', 'electron-winstaller', 'vendor', '7z-x64.exe');
+if (!fs.existsSync(canonical)) throw new Error(`Canonical EXE not found: ${canonical}`);
+if (!fs.existsSync(installer)) throw new Error(`NSIS installer not found: ${installer}`);
+if (!fs.existsSync(sevenZip)) throw new Error(`NSIS payload verification requires 7z: ${sevenZip}`);
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'srs-tauri-payload-'));
+try {
+  const extracted = spawnSync(sevenZip, ['x', '-y', `-o${temp}`, installer], { encoding: 'utf8' });
+  if (extracted.error) throw extracted.error;
+  if (extracted.status !== 0) throw new Error(extracted.stdout + extracted.stderr);
+  const payload = path.join(temp, `${packageName}.exe`);
+  if (!fs.existsSync(payload)) throw new Error(`NSIS payload EXE not found: ${payload}`);
+  const canonicalBytes = fs.readFileSync(canonical);
+  const payloadBytes = fs.readFileSync(payload);
+  const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
+  if (!canonicalBytes.equals(payloadBytes)) fs.copyFileSync(payload, canonical);
+  const finalBytes = fs.readFileSync(canonical);
+  if (!finalBytes.equals(fs.readFileSync(payload))) throw new Error('Canonical EXE still differs from NSIS payload');
+  ensureMediumIntegrity(canonical);
+  ensureMediumIntegrity(installer);
+  process.stdout.write(`Canonical EXE equals NSIS payload: ${sha256(finalBytes)}\n`);
+  process.stdout.write(`Installer: ${installer}\n`);
+} finally {
+  fs.rmSync(temp, { recursive: true, force: true });
+}
