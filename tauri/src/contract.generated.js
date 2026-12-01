@@ -3,7 +3,7 @@
 globalThis.SRS_TAURI_CONTRACT = Object.freeze({
   "schemaVersion": 1,
   "app": {
-    "productName": "SSH Remote Studio Tauri",
+    "productName": "SSH Remote Studio",
     "identifier": "com.sshremotestudio.tauri"
   },
   "commands": [
@@ -126,6 +126,12 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
+      "name": "exec",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
       "name": "sftp_list",
       "domain": "filesystem",
       "status": "implemented",
@@ -151,6 +157,60 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
     },
     {
       "name": "sftp_write",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_mkdir",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_rename",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_remove",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_upload_begin",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_upload_chunk",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_upload_finish",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_upload_abort",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_download_dir",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_download",
       "domain": "filesystem",
       "status": "implemented",
       "sensitiveInputs": []
@@ -259,6 +319,16 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "credential",
       "sftp",
       "ECONFLICT",
+      "EEXIST",
+      "ENOTEMPTY",
+      "EISDIR",
+      "ETOOLARGE",
+      "ETREELIMIT",
+      "EACCES",
+      "ENOENT",
+      "EINVAL",
+      "exec",
+      "ETIMEDOUT",
       "forward",
       "cancelled",
       "internal"

@@ -1,7 +1,11 @@
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
-use crate::commands::{self, AppState, SftpContent, SftpEntry, SftpMetadata, TunnelStarted};
+use crate::commands::{
+    self, AppState, DownloadDir, ExecResult, SftpContent, SftpDownload, SftpEntry, SftpMetadata,
+    SftpPathResult, SftpRemoveResult, SftpRenameResult, SftpUploadAbort, SftpUploadBegin,
+    SftpUploadChunk, TunnelStarted,
+};
 use crate::contract::{
     app_info as build_app_info, contract_info as build_contract_info, AppError, AppInfo,
     ContractInfo,
@@ -182,6 +186,37 @@ pub fn connection_set_restore_forwards(
     commands::connection_set_restore_forwards(state.inner(), id, enabled).map_err(ssh_error)
 }
 
+/// Exec failures keep their own domain: an empty command is a validation error,
+/// a bounded command that ran out of time is ETIMEDOUT, a missing session is
+/// not_found, and anything else (channel setup, transport) is `exec`.
+fn exec_error(message: String) -> AppError {
+    if let Some(detail) = message
+        .strip_prefix(commands::EXEC_TIMEOUT_CODE)
+        .and_then(|rest| rest.strip_prefix(": "))
+    {
+        AppError::new(commands::EXEC_TIMEOUT_CODE, detail.to_string())
+    } else if message.contains("must not be empty") {
+        AppError::new("validation", message)
+    } else if message.contains("not found") {
+        AppError::new("not_found", message)
+    } else {
+        AppError::new("exec", message)
+    }
+}
+
+#[tauri::command]
+pub async fn exec(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    command: String,
+    timeout_ms: Option<u64>,
+    max_bytes: Option<usize>,
+) -> Result<ExecResult, AppError> {
+    commands::exec(state.inner(), connection_id, command, timeout_ms, max_bytes)
+        .await
+        .map_err(exec_error)
+}
+
 #[tauri::command]
 pub async fn forwards_list(
     state: State<'_, std::sync::Arc<AppState>>,
@@ -265,13 +300,7 @@ pub async fn sftp_list(
 ) -> Result<Vec<SftpEntry>, AppError> {
     commands::sftp_list(state.inner(), connection_id, path)
         .await
-        .map_err(|message| {
-            if message.contains("not found") {
-                AppError::new("not_found", message)
-            } else {
-                AppError::new("sftp", message)
-            }
-        })
+        .map_err(file_error)
 }
 
 #[tauri::command]
@@ -282,7 +311,7 @@ pub async fn sftp_realpath(
 ) -> Result<String, AppError> {
     commands::sftp_realpath(state.inner(), connection_id, path)
         .await
-        .map_err(sftp_error)
+        .map_err(file_error)
 }
 
 #[tauri::command]
@@ -293,7 +322,7 @@ pub async fn sftp_stat(
 ) -> Result<SftpMetadata, AppError> {
     commands::sftp_stat(state.inner(), connection_id, path)
         .await
-        .map_err(sftp_error)
+        .map_err(file_error)
 }
 
 fn sftp_error(message: String) -> AppError {
@@ -302,9 +331,113 @@ fn sftp_error(message: String) -> AppError {
     } else if let Some(detail) = message.strip_prefix("ECONFLICT: ") {
         // The renderer matches code ECONFLICT to offer an explicit overwrite.
         AppError::new(commands::CONFLICT_ERROR_CODE, detail.to_string())
+    } else if message.contains("Permission denied") {
+        AppError::new("EACCES", message)
     } else {
         AppError::new("sftp", message)
     }
+}
+
+/// Lift the `CODE: detail` markers of the SFTP write-side commands into the
+/// structured error codes the renderer localizes (EEXIST/ENOTEMPTY/EISDIR/
+/// ETOOLARGE/ETREELIMIT/ENOENT/EINVAL). ETOOLARGE carries size/maxBytes and
+/// ETREELIMIT carries entry/depth counts plus the removed count, so the
+/// messages can interpolate the real numbers.
+fn file_error(message: String) -> AppError {
+    if let Some((code, detail)) = commands::split_coded_error(&message) {
+        match code {
+            commands::EXISTS_ERROR_CODE
+            | commands::NOT_EMPTY_ERROR_CODE
+            | commands::IS_DIRECTORY_ERROR_CODE
+            | commands::NOT_FOUND_ERROR_CODE
+            | commands::INVALID_INPUT_ERROR_CODE
+            | "validation" => {
+                return AppError::new(code, detail.to_string());
+            }
+            commands::TOO_LARGE_ERROR_CODE => {
+                let detail = detail.to_string();
+                return match size_details(&detail) {
+                    Some(details) => AppError::with_details(code, detail, details),
+                    None => AppError::new(code, detail),
+                };
+            }
+            commands::TREE_LIMIT_ERROR_CODE => {
+                let detail = detail.to_string();
+                return match tree_limit_details(&detail) {
+                    Some(details) => AppError::with_details(code, detail, details),
+                    None => AppError::new(code, detail),
+                };
+            }
+            _ => {}
+        }
+    }
+    // A remote status of PermissionDenied (or a local EACCES) is actionable on
+    // its own, so do not fold it into the generic transport code.
+    if message.contains("Permission denied") {
+        return AppError::new("EACCES", message);
+    }
+    if message.contains("not found") {
+        AppError::new("not_found", message)
+    } else {
+        AppError::new("sftp", message)
+    }
+}
+
+/// Parse the `size=<n> maxBytes=<n>` tokens emitted by the ETOOLARGE marker.
+fn size_details(detail: &str) -> Option<serde_json::Value> {
+    let mut size = None;
+    let mut max_bytes = None;
+    for token in detail.split_whitespace() {
+        if let Some(value) = token.strip_prefix("size=") {
+            size = value
+                .trim_matches(|character: char| !character.is_ascii_digit())
+                .parse::<u64>()
+                .ok();
+        } else if let Some(value) = token.strip_prefix("maxBytes=") {
+            max_bytes = value
+                .trim_matches(|character: char| !character.is_ascii_digit())
+                .parse::<u64>()
+                .ok();
+        }
+    }
+    match (size, max_bytes) {
+        (Some(size), Some(max_bytes)) => Some(serde_json::json!({
+            "size": size,
+            "maxBytes": max_bytes,
+        })),
+        _ => None,
+    }
+}
+
+/// Parse the count/depth tokens emitted by the ETREELIMIT marker. The removed
+/// count and partial flag let the renderer say how much was already deleted.
+fn tree_limit_details(detail: &str) -> Option<serde_json::Value> {
+    fn number(detail: &str, key: &str) -> Option<u64> {
+        let prefix = format!("{key}=");
+        detail.split_whitespace().find_map(|token| {
+            let value = token.strip_prefix(&prefix)?;
+            value
+                .trim_matches(|character: char| !character.is_ascii_digit())
+                .parse::<u64>()
+                .ok()
+        })
+    }
+    let entries = number(detail, "entries")?;
+    let max_entries = number(detail, "maxEntries")?;
+    let depth = number(detail, "depth")?;
+    let max_depth = number(detail, "maxDepth")?;
+    let removed = number(detail, "removed")?;
+    let partial = detail
+        .split_whitespace()
+        .any(|token| token == "partial=true");
+    Some(serde_json::json!({
+        "entries": entries,
+        "maxEntries": max_entries,
+        "depth": depth,
+        "maxDepth": max_depth,
+        "removed": removed,
+        "partial": partial,
+    }))
 }
 
 #[tauri::command]
@@ -316,13 +449,7 @@ pub async fn sftp_read(
 ) -> Result<SftpContent, AppError> {
     commands::sftp_read(state.inner(), connection_id, path, max_bytes)
         .await
-        .map_err(|message| {
-            if message.contains("not found") {
-                AppError::new("not_found", message)
-            } else {
-                AppError::new("sftp", message)
-            }
-        })
+        .map_err(file_error)
 }
 
 #[tauri::command]
@@ -332,10 +459,148 @@ pub async fn sftp_write(
     path: String,
     base64: String,
     expected_mtime: Option<u64>,
+    mode: Option<u32>,
 ) -> Result<SftpMetadata, AppError> {
-    commands::sftp_write(state.inner(), connection_id, path, base64, expected_mtime)
+    commands::sftp_write(
+        state.inner(),
+        connection_id,
+        path,
+        base64,
+        expected_mtime,
+        mode,
+    )
+    .await
+    .map_err(sftp_error)
+}
+
+#[tauri::command]
+pub async fn sftp_mkdir(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+    recursive: Option<bool>,
+) -> Result<SftpPathResult, AppError> {
+    commands::sftp_mkdir(
+        state.inner(),
+        connection_id,
+        path,
+        recursive.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_rename(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    old_path: String,
+    new_path: String,
+    overwrite: Option<bool>,
+) -> Result<SftpRenameResult, AppError> {
+    commands::sftp_rename(
+        state.inner(),
+        connection_id,
+        old_path,
+        new_path,
+        overwrite.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_remove(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+    recursive: Option<bool>,
+) -> Result<SftpRemoveResult, AppError> {
+    commands::sftp_remove(
+        state.inner(),
+        connection_id,
+        path,
+        recursive.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_upload_begin(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+    size: u64,
+    overwrite: Option<bool>,
+) -> Result<SftpUploadBegin, AppError> {
+    commands::sftp_upload_begin(
+        state.inner(),
+        connection_id,
+        path,
+        size,
+        overwrite.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_upload_chunk(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    upload_id: String,
+    base64: String,
+) -> Result<SftpUploadChunk, AppError> {
+    commands::sftp_upload_chunk(state.inner(), connection_id, upload_id, base64)
         .await
-        .map_err(sftp_error)
+        .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_upload_finish(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    upload_id: String,
+) -> Result<SftpMetadata, AppError> {
+    commands::sftp_upload_finish(state.inner(), connection_id, upload_id)
+        .await
+        .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_upload_abort(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    upload_id: String,
+) -> Result<SftpUploadAbort, AppError> {
+    commands::sftp_upload_abort(state.inner(), connection_id, upload_id)
+        .await
+        .map_err(file_error)
+}
+
+#[tauri::command]
+pub fn local_download_dir() -> Result<DownloadDir, AppError> {
+    commands::local_download_dir().map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_download(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    remote_path: String,
+    file_name: String,
+    overwrite: Option<bool>,
+) -> Result<SftpDownload, AppError> {
+    commands::sftp_download(
+        state.inner(),
+        connection_id,
+        remote_path,
+        file_name,
+        overwrite.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
 }
 
 #[tauri::command]
@@ -426,9 +691,113 @@ mod tests {
         );
         assert_eq!(sftp_error("SFTP open failed: denied".into()).code, "sftp");
         assert_eq!(
+            sftp_error("SFTP write failed: Permission denied: read-only".into()).code,
+            "EACCES"
+        );
+        assert_eq!(
             ssh_error("SSH authentication was rejected".into()).code,
             "authentication"
         );
         assert_eq!(ssh_error("SSH host key mismatch".into()).code, "host_key");
+    }
+
+    #[test]
+    fn file_errors_keep_their_codes_and_toolarge_details() {
+        let exists = file_error("EEXIST: /a.txt already exists".into());
+        assert_eq!(exists.code, "EEXIST");
+        assert_eq!(exists.message, "/a.txt already exists");
+
+        let empty = file_error("ENOTEMPTY: /dir: directory not empty".into());
+        assert_eq!(empty.code, "ENOTEMPTY");
+        assert_eq!(
+            file_error("EISDIR: /dir is a directory".into()).code,
+            "EISDIR"
+        );
+        assert_eq!(file_error("ENOENT: /missing".into()).code, "ENOENT");
+        assert_eq!(
+            file_error("EINVAL: Refusing to modify the remote root".into()).code,
+            "EINVAL"
+        );
+        assert_eq!(
+            file_error("validation: Invalid download file name: CON".into()).code,
+            "validation"
+        );
+
+        let large = file_error(
+            "ETOOLARGE: size=20971521 maxBytes=20971520 (file exceeds the read limit)".into(),
+        );
+        assert_eq!(large.code, "ETOOLARGE");
+        assert!(!large.message.starts_with("ETOOLARGE: "));
+        let details = large.details.expect("size details must survive");
+        assert_eq!(details["size"], 20_971_521u64);
+        assert_eq!(details["maxBytes"], 20_971_520u64);
+
+        // A tree limit has its own code and carries counts, not bytes.
+        let tree = file_error(
+            "ETREELIMIT: entries=65 maxEntries=50000 depth=65 maxDepth=64 removed=0 partial=false (directory tree exceeds the entry/depth limit)"
+                .into(),
+        );
+        assert_eq!(tree.code, "ETREELIMIT");
+        assert!(!tree.message.starts_with("ETREELIMIT: "));
+        assert!(!tree.message.contains("bytes"));
+        let tree_details = tree.details.expect("tree details must survive");
+        assert_eq!(tree_details["entries"], 65);
+        assert_eq!(tree_details["maxEntries"], 50_000);
+        assert_eq!(tree_details["depth"], 65);
+        assert_eq!(tree_details["maxDepth"], 64);
+        assert_eq!(tree_details["removed"], 0);
+        assert_eq!(tree_details["partial"], false);
+
+        // A mid-delete limit keeps the already-removed count.
+        let partial = file_error(
+            "ETREELIMIT: entries=50001 maxEntries=50000 depth=3 maxDepth=64 removed=42 partial=true (directory tree exceeds the entry/depth limit)"
+                .into(),
+        );
+        assert_eq!(partial.code, "ETREELIMIT");
+        let partial_details = partial.details.expect("partial tree details");
+        assert_eq!(partial_details["removed"], 42);
+        assert_eq!(partial_details["partial"], true);
+
+        // Permission failures get their own actionable code.
+        let denied = file_error("SFTP open failed for /root: Permission denied: denied".into());
+        assert_eq!(denied.code, "EACCES");
+        assert!(denied.message.contains("Permission denied"));
+
+        // Prose with a colon is not a code and falls back like before.
+        assert_eq!(file_error("SFTP open failed: denied".into()).code, "sftp");
+        assert_eq!(
+            file_error("SSH connection not found".into()).code,
+            "not_found"
+        );
+        assert_eq!(
+            file_error("Upload session not found".into()).code,
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn exec_errors_map_to_their_contract_codes() {
+        let timeout = exec_error(format!(
+            "{}: command timed out after 30000 ms",
+            commands::EXEC_TIMEOUT_CODE
+        ));
+        assert_eq!(timeout.code, "ETIMEDOUT");
+        assert!(!timeout
+            .message
+            .contains(&format!("{}:", commands::EXEC_TIMEOUT_CODE)));
+        assert_eq!(timeout.message, "command timed out after 30000 ms");
+
+        assert_eq!(
+            exec_error("Command must not be empty".into()).code,
+            "validation"
+        );
+        assert_eq!(
+            exec_error("SSH connection not found".into()).code,
+            "not_found"
+        );
+        assert_eq!(
+            exec_error("Could not open SSH channel: connection lost".into()).code,
+            "exec"
+        );
     }
 }

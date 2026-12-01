@@ -29,9 +29,29 @@ const { TestSshServer, startEchoServer } = require('../test/test-server');
   process.on('SIGINT', stop);
   // Smoke-only control channel: letting the fixture end the authenticated
   // client exercises a transport that closes under the app (real EOF), which is
-  // what the closed-session reaper must detect.
+  // what the closed-session reaper must detect. `symlink <target> <link>`
+  // creates a server-side link so the client can prove delete does not follow it.
   process.stdin.setEncoding('utf8');
+  let controlBuffer = '';
   process.stdin.on('data', (chunk) => {
-    if (String(chunk).includes('disconnect')) ssh.disconnectClient();
+    controlBuffer += String(chunk);
+    let newline;
+    while ((newline = controlBuffer.indexOf('\n')) >= 0) {
+      const line = controlBuffer.slice(0, newline).trim();
+      controlBuffer = controlBuffer.slice(newline + 1);
+      if (!line) continue;
+      if (line === 'disconnect') {
+        ssh.disconnectClient();
+        continue;
+      }
+      const link = /^symlink\s+(\S+)\s+(\S+)$/.exec(line);
+      if (link) {
+        try {
+          ssh.createSymlink(link[2], link[1]);
+        } catch (error) {
+          console.error(`smoke symlink failed: ${error.message}`);
+        }
+      }
+    }
   });
 })().catch((error) => { console.error(error); process.exit(1); });

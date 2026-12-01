@@ -91,7 +91,11 @@ App.errFrom = (e) => {
       return rest;
     } catch { /* not an envelope after all */ }
   }
-  return { code: (e && e.code) || null, message: raw };
+  // Tauri rejects with the serialized AppError: code/message plus an optional
+  // details object (ETOOLARGE carries size/maxBytes). Merge details so
+  // localized messages can interpolate the real numbers.
+  const details = e && e.details && typeof e.details === 'object' && !Array.isArray(e.details) ? e.details : {};
+  return { ...details, code: (e && e.code) || null, message: raw };
 };
 
 App.errCode = (e) => App.errFrom(e).code;

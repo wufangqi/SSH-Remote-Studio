@@ -35,7 +35,10 @@ function pflagsToFs(pflags) {
   let f = read && write ? O.O_RDWR : write ? O.O_WRONLY : O.O_RDONLY;
   if (pflags & OPEN_MODE.CREAT) f |= O.O_CREAT;
   if (pflags & OPEN_MODE.TRUNC) f |= O.O_TRUNC;
-  if (pflags & OPEN_MODE.APPEND) f |= O.O_APPEND;
+  // The APPEND flag is deliberately not mapped to O_APPEND: every SFTP WRITE
+  // carries its own offset, and clients pipeline writes. An append-mode OS
+  // handle ignores those offsets and applies the concurrent writes in
+  // completion order, which scrambles the fixture file on Windows.
   if (pflags & OPEN_MODE.EXCL) f |= O.O_EXCL;
   return f;
 }
@@ -45,6 +48,22 @@ function modeString(mode) {
   const perms = (mode & 0o777).toString(8).padStart(3, '0');
   const rwx = (n) => `${n & 4 ? 'r' : '-'}${n & 2 ? 'w' : '-'}${n & 1 ? 'x' : '-'}`;
   return type + rwx((mode >> 6) & 7) + rwx((mode >> 3) & 7) + rwx(mode & 7);
+}
+
+// ssh2 occasionally emits an ed25519 host key it then refuses to parse
+// ("Malformed OpenSSH private key"), which aborts the whole fixture at startup.
+// Validate the key the same way Server does and regenerate on that flake.
+function generateHostKeyPair() {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const pair = utils.generateKeyPairSync('ed25519');
+    try {
+      new Server({ hostKeys: [pair.private] });
+      return pair;
+    } catch {
+      // Try again with a fresh key.
+    }
+  }
+  throw new Error('ssh2 could not generate a parsable ed25519 host key');
 }
 
 class TestSshServer {
@@ -63,7 +82,7 @@ class TestSshServer {
     // duplicate-bind policy and close cleanup match a real sshd.
     this._remoteBindings = new Map();
     this._clientRemoteBindings = new Map();
-    const host = utils.generateKeyPairSync('ed25519');
+    const host = generateHostKeyPair();
     const user = utils.generateKeyPairSync('ed25519');
     // A second, RSA user key exercises the RSA signature-hash path
     // (rsa-sha2-256/512 instead of legacy ssh-rsa/SHA-1).
@@ -156,13 +175,7 @@ class TestSshServer {
             session.on('exec', (acceptExec, rejectExec, info) => {
               const stream = acceptExec();
               const cmd = (info && info.command) || '';
-              let out = '';
-              if (/^echo\s+/.test(cmd)) out = cmd.replace(/^echo\s+/, '') + '\n';
-              else if (cmd === 'pwd') out = '/\n';
-              else out = `executed: ${cmd}\n`;
-              stream.write(out);
-              stream.exit(0);
-              stream.end();
+              this._handleExec(stream, cmd);
             });
           });
           client.on('request', (accept, reject, name, data) => {
@@ -238,6 +251,59 @@ class TestSshServer {
     });
   }
 
+  // Deterministic command set for exec coverage: echo/pwd/exit/stderr/sleep,
+  // plus `yes <bytes>` as a bounded output generator for the truncation path.
+  // Anything else keeps the historical `executed: <cmd>` fixture output.
+  _handleExec(stream, cmd) {
+    const exit = (code) => {
+      try { stream.exit(code); } catch {}
+      try { stream.end(); } catch {}
+    };
+    let match;
+    if ((match = /^echo(?:\s+([\s\S]*))?$/.exec(cmd))) {
+      try { stream.write(`${match[1] || ''}\n`); } catch {}
+      return exit(0);
+    }
+    if (cmd === 'pwd') {
+      try { stream.write('/\n'); } catch {}
+      return exit(0);
+    }
+    if ((match = /^exit(?:\s+(\d+))?$/.exec(cmd))) {
+      return exit(match[1] ? Number(match[1]) : 0);
+    }
+    if ((match = /^stderr(?:\s+([\s\S]*))?$/.exec(cmd))) {
+      try { stream.stderr.write(`${match[1] || ''}\n`); } catch {}
+      return exit(0);
+    }
+    if ((match = /^sleep\s+(\d+(?:\.\d+)?)$/.exec(cmd))) {
+      const timer = setTimeout(() => exit(0), Math.round(Number(match[1]) * 1000));
+      // A client timeout closes the channel first; never write to it afterwards.
+      stream.once('close', () => clearTimeout(timer));
+      return;
+    }
+    if ((match = /^yes\s+(\d+)$/.exec(cmd))) {
+      const size = Math.min(Number(match[1]), 16 * 1024 * 1024);
+      const data = Buffer.alloc(size);
+      for (let i = 0; i < size; i++) data[i] = i % 2 === 0 ? 0x79 : 0x0a;
+      let offset = 0;
+      const pump = () => {
+        try {
+          while (offset < size) {
+            const chunk = data.subarray(offset, Math.min(size, offset + 32768));
+            offset += chunk.length;
+            if (!stream.write(chunk)) return stream.once('drain', pump);
+          }
+        } catch {
+          return;
+        }
+        return exit(0);
+      };
+      return pump();
+    }
+    try { stream.write(`executed: ${cmd}\n`); } catch {}
+    return exit(0);
+  }
+
   _setupSftp(sftp) {
     const root = this.root;
     const toFs = (p) => this._toFs(p);
@@ -246,7 +312,14 @@ class TestSshServer {
 
     sftp.on('REALPATH', (reqID, p) => {
       const virtual = path.posix.resolve('/', p || '.');
-      sftp.name(reqID, [{ filename: virtual, longname: virtual, attrs: {} }]);
+      let fsPath;
+      try { fsPath = toFs(virtual); } catch (e) { return sftp.status(reqID, mapErr(e)); }
+      // A real server fails REALPATH for a missing path instead of resolving it
+      // virtually; clients rely on that to report ENOENT before listing.
+      fs.stat(fsPath, (err) => {
+        if (err) return sftp.status(reqID, mapErr(err));
+        sftp.name(reqID, [{ filename: virtual, longname: virtual, attrs: {} }]);
+      });
     });
 
     sftp.on('STAT', (reqID, p) => {
@@ -319,7 +392,11 @@ class TestSshServer {
         for (const d of dirents) {
           const childFs = path.join(h.path, d.name);
           let st = null;
-          try { st = fs.statSync(childFs); } catch {}
+          // lstat, never stat: a symlink/junction must be listed as the link
+          // itself (mode S_IFLNK) so clients can mark it as a symlink and never
+          // recurse into its target. Falling back to the dirent keeps the entry
+          // visible when the child vanishes mid-listing.
+          try { st = fs.lstatSync(childFs); } catch {}
           const attrs = st ? attrsFromStats(st) : { mode: d.isDirectory() ? 0o40755 : 0o100644, size: 0 };
           const longname = `${modeString(attrs.mode)} 1 ${attrs.uid || 0} ${attrs.gid || 0} ${attrs.size || 0} Jan 1 00:00 ${d.name}`;
           names.push({ filename: d.name, longname, attrs });
@@ -338,12 +415,46 @@ class TestSshServer {
     sftp.on('RMDIR', (reqID, p) => {
       let fsPath;
       try { fsPath = toFs(p); } catch (e) { return sftp.status(reqID, mapErr(e)); }
-      fs.rmdir(fsPath, (err) => sftp.status(reqID, err ? mapErr(err) : STATUS_CODE.OK));
+      fs.rmdir(fsPath, (err) => {
+        // Windows junctions are reparse points that some Node versions refuse
+        // to rmdir with EPERM; unlinking the reparse point removes only the link.
+        if (err && (err.code === 'EPERM' || err.code === 'EISDIR')) {
+          return fs.unlink(fsPath, (unlinkErr) => sftp.status(reqID, unlinkErr ? mapErr(unlinkErr) : STATUS_CODE.OK));
+        }
+        sftp.status(reqID, err ? mapErr(err) : STATUS_CODE.OK);
+      });
     });
     sftp.on('REMOVE', (reqID, p) => {
       let fsPath;
       try { fsPath = toFs(p); } catch (e) { return sftp.status(reqID, mapErr(e)); }
-      fs.unlink(fsPath, (err) => sftp.status(reqID, err ? mapErr(err) : STATUS_CODE.OK));
+      fs.unlink(fsPath, (err) => {
+        // Windows junctions can surface EPERM from unlink; rmdir removes the
+        // link without touching the directory it points at.
+        if (err && (err.code === 'EPERM' || err.code === 'EISDIR')) {
+          return fs.rmdir(fsPath, (rmdirErr) => sftp.status(reqID, rmdirErr ? mapErr(rmdirErr) : STATUS_CODE.OK));
+        }
+        sftp.status(reqID, err ? mapErr(err) : STATUS_CODE.OK);
+      });
+    });
+    sftp.on('SYMLINK', (reqID, linkPath, targetPath) => {
+      let linkFs, targetFs;
+      try {
+        linkFs = toFs(linkPath);
+        // Relative targets resolve against the link's directory, matching the
+        // POSIX servers the real client talks to.
+        const resolvedTarget = path.posix.isAbsolute(targetPath)
+          ? targetPath
+          : path.posix.join(path.posix.dirname(linkPath), targetPath);
+        targetFs = toFs(resolvedTarget);
+      } catch (e) { return sftp.status(reqID, mapErr(e)); }
+      let type = 'file';
+      try { type = fs.statSync(targetFs).isDirectory() ? 'junction' : 'file'; } catch {}
+      try {
+        fs.symlinkSync(targetFs, linkFs, type);
+        sftp.status(reqID, STATUS_CODE.OK);
+      } catch (e) {
+        sftp.status(reqID, mapErr(e));
+      }
     });
     sftp.on('RENAME', (reqID, oldP, newP) => {
       let a, b;
@@ -406,6 +517,17 @@ class TestSshServer {
         stream.write(target);
       });
     });
+  }
+
+  // Create a symlink from the fixture side (remote -> remote). Directory
+  // targets use a junction so Windows hosts without the symlink privilege can
+  // still exercise "delete the link, keep the target".
+  createSymlink(linkRemote, targetRemote) {
+    const linkFs = this._toFs(linkRemote);
+    const targetFs = this._toFs(targetRemote);
+    const type = fs.statSync(targetFs).isDirectory() ? 'junction' : 'file';
+    fs.symlinkSync(targetFs, linkFs, type);
+    return true;
   }
 
   // Drop the authenticated target without closing the listening socket. Used

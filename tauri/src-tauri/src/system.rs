@@ -2,7 +2,7 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
         const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        const VALUE: &str = "SSHRemoteStudioTauri";
+        const VALUE: &str = "SSHRemoteStudio";
         if enabled {
             let executable = std::env::current_exe()
                 .map_err(|error| format!("Could not resolve executable: {error}"))?;

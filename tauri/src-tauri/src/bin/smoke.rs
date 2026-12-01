@@ -98,6 +98,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "sftp_stat_and_write_metadata",
             "sftp_write_conflict_rejected",
             "sftp_write_conflict_forced_overwrite",
+            "sftp_mkdir_recursive_and_conflict",
+            "sftp_rename_and_overwrite",
+            "sftp_remove_file_and_directory",
+            "sftp_remove_directory_not_empty",
+            "sftp_remove_tree_depth_limit_etreelimit",
+            "sftp_remove_symlink_keeps_target",
+            "sftp_list_directory_first_and_symlink",
+            "sftp_upload_download_roundtrip",
+            "sftp_upload_conflict_and_overwrite",
+            "sftp_upload_abort_and_incomplete_cleanup",
+            "sftp_upload_cleanup_on_disconnect",
+            "sftp_download_validation",
+            "sftp_read_isdir_and_etoolarge",
+            "exec_echo_stdout_and_exit_code",
+            "exec_stderr_and_nonzero_exit",
+            "exec_timeout_etimedout_recovers",
+            "exec_output_truncated",
+            "exec_empty_command_validation",
+            "exec_disconnected_not_found",
             "image_read_limit_20mib",
             "forward_traffic_visible_before_disconnect",
             "read_limit_rejected",
@@ -199,6 +218,7 @@ async fn smoke(
         "/written.txt".into(),
         base64::engine::general_purpose::STANDARD.encode(payload),
         None,
+        None,
     )
     .await?;
     assert_eq!(write_result.size, payload.len() as u64);
@@ -211,6 +231,54 @@ async fn smoke(
         payload
     );
 
+    // B2 remote exec: stdout, exit status, stderr, timeout, truncation and
+    // validation against a real SSH session channel.
+    assert!(
+        commands::exec(state, id.clone(), "   ".into(), None, None)
+            .await
+            .unwrap_err()
+            .contains("must not be empty"),
+        "an empty command must be rejected as validation"
+    );
+    let echoed = commands::exec(state, id.clone(), "echo tauri-exec".into(), None, None).await?;
+    assert_eq!(echoed.stdout, "tauri-exec\n");
+    assert_eq!(echoed.code, Some(0));
+    assert_eq!(echoed.signal, None);
+    assert!(!echoed.truncated);
+    assert!(echoed.stderr.is_empty());
+    assert!(echoed.duration_ms < 30_000);
+
+    // A nonzero exit code is a result, not an error.
+    let exited = commands::exec(state, id.clone(), "exit 3".into(), None, None).await?;
+    assert_eq!(exited.code, Some(3));
+    assert!(exited.stdout.is_empty());
+
+    let stderr = commands::exec(state, id.clone(), "stderr boom".into(), None, None).await?;
+    assert_eq!(stderr.stderr, "boom\n");
+    assert_eq!(stderr.code, Some(0));
+    assert!(stderr.stdout.is_empty());
+
+    // A bounded command that overruns reports ETIMEDOUT, and the same
+    // connection must stay usable for the next exec afterwards.
+    let timed_out = commands::exec(state, id.clone(), "sleep 5".into(), Some(200), None).await;
+    let message = timed_out.expect_err("a sleeping command must time out");
+    assert!(
+        message.starts_with(commands::EXEC_TIMEOUT_CODE),
+        "timeout must carry the ETIMEDOUT marker: {message}"
+    );
+    let recovered =
+        commands::exec(state, id.clone(), "echo still-alive".into(), None, None).await?;
+    assert_eq!(recovered.stdout, "still-alive\n");
+    assert_eq!(recovered.code, Some(0));
+
+    // stdout and stderr share the byte budget: the captured prefix is capped
+    // and the command still runs to completion.
+    let truncated =
+        commands::exec(state, id.clone(), "yes 262144".into(), None, Some(1024)).await?;
+    assert!(truncated.truncated, "output over the cap must be truncated");
+    assert_eq!(truncated.stdout.len(), 1024);
+    assert_eq!(truncated.code, Some(0));
+
     // Optimistic concurrency: a write that carries the mtime read at open time
     // must be rejected after an out-of-band change, while omitting expected_mtime
     // still performs an explicit overwrite.
@@ -220,6 +288,7 @@ async fn smoke(
         id.clone(),
         "/conflict.txt".into(),
         base64::engine::general_purpose::STANDARD.encode(b"v1\n"),
+        None,
         None,
     )
     .await?;
@@ -259,6 +328,7 @@ async fn smoke(
         "/conflict.txt".into(),
         base64::engine::general_purpose::STANDARD.encode(b"mine\n"),
         Some(before),
+        None,
     )
     .await
     .expect_err("stale expectedMtime must be rejected");
@@ -271,6 +341,7 @@ async fn smoke(
         id.clone(),
         "/conflict.txt".into(),
         base64::engine::general_purpose::STANDARD.encode(b"mine\n"),
+        None,
         None,
     )
     .await?;
@@ -330,12 +401,532 @@ async fn smoke(
         "/too-big-write.bin".into(),
         base64::engine::general_purpose::STANDARD.encode(oversized_write),
         None,
+        None,
     )
     .await;
     assert!(
         oversized_write.unwrap_err().contains("8388608-byte limit"),
         "8 MiB write cap was not enforced"
     );
+
+    // ---- B2 SFTP write side: mkdir/rename/remove/upload/download ----
+    // Recursive mkdir creates every missing level and tolerates an existing
+    // directory, while a file at the target path is a conflict.
+    assert!(
+        commands::sftp_mkdir(state, id.clone(), "/b2/deep/tree".into(), true)
+            .await?
+            .path
+            == "/b2/deep/tree"
+    );
+    let deep = commands::sftp_stat(state, id.clone(), "/b2/deep/tree".into()).await?;
+    assert!(deep.is_dir);
+    commands::sftp_mkdir(state, id.clone(), "/b2/deep/tree".into(), true).await?;
+    commands::sftp_mkdir(state, id.clone(), "/b2/deep/tree".into(), false).await?;
+    commands::sftp_write(
+        state,
+        id.clone(),
+        "/b2/deep/tree/keep.txt".into(),
+        base64::engine::general_purpose::STANDARD.encode(b"keep\n"),
+        None,
+        Some(0o600),
+    )
+    .await?;
+    let mkdir_conflict =
+        commands::sftp_mkdir(state, id.clone(), "/b2/deep/tree/keep.txt".into(), true)
+            .await
+            .unwrap_err();
+    assert!(
+        mkdir_conflict.starts_with(commands::EXISTS_ERROR_CODE),
+        "mkdir over a file must report EEXIST: {mkdir_conflict}"
+    );
+
+    // Rename without overwrite refuses an existing destination; with overwrite
+    // it replaces it. The source must survive the refused attempt.
+    commands::sftp_write(
+        state,
+        id.clone(),
+        "/b2/rename-src.txt".into(),
+        base64::engine::general_purpose::STANDARD.encode(b"renamed\n"),
+        None,
+        None,
+    )
+    .await?;
+    commands::sftp_write(
+        state,
+        id.clone(),
+        "/b2/rename-dst.txt".into(),
+        base64::engine::general_purpose::STANDARD.encode(b"existing\n"),
+        None,
+        None,
+    )
+    .await?;
+    let rename_conflict = commands::sftp_rename(
+        state,
+        id.clone(),
+        "/b2/rename-src.txt".into(),
+        "/b2/rename-dst.txt".into(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        rename_conflict.starts_with(commands::EXISTS_ERROR_CODE),
+        "rename without overwrite must report EEXIST: {rename_conflict}"
+    );
+    assert_eq!(
+        commands::sftp_read(state, id.clone(), "/b2/rename-src.txt".into(), None)
+            .await?
+            .bytes,
+        "renamed\n".len()
+    );
+    let renamed = commands::sftp_rename(
+        state,
+        id.clone(),
+        "/b2/rename-src.txt".into(),
+        "/b2/rename-dst.txt".into(),
+        true,
+    )
+    .await?;
+    assert_eq!(renamed.new_path, "/b2/rename-dst.txt");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD.decode(
+            commands::sftp_read(state, id.clone(), "/b2/rename-dst.txt".into(), None)
+                .await?
+                .base64
+        )?,
+        b"renamed\n"
+    );
+
+    // Removing a non-empty directory needs `recursive`; a file needs no flag.
+    let non_empty = commands::sftp_remove(state, id.clone(), "/b2/deep".into(), false)
+        .await
+        .unwrap_err();
+    assert!(
+        non_empty.starts_with(commands::NOT_EMPTY_ERROR_CODE),
+        "a non-empty directory must report ENOTEMPTY: {non_empty}"
+    );
+    let removed_tree = commands::sftp_remove(state, id.clone(), "/b2/deep".into(), true).await?;
+    assert!(removed_tree.removed);
+    assert!(commands::sftp_stat(state, id.clone(), "/b2/deep".into())
+        .await
+        .is_err());
+    assert!(
+        commands::sftp_remove(state, id.clone(), "/b2/rename-dst.txt".into(), false)
+            .await?
+            .removed
+    );
+
+    // A tree deeper than the recursion ceiling is rejected with its own code
+    // before anything is deleted: the pre-flight count reports removed=0 and
+    // the deepest directory still exists afterwards.
+    let mut nested = String::from("/b2/depth");
+    commands::sftp_mkdir(state, id.clone(), nested.clone(), true).await?;
+    let mut nested_paths = vec![nested.clone()];
+    for level in 1..=65 {
+        nested = format!("{nested}/{level}");
+        commands::sftp_mkdir(state, id.clone(), nested.clone(), false).await?;
+        nested_paths.push(nested.clone());
+    }
+    let tree_limit = commands::sftp_remove(state, id.clone(), "/b2/depth".into(), true)
+        .await
+        .unwrap_err();
+    assert!(
+        tree_limit.starts_with(commands::TREE_LIMIT_ERROR_CODE),
+        "an over-deep tree must report ETREELIMIT: {tree_limit}"
+    );
+    assert!(
+        tree_limit.contains("maxDepth=64") && tree_limit.contains("removed=0"),
+        "the pre-flight limit must not delete anything: {tree_limit}"
+    );
+    assert!(
+        !tree_limit.contains("bytes"),
+        "a count/depth limit must not be described in bytes: {tree_limit}"
+    );
+    let deepest = commands::sftp_stat(state, id.clone(), nested.clone()).await?;
+    assert!(
+        deepest.is_dir,
+        "the rejected delete must leave the tree intact"
+    );
+    // Remove the deliberately deep tree from the leaves up so the later
+    // recursive cleanup of /b2 can proceed.
+    for path in nested_paths.iter().rev() {
+        assert!(
+            commands::sftp_remove(state, id.clone(), path.clone(), false)
+                .await?
+                .removed,
+            "{path} must be removable once it is empty"
+        );
+    }
+
+    // A symlink must be removed as the link itself: the target directory and
+    // its contents stay reachable afterwards.
+    commands::sftp_mkdir(state, id.clone(), "/b2/link-target".into(), true).await?;
+    commands::sftp_write(
+        state,
+        id.clone(),
+        "/b2/link-target/inside.txt".into(),
+        base64::engine::general_purpose::STANDARD.encode(b"inside\n"),
+        None,
+        None,
+    )
+    .await?;
+    write_control(control, "symlink /b2/link-target /b2/link");
+    let listing = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let listing = commands::sftp_list(state, id.clone(), "/b2".into()).await?;
+            if listing
+                .iter()
+                .any(|entry| entry.name == "link" && entry.is_symlink)
+            {
+                break Ok::<_, String>(listing);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the fixture never created the symlink")?;
+    let link = listing
+        .iter()
+        .find(|entry| entry.name == "link")
+        .expect("symlink entry must be listed");
+    assert!(link.is_symlink, "the link must be listed as a symlink");
+    assert!(
+        !link.is_dir,
+        "a link must not be listed as its target directory"
+    );
+    // Directories sort ahead of files.
+    let mut seen_file = false;
+    for entry in &listing {
+        if entry.is_dir {
+            assert!(
+                !seen_file,
+                "directories must sort before files: {listing:?}"
+            );
+        } else {
+            seen_file = true;
+        }
+    }
+    assert!(
+        commands::sftp_remove(state, id.clone(), "/b2/link".into(), false)
+            .await?
+            .removed
+    );
+    assert!(
+        commands::sftp_stat(state, id.clone(), "/b2/link".into())
+            .await
+            .is_err(),
+        "the link itself must be gone"
+    );
+    let target = commands::sftp_stat(state, id.clone(), "/b2/link-target".into()).await?;
+    assert!(target.is_dir, "removing a link must not delete its target");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD.decode(
+            commands::sftp_read(state, id.clone(), "/b2/link-target/inside.txt".into(), None)
+                .await?
+                .base64
+        )?,
+        b"inside\n"
+    );
+
+    // Upload/download round-trip at 1 MiB and 9 MiB in 512 KiB chunks. The
+    // bytes must match exactly in both directions.
+    let download_root = std::env::temp_dir().join(format!(
+        "srs-tauri-smoke-download-{}-{}",
+        std::process::id(),
+        endpoint.port
+    ));
+    let _ = std::fs::remove_dir_all(&download_root);
+    std::env::set_var("SRS_DOWNLOAD_DIR", &download_root);
+    let download_dir = commands::local_download_dir()?;
+    assert_eq!(download_dir.source, "env");
+    assert_eq!(
+        std::path::Path::new(&download_dir.dir),
+        download_root.as_path()
+    );
+    assert!(
+        download_root.is_dir(),
+        "the download directory must be created"
+    );
+
+    let chunk_bytes = 512 * 1024;
+    for size in [1024usize * 1024, 9 * 1024 * 1024] {
+        let payload = (0..size)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let label = format!("{size}.bin");
+        let upload = commands::sftp_upload_begin(
+            state,
+            id.clone(),
+            format!("/b2/{label}"),
+            payload.len() as u64,
+            false,
+        )
+        .await?;
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let end = (offset + chunk_bytes).min(payload.len());
+            let chunk = commands::sftp_upload_chunk(
+                state,
+                id.clone(),
+                upload.upload_id.clone(),
+                base64::engine::general_purpose::STANDARD.encode(&payload[offset..end]),
+            )
+            .await?;
+            offset = end;
+            assert_eq!(chunk.received, offset as u64);
+        }
+        let finished = commands::sftp_upload_finish(state, id.clone(), upload.upload_id).await?;
+        assert_eq!(finished.size, payload.len() as u64);
+        assert!(!finished.is_dir);
+        let remote = commands::sftp_read(
+            state,
+            id.clone(),
+            format!("/b2/{label}"),
+            Some(20 * 1024 * 1024),
+        )
+        .await?;
+        assert_bytes_eq(
+            &base64::engine::general_purpose::STANDARD.decode(remote.base64)?,
+            &payload,
+            &format!("uploaded {label} read back over SFTP"),
+        );
+
+        let downloaded = commands::sftp_download(
+            state,
+            id.clone(),
+            format!("/b2/{label}"),
+            format!("smoke-{label}"),
+            false,
+        )
+        .await?;
+        assert_eq!(downloaded.size, payload.len() as u64);
+        assert!(std::path::Path::new(&downloaded.local_path).starts_with(&download_root));
+        assert_bytes_eq(
+            &std::fs::read(&downloaded.local_path)?,
+            &payload,
+            &format!("downloaded {label}"),
+        );
+
+        // The .part temp never replaces the destination early, and an existing
+        // download target is a conflict unless overwrite is requested.
+        let duplicate = commands::sftp_download(
+            state,
+            id.clone(),
+            format!("/b2/{label}"),
+            format!("smoke-{label}"),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            duplicate.starts_with(commands::EXISTS_ERROR_CODE),
+            "an existing download target must report EEXIST: {duplicate}"
+        );
+        let replaced = commands::sftp_download(
+            state,
+            id.clone(),
+            format!("/b2/{label}"),
+            format!("smoke-{label}"),
+            true,
+        )
+        .await?;
+        assert_eq!(replaced.size, payload.len() as u64);
+    }
+
+    // Empty payloads are valid uploads.
+    let empty =
+        commands::sftp_upload_begin(state, id.clone(), "/b2/empty.bin".into(), 0, false).await?;
+    let empty = commands::sftp_upload_finish(state, id.clone(), empty.upload_id).await?;
+    assert_eq!(empty.size, 0);
+
+    // A second upload to an existing path needs overwrite, and the destination
+    // keeps its content until `finish` swaps the finished .part into place.
+    let original = commands::sftp_stat(state, id.clone(), "/b2/1048576.bin".into()).await?;
+    let overwrite =
+        commands::sftp_upload_begin(state, id.clone(), "/b2/1048576.bin".into(), 1024, false)
+            .await
+            .unwrap_err();
+    assert!(
+        overwrite.starts_with(commands::EXISTS_ERROR_CODE),
+        "upload without overwrite must report EEXIST: {overwrite}"
+    );
+    let replacing =
+        commands::sftp_upload_begin(state, id.clone(), "/b2/1048576.bin".into(), 1024, true)
+            .await?;
+    commands::sftp_upload_chunk(
+        state,
+        id.clone(),
+        replacing.upload_id.clone(),
+        base64::engine::general_purpose::STANDARD.encode(vec![0x5au8; 1024]),
+    )
+    .await?;
+    let untouched = commands::sftp_stat(state, id.clone(), "/b2/1048576.bin".into()).await?;
+    assert_eq!(
+        untouched.size, original.size,
+        "the destination must stay untouched until finish"
+    );
+    let finished = commands::sftp_upload_finish(state, id.clone(), replacing.upload_id).await?;
+    assert_eq!(finished.size, 1024);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD.decode(
+            commands::sftp_read(state, id.clone(), "/b2/1048576.bin".into(), None)
+                .await?
+                .base64
+        )?,
+        vec![0x5au8; 1024]
+    );
+
+    // Abort removes the remote .part file and the session; a repeated abort is a
+    // no-op. An incomplete finish is rejected and also cleans its temp file.
+    let aborting =
+        commands::sftp_upload_begin(state, id.clone(), "/b2/abort.bin".into(), 2048, false).await?;
+    commands::sftp_upload_chunk(
+        state,
+        id.clone(),
+        aborting.upload_id.clone(),
+        base64::engine::general_purpose::STANDARD.encode(vec![7u8; 1024]),
+    )
+    .await?;
+    assert!(
+        commands::sftp_upload_abort(state, id.clone(), aborting.upload_id.clone())
+            .await?
+            .removed
+    );
+    assert!(
+        !commands::sftp_upload_abort(state, id.clone(), aborting.upload_id)
+            .await?
+            .removed
+    );
+    let incomplete =
+        commands::sftp_upload_begin(state, id.clone(), "/b2/incomplete.bin".into(), 4, false)
+            .await?;
+    commands::sftp_upload_chunk(
+        state,
+        id.clone(),
+        incomplete.upload_id.clone(),
+        base64::engine::general_purpose::STANDARD.encode(b"ab"),
+    )
+    .await?;
+    let incomplete_error = commands::sftp_upload_finish(state, id.clone(), incomplete.upload_id)
+        .await
+        .unwrap_err();
+    assert!(
+        incomplete_error.starts_with("validation: "),
+        "an incomplete upload must be rejected: {incomplete_error}"
+    );
+    let upload_limit =
+        commands::sftp_upload_begin(state, id.clone(), "/b2/chunk-limit.bin".into(), 4, false)
+            .await?;
+    let chunk_error = commands::sftp_upload_chunk(
+        state,
+        id.clone(),
+        upload_limit.upload_id.clone(),
+        base64::engine::general_purpose::STANDARD.encode(vec![1u8; 5]),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        chunk_error.starts_with(commands::TOO_LARGE_ERROR_CODE),
+        "an oversized chunk must report ETOOLARGE: {chunk_error}"
+    );
+    let _ = commands::sftp_upload_abort(state, id.clone(), upload_limit.upload_id).await;
+    let listing = commands::sftp_list(state, id.clone(), "/b2".into()).await?;
+    assert!(
+        listing.iter().all(|entry| !entry.name.contains(".part")),
+        "no upload temp file may remain: {listing:?}"
+    );
+    assert!(
+        commands::sftp_stat(state, id.clone(), "/b2/abort.bin".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        commands::sftp_stat(state, id.clone(), "/b2/incomplete.bin".into())
+            .await
+            .is_err()
+    );
+
+    // Download validation: directory targets, traversal and Windows-invalid
+    // names are rejected before anything is written.
+    let directory_download = commands::sftp_download(
+        state,
+        id.clone(),
+        "/b2/link-target".into(),
+        "dir.bin".into(),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        directory_download.starts_with(commands::IS_DIRECTORY_ERROR_CODE),
+        "downloading a directory must report EISDIR: {directory_download}"
+    );
+    // A missing source and a missing directory are first-class ENOENT errors,
+    // not opaque transport failures.
+    let missing_download = commands::sftp_download(
+        state,
+        id.clone(),
+        "/b2/does-not-exist.bin".into(),
+        "missing.bin".into(),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        missing_download.starts_with(commands::NOT_FOUND_ERROR_CODE),
+        "downloading a missing file must report ENOENT: {missing_download}"
+    );
+    let missing_list = commands::sftp_list(state, id.clone(), "/b2/does-not-exist".into())
+        .await
+        .unwrap_err();
+    assert!(
+        missing_list.starts_with(commands::NOT_FOUND_ERROR_CODE),
+        "listing a missing directory must report ENOENT: {missing_list}"
+    );
+    for invalid in ["../escape.bin", "nested/escape.bin", "CON.txt", "trailing."] {
+        let error = commands::sftp_download(
+            state,
+            id.clone(),
+            "/b2/1048576.bin".into(),
+            invalid.into(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.starts_with("validation: "),
+            "{invalid:?} must be rejected as validation: {error}"
+        );
+    }
+    assert!(
+        std::fs::read_dir(&download_root)?
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().ends_with(".part")),
+        "no download temp file may remain"
+    );
+
+    // Reading a directory is EISDIR, and an oversized read carries the
+    // ETOOLARGE marker with parseable size/maxBytes.
+    let read_directory = commands::sftp_read(state, id.clone(), "/b2/link-target".into(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        read_directory.starts_with(commands::IS_DIRECTORY_ERROR_CODE),
+        "reading a directory must report EISDIR: {read_directory}"
+    );
+    let read_limit = commands::sftp_read(state, id.clone(), "/too-big.bin".into(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        read_limit.starts_with(commands::TOO_LARGE_ERROR_CODE)
+            && read_limit.contains("size=")
+            && read_limit.contains("maxBytes="),
+        "the read limit must be a parseable ETOOLARGE: {read_limit}"
+    );
+
+    commands::sftp_remove(state, id.clone(), "/b2".into(), true).await?;
+    std::env::remove_var("SRS_DOWNLOAD_DIR");
+    let _ = std::fs::remove_dir_all(&download_root);
 
     // Auto-port round-trip: a saved bind_port of 0 must stay 0 after the UI
     // lists the running forward (where bindPort is the real random port) and
@@ -719,9 +1310,62 @@ async fn smoke(
     let mut echoed = vec![0; 4];
     stream.read_exact(&mut echoed).await?;
     assert_eq!(&echoed, b"poc\n");
+    // An in-flight upload must not outlive its connection: the disconnect drops
+    // the session and removes the remote `.part` payload.
+    let orphan =
+        commands::sftp_upload_begin(state, id.clone(), "/upload-cleanup.bin".into(), 2048, false)
+            .await?;
+    commands::sftp_upload_chunk(
+        state,
+        id.clone(),
+        orphan.upload_id.clone(),
+        base64::engine::general_purpose::STANDARD.encode(vec![9u8; 1024]),
+    )
+    .await?;
     commands::ssh_disconnect(state, id.clone()).await?;
     *active_connection = None;
+    assert!(
+        state.uploads.lock().await.is_empty(),
+        "a disconnect must drop the connection's upload sessions"
+    );
+    let verifier = commands::ssh_connect(
+        state,
+        endpoint.host.clone(),
+        endpoint.port,
+        endpoint.username.clone(),
+        "testpass".into(),
+        None,
+    )
+    .await?;
+    let root_entries = commands::sftp_list(state, verifier.clone(), "/".into()).await?;
+    assert!(
+        root_entries
+            .iter()
+            .all(|entry| !entry.name.starts_with("upload-cleanup.bin")),
+        "the disconnect must remove the upload temp file: {root_entries:?}"
+    );
+    assert!(
+        commands::sftp_stat(state, verifier.clone(), "/upload-cleanup.bin".into())
+            .await
+            .is_err()
+    );
+    commands::ssh_disconnect(state, verifier).await?;
     assert_stream_terminates(&mut stream).await;
+
+    // A disconnected session must surface as a missing connection, not an exec
+    // transport failure.
+    assert_eq!(
+        commands::exec(
+            state,
+            id.clone(),
+            "echo after-disconnect".into(),
+            None,
+            None
+        )
+        .await
+        .unwrap_err(),
+        "SSH connection not found"
+    );
 
     // Race tunnel registration against disconnect. Either start loses the
     // lifecycle lock and reports no connection, or disconnect removes the
@@ -799,9 +1443,30 @@ fn active_sessions(store_dir: &std::path::Path) -> Result<Vec<String>, Box<dyn s
 }
 
 fn disconnect_fixture_client(stdin: &mut ChildStdin) {
+    write_control(stdin, "disconnect");
+}
+
+fn write_control(stdin: &mut ChildStdin, line: &str) {
     use std::io::Write;
-    let _ = stdin.write_all(b"disconnect\n");
+    let _ = stdin.write_all(format!("{line}\n").as_bytes());
     let _ = stdin.flush();
+}
+
+/// Byte-exact comparison with a locatable failure: a multi-megabyte transfer
+/// must report the first differing offset instead of dumping both payloads.
+fn assert_bytes_eq(actual: &[u8], expected: &[u8], context: &str) {
+    if actual == expected {
+        return;
+    }
+    let shared = actual.len().min(expected.len());
+    let first = (0..shared)
+        .find(|index| actual[*index] != expected[*index])
+        .unwrap_or(shared);
+    panic!(
+        "{context}: bytes differ at offset {first} (actual {} bytes, expected {} bytes)",
+        actual.len(),
+        expected.len()
+    );
 }
 
 fn now_seconds() -> u64 {

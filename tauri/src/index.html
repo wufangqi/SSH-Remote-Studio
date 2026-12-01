@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SSH Remote Studio Tauri</title>
+  <title>SSH Remote Studio</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -102,7 +102,7 @@
           <div class="welcome-logo"><svg class="ic"><use href="#i-logo"/></svg></div>
           <h1>SSH Remote Studio</h1>
           <p class="welcome-tagline" data-i18n="app.tagline">SSH 隧道工作台</p>
-          <p class="welcome-sub" data-i18n="welcome.sub">图形化管理本地 -L 转发与远程文件：连接可保存、流量可观测；远程 -R、动态 SOCKS -D 与完整文件操作将在后续迁移批次开放。</p>
+          <p class="welcome-sub" data-i18n="welcome.sub">图形化管理本地 -L 转发、远程命令与文件：连接可保存、流量可观测，B2 的 exec 与完整 SFTP 已开放；远程 -R、动态 SOCKS -D 将在 B3 开放，ProxyJump 跳板机仍延期。</p>
           <div class="welcome-cards">
             <div class="wcard">
               <span class="wcard-ic ports"><svg class="ic"><use href="#i-plug"/></svg></span>
@@ -115,14 +115,14 @@
               <span class="wcard-ic files"><svg class="ic"><use href="#i-folder"/></svg></span>
               <div class="wcard-text">
                 <h3 data-i18n="welcome.files.title">远程文件</h3>
-                <p data-i18n="welcome.files.desc">隧道排障时直接浏览、编辑远端文本配置；懒加载目录树、Ctrl+S 保存与二进制保护。上传下载和目录维护将在 B2 开放。</p>
+                <p data-i18n="welcome.files.desc">浏览、编辑、上传下载远端文件并维护目录，Ctrl+S 保存、二进制与大小保护；在「命令」页直接执行远程命令。</p>
               </div>
             </div>
             <div class="wcard">
               <span class="wcard-ic security"><svg class="ic"><use href="#i-shield"/></svg></span>
               <div class="wcard-text">
                 <h3 data-i18n="welcome.security.title">安全连接</h3>
-                <p data-i18n="welcome.security.desc">密码 / 私钥 / Agent 认证，TOFU / 严格主机密钥策略，凭据经系统级加密存储。</p>
+                <p data-i18n="welcome.security.desc">密码 / 私钥 / Agent 认证，TOFU / 严格主机密钥策略，凭据经系统级加密存储；远程命令只在已认证的 SSH 会话内执行，不写入本地历史。</p>
               </div>
             </div>
           </div>
@@ -139,6 +139,7 @@
         <div id="tabbar">
           <button class="tab active" data-tab="files"><svg class="ic"><use href="#i-folder"/></svg><span data-i18n="tab.files">文件</span></button>
           <button class="tab" data-tab="ports"><svg class="ic"><use href="#i-plug"/></svg><span data-i18n="tab.ports">端口转发</span><span id="port-count" class="badge" hidden>0</span></button>
+          <button class="tab" data-tab="exec"><svg class="ic"><use href="#i-terminal"/></svg><span data-i18n="tab.exec">命令</span></button>
           <div class="tabbar-right">
             <span id="conn-label" class="conn-label"></span>
             <span id="conn-state" class="state-dot"></span>
@@ -161,11 +162,16 @@
             <button id="btn-refresh" class="icon-btn" data-i18n-title="files.refresh"><svg class="ic"><use href="#i-refresh"/></svg></button>
             <span class="toolbar-sep"></span>
             <button id="btn-new-file" class="ghost small" data-i18n-title="files.newFile.title"><svg class="ic"><use href="#i-file"/></svg><span data-i18n="files.newFile">＋文件</span></button>
-            <button id="btn-new-dir" class="ghost small" data-i18n-title="files.newDir.title" disabled><svg class="ic"><use href="#i-folder"/></svg><span data-i18n="files.newDir">＋文件夹</span></button>
-            <button id="btn-upload" class="ghost small" data-i18n-title="files.upload.title" disabled><svg class="ic"><use href="#i-upload"/></svg><span data-i18n="files.upload">上传</span></button>
-            <button id="btn-download" class="ghost small" data-i18n-title="files.download.title" disabled><svg class="ic"><use href="#i-download"/></svg><span data-i18n="files.download">下载</span></button>
-            <button id="btn-rename" class="ghost small" data-i18n-title="files.rename.title" disabled><svg class="ic"><use href="#i-tag"/></svg><span data-i18n="files.rename">改名</span></button>
-            <button id="btn-delete" class="ghost small danger" data-i18n-title="files.delete.title" disabled><svg class="ic"><use href="#i-trash"/></svg><span data-i18n="files.delete">删除</span></button>
+            <button id="btn-new-dir" class="ghost small" data-i18n-title="files.newDir.title"><svg class="ic"><use href="#i-folder"/></svg><span data-i18n="files.newDir">＋文件夹</span></button>
+            <button id="btn-upload" class="ghost small" data-i18n-title="files.upload.title"><svg class="ic"><use href="#i-upload"/></svg><span data-i18n="files.upload">上传</span></button>
+            <button id="btn-download" class="ghost small" data-i18n-title="files.download.title"><svg class="ic"><use href="#i-download"/></svg><span data-i18n="files.download">下载</span></button>
+            <button id="btn-rename" class="ghost small" data-i18n-title="files.rename.title"><svg class="ic"><use href="#i-tag"/></svg><span data-i18n="files.rename">改名</span></button>
+            <button id="btn-delete" class="ghost small danger" data-i18n-title="files.delete.title"><svg class="ic"><use href="#i-trash"/></svg><span data-i18n="files.delete">删除</span></button>
+            <input id="upload-input" type="file" multiple hidden aria-hidden="true" tabindex="-1" />
+          </div>
+          <div id="upload-progress" class="upload-progress" role="status" hidden>
+            <span id="upload-progress-text" class="upload-progress-text"></span>
+            <progress id="upload-progress-bar" class="upload-progress-bar" max="100" value="0"></progress>
           </div>
           <div id="files-body">
             <div id="tree-pane">
@@ -235,6 +241,26 @@
               <p data-i18n="ports.empty">没有转发的端口。</p>
               <button id="btn-add-forward-empty" class="primary"><svg class="ic"><use href="#i-plus"/></svg><span data-i18n="ports.emptyBtn">转发端口</span></button>
             </div>
+          </div>
+        </section>
+
+        <section id="view-exec" class="view" hidden>
+          <div id="exec-toolbar">
+            <input id="exec-command" type="text" spellcheck="false" autocomplete="off"
+              data-i18n-placeholder="exec.placeholder" placeholder="输入远程命令，Ctrl+Enter 运行" />
+            <button id="btn-exec-run" class="primary small"><svg class="ic"><use href="#i-terminal"/></svg><span data-i18n="exec.run">运行</span></button>
+            <button id="btn-exec-clear" class="ghost small"><svg class="ic"><use href="#i-x"/></svg><span data-i18n="exec.clear">清空</span></button>
+          </div>
+          <div id="exec-meta" class="exec-meta" hidden>
+            <span id="exec-status" class="exec-status"></span>
+            <span id="exec-duration" class="exec-muted"></span>
+          </div>
+          <div id="exec-notice" class="exec-notice" role="status" hidden></div>
+          <pre id="exec-output" class="exec-output" hidden></pre>
+          <div id="exec-empty" class="exec-empty">
+            <span class="empty-ic"><svg class="ic"><use href="#i-terminal"/></svg></span>
+            <p data-i18n="exec.empty">当前连接还没有执行过命令</p>
+            <p class="muted" data-i18n="exec.emptyHint">命令直接在远端会话中执行；输出上限 1 MiB、超时 30 秒。</p>
           </div>
         </section>
       </div>
@@ -336,6 +362,7 @@
   <script src="connections.js"></script>
   <script src="files.js"></script>
   <script src="ports.js"></script>
+  <script src="exec.js"></script>
   <script src="mini.js"></script>
   <script src="app.js"></script>
 </body>

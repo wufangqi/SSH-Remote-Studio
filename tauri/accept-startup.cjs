@@ -39,6 +39,17 @@ function sha256(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
+function sha256Buffer(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+// Reproducible binary payloads for byte-exact upload/download assertions.
+function deterministicBytes(size, seed) {
+  const buffer = Buffer.allocUnsafe(size);
+  for (let index = 0; index < size; index += 1) buffer[index] = (index * 31 + seed) & 0xff;
+  return buffer;
+}
+
 function fmtBytesForEvidence(value) {
   if (!value && value !== 0) return '';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -180,15 +191,15 @@ async function startFixture() {
 }
 
 function autoStartValue() {
-  const output = powerShell(`$v = Get-ItemPropertyValue -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SSHRemoteStudioTauri' -ErrorAction SilentlyContinue; if ($null -eq $v) { @{ exists = $false } | ConvertTo-Json -Compress } else { @{ exists = $true; value = $v } | ConvertTo-Json -Compress }`);
+  const output = powerShell(`$v = Get-ItemPropertyValue -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SSHRemoteStudio' -ErrorAction SilentlyContinue; if ($null -eq $v) { @{ exists = $false } | ConvertTo-Json -Compress } else { @{ exists = $true; value = $v } | ConvertTo-Json -Compress }`);
   return JSON.parse(output);
 }
 
 function restoreAutoStart(previous) {
   if (previous.exists) {
-    powerShell(`New-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SSHRemoteStudioTauri' -Value '${String(previous.value).replace(/'/g, "''")}' -PropertyType String -Force | Out-Null`);
+    powerShell(`New-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SSHRemoteStudio' -Value '${String(previous.value).replace(/'/g, "''")}' -PropertyType String -Force | Out-Null`);
   } else {
-    powerShell(`$key = Get-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -ErrorAction SilentlyContinue; if ($null -ne $key -and $key.GetValueNames() -contains 'SSHRemoteStudioTauri') { Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SSHRemoteStudioTauri' }; exit 0`);
+    powerShell(`$key = Get-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -ErrorAction SilentlyContinue; if ($null -ne $key -and $key.GetValueNames() -contains 'SSHRemoteStudio') { Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SSHRemoteStudio' }; exit 0`);
   }
 }
 
@@ -311,7 +322,7 @@ async function findPageTarget(child, timeoutMs = 30000) {
         const targets = await response.json();
         const page = targets.find((target) => target.type === 'page'
           && target.url.startsWith('http://tauri.localhost')
-          && target.title === 'SSH Remote Studio Tauri');
+          && target.title === 'SSH Remote Studio');
         if (page) return page;
       }
     } catch {
@@ -451,6 +462,8 @@ async function main() {
   // cannot disturb the sessions the earlier stages depend on.
   let thirdFixture = null;
   let tempKeyDir = null;
+  let tempUploadDir = null;
+  const downloadDir = path.join(evidenceDir, 'downloads');
   let previousAutoStart;
   let heldDeletionSocket = null;
   try {
@@ -493,10 +506,14 @@ async function main() {
     const env = {
       ...process.env,
       RUST_BACKTRACE: '1',
+      // Downloads must land inside this run's evidence tree instead of the real
+      // user Downloads folder, so byte-level assertions never touch user data.
+      SRS_DOWNLOAD_DIR: downloadDir,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${debugPort}`,
     };
     delete env.WEBVIEW2_USER_DATA_FOLDER;
     delete env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER;
+    result.downloadDir = downloadDir;
 
     result.launcherIntegrity = processIntegrity(process.pid);
     child = spawn(exe, [], { cwd: path.dirname(exe), env, windowsHide: false, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -516,7 +533,7 @@ async function main() {
     result.integrity = processIntegrity(child.pid);
     result.checks.mediumIntegrity = result.integrity.Sid === 'S-1-16-8192';
     result.checks.realWindow = result.process.found && result.process.mainWindowHandle > 0
-      && result.process.mainWindowTitle === 'SSH Remote Studio Tauri' && result.process.responding;
+      && result.process.mainWindowTitle === 'SSH Remote Studio' && result.process.responding;
     result.checks.webView2Children = result.process.children.some((item) => /msedgewebview2/i.test(item.Name || ''));
 
     cdp = new Cdp(target.webSocketDebuggerUrl);
@@ -567,7 +584,7 @@ async function main() {
     result.checks.ipcRoundTrip = ipc.credential.exists === true && ipc.credential.existsAfterDelete === false
       && !ipc.reserved.ok && ipc.reserved.code === 'credential' && /Reserved host-key credential names/.test(ipc.reserved.message)
       && !ipc.missingConnection.ok && ipc.missingConnection.code === 'not_found' && /SSH connection not found/.test(ipc.missingConnection.message);
-    result.checks.contractRoundTrip = ipc.app.productName === 'SSH Remote Studio Tauri'
+    result.checks.contractRoundTrip = ipc.app.productName === 'SSH Remote Studio'
       && ipc.contract.schemaVersion === 1
       && ipc.contract.commands.includes('credential_set')
       && ipc.contract.events.every((event) => event.status === 'reserved');
@@ -588,16 +605,19 @@ async function main() {
       if (!daylight) throw new Error('Daylight theme option missing');
       daylight.click();
       await wait(async () => (await window.api.settings.get('ui.theme')) === 'daylight', 'theme persistence');
-      const pendingIds = ['btn-new-dir', 'btn-upload', 'btn-download', 'btn-rename', 'btn-delete'];
-      const pending = pendingIds.map((id) => ({ id, disabled: document.getElementById(id).disabled,
-        title: document.getElementById(id).title }));
+      // B2 is complete: the five file operations are live controls, so their
+      // titles carry only the localized base text and none of them is disabled.
+      const fileOperationIds = ['btn-new-dir', 'btn-upload', 'btn-download', 'btn-rename', 'btn-delete'];
+      const fileOperations = fileOperationIds.map((id) => ({ id, disabled: document.getElementById(id).disabled,
+        title: document.getElementById(id).title, base: t(document.getElementById(id).dataset.i18nTitle),
+        b2Suffix: /B2/.test(document.getElementById(id).title) }));
       document.getElementById('btn-add-conn').click();
       const modal = document.getElementById('modal');
       const policies = [...modal.querySelectorAll('select option')].map((option) => option.value);
       const authLabels = [...modal.querySelectorAll('.radio-row label')].map((label) => label.textContent.trim());
       const acceptLabel = [...modal.querySelectorAll('option')].find((option) => option.value === 'accept')?.textContent || null;
       document.querySelector('#modal-overlay').click();
-      return { lang: getLang(), theme: document.documentElement.dataset.theme, pending, policies, authLabels, acceptLabel };
+      return { lang: getLang(), theme: document.documentElement.dataset.theme, fileOperations, policies, authLabels, acceptLabel };
     })()`);
     result.shellInteraction = shellInteraction;
     result.checks.bilingualThemeInteraction = shellInteraction.lang === 'en' && shellInteraction.theme === 'daylight';
@@ -605,8 +625,11 @@ async function main() {
       && shellInteraction.authLabels.includes('Agent') && shellInteraction.policies.includes('strict')
       && shellInteraction.policies.includes('tofu') && shellInteraction.policies.includes('accept')
       && /changed keys/i.test(shellInteraction.acceptLabel);
-    result.checks.pendingFileOperationsDisabled = shellInteraction.pending.length === 5
-      && shellInteraction.pending.every((item) => item.disabled && /B2/.test(item.title));
+    // Real B2 contract: the file toolbar is usable, its titles are the plain
+    // localized text, and no "B2 pending" suffix survives anywhere on them.
+    result.checks.fileOperationsEnabled = shellInteraction.fileOperations.length === 5
+      && shellInteraction.fileOperations.every((item) => item.disabled === false
+        && item.b2Suffix === false && !!item.base && item.title === item.base);
 
     const diagnosticsBeforeConnection = { exceptions: cdp.exceptions.length, cdpErrors: cdp.cdpErrors.length };
     const connectionInteraction = await cdp.evaluate(`(async () => {
@@ -978,7 +1001,9 @@ async function main() {
     result.checks.secretsNotPersistedInConfig = !result.persistence.containsPassword && !result.persistence.containsPrivateKey;
 
     // --- 20 MiB SFTP read cap: the 9 MiB fixture is rejected by the 8 MiB
-    // default text limit but must succeed when maxBytes asks for 20 MiB.
+    // default text limit with a structured ETOOLARGE (code plus size/maxBytes
+    // details and a localized message), but must be read in full when maxBytes
+    // asks for 20 MiB.
     const largeRead = await cdp.evaluate(`(async () => {
       const id = ${JSON.stringify(connectionInteraction.connectionId)};
       const invoke = window.__TAURI_INTERNALS__.invoke;
@@ -988,7 +1013,14 @@ async function main() {
       try {
         await invoke('sftp_read', { connectionId: id, path });
       } catch (error) {
-        defaultError = String(error && error.message ? error.message : error);
+        const details = App.errFrom(error);
+        defaultError = {
+          code: App.errCode(error),
+          message: details.message,
+          size: details.size,
+          maxBytes: details.maxBytes,
+          localized: App.errMsg(error),
+        };
       }
       const started = performance.now();
       const result = await invoke('sftp_read', { connectionId: id, path, maxBytes });
@@ -1000,7 +1032,12 @@ async function main() {
     result.checks.sftpRead20MiBMaxBytes = largeRead.bytes === largeBytes
       && largeRead.base64Length === Math.ceil(largeBytes / 3) * 4
       && largeRead.headBase64 === largeHeadBase64 && largeRead.tailBase64 === largeTailBase64
-      && /limit is 8388608 bytes/.test(largeRead.defaultError || '');
+      && !!largeRead.defaultError
+      && largeRead.defaultError.code === 'ETOOLARGE'
+      && largeRead.defaultError.maxBytes === 8388608
+      && largeRead.defaultError.size === 9437184
+      && /8388608|8(?:\.0+)?\s*MiB/i.test(largeRead.defaultError.localized || '')
+      && largeRead.defaultError.localized !== largeRead.defaultError.message;
 
     // --- Save conflict: open through the UI, change the server file behind the
     // editor's back, then save without force. The first save must surface the
@@ -1151,6 +1188,9 @@ async function main() {
         await wait(() => App.state.activeId === profile.id && App.state.sessions[profile.id]?.state === 'connected', 'RSA session connected');
         await wait(() => App.state.cwd === '/' && document.querySelector('.tree-node[data-path="/hello.txt"]'), 'RSA file tree');
         const sessions = await window.api.session.status();
+        // Switching the active session can clear and re-render the tree while
+        // the session status is awaited, so only sample after it settles.
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'RSA file tree settled');
         attempt.sessionState = App.state.sessions[profile.id] ? App.state.sessions[profile.id].state : null;
         attempt.sessionStatus = sessions.find((item) => item.id === profile.id) || null;
         attempt.cwd = App.state.cwd;
@@ -1770,8 +1810,9 @@ async function main() {
       result.checks.f4InlineKeyClearedWhenPathSaved = false;
     }
 
-    // F5: consecutive language switches must replace the pending-B2 hint, not
-    // append a second copy to the file-toolbar titles.
+    // F5: the file-toolbar titles must track the active language exactly. After
+    // every switch each title has to equal the current language's base text,
+    // with no leftover base text from the previous language and no B2 suffix.
     try {
       const f5 = await cdp.evaluate(`(async () => {
         const wait = async (predicate, label, timeout = 10000) => {
@@ -1785,28 +1826,45 @@ async function main() {
         const ids = ['btn-new-dir', 'btn-upload', 'btn-download', 'btn-rename', 'btn-delete'];
         const snapshot = () => ids.map((id) => {
           const button = document.getElementById(id);
+          const key = button ? button.dataset.i18nTitle : null;
+          const base = key ? t(key) : '';
           const title = button ? button.title : '';
-          return { id, disabled: button ? button.disabled : null, title,
+          return { id, key, disabled: button ? button.disabled : null, base, title,
+            exact: !!base && title === base,
             b2Count: (title.match(/B2/g) || []).length };
         });
-        document.querySelector('#lang-switch [data-lang="zh"]').click();
-        await wait(() => getLang() === 'zh', 'switch to zh');
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        const afterFirstSwitch = snapshot();
-        document.querySelector('#lang-switch [data-lang="en"]').click();
-        await wait(() => getLang() === 'en', 'switch back to en');
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        const afterSecondSwitch = snapshot();
-        return { lang: getLang(), afterFirstSwitch, afterSecondSwitch };
+        const startSnap = snapshot();
+        const startLang = getLang();
+        const snapshots = [];
+        for (const lang of ['zh', 'en']) {
+          document.querySelector('#lang-switch [data-lang="' + lang + '"]').click();
+          await wait(() => getLang() === lang, 'f5 switch ' + lang);
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          snapshots.push({ lang, items: snapshot() });
+        }
+        return { startLang, startSnap, snapshots, endLang: getLang() };
       })()`);
       newCoverage.f5 = f5;
-      result.checks.f5B2HintAppearsOnceAcrossLanguageSwitches = f5.afterFirstSwitch.length === 5
-        && f5.afterFirstSwitch.every((item) => item.disabled === true && item.b2Count === 1)
-        && f5.afterSecondSwitch.length === 5
-        && f5.afterSecondSwitch.every((item) => item.disabled === true && item.b2Count === 1);
+      result.checks.f5FileTitlesMatchCurrentLanguage = !!f5
+        && f5.startLang === 'en'
+        && f5.startSnap.length === 5
+        && f5.snapshots.length === 2
+        && f5.snapshots[0].lang === 'zh' && f5.snapshots[1].lang === 'en'
+        && f5.endLang === 'en'
+        && f5.snapshots.every((snapshot) => snapshot.items.length === 5
+          && snapshot.items.every((item) => !!item.base && item.exact === true
+            && item.b2Count === 0 && item.disabled === false))
+        // Every title differs between zh and en, so "no old-language residue"
+        // is observable: an unchanged title cannot match both bases.
+        && f5.snapshots[0].items.every((item, index) => item.base !== f5.snapshots[1].items[index].base
+          && item.title !== f5.snapshots[1].items[index].base
+          && f5.snapshots[1].items[index].title !== item.base)
+        // The switch away from the starting (en) titles must not leave the
+        // starting language's text behind either.
+        && f5.startSnap.every((item, index) => f5.snapshots[0].items[index].title !== item.base);
     } catch (error) {
       newCoverage.f5Error = String(error && error.stack ? error.stack : error);
-      result.checks.f5B2HintAppearsOnceAcrossLanguageSwitches = false;
+      result.checks.f5FileTitlesMatchCurrentLanguage = false;
     }
 
     // F6: a fixture-side close leaves the same profile active. Clicking that
@@ -2069,9 +2127,9 @@ async function main() {
       result.checks.f7ReconnectBannerManualRetry = false;
     }
 
-    // F8: two consecutive language switches must relabel the B2 file-toolbar
-    // titles in the new language and keep exactly one pending hint, in both
-    // directions (zh then en).
+    // F8: on top of F5, switching zh -> en and back must leave each title
+    // strictly equal to the new language's base text, never the other
+    // language's text and never a B2 suffix, in both directions.
     try {
       const f8 = await cdp.evaluate(`(async () => {
         const wait = async (predicate, label, timeout = 10000) => {
@@ -2087,11 +2145,10 @@ async function main() {
           const button = document.getElementById(id);
           const key = button ? button.dataset.i18nTitle : null;
           const base = key ? t(key) : '';
-          const hint = t('pending.b2');
           const title = button ? button.title : '';
-          return { id, key, base, hint, title, disabled: button ? button.disabled : null,
-            hintCount: hint ? title.split(hint).length - 1 : 0,
-            exact: !!base && title === base + ' · ' + hint };
+          return { id, key, base, title, disabled: button ? button.disabled : null,
+            b2Count: (title.match(/B2/g) || []).length,
+            exact: !!base && title === base };
         });
         const startLang = getLang();
         const snapshots = [];
@@ -2104,19 +2161,20 @@ async function main() {
         return { startLang, endLang: getLang(), snapshots };
       })()`);
       newCoverage.f8 = f8;
-      result.checks.f8B2TitleLocaleAndSingleHint = !!f8
+      result.checks.f8FileTitleLocaleStrictAcrossSwitches = !!f8
+        && f8.startLang === 'en'
         && f8.endLang === 'en'
         && f8.snapshots.length === 2
         && f8.snapshots[0].lang === 'zh' && f8.snapshots[1].lang === 'en'
         && f8.snapshots.every((snapshot) => snapshot.items.length === 5
-          && snapshot.items.every((item) => item.disabled === true
-            && !!item.base && item.base !== item.hint
-            && item.hintCount === 1
-            && item.exact === true))
-        && f8.snapshots[0].items.every((item, index) => item.base !== f8.snapshots[1].items[index].base);
+          && snapshot.items.every((item) => item.disabled === false
+            && !!item.base && item.exact === true && item.b2Count === 0))
+        && f8.snapshots[0].items.every((item, index) => item.base !== f8.snapshots[1].items[index].base
+          && item.title !== f8.snapshots[1].items[index].base
+          && f8.snapshots[1].items[index].title !== item.base);
     } catch (error) {
       newCoverage.f8Error = String(error && error.stack ? error.stack : error);
-      result.checks.f8B2TitleLocaleAndSingleHint = false;
+      result.checks.f8FileTitleLocaleStrictAcrossSwitches = false;
     }
 
     // F9a/F9b: browsing a private-key FILE loads its content into the form and
@@ -2756,6 +2814,826 @@ async function main() {
     } catch (error) {
       newCoverage.cleanupError = String(error && error.stack ? error.stack : error);
     }
+    // ---- B2 real-interaction acceptance -------------------------------------
+    // Directory maintenance, chunked upload, download, symlink removal and the
+    // exec tab are all driven through the real UI. Every result is also checked
+    // against the fixture root on disk (or the per-run download directory), so a
+    // UI-only illusion cannot satisfy any of these checks.
+    const b2 = { startedAt: new Date().toISOString() };
+    newCoverage.b2 = b2;
+    const mainId = connectionInteraction.connectionId;
+    const b2Stamp = Date.now();
+    const fsPathOf = (remote) => path.join(fixture.endpoint.root, ...String(remote).split('/').filter(Boolean));
+    const lstatOrNull = (remote) => { try { return fs.lstatSync(fsPathOf(remote)); } catch { return null; } };
+    const readOrNull = (remote) => { try { return fs.readFileSync(fsPathOf(remote)); } catch { return null; } };
+
+    // A) Directory maintenance through the toolbar: create (nested), rename,
+    // then delete one empty and one non-empty directory.
+    const dirA = `/b2-dir-${b2Stamp}`;
+    const dirAName = `b2-dir-${b2Stamp}`;
+    const dirARenamedName = `${dirAName}-renamed`;
+    const dirARenamed = `/${dirARenamedName}`;
+    const dirB = `${dirA}/nested`;
+    const dirC = `${dirB}/deep`;
+    const notePath = `${dirC}/note.txt`;
+    const emptyDirName = `b2-empty-${b2Stamp}`;
+    const emptyDir = `/${emptyDirName}`;
+    const dirMain = { dirA, dirARenamed, dirB, dirC, notePath, emptyDir };
+    b2.directory = dirMain;
+    try {
+      await cdp.send('DOM.enable');
+      const createPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const status = await window.api.session.status();
+        const mainId = ${JSON.stringify(mainId)};
+        const live = status.find((item) => item.id === mainId);
+        if (!live || live.state !== 'connected') throw new Error('Main fixture session is not connected');
+        if (App.state.activeId !== mainId || !App.state.sessions[mainId]
+          || App.state.sessions[mainId].state !== 'connected') {
+          await App.connections.setActive(mainId, { force: true });
+        }
+        await wait(() => App.state.activeId === mainId, 'main session active');
+        document.querySelector('.tab[data-tab="files"]').click();
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'files root');
+        const footButtons = () => [...document.querySelectorAll('#modal .modal-foot button')];
+        const titles = [];
+        const promptFor = async (value, label) => {
+          await wait(() => !document.getElementById('modal-overlay').hidden, label + ' modal');
+          const modal = document.getElementById('modal');
+          titles.push(modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '');
+          const input = modal.querySelector('input[type="text"]');
+          if (!input) throw new Error(label + ' prompt input missing');
+          input.value = value;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          const buttons = footButtons();
+          if (buttons.length !== 2) throw new Error(label + ' prompt button count: ' + buttons.length);
+          buttons[1].click();
+          await wait(() => document.getElementById('modal-overlay').hidden, label + ' modal close');
+        };
+        const newFolder = async (name, parent, label) => {
+          document.getElementById('btn-new-dir').click();
+          await promptFor(name, label);
+          await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(parent + '/' + name) + '"]'), label + ' tree node');
+        };
+        const navigate = async (target) => {
+          pathInput.value = target;
+          pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          await wait(() => App.state.cwd === target, 'cwd ' + target);
+        };
+        document.getElementById('btn-new-dir').click();
+        await promptFor(${JSON.stringify(dirAName)}, 'create root folder');
+        await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(dirA)}) + '"]'), 'root folder node');
+        await navigate(${JSON.stringify(dirA)});
+        await newFolder('nested', ${JSON.stringify(dirA)}, 'create nested folder');
+        await navigate(${JSON.stringify(dirB)});
+        await newFolder('deep', ${JSON.stringify(dirB)}, 'create deep folder');
+        await navigate(${JSON.stringify(dirC)});
+        document.getElementById('btn-new-file').click();
+        await promptFor('note.txt', 'create note file');
+        await wait(() => App.state.openFile && App.state.openFile.path === ${JSON.stringify(notePath)}, 'note file open');
+        const noteOpened = { path: App.state.openFile.path, content: App.state.openFile.content, dirty: App.state.openFile.dirty };
+        document.getElementById('btn-close-file').click();
+        await wait(() => App.state.openFile === null, 'note file closed');
+        await navigate('/');
+        const dirRow = document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(dirA)}) + '"]');
+        if (!dirRow) throw new Error('Root folder row missing before rename');
+        dirRow.click();
+        await wait(() => App.state.selectedEntry && App.state.selectedEntry.path === ${JSON.stringify(dirA)}, 'root folder selected');
+        document.getElementById('btn-rename').click();
+        await wait(() => !document.getElementById('modal-overlay').hidden, 'rename modal');
+        const renameInput = document.querySelector('#modal input[type="text"]');
+        if (!renameInput) throw new Error('Rename prompt input missing');
+        const renamePrefill = renameInput.value;
+        renameInput.value = ${JSON.stringify(dirARenamedName)};
+        renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+        titles.push(document.querySelector('#modal .modal-head').textContent);
+        footButtons()[1].click();
+        await wait(() => document.getElementById('modal-overlay').hidden, 'rename modal close');
+        await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(dirARenamed)}) + '"]')
+          && !document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(dirA)}) + '"]'), 'renamed tree node');
+        return { cwd: App.state.cwd, promptTitles: titles, renamePrefill, noteOpened,
+          treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((node) => node.dataset.path),
+          selectedAfterRename: App.state.selectedEntry };
+      })()`);
+      dirMain.create = createPhase;
+      // The folder tree was renamed after the file was written, so the note now
+      // lives under the renamed directory; the pre-rename path must be gone.
+      const renamedNotePath = `${dirARenamed}/nested/deep/note.txt`;
+      dirMain.renamedNotePath = renamedNotePath;
+      dirMain.diskAfterCreate = {
+        originalGone: lstatOrNull(dirA) === null,
+        renamedIsDir: !!lstatOrNull(dirARenamed) && lstatOrNull(dirARenamed).isDirectory(),
+        noteExists: !!lstatOrNull(renamedNotePath),
+        noteSize: lstatOrNull(renamedNotePath) ? lstatOrNull(renamedNotePath).size : null,
+        preRenameNoteGone: lstatOrNull(notePath) === null,
+      };
+      const deletePhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const selectRow = async (path) => {
+          const row = document.querySelector('.tree-node[data-path="' + CSS.escape(path) + '"]');
+          if (!row) throw new Error('Tree row missing: ' + path);
+          row.click();
+          await wait(() => App.state.selectedEntry && App.state.selectedEntry.path === path, 'selected ' + path);
+        };
+        const confirmDelete = async (label) => {
+          await wait(() => !document.getElementById('modal-overlay').hidden, label + ' delete modal');
+          const modal = document.getElementById('modal');
+          const title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+          const message = modal.querySelector('.modal-body') ? modal.querySelector('.modal-body').textContent : '';
+          const buttons = [...modal.querySelectorAll('.modal-foot button')];
+          if (buttons.length !== 2) throw new Error(label + ' confirm button count: ' + buttons.length);
+          const okButton = buttons[buttons.length - 1];
+          const okIsDanger = okButton.classList.contains('danger');
+          okButton.click();
+          await wait(() => document.getElementById('modal-overlay').hidden, label + ' delete modal close');
+          return { title, message, okIsDanger };
+        };
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/', 'root cwd before delete');
+        const toasts = [];
+        const originalToast = App.toast;
+        App.toast = (message, options = {}) => {
+          toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return originalToast(message, options);
+        };
+        try {
+          document.getElementById('btn-new-dir').click();
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'empty folder modal');
+          const input = document.querySelector('#modal input[type="text"]');
+          input.value = ${JSON.stringify(emptyDirName)};
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          [...document.querySelectorAll('#modal .modal-foot button')][1].click();
+          await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(emptyDir)}) + '"]'), 'empty folder node');
+          await selectRow(${JSON.stringify(emptyDir)});
+          document.getElementById('btn-delete').click();
+          const emptyConfirm = await confirmDelete('empty dir');
+          await wait(() => !document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(emptyDir)}) + '"]'), 'empty folder node gone');
+          await selectRow(${JSON.stringify(dirARenamed)});
+          document.getElementById('btn-delete').click();
+          const treeConfirm = await confirmDelete('non-empty dir');
+          await wait(() => !document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(dirARenamed)}) + '"]'), 'tree folder node gone');
+          return { emptyConfirm, treeConfirm, toasts,
+            expectedRemoveTitle: t('remove.title'),
+            expectedDirHint: t('remove.dirPart'),
+            expectedRemoved: t('toast.removed'),
+            treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((node) => node.dataset.path) };
+        } finally { App.toast = originalToast; }
+      })()`);
+      dirMain.delete = deletePhase;
+      dirMain.diskAfterDelete = {
+        emptyGone: lstatOrNull(emptyDir) === null,
+        treeGone: lstatOrNull(dirARenamed) === null,
+        nestedGone: lstatOrNull(`${dirARenamed}/nested`) === null,
+        noteGone: lstatOrNull(`${dirARenamed}/nested/deep/note.txt`) === null,
+        preRenameNoteGone: lstatOrNull(notePath) === null,
+      };
+      const created = dirMain.create || {};
+      const deleted = dirMain.delete || {};
+      const diskCreate = dirMain.diskAfterCreate;
+      const diskDelete = dirMain.diskAfterDelete;
+      result.checks.directoryMaintenanceRoundTrip = !!createPhase && !!deletePhase
+        && created.cwd === '/'
+        && created.renamePrefill === dirAName
+        && created.noteOpened.path === notePath && created.noteOpened.content === ''
+        && created.noteOpened.dirty === false
+        && created.treePaths.includes(dirARenamed)
+        && !created.treePaths.includes(dirA)
+        && diskCreate.originalGone === true
+        && diskCreate.renamedIsDir === true && diskCreate.noteExists === true && diskCreate.noteSize === 0
+        && diskCreate.preRenameNoteGone === true
+        && deleted.emptyConfirm.title === deleted.expectedRemoveTitle
+        && deleted.emptyConfirm.message.includes(emptyDirName)
+        && deleted.emptyConfirm.okIsDanger === true
+        && deleted.treeConfirm.title === deleted.expectedRemoveTitle
+        && deleted.treeConfirm.message.includes(dirARenamedName)
+        && deleted.treeConfirm.message.includes(deleted.expectedDirHint.trim())
+        && diskDelete.emptyGone === true && diskDelete.treeGone === true
+        && diskDelete.nestedGone === true && diskDelete.noteGone === true
+        && !deleted.treePaths.includes(dirARenamed)
+        && deleted.toasts.every((toast) => toast.type !== 'error')
+        && deleted.toasts.some((toast) => toast.message === deleted.expectedRemoved);
+    } catch (error) {
+      dirMain.error = String(error && error.stack ? error.stack : error);
+      result.checks.directoryMaintenanceRoundTrip = false;
+    }
+
+    // B) Chunked upload through the hidden file input: three files of different
+    // sizes (one above 1 MiB) are pushed by CDP into #upload-input, then the
+    // same remote name is uploaded again to force the overwrite confirmation
+    // (cancel keeps the old bytes, confirm replaces them).
+    const uploadSmallName = `b2-upload-small-${b2Stamp}.txt`;
+    const uploadMediumName = `b2-upload-medium-${b2Stamp}.bin`;
+    const uploadLargeName = `b2-upload-large-${b2Stamp}.bin`;
+    const smallA = Buffer.from(`b2 upload first revision ${b2Stamp}\n`);
+    const smallB = Buffer.from(`b2 upload second revision ${b2Stamp} ${'x'.repeat(96)}\n`);
+    const mediumContent = deterministicBytes(200 * 1024, 17);
+    const largeContent = deterministicBytes(Math.floor(1.25 * 1024 * 1024), 29);
+    const upload = { names: { small: uploadSmallName, medium: uploadMediumName, large: uploadLargeName },
+      sizes: { smallA: smallA.length, smallB: smallB.length, medium: mediumContent.length, large: largeContent.length },
+      smallShaA: sha256Buffer(smallA), smallShaB: sha256Buffer(smallB),
+      mediumSha: sha256Buffer(mediumContent), largeSha: sha256Buffer(largeContent) };
+    b2.upload = upload;
+    try {
+      tempUploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'srs-accept-upload-'));
+      const sourceDir = (label, name, content) => {
+        const dir = path.join(tempUploadDir, label);
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, name);
+        fs.writeFileSync(file, content);
+        return file;
+      };
+      const uploadFirst = sourceDir('a', uploadSmallName, smallA);
+      const uploadCancel = sourceDir('b', uploadSmallName, smallB);
+      const uploadConfirm = sourceDir('c', uploadSmallName, smallB);
+      const uploadMedium = sourceDir('a', uploadMediumName, mediumContent);
+      const uploadLarge = sourceDir('a', uploadLargeName, largeContent);
+      upload.sources = { first: uploadFirst, cancel: uploadCancel, confirm: uploadConfirm,
+        medium: uploadMedium, large: uploadLarge, dir: tempUploadDir };
+      const selectFileInput = async (files) => {
+        const documentNode = await cdp.send('DOM.getDocument', { depth: 1 });
+        const node = await cdp.send('DOM.querySelector', { nodeId: documentNode.root.nodeId, selector: '#upload-input' });
+        if (!node.nodeId) throw new Error('#upload-input was not found in the file toolbar');
+        await cdp.send('DOM.setFileInputFiles', { files, nodeId: node.nodeId });
+      };
+
+      const uploadSetup = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        document.querySelector('.tab[data-tab="files"]').click();
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'files root before upload');
+        window.__srsB2Upload = { toasts: [], samples: [], originalToast: App.toast, timer: null };
+        App.toast = (message, options = {}) => {
+          window.__srsB2Upload.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2Upload.originalToast(message, options);
+        };
+        window.__srsB2Upload.timer = setInterval(() => {
+          const wrap = document.getElementById('upload-progress');
+          const text = document.getElementById('upload-progress-text');
+          const bar = document.getElementById('upload-progress-bar');
+          window.__srsB2Upload.samples.push({ hidden: wrap ? wrap.hidden : null,
+            text: text ? text.textContent : null, value: bar ? Number(bar.value) : null });
+        }, 10);
+        return { cwd: App.state.cwd, uploading: App.files._uploading };
+      })()`);
+      upload.setup = uploadSetup;
+      await selectFileInput([uploadFirst, uploadMedium, uploadLarge]);
+      const uploadDone = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const names = ${JSON.stringify([uploadSmallName, uploadMediumName, uploadLargeName])};
+        try {
+          await wait(() => !App.files._uploading
+            && window.__srsB2Upload.toasts.some((toast) => toast.type === 'success'), 'multi-file upload');
+          await wait(() => names.every((name) => !!document.querySelector('.tree-node[data-path="/' + CSS.escape(name) + '"]')), 'uploaded tree entries');
+        } finally {
+          const state = window.__srsB2Upload;
+          clearInterval(state.timer);
+          App.toast = state.originalToast;
+        }
+        const state = window.__srsB2Upload;
+        return { toasts: state.toasts,
+          progressSeen: state.samples.some((sample) => sample.hidden === false && !!sample.text && /%/.test(sample.text)),
+          progressNamed: state.samples.some((sample) => sample.hidden === false && !!sample.text
+            && sample.text.includes(${JSON.stringify(uploadSmallName)})),
+          progressMax: state.samples.reduce((max, sample) => Math.max(max, sample.value || 0), 0),
+          progressFinished: state.samples.some((sample) => sample.hidden === false && sample.value === 100),
+          sampleCount: state.samples.length,
+          samples: state.samples.filter((sample, index) => index % 10 === 0).slice(0, 24),
+          treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((node) => node.dataset.path),
+          progressHiddenAfter: document.getElementById('upload-progress').hidden,
+          expectedDone: t('upload.done', { n: 3 }),
+          uploading: App.files._uploading };
+      })()`);
+      upload.done = uploadDone;
+      const uploadSmall = readOrNull(`/${uploadSmallName}`);
+      const uploadMediumRemote = readOrNull(`/${uploadMediumName}`);
+      const uploadLargeRemote = readOrNull(`/${uploadLargeName}`);
+      upload.disk = {
+        small: uploadSmall ? { size: uploadSmall.length, sha256: sha256Buffer(uploadSmall) } : null,
+        medium: uploadMediumRemote ? { size: uploadMediumRemote.length, sha256: sha256Buffer(uploadMediumRemote) } : null,
+        large: uploadLargeRemote ? { size: uploadLargeRemote.length, sha256: sha256Buffer(uploadLargeRemote) } : null,
+        partFiles: fs.readdirSync(fixture.endpoint.root).filter((name) => name.endsWith('.part')),
+      };
+      await cdp.evaluate(`(async () => {
+        window.__srsB2Overwrite = { toasts: [], originalToast: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsB2Overwrite.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2Overwrite.originalToast(message, options);
+        };
+        return true;
+      })()`);
+      await selectFileInput([uploadCancel]);
+      const uploadCancelPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        let title = '';
+        let message = '';
+        try {
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'upload overwrite confirm');
+          const modal = document.getElementById('modal');
+          title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+          message = modal.querySelector('.modal-body') ? modal.querySelector('.modal-body').textContent : '';
+          const buttons = [...modal.querySelectorAll('.modal-foot button')];
+          if (buttons.length !== 2) throw new Error('upload overwrite button count: ' + buttons.length);
+          const cancel = buttons.find((button) => /^(Cancel|取消)$/.test(button.textContent.trim()));
+          if (!cancel) throw new Error('upload overwrite cancel button missing');
+          cancel.click();
+          await wait(() => document.getElementById('modal-overlay').hidden, 'upload overwrite closed');
+          await wait(() => !App.files._uploading, 'upload cancelled');
+        } finally {
+          App.toast = window.__srsB2Overwrite.originalToast;
+        }
+        const state = window.__srsB2Overwrite;
+        return { title, message, toasts: state.toasts,
+          expectedTitle: t('upload.conflict.title'),
+          expectedPartial: t('upload.partial', { ok: 0, failed: 0, skipped: 1 }) };
+      })()`);
+      upload.cancelPhase = uploadCancelPhase;
+      upload.diskAfterCancel = (() => {
+        const file = readOrNull(`/${uploadSmallName}`);
+        return file ? { size: file.length, sha256: sha256Buffer(file) } : null;
+      })();
+
+      await cdp.evaluate(`(async () => {
+        window.__srsB2OverwriteConfirm = { toasts: [], originalToast: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsB2OverwriteConfirm.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2OverwriteConfirm.originalToast(message, options);
+        };
+        return true;
+      })()`);
+      await selectFileInput([uploadConfirm]);
+      const uploadConfirmPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        let title = '';
+        try {
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'upload overwrite confirm (accept)');
+          const modal = document.getElementById('modal');
+          title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+          const buttons = [...modal.querySelectorAll('.modal-foot button')];
+          const ok = buttons.find((button) => button.classList.contains('danger')) || buttons[buttons.length - 1];
+          if (!ok) throw new Error('upload overwrite accept button missing');
+          ok.click();
+          await wait(() => document.getElementById('modal-overlay').hidden, 'upload overwrite accept closed');
+          await wait(() => !App.files._uploading
+            && window.__srsB2OverwriteConfirm.toasts.some((toast) => toast.type === 'success'), 'upload overwrite finished');
+        } finally {
+          App.toast = window.__srsB2OverwriteConfirm.originalToast;
+        }
+        return { title, toasts: window.__srsB2OverwriteConfirm.toasts,
+          expectedDone: t('upload.done', { n: 1 }) };
+      })()`);
+      upload.confirmPhase = uploadConfirmPhase;
+      upload.diskAfterConfirm = (() => {
+        const file = readOrNull(`/${uploadSmallName}`);
+        return file ? { size: file.length, sha256: sha256Buffer(file) } : null;
+      })();
+      upload.partFilesAfter = fs.readdirSync(fixture.endpoint.root).filter((name) => name.endsWith('.part'));
+      result.checks.uploadViaFileInput = !!uploadDone && !!uploadCancelPhase && !!uploadConfirmPhase
+        && upload.setup.cwd === '/'
+        && uploadDone.uploading === false && uploadDone.progressHiddenAfter === true
+        && uploadDone.progressSeen === true && uploadDone.progressNamed === true
+        && uploadDone.progressMax >= 1
+        && uploadDone.sampleCount > 0
+        && uploadDone.toasts.some((toast) => toast.type === 'success' && toast.message === uploadDone.expectedDone)
+        && uploadDone.toasts.every((toast) => toast.type !== 'error')
+        && [uploadSmallName, uploadMediumName, uploadLargeName].every((name) => uploadDone.treePaths.includes(`/${name}`))
+        && upload.disk.small && upload.disk.small.size === smallA.length && upload.disk.small.sha256 === upload.smallShaA
+        && upload.disk.medium && upload.disk.medium.size === mediumContent.length && upload.disk.medium.sha256 === upload.mediumSha
+        && upload.disk.large && upload.disk.large.size === largeContent.length && upload.disk.large.sha256 === upload.largeSha
+        && upload.disk.large.size > 1024 * 1024
+        && upload.disk.partFiles.length === 0
+        // Cancel keeps the first revision untouched.
+        && uploadCancelPhase.title === uploadCancelPhase.expectedTitle
+        && uploadCancelPhase.message.includes(uploadSmallName)
+        && upload.diskAfterCancel && upload.diskAfterCancel.sha256 === upload.smallShaA
+        && uploadCancelPhase.toasts.some((toast) => toast.message === uploadCancelPhase.expectedPartial)
+        && uploadCancelPhase.toasts.every((toast) => toast.type !== 'success')
+        // Confirm replaces the bytes with the second revision.
+        && uploadConfirmPhase.title === uploadCancelPhase.expectedTitle
+        && upload.diskAfterConfirm && upload.diskAfterConfirm.size === smallB.length
+        && upload.diskAfterConfirm.sha256 === upload.smallShaB
+        && uploadConfirmPhase.toasts.some((toast) => toast.type === 'success' && toast.message === uploadConfirmPhase.expectedDone)
+        && upload.partFilesAfter.length === 0;
+    } catch (error) {
+      upload.error = String(error && error.stack ? error.stack : error);
+      result.checks.uploadViaFileInput = false;
+    }
+
+    // C) Download into SRS_DOWNLOAD_DIR: the backend writes the remote bytes
+    // into this run's evidence tree and the UI reports that path. A second
+    // download of the same name must ask before overwriting: cancel keeps the
+    // tampered local copy, confirm restores the remote bytes.
+    const downloadName = `b2-download-${b2Stamp}.txt`;
+    const downloadRemote = `/${downloadName}`;
+    const downloadContent = Buffer.from(Array.from({ length: 1400 }, (_, i) => `download line ${i} ${'d'.repeat(40)}`).join('\n') + '\n');
+    const downloadLocal = path.join(downloadDir, downloadName);
+    const download = { remotePath: downloadRemote, localPath: downloadLocal, dir: downloadDir,
+      remoteBytes: downloadContent.length, remoteSha256: sha256Buffer(downloadContent) };
+    b2.download = download;
+    try {
+      fs.writeFileSync(fsPathOf(downloadRemote), downloadContent);
+      const downloadPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const remote = ${JSON.stringify(downloadRemote)};
+        const name = ${JSON.stringify(downloadName)};
+        document.querySelector('.tab[data-tab="files"]').click();
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'files root before download');
+        document.getElementById('btn-refresh').click();
+        await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(remote) + '"]'), 'download fixture listed');
+        const row = document.querySelector('.tree-node[data-path="' + CSS.escape(remote) + '"]');
+        App.files.select({ path: remote, name, type: 'file' }, row);
+        const dirInfo = await window.api.fs.downloadDir();
+        window.__srsB2Download = { toasts: [], originalToast: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsB2Download.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2Download.originalToast(message, options);
+        };
+        let title = '';
+        let message = '';
+        let toasts = [];
+        try {
+          document.getElementById('btn-download').click();
+          await wait(() => window.__srsB2Download.toasts.some((toast) => toast.type === 'success'), 'download success toast');
+        } finally {
+          App.toast = window.__srsB2Download.originalToast;
+          toasts = window.__srsB2Download.toasts;
+        }
+        return { toasts, dir: dirInfo.dir, statusRight: document.getElementById('status-right').textContent,
+          statusText: document.getElementById('status-text').textContent,
+          expectedDirStatus: t('download.dir', { dir: dirInfo.dir }),
+          expectedTitle: t('toast.downloaded.title', { size: fmtBytes(${downloadContent.length}) }),
+          localPathReported: toasts.filter((toast) => toast.type === 'success').map((toast) => toast.message) };
+      })()`);
+      download.first = downloadPhase;
+      const localAfterFirst = fs.existsSync(downloadLocal) ? fs.readFileSync(downloadLocal) : null;
+      download.diskAfterFirst = localAfterFirst ? { size: localAfterFirst.length, sha256: sha256Buffer(localAfterFirst) } : null;
+
+      // Tamper with the local copy so the cancel/confirm paths are observable.
+      const tampered = Buffer.from(`tampered local copy ${b2Stamp}\n`);
+      fs.writeFileSync(downloadLocal, tampered);
+      const cancelPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        window.__srsB2DownloadCancel = { toasts: [], originalToast: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsB2DownloadCancel.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2DownloadCancel.originalToast(message, options);
+        };
+        let title = '';
+        let message = '';
+        try {
+          document.getElementById('btn-download').click();
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'download overwrite confirm');
+          const modal = document.getElementById('modal');
+          title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+          message = modal.querySelector('.modal-body') ? modal.querySelector('.modal-body').textContent : '';
+          const buttons = [...modal.querySelectorAll('.modal-foot button')];
+          if (buttons.length !== 2) throw new Error('download overwrite button count: ' + buttons.length);
+          const cancel = buttons.find((button) => /^(Cancel|取消)$/.test(button.textContent.trim()));
+          if (!cancel) throw new Error('download overwrite cancel button missing');
+          cancel.click();
+          await wait(() => document.getElementById('modal-overlay').hidden, 'download overwrite closed');
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        } finally {
+          App.toast = window.__srsB2DownloadCancel.originalToast;
+        }
+        return { title, message, toasts: window.__srsB2DownloadCancel.toasts,
+          expectedTitle: t('download.conflict.title'),
+          statusRight: document.getElementById('status-right').textContent,
+          statusText: document.getElementById('status-text').textContent };
+      })()`);
+      download.cancelPhase = cancelPhase;
+      const localAfterCancel = fs.readFileSync(downloadLocal);
+      download.diskAfterCancel = { size: localAfterCancel.length, sha256: sha256Buffer(localAfterCancel) };
+      download.tamperedSha256 = sha256Buffer(tampered);
+
+      const confirmPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        window.__srsB2DownloadConfirm = { toasts: [], originalToast: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsB2DownloadConfirm.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2DownloadConfirm.originalToast(message, options);
+        };
+        let title = '';
+        try {
+          document.getElementById('btn-download').click();
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'download overwrite confirm (accept)');
+          const modal = document.getElementById('modal');
+          title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+          const buttons = [...modal.querySelectorAll('.modal-foot button')];
+          const ok = buttons.find((button) => button.classList.contains('danger')) || buttons[buttons.length - 1];
+          if (!ok) throw new Error('download overwrite accept button missing');
+          ok.click();
+          await wait(() => document.getElementById('modal-overlay').hidden, 'download overwrite accept closed');
+          await wait(() => window.__srsB2DownloadConfirm.toasts.some((toast) => toast.type === 'success'), 'download overwrite success');
+        } finally {
+          App.toast = window.__srsB2DownloadConfirm.originalToast;
+        }
+        return { title, toasts: window.__srsB2DownloadConfirm.toasts,
+          expectedTitle: t('download.conflict.title') };
+      })()`);
+      download.confirmPhase = confirmPhase;
+      const localAfterConfirm = fs.readFileSync(downloadLocal);
+      download.diskAfterConfirm = { size: localAfterConfirm.length, sha256: sha256Buffer(localAfterConfirm) };
+      download.partFiles = fs.existsSync(downloadDir)
+        ? fs.readdirSync(downloadDir).filter((name) => name.endsWith('.part')) : [];
+      const downloadSuccess = download.first.toasts.find((toast) => toast.type === 'success') || null;
+      result.checks.downloadWritesLocalFile = !!downloadPhase && !!cancelPhase && !!confirmPhase
+        && download.first.dir === downloadDir
+        && download.first.statusRight === download.first.expectedDirStatus
+        && !!downloadSuccess
+        && downloadSuccess.message.includes(downloadDir)
+        && downloadSuccess.message.endsWith(downloadName)
+        && downloadSuccess.title === download.first.expectedTitle
+        && download.diskAfterFirst && download.diskAfterFirst.size === downloadContent.length
+        && download.diskAfterFirst.sha256 === download.remoteSha256
+        && cancelPhase.title === cancelPhase.expectedTitle
+        && cancelPhase.message.includes(downloadName)
+        && download.diskAfterCancel.sha256 === download.tamperedSha256
+        && cancelPhase.toasts.length === 0
+        && confirmPhase.title === confirmPhase.expectedTitle
+        && confirmPhase.toasts.some((toast) => toast.type === 'success')
+        && download.diskAfterConfirm.size === downloadContent.length
+        && download.diskAfterConfirm.sha256 === download.remoteSha256
+        && download.partFiles.length === 0;
+    } catch (error) {
+      download.error = String(error && error.stack ? error.stack : error);
+      result.checks.downloadWritesLocalFile = false;
+    }
+
+    // D) Symlink removal: the fixture control channel creates the link on the
+    // server side (a junction on Windows, so no symlink privilege is needed).
+    // Deleting it through the toolbar must unlink only the link; the target
+    // directory and the file inside it have to survive.
+    const linkTargetDir = `/b2-symlink-target-${b2Stamp}`;
+    const linkTargetFile = `${linkTargetDir}/inside.txt`;
+    const linkPath = `/b2-symlink-${b2Stamp}`;
+    const linkTargetContent = Buffer.from(`symlink target payload ${b2Stamp}\n`);
+    const symlink = { targetDir: linkTargetDir, targetFile: linkTargetFile, link: linkPath,
+      targetSha256: sha256Buffer(linkTargetContent) };
+    b2.symlink = symlink;
+    try {
+      fs.mkdirSync(fsPathOf(linkTargetDir), { recursive: true });
+      fs.writeFileSync(fsPathOf(linkTargetFile), linkTargetContent);
+      fixture.send(`symlink ${linkTargetDir} ${linkPath}`);
+      const linkDeadline = Date.now() + 10000;
+      while (lstatOrNull(linkPath) === null && Date.now() < linkDeadline) await sleep(100);
+      symlink.createdOnDisk = !!lstatOrNull(linkPath) && lstatOrNull(linkPath).isSymbolicLink();
+      if (!symlink.createdOnDisk) throw new Error(`Fixture could not create the symlink ${linkPath}`);
+      const symlinkPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const link = ${JSON.stringify(linkPath)};
+        document.querySelector('.tab[data-tab="files"]').click();
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'files root before symlink');
+        document.getElementById('btn-refresh').click();
+        await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(link) + '"]'), 'symlink tree entry');
+        const entries = (await window.api.fs.list(${JSON.stringify(mainId)}, '/')).entries;
+        const entry = entries.find((item) => item.path === link) || null;
+        const node = document.querySelector('.tree-node[data-path="' + CSS.escape(link) + '"]');
+        const iconNode = node ? node.querySelector('.ticon') : null;
+        App.files.select(entry, node);
+        await wait(() => App.state.selectedEntry && App.state.selectedEntry.path === link, 'symlink selected');
+        document.getElementById('btn-delete').click();
+        await wait(() => !document.getElementById('modal-overlay').hidden, 'symlink delete confirm');
+        const modal = document.getElementById('modal');
+        const title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+        const message = modal.querySelector('.modal-body') ? modal.querySelector('.modal-body').textContent : '';
+        const buttons = [...modal.querySelectorAll('.modal-foot button')];
+        if (buttons.length !== 2) throw new Error('symlink delete button count: ' + buttons.length);
+        buttons[buttons.length - 1].click();
+        await wait(() => document.getElementById('modal-overlay').hidden, 'symlink delete closed');
+        await wait(() => !document.querySelector('.tree-node[data-path="' + CSS.escape(link) + '"]'), 'symlink node gone');
+        return { entryType: entry ? entry.type : null, iconClass: iconNode ? iconNode.className : null,
+          title, message, expectedTitle: t('remove.title'),
+          expectedHint: t('files.symlink.removeHint').trim(),
+          treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((item) => item.dataset.path),
+          deletedToastExpected: t('toast.removed') };
+      })()`);
+      symlink.ui = symlinkPhase;
+      symlink.diskAfterDelete = {
+        linkGone: lstatOrNull(linkPath) === null,
+        targetDirExists: !!lstatOrNull(linkTargetDir) && lstatOrNull(linkTargetDir).isDirectory(),
+        targetFile: readOrNull(linkTargetFile) ? sha256Buffer(readOrNull(linkTargetFile)) : null,
+      };
+      result.checks.symlinkRemoveKeepsTarget = symlink.createdOnDisk === true
+        && symlinkPhase.entryType === 'symlink'
+        && /(^|\s)link(\s|$)/.test(symlinkPhase.iconClass || '')
+        && symlinkPhase.title === symlinkPhase.expectedTitle
+        && symlinkPhase.message.includes(symlinkPhase.expectedHint)
+        && !symlinkPhase.treePaths.includes(linkPath)
+        && symlink.diskAfterDelete.linkGone === true
+        && symlink.diskAfterDelete.targetDirExists === true
+        && symlink.diskAfterDelete.targetFile === symlink.targetSha256;
+    } catch (error) {
+      symlink.error = String(error && error.stack ? error.stack : error);
+      result.checks.symlinkRemoveKeepsTarget = false;
+    }
+
+    // E) Exec tab: each command goes through the real input/Run button and the
+    // rendered status/notice/output are asserted. The harness only tightens the
+    // documented per-request budget (timeout 1.2 s, 1 KiB capture) so the
+    // timeout and truncation paths are reachable in a few seconds; both values
+    // are restored inside the page afterwards.
+    const execEchoText = `b2-exec-echo-${b2Stamp}`;
+    const exec = { echoText: execEchoText, timeoutMs: 1200, maxBytes: 1024 };
+    b2.exec = exec;
+    try {
+      const execPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 90000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        document.querySelector('.tab[data-tab="exec"]').click();
+        await wait(() => !document.getElementById('view-exec').hidden && !App.exec._running, 'exec tab visible');
+        const input = document.getElementById('exec-command');
+        const runButton = document.getElementById('btn-exec-run');
+        const read = () => ({
+          status: document.getElementById('exec-status').textContent,
+          statusClass: document.getElementById('exec-status').className,
+          duration: document.getElementById('exec-duration').textContent,
+          notice: document.getElementById('exec-notice').textContent,
+          noticeClass: document.getElementById('exec-notice').className,
+          noticeHidden: document.getElementById('exec-notice').hidden,
+          output: document.getElementById('exec-output').textContent,
+          outputHidden: document.getElementById('exec-output').hidden,
+          metaHidden: document.getElementById('exec-meta').hidden,
+        });
+        const run = async (command) => {
+          input.value = command;
+          runButton.click();
+          await wait(() => !App.exec._running && App.exec._last && App.exec._last.command === command, 'exec finished: ' + command);
+          const last = App.exec._last;
+          return { command, ...read(),
+            resultCode: last && last.result ? last.result.code : null,
+            resultTruncated: last && last.result ? last.result.truncated : null,
+            errorCode: last && last.error ? App.errCode(last.error) : null,
+            errorMessage: last && last.error ? App.errMsg(last.error) : null };
+        };
+        const echo = await run('echo ' + ${JSON.stringify(execEchoText)});
+        const exitSeven = await run('exit 7');
+        const stderr = await run('stderr hello');
+        const realTimeout = App.exec.TIMEOUT_MS;
+        const realMaxBytes = App.exec.MAX_BYTES;
+        let timedOut = null;
+        let truncated = null;
+        try {
+          App.exec.TIMEOUT_MS = ${exec.timeoutMs};
+          const started = performance.now();
+          timedOut = await run('sleep 5');
+          timedOut.elapsedMs = Math.round(performance.now() - started);
+        } finally { App.exec.TIMEOUT_MS = realTimeout; }
+        try {
+          App.exec.MAX_BYTES = ${exec.maxBytes};
+          truncated = await run('yes 262144');
+        } finally { App.exec.MAX_BYTES = realMaxBytes; }
+        const statuses = await window.api.session.status();
+        const active = statuses.find((item) => item.id === App.state.activeId) || null;
+        return { echo, exitSeven, stderr, timedOut, truncated,
+          tabVisible: !document.getElementById('view-exec').hidden,
+          uiTimeoutMs: App.exec.TIMEOUT_MS, uiMaxBytes: App.exec.MAX_BYTES,
+          sessionState: active ? active.state : null,
+          expected: {
+            exit0: t('exec.exit', { code: 0 }),
+            exit7: t('exec.exit', { code: 7 }),
+            failed: t('exec.failed'),
+            timeout: t('exec.timeout'),
+            truncated: t('exec.truncated'),
+            stderrLabel: t('exec.stderrLabel'),
+            noOutput: t('exec.noOutput'),
+            running: t('exec.running'),
+          } };
+      })()`);
+      exec.evidence = execPhase;
+      const expected = execPhase.expected;
+      result.checks.execTabRoundTrip = execPhase.tabVisible === true
+        && execPhase.uiTimeoutMs === 30000 && execPhase.uiMaxBytes === 1024 * 1024
+        && execPhase.sessionState === 'connected'
+        // echo: stdout plus a clean exit 0
+        && execPhase.echo.metaHidden === false && execPhase.echo.outputHidden === false
+        && execPhase.echo.output === `${execEchoText}\n`
+        && execPhase.echo.resultCode === 0 && execPhase.echo.errorCode === null
+        && execPhase.echo.status === expected.exit0 && execPhase.echo.statusClass.includes('ok')
+        && execPhase.echo.noticeHidden === true
+        // nonzero exit code is reported, not treated as an error
+        && execPhase.exitSeven.resultCode === 7 && execPhase.exitSeven.errorCode === null
+        && execPhase.exitSeven.status === expected.exit7
+        && execPhase.exitSeven.statusClass.includes('err')
+        && execPhase.exitSeven.output === expected.noOutput
+        // stderr is labelled and kept separate from stdout
+        && execPhase.stderr.resultCode === 0
+        && execPhase.stderr.output === `${expected.stderrLabel}\nhello\n`
+        && execPhase.stderr.noticeHidden === true
+        // bounded wait: the timeout notice, before the 5 s command would finish
+        && execPhase.timedOut.errorCode === 'ETIMEDOUT'
+        && execPhase.timedOut.status === expected.failed
+        && execPhase.timedOut.notice === expected.timeout
+        && execPhase.timedOut.noticeClass.includes('warn')
+        && execPhase.timedOut.noticeHidden === false
+        && execPhase.timedOut.elapsedMs >= 800 && execPhase.timedOut.elapsedMs <= 5000
+        // byte budget: truncation notice and exactly 1 KiB captured
+        && execPhase.truncated.resultCode === 0 && execPhase.truncated.resultTruncated === true
+        && execPhase.truncated.status === expected.exit0
+        && execPhase.truncated.output.length === 1024
+        && execPhase.truncated.notice === expected.truncated
+        && execPhase.truncated.noticeClass.includes('warn')
+        && execPhase.truncated.noticeHidden === false
+        // the session survives a timed-out command
+        && execPhase.sessionState === 'connected';
+      const execScreenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      const execScreenshotPath = path.join(evidenceDir, 'window-exec.png');
+      fs.writeFileSync(execScreenshotPath, Buffer.from(execScreenshot.data, 'base64'));
+      exec.screenshot = execScreenshotPath;
+      await cdp.evaluate(`document.querySelector('.tab[data-tab="files"]').click()`);
+    } catch (error) {
+      exec.error = String(error && error.stack ? error.stack : error);
+      result.checks.execTabRoundTrip = false;
+    }
+
     newCoverage.finishedAt = new Date().toISOString();
 
     const screenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
@@ -2805,7 +3683,14 @@ async function main() {
       const theme = await window.api.settings.get('ui.theme');
       const lang = await window.api.settings.get('ui.lang');
       const recent = await window.api.settings.get('recentFiles', []);
-      const forwards = await window.api.forward.list(passwordId);
+      // Persisted definitions are replayed asynchronously on the second
+      // launch, so a single list call can observe an empty array. Poll until
+      // the definition is restored instead of indexing forwards[0] blindly.
+      let forwards = [];
+      await wait(async () => {
+        forwards = await window.api.forward.list(passwordId);
+        return forwards.length > 0;
+      }, 'persisted forward list');
       const windowState = await window.api.window.state();
       const sessions = await window.api.session.status();
       const passwordSecretName = 'srs-tauri:connection:' + passwordId + ':password';
@@ -2814,6 +3699,12 @@ async function main() {
       const keySecretBefore = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: keySecretName });
       await App.connections.setActive(passwordId);
       document.querySelector('.tab[data-tab="ports"]').click();
+      // App.ports.refresh() is asynchronous, so the table row appears after
+      // the tab click returns. Poll until both the app state and the rendered
+      // row reflect the restored definition before asserting on it.
+      await wait(() => (App.state.forwards || []).some((forward) => forward.id === forwards[0].id)
+        && !!document.querySelector('#ports-body tr[data-fid="' + CSS.escape(forwards[0].id) + '"]'),
+      'persisted forward row before active-tunnel deletion');
       const activeRow = document.querySelector('#ports-body tr[data-fid="' + CSS.escape(forwards[0].id) + '"]');
       if (!activeRow) throw new Error('Persisted forward row missing before active-tunnel deletion');
       window.__srsAcceptanceForwardToasts = [];
@@ -3068,6 +3959,18 @@ async function main() {
     if (tempKeyDir) {
       try { fs.rmSync(tempKeyDir, { recursive: true, force: true }); } catch { /* best effort */ }
     }
+    if (tempUploadDir) {
+      try { fs.rmSync(tempUploadDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      result.uploadSourceCleanup = { dir: tempUploadDir, removed: !fs.existsSync(tempUploadDir) };
+    }
+    // The downloaded bytes are hashed into summary.json, so the temporary local
+    // copies can go without losing evidence.
+    try {
+      if (fs.existsSync(downloadDir)) fs.rmSync(downloadDir, { recursive: true, force: true });
+      result.downloadCleanup = { dir: downloadDir, removed: !fs.existsSync(downloadDir) };
+    } catch (error) {
+      result.downloadCleanup = { dir: downloadDir, removed: false, error: String(error) };
+    }
     result.cleanup = { dataRoot, dataRootExistedBefore: false, removed: false, error: null };
     try {
       result.cleanup.webView2Exit = await waitForWebViewExit();
@@ -3086,7 +3989,7 @@ async function main() {
       'contractRoundTrip',
       'bilingualThemeInteraction',
       'authAndHostKeyControls',
-      'pendingFileOperationsDisabled',
+      'fileOperationsEnabled',
       'passwordConnectionUi',
       'sftpTreeEditSave',
       'sftpWriteReachedServer',
@@ -3139,10 +4042,15 @@ async function main() {
       'f3ReconnectRestoresConnected',
       'f4ClearSavedPassword',
       'f4InlineKeyClearedWhenPathSaved',
-      'f5B2HintAppearsOnceAcrossLanguageSwitches',
+      'f5FileTitlesMatchCurrentLanguage',
       'f6ActiveDisconnectedClickRebuilds',
       'f7ReconnectBannerManualRetry',
-      'f8B2TitleLocaleAndSingleHint',
+      'f8FileTitleLocaleStrictAcrossSwitches',
+      'directoryMaintenanceRoundTrip',
+      'execTabRoundTrip',
+      'uploadViaFileInput',
+      'downloadWritesLocalFile',
+      'symlinkRemoveKeepsTarget',
       'f9BrowseKeyFileResaveKeepsInlineKey',
       'f9ChangedKeyPathClearsInlineKey',
       'f10ManualReconnectSingleFlight',

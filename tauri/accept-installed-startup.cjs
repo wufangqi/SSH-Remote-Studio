@@ -1,8 +1,8 @@
 'use strict';
 
 // Install a freshly built NSIS payload into an isolated directory, run startup
-// acceptance, uninstall it, and restore any pre-existing Tauri registration that
-// the shared product identifier temporarily displaced.
+// acceptance, uninstall it, and restore any pre-existing SSH Remote Studio
+// registration or shortcut that the isolated install temporarily displaced.
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -24,8 +24,8 @@ const config = path.resolve(option('config'));
 const expectedExeSha256 = option('expected-exe-sha256');
 if (!expectedExeSha256) throw new Error('--expected-exe-sha256 is required');
 const debugPort = Number(option('debug-port', '19334'));
-const registryKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SSH Remote Studio Tauri';
-const existingInstallExe = path.join(process.env.LOCALAPPDATA, 'SSH Remote Studio Tauri', 'ssh-remote-studio-tauri.exe');
+const registryKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SSH Remote Studio';
+const existingInstallExe = path.join(process.env.LOCALAPPDATA, 'SSH Remote Studio', 'ssh-remote-studio.exe');
 for (const file of [installer, acceptScript, config]) {
   if (!fs.existsSync(file)) throw new Error(`Required file not found: ${file}`);
 }
@@ -80,7 +80,7 @@ $items = @($dirs | Where-Object { Test-Path $_ } | ForEach-Object {
   Get-ChildItem -Path $_ -Filter '*SSH Remote Studio*.lnk' -Recurse -ErrorAction SilentlyContinue
 } | ForEach-Object {
   $target = $shell.CreateShortcut($_.FullName).TargetPath
-  if ($target -like '*ssh-remote-studio-tauri*' -or $target -like '*SSH Remote Studio Tauri*') {
+  if ($target -like '*ssh-remote-studio*' -or $target -like '*SSH Remote Studio*') {
     [pscustomobject]@{ FullName=$_.FullName; TargetPath=$target; Sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash }
   }
 })
@@ -165,11 +165,11 @@ async function main() {
   const env = { ...process.env, TEMP: installerTemp, TMP: installerTemp };
   delete env.WEBVIEW2_USER_DATA_FOLDER;
   delete env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER;
-  let installedExe = path.join(installDir, 'ssh-remote-studio-tauri.exe');
+  let installedExe = path.join(installDir, 'ssh-remote-studio.exe');
   let uninstaller = path.join(installDir, 'uninstall.exe');
   try {
     result.install = await run(stagedInstaller, ['/S', '/NCRC', `/D=${installDir}`], env, 60000);
-    installedExe = path.join(installDir, 'ssh-remote-studio-tauri.exe');
+    installedExe = path.join(installDir, 'ssh-remote-studio.exe');
     result.installedExe = {
       path: installedExe,
       exists: fs.existsSync(installedExe),

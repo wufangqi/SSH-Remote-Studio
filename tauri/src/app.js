@@ -16,7 +16,9 @@
     $all('.tab').forEach((tb) => tb.classList.toggle('active', tb.dataset.tab === name));
     $('#view-files').hidden = name !== 'files';
     $('#view-ports').hidden = name !== 'ports';
+    $('#view-exec').hidden = name !== 'exec';
     if (name === 'ports') App.ports.refresh();
+    if (name === 'exec' && App.exec) App.exec.onShow();
   }
   $all('.tab').forEach((tb) => tb.addEventListener('click', () => switchTab(tb.dataset.tab)));
 
@@ -46,6 +48,19 @@
   $('#btn-download').addEventListener('click', () => App.files.download());
   $('#btn-rename').addEventListener('click', () => App.files.rename());
   $('#btn-delete').addEventListener('click', () => App.files.remove());
+  // Uploads come from the renderer's hidden file input; the toolbar button
+  // opens the picker and the change handler performs the transfer.
+  $('#upload-input').addEventListener('change', () => App.files.upload());
+
+  // ---------- exec ----------
+  $('#btn-exec-run').addEventListener('click', () => App.exec.run());
+  $('#btn-exec-clear').addEventListener('click', () => App.exec.clear());
+  $('#exec-command').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      App.exec.run();
+    }
+  });
 
   // ---------- editor ----------
   const editor = $('#editor');
@@ -202,18 +217,6 @@
     }
   });
 
-  function applyPendingFileHints() {
-    for (const id of ['btn-new-dir', 'btn-upload', 'btn-download', 'btn-rename', 'btn-delete']) {
-      const button = document.getElementById(id);
-      if (!button) continue;
-      button.disabled = true;
-      // Resolve the base label from its i18n key on every pass: caching the
-      // first-seen title would keep showing the old language after a switch.
-      const base = button.dataset.i18nTitle ? t(button.dataset.i18nTitle) : '';
-      button.title = base ? `${base} · ${t('pending.b2')}` : t('pending.b2');
-    }
-  }
-
   // ---------- theme ----------
   function renderThemeButton() {
     const th = THEMES.find((x) => x.id === App.ui.theme) || THEMES[0];
@@ -273,7 +276,6 @@
   App.setLang = async (l) => {
     setLang(l);
     applyI18n();
-    applyPendingFileHints();
     renderLangSeg();
     renderThemeButton();
     buildThemeMenu();
@@ -281,6 +283,7 @@
     App.connections.render();
     App.ports.render();
     App.renderReconnect();
+    if (App.exec) App.exec.render();
     if (App.ui.mini) App.mini.render();
     App.setStatus();
     try { await api.settings.set('ui.lang', getLang()); } catch { /* non-fatal */ }
@@ -404,7 +407,6 @@
       }
       setLang(lang === 'en' ? 'en' : 'zh');
       applyI18n();
-      applyPendingFileHints();
       renderThemeButton();
       buildThemeMenu();
       renderLangSeg();

@@ -13,6 +13,9 @@ const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
 const cargoManifest = fs.readFileSync(path.join(root, 'src-tauri', 'Cargo.toml'), 'utf8');
 const packageName = cargoManifest.match(/^name\s*=\s*"([^"]+)"/m)?.[1];
 if (!packageName) throw new Error('Cargo package name not found');
+// Tauri renames cargo's output binary to mainBinaryName during `tauri build`,
+// so bundle payloads and the canonical EXE must use the same file name.
+const binaryName = config.mainBinaryName ?? packageName;
 const target = 'x86_64-pc-windows-msvc';
 const toolchain = `stable-${target}`;
 const releaseDir = path.join(root, 'src-tauri', 'target', target, 'release');
@@ -56,7 +59,7 @@ const result = spawnSync(process.execPath, [cli, 'build', '--target', target, '-
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status === null ? 1 : result.status);
 
-const canonical = path.join(releaseDir, `${packageName}.exe`);
+const canonical = path.join(releaseDir, `${binaryName}.exe`);
 const installer = path.join(releaseDir, 'bundle', 'nsis', `${config.productName}_${config.version}_x64-setup.exe`);
 const sevenZip = path.join(repoRoot, 'node_modules', 'electron-winstaller', 'vendor', '7z-x64.exe');
 if (!fs.existsSync(canonical)) throw new Error(`Canonical EXE not found: ${canonical}`);
@@ -67,7 +70,7 @@ try {
   const extracted = spawnSync(sevenZip, ['x', '-y', `-o${temp}`, installer], { encoding: 'utf8' });
   if (extracted.error) throw extracted.error;
   if (extracted.status !== 0) throw new Error(extracted.stdout + extracted.stderr);
-  const payload = path.join(temp, `${packageName}.exe`);
+  const payload = path.join(temp, `${binaryName}.exe`);
   if (!fs.existsSync(payload)) throw new Error(`NSIS payload EXE not found: ${payload}`);
   const canonicalBytes = fs.readFileSync(canonical);
   const payloadBytes = fs.readFileSync(payload);

@@ -1,21 +1,36 @@
 'use strict';
-// Tauri compatibility layer for the shared Electron renderer. Only capabilities
-// implemented by B1/B4/B5 are exposed; pending B2/B3 operations fail explicitly.
+// Tauri compatibility layer for the shared Electron renderer. Only
+// capabilities implemented by the backend are exposed; pending B3 forwarding
+// fails explicitly. Uploads read the picked <input type=file> Files in the
+// renderer and stream 1 MiB chunks; downloads land in the backend download
+// directory instead of a save dialog.
 (() => {
   const invoke = (command, args = {}) => window.__TAURI_INTERNALS__.invoke(command, args);
   const fail = (message) => { throw new Error(JSON.stringify({ __srs: 1, code: 'unsupported', message })); };
-  const encodeText = (text) => {
-    const bytes = new TextEncoder().encode(String(text || ''));
+  // Coded error with the same envelope App.errFrom() unwraps; details become
+  // interpolation params (size/maxBytes) for localized messages.
+  const coded = (code, message, details = {}) => new Error(JSON.stringify({ __srs: 1, code, message, ...details }));
+  const UPLOAD_CHUNK_BYTES = 1024 * 1024;
+  const MAX_TRANSFER_BYTES = 512 * 1024 * 1024;
+  const encodeBytes = (bytes) => {
     let binary = '';
-    for (const byte of bytes) binary += String.fromCharCode(byte);
+    // String.fromCharCode.apply() over a whole 1 MiB chunk overflows the call
+    // stack, so feed it in small windows.
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
+    }
     return btoa(binary);
   };
+  const encodeText = (text) => encodeBytes(new TextEncoder().encode(String(text || '')));
   const mapEntries = (entries) => entries.map((entry) => ({
     name: entry.name,
     path: entry.path,
-    type: entry.isDir ? 'dir' : 'file',
+    // The backend lists with lstat semantics, so a link is its own type and the
+    // renderer never treats it as the directory it points at.
+    type: entry.isSymlink ? 'symlink' : entry.isDir ? 'dir' : 'file',
     size: entry.len,
   }));
+  const baseName = (value) => String(value || '').split(/[\\/]/).filter(Boolean).pop() || '';
   const unsupported = (feature) => async () => fail(`${feature} is not available until its migration batch is complete`);
   // The backend serializes ConnectionProfile as camelCase, but the shared
   // renderer's connection editor reads snake_case credential flags to show the
@@ -86,6 +101,48 @@
     return invoke('forwards_save', { id, forwards: forwards.map(normalizeForwardForSave) });
   }
 
+  // Chunked upload driven by a File from the renderer's <input type=file>.
+  // The backend stages into a sibling `.part` file and renames on finish, so a
+  // failure (or an explicit abort) never truncates the existing destination.
+  async function uploadFile(id, remotePath, file, options = {}) {
+    if (!file || typeof file.size !== 'number' || !Number.isFinite(file.size) || file.size < 0) {
+      throw coded('EINVAL', 'Upload requires a local file with a numeric size');
+    }
+    if (file.size > MAX_TRANSFER_BYTES) {
+      throw coded('ETOOLARGE', `File is ${file.size} bytes; the upload limit is ${MAX_TRANSFER_BYTES} bytes`, {
+        size: file.size,
+        maxBytes: MAX_TRANSFER_BYTES,
+      });
+    }
+    const { uploadId } = await invoke('sftp_upload_begin', {
+      connectionId: id,
+      path: remotePath,
+      size: file.size,
+      overwrite: !!options.overwrite,
+    });
+    const report = typeof options.onProgress === 'function' ? options.onProgress : null;
+    try {
+      let sent = 0;
+      while (sent < file.size) {
+        const end = Math.min(sent + UPLOAD_CHUNK_BYTES, file.size);
+        const buffer = await file.slice(sent, end).arrayBuffer();
+        await invoke('sftp_upload_chunk', {
+          connectionId: id,
+          uploadId,
+          base64: encodeBytes(new Uint8Array(buffer)),
+        });
+        sent = end;
+        if (report) report(sent, file.size);
+      }
+      return await invoke('sftp_upload_finish', { connectionId: id, uploadId });
+    } catch (error) {
+      // Abort is idempotent on the backend, so a lost race with finish only
+      // costs an extra no-op call while the original failure stays reported.
+      try { await invoke('sftp_upload_abort', { connectionId: id, uploadId }); } catch { /* best-effort cleanup */ }
+      throw error;
+    }
+  }
+
   async function startForward(id, forward) {
     if (forward.type !== 'local' || !['127.0.0.1', 'localhost', '::1'].includes(forward.bindHost)) {
       fail('Remote, dynamic and non-loopback forwards are not available until B3 is complete');
@@ -147,14 +204,57 @@
         // Undefined (or omitted) keeps the unconditional overwrite path; a
         // millisecond mtime turns stale saves into ECONFLICT.
         expectedMtime: options.expectedMtime ?? null,
+        mode: options.mode ?? null,
       }),
-      mkdir: unsupported('Directory creation'),
-      rename: unsupported('Rename'),
-      remove: unsupported('Delete'),
-      upload: unsupported('Upload'),
-      download: unsupported('Download'),
+      mkdir: (id, path, options = {}) => invoke('sftp_mkdir', {
+        connectionId: id,
+        path,
+        recursive: !!options.recursive,
+      }),
+      rename: (id, oldPath, newPath, options = {}) => invoke('sftp_rename', {
+        connectionId: id,
+        oldPath,
+        newPath,
+        overwrite: !!options.overwrite,
+      }),
+      remove: (id, path, options = {}) => invoke('sftp_remove', {
+        connectionId: id,
+        path,
+        recursive: !!options.recursive,
+      }),
+      // Chunked upload primitives. The renderer reads the picked File and
+      // sends 1 MiB base64 chunks; upload() is the wired entry point used by
+      // the file toolbar.
+      uploadBegin: (id, path, size, overwrite = false) => invoke('sftp_upload_begin', {
+        connectionId: id,
+        path,
+        size,
+        overwrite,
+      }),
+      uploadChunk: (id, uploadId, base64) => invoke('sftp_upload_chunk', {
+        connectionId: id,
+        uploadId,
+        base64,
+      }),
+      uploadFinish: (id, uploadId) => invoke('sftp_upload_finish', { connectionId: id, uploadId }),
+      uploadAbort: (id, uploadId) => invoke('sftp_upload_abort', { connectionId: id, uploadId }),
+      upload: uploadFile,
+      // Downloads never cross IPC: the backend streams the remote file into
+      // the download directory and returns only its path. The caller confirms
+      // an overwrite itself, so EEXIST surfaces as a retryable error.
+      downloadDir: () => invoke('local_download_dir'),
+      download: async (id, remotePath, options = {}) => {
+        const dir = await invoke('local_download_dir');
+        const result = await invoke('sftp_download', {
+          connectionId: id,
+          remotePath,
+          fileName: options.fileName || baseName(remotePath),
+          overwrite: !!options.overwrite,
+        });
+        return { localPath: result.localPath, size: result.size, dir: dir.dir };
+      },
     },
-    exec: unsupported('Remote command execution'),
+    exec: (id, command, opts = {}) => invoke('exec', { connectionId: id, command, timeoutMs: opts.timeoutMs, maxBytes: opts.maxBytes }),
     forward: {
       list: listForwards,
       add: async (id, definition) => {

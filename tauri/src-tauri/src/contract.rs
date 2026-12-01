@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::fmt;
 
 pub const CONTRACT_JSON: &str = include_str!("../../contracts/app-contract.json");
-pub const PRODUCT_NAME: &str = "SSH Remote Studio Tauri";
+pub const PRODUCT_NAME: &str = "SSH Remote Studio";
 pub const IDENTIFIER: &str = "com.sshremotestudio.tauri";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,11 +175,21 @@ mod tests {
                 "ssh_config_preview",
                 "ssh_config_import",
                 "ssh_disconnect",
+                "exec",
                 "sftp_list",
                 "sftp_realpath",
                 "sftp_stat",
                 "sftp_read",
                 "sftp_write",
+                "sftp_mkdir",
+                "sftp_rename",
+                "sftp_remove",
+                "sftp_upload_begin",
+                "sftp_upload_chunk",
+                "sftp_upload_finish",
+                "sftp_upload_abort",
+                "local_download_dir",
+                "sftp_download",
                 "tunnel_start",
                 "tunnel_stop",
                 "credential_set",
@@ -189,6 +199,23 @@ mod tests {
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));
         assert!(info.error_codes.contains(&"authentication".to_owned()));
+        // Remote exec carries its own failure code and a timeout code.
+        assert!(info.error_codes.contains(&"exec".to_owned()));
+        assert!(info.error_codes.contains(&"ETIMEDOUT".to_owned()));
+        // B2 SFTP write-side failures keep distinct codes so the renderer can
+        // localize them instead of showing a generic transport error.
+        for code in [
+            "EEXIST",
+            "ENOTEMPTY",
+            "EISDIR",
+            "ETOOLARGE",
+            "ETREELIMIT",
+            "EACCES",
+            "ENOENT",
+            "EINVAL",
+        ] {
+            assert!(info.error_codes.contains(&code.to_owned()), "{code}");
+        }
     }
 
     #[test]

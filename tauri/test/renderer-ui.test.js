@@ -1,9 +1,11 @@
 'use strict';
 // Focused renderer checks for behaviour the Tauri smoke bin cannot reach: the
-// pending-B2 toolbar titles across language switches, the manual reconnect
-// banner (the bridge emits no reconnect event) and sidebar recovery after the
-// server drops the active session. The real i18n/app/connections sources run
-// in a vm context against a minimal DOM shim; no dependencies are installed.
+// enabled file-toolbar operations and their localized titles, the manual
+// reconnect banner (the bridge emits no reconnect event), sidebar recovery
+// after the server drops the active session, and the B2 bridge primitives
+// (exec limits, chunked upload, download directory). The real i18n/app/
+// connections sources run in a vm context against a minimal DOM shim; no
+// dependencies are installed and nothing touches the network.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -55,6 +57,7 @@ function createNode(id = '') {
     addEventListener(type, handler) {
       (this.listeners[type] = this.listeners[type] || []).push(handler);
     },
+    focus() {},
     append(...nodes) {
       for (const child of nodes) {
         if (child === null || child === undefined) continue;
@@ -214,26 +217,27 @@ function createRenderer() {
   };
 }
 
-test('pending-B2 toolbar titles follow the current language without duplicating the hint', async () => {
+test('file toolbar operations stay enabled and show the localized base title', async () => {
   const r = createRenderer();
   const upload = r.node('btn-upload');
 
   await r.App.setLang('en');
-  assert.equal(upload.title, `${r.text('files.upload.title')} · ${r.text('pending.b2')}`);
+  assert.equal(upload.disabled, false);
+  assert.equal(upload.title, r.text('files.upload.title'));
   assert.match(upload.title, /Upload a file to the current directory/);
+  // B2 file operations are available: no pending hint may linger on the title.
+  assert.doesNotMatch(upload.title, /B2/);
 
   await r.App.setLang('zh');
-  assert.equal(upload.title, `${r.text('files.upload.title')} · ${r.text('pending.b2')}`);
+  assert.equal(upload.disabled, false);
+  assert.equal(upload.title, r.text('files.upload.title'));
   assert.match(upload.title, /上传文件到当前目录/);
 
   await r.App.setLang('en');
-  assert.equal(upload.title, `${r.text('files.upload.title')} · ${r.text('pending.b2')}`);
-
-  for (const [id] of TITLED_BUTTONS) {
+  for (const [id, key] of TITLED_BUTTONS) {
     const button = r.node(id);
-    const base = r.text(button.dataset.i18nTitle);
-    assert.equal(button.title, `${base} · ${r.text('pending.b2')}`, id);
-    assert.equal((button.title.match(/B2/g) || []).length, 1, id);
+    assert.equal(button.disabled, false, id);
+    assert.equal(button.title, r.text(key), id);
   }
 });
 
@@ -548,4 +552,306 @@ test('clicking a dropped active connection rebuilds it, a live one stays a no-op
   App.state.sessions = { 'conn-1': { state: 'connected' } };
   await App.connections.onItemClick('conn-1');
   assert.deepEqual(plain(actions), [['setActive', 'conn-1']]);
+});
+test('bridge exec forwards the command and camelCase limits to the backend', async () => {
+  const calls = [];
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (...args) => {
+          calls.push(plain(args));
+          return { code: 0, signal: null, stdout: '', stderr: '', truncated: false, durationMs: 1 };
+        },
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const result = await context.window.api.exec('conn-1', 'echo hi', { timeoutMs: 5, maxBytes: 7 });
+  assert.deepEqual(calls, [['exec', { connectionId: 'conn-1', command: 'echo hi', timeoutMs: 5, maxBytes: 7 }]]);
+  assert.equal(result.code, 0);
+
+  // Omitted options stay absent so the backend applies its 30 s / 1 MiB defaults.
+  await context.window.api.exec('conn-2', 'pwd');
+  assert.deepEqual(calls[1], ['exec', { connectionId: 'conn-2', command: 'pwd' }]);
+});
+
+test('exec panel runs on the active connection with the stated caps and renders status', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('exec.js'), r.context);
+  const calls = [];
+  r.api.exec = async (id, command, options) => {
+    calls.push([id, command, options]);
+    return { code: 0, signal: null, stdout: 'hi\n', stderr: 'warn\n', truncated: true, durationMs: 7 };
+  };
+
+  r.App.state.activeId = 'conn-1';
+  r.node('exec-command').value = 'echo hi';
+  await r.App.exec.run();
+  assert.deepEqual(plain(calls), [['conn-1', 'echo hi', { timeoutMs: 30000, maxBytes: 1024 * 1024 }]]);
+  assert.equal(r.node('exec-output').textContent, 'hi\n' + r.text('exec.stderrLabel') + '\nwarn\n');
+  assert.equal(r.node('exec-output').hidden, false);
+  assert.equal(r.node('exec-status').textContent, r.text('exec.exit', { code: 0 }));
+  assert.equal(r.node('exec-status').className, 'exec-status ok');
+  assert.equal(r.node('exec-duration').textContent, r.text('exec.duration', { ms: 7 }));
+  assert.equal(r.node('exec-notice').textContent, r.text('exec.truncated'));
+  assert.equal(r.node('exec-notice').hidden, false);
+  assert.equal(r.node('btn-exec-run').disabled, false);
+  assert.equal(r.node('exec-empty').hidden, true);
+
+  // A bounded command that runs out of time keeps the localized timeout hint
+  // and never leaves remote output on screen.
+  r.api.exec = async () => {
+    const error = new Error('command timed out after 30000 ms');
+    error.code = 'ETIMEDOUT';
+    throw error;
+  };
+  await r.App.exec.run();
+  assert.equal(r.node('exec-status').textContent, r.text('exec.failed'));
+  assert.equal(r.node('exec-notice').textContent, r.text('exec.timeout'));
+  assert.equal(r.node('exec-notice').className, 'exec-notice warn');
+  assert.equal(r.node('exec-output').hidden, true);
+
+  r.App.exec.clear();
+  assert.equal(r.node('exec-empty').hidden, false);
+  assert.equal(r.node('exec-meta').hidden, true);
+});
+
+test('bridge maps symlink entries and the B2 filesystem commands', async () => {
+  const calls = [];
+  const responses = {
+    sftp_list: [
+      { name: 'link', path: '/link', isDir: false, isSymlink: true, len: 0 },
+      { name: 'docs', path: '/docs', isDir: true, isSymlink: false, len: 0 },
+    ],
+    sftp_mkdir: { path: '/new/sub' },
+    sftp_rename: { oldPath: '/a', newPath: '/b' },
+    sftp_remove: { path: '/a', removed: true },
+    sftp_upload_begin: { uploadId: 'upload-7' },
+    sftp_upload_chunk: { received: 3 },
+    sftp_upload_finish: { path: '/a.bin', isDir: false, size: 3, mtime: null, mode: null },
+    sftp_upload_abort: { removed: true },
+    local_download_dir: { dir: 'C:\\downloads', source: 'env' },
+    sftp_download: { localPath: 'C:\\downloads\\a.txt', size: 3 },
+  };
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (...args) => {
+          calls.push(plain(args));
+          return responses[args[0]] ?? { path: '/x' };
+        },
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const fs = context.window.api.fs;
+
+  const listed = await fs.list('conn-1', '/');
+  assert.deepEqual(plain(listed.entries), [
+    { name: 'link', path: '/link', type: 'symlink', size: 0 },
+    { name: 'docs', path: '/docs', type: 'dir', size: 0 },
+  ]);
+
+  await fs.mkdir('conn-1', '/new/sub', { recursive: true });
+  assert.deepEqual(calls[1], ['sftp_mkdir', { connectionId: 'conn-1', path: '/new/sub', recursive: true }]);
+  await fs.mkdir('conn-1', '/single');
+  assert.deepEqual(calls[2], ['sftp_mkdir', { connectionId: 'conn-1', path: '/single', recursive: false }]);
+
+  await fs.rename('conn-1', '/a', '/b');
+  assert.deepEqual(calls[3], ['sftp_rename', { connectionId: 'conn-1', oldPath: '/a', newPath: '/b', overwrite: false }]);
+  await fs.rename('conn-1', '/a', '/b', { overwrite: true });
+  assert.equal(calls[4][1].overwrite, true);
+
+  await fs.remove('conn-1', '/a', { recursive: true });
+  assert.deepEqual(calls[5], ['sftp_remove', { connectionId: 'conn-1', path: '/a', recursive: true }]);
+
+  const upload = await fs.uploadBegin('conn-1', '/a.bin', 3, false);
+  assert.equal(upload.uploadId, 'upload-7');
+  assert.deepEqual(calls[6], ['sftp_upload_begin', { connectionId: 'conn-1', path: '/a.bin', size: 3, overwrite: false }]);
+  await fs.uploadChunk('conn-1', upload.uploadId, 'YWJj');
+  assert.deepEqual(calls[7], ['sftp_upload_chunk', { connectionId: 'conn-1', uploadId: 'upload-7', base64: 'YWJj' }]);
+  await fs.uploadFinish('conn-1', upload.uploadId);
+  assert.deepEqual(calls[8], ['sftp_upload_finish', { connectionId: 'conn-1', uploadId: 'upload-7' }]);
+  await fs.uploadAbort('conn-1', 'upload-8');
+  assert.deepEqual(calls[9], ['sftp_upload_abort', { connectionId: 'conn-1', uploadId: 'upload-8' }]);
+
+  assert.deepEqual(plain(await fs.downloadDir()), { dir: 'C:\\downloads', source: 'env' });
+  // The bridge invokes this command without arguments; the recorder still sees
+  // the invoke() default parameter object.
+  assert.deepEqual(calls[10], ['local_download_dir', {}]);
+
+  const downloaded = await fs.download('conn-1', '/remote/a.txt');
+  // The download directory is resolved first; only the validated single-segment
+  // name crosses IPC, and no file bytes do.
+  assert.deepEqual(calls[11], ['local_download_dir', {}]);
+  assert.deepEqual(calls[12], [
+    'sftp_download',
+    { connectionId: 'conn-1', remotePath: '/remote/a.txt', fileName: 'a.txt', overwrite: false },
+  ]);
+  assert.deepEqual(plain(downloaded), {
+    localPath: 'C:\\downloads\\a.txt',
+    size: 3,
+    dir: 'C:\\downloads',
+  });
+
+  const overwritten = await fs.download('conn-1', '/remote/dir/b.bin', { fileName: 'renamed.bin', overwrite: true });
+  assert.deepEqual(calls[14], [
+    'sftp_download',
+    { connectionId: 'conn-1', remotePath: '/remote/dir/b.bin', fileName: 'renamed.bin', overwrite: true },
+  ]);
+  assert.equal(overwritten.dir, 'C:\\downloads');
+});
+
+test('bridge upload streams 1 MiB slices, reports progress and finishes', async () => {
+  const CHUNK = 1024 * 1024;
+  const size = CHUNK + 3;
+  const calls = [];
+  const chunks = [];
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (command, args) => {
+          calls.push([command, plain(args)]);
+          if (command === 'sftp_upload_begin') return { uploadId: 'upload-9' };
+          if (command === 'sftp_upload_chunk') {
+            chunks.push(Buffer.from(args.base64, 'base64'));
+            return { received: 0 };
+          }
+          if (command === 'sftp_upload_finish') {
+            return { path: '/remote/big.bin', isDir: false, size, mtime: null, mode: null };
+          }
+          return {};
+        },
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const fsApi = context.window.api.fs;
+  const slice = (start, end) => ({
+    arrayBuffer: async () => new Uint8Array(end - start).fill(0x61).buffer,
+  });
+
+  // A file above the backend's 512 MiB transfer ceiling is rejected before any
+  // begin/chunk call, with the size params the localized error interpolates.
+  const huge = { name: 'huge.bin', size: 512 * 1024 * 1024 + 1, slice };
+  await assert.rejects(fsApi.upload('conn-1', '/remote/huge.bin', huge), (error) => {
+    const coded = JSON.parse(error.message);
+    assert.equal(coded.__srs, 1);
+    assert.equal(coded.code, 'ETOOLARGE');
+    assert.equal(coded.size, huge.size);
+    assert.equal(coded.maxBytes, 512 * 1024 * 1024);
+    return true;
+  });
+  assert.equal(calls.length, 0, 'the oversized file never reaches the backend');
+
+  const progress = [];
+  const result = await fsApi.upload('conn-1', '/remote/big.bin', { name: 'big.bin', size, slice }, {
+    onProgress: (sent, total) => progress.push([sent, total]),
+  });
+  assert.equal(result.path, '/remote/big.bin');
+  assert.deepEqual(calls[0], ['sftp_upload_begin', {
+    connectionId: 'conn-1', path: '/remote/big.bin', size, overwrite: false,
+  }]);
+  assert.equal(calls.filter(([command]) => command === 'sftp_upload_chunk').length, 2);
+  assert.deepEqual(chunks.map((chunk) => chunk.length), [CHUNK, 3]);
+  assert.ok(chunks[0].every((byte) => byte === 0x61));
+  assert.deepEqual(calls[3], ['sftp_upload_finish', { connectionId: 'conn-1', uploadId: 'upload-9' }]);
+  assert.deepEqual(progress, [[CHUNK, size], [size, size]]);
+  assert.equal(calls.some(([command]) => command === 'sftp_upload_abort'), false);
+});
+
+test('bridge upload aborts the backend upload when finish fails', async () => {
+  const calls = [];
+  const failure = new Error('finish failed');
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (command, args) => {
+          calls.push([command, plain(args)]);
+          if (command === 'sftp_upload_begin') return { uploadId: 'upload-3' };
+          if (command === 'sftp_upload_chunk') return { received: 1 };
+          if (command === 'sftp_upload_abort') return { removed: true };
+          if (command === 'sftp_upload_finish') throw failure;
+          return {};
+        },
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const file = {
+    name: 'x.bin',
+    size: 1,
+    slice: () => ({ arrayBuffer: async () => new Uint8Array([7]).buffer }),
+  };
+  await assert.rejects(
+    context.window.api.fs.upload('conn-1', '/remote/x.bin', file),
+    (error) => /finish failed/.test(String(error.message)),
+  );
+  assert.deepEqual(calls[calls.length - 1], [
+    'sftp_upload_abort',
+    { connectionId: 'conn-1', uploadId: 'upload-3' },
+  ]);
+});
+
+test('bridge download resolves the download directory and sends only the file name', async () => {
+  const calls = [];
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (command, args) => {
+          calls.push([command, plain(args)]);
+          if (command === 'local_download_dir') return { dir: 'D:\\dl', source: 'env' };
+          if (command === 'sftp_download') return { localPath: `D:\\dl\\${args.fileName}`, size: 12 };
+          return {};
+        },
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const fsApi = context.window.api.fs;
+
+  const byRemote = await fsApi.download('conn-1', '/var/log/app.log', { overwrite: true });
+  assert.deepEqual(calls[0], ['local_download_dir', {}]);
+  assert.deepEqual(calls[1], ['sftp_download', {
+    connectionId: 'conn-1',
+    remotePath: '/var/log/app.log',
+    fileName: 'app.log',
+    overwrite: true,
+  }]);
+  assert.deepEqual(plain(byRemote), { localPath: 'D:\\dl\\app.log', size: 12, dir: 'D:\\dl' });
+
+  const renamed = await fsApi.download('conn-1', '/remote/raw.bin', { fileName: 'saved.bin' });
+  assert.deepEqual(calls[3], ['sftp_download', {
+    connectionId: 'conn-1',
+    remotePath: '/remote/raw.bin',
+    fileName: 'saved.bin',
+    overwrite: false,
+  }]);
+  assert.equal(renamed.localPath, 'D:\\dl\\saved.bin');
+  assert.equal(renamed.dir, 'D:\\dl');
 });

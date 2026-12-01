@@ -892,24 +892,128 @@ App.files = {
     await this.loadRoot();
   },
 
+  // The toolbar button opens the hidden picker; the change handler calls back
+  // here with a populated FileList. Files are uploaded one by one into the
+  // current cwd, and an existing target asks once before overwriting.
   async upload() {
+    const input = $('#upload-input');
+    if (!input) return;
+    if (this._uploading) return;
+    const files = Array.from(input.files || []);
+    if (!files.length) {
+      input.value = '';
+      input.click();
+      return;
+    }
     const id = App.state.activeId;
-    const local = await window.api.dialog.openFile({ title: t('upload.dialog') });
-    if (!local) return;
-    const remote = this.join(App.state.cwd, this.basename(local.replace(/\\/g, '/')));
-    await App.guard(t('upload.guard'), () => window.api.fs.upload(id, local, remote));
-    await this.loadRoot();
-    App.toast(t('toast.uploaded', { path: remote }), { type: 'success' });
+    if (!id) {
+      input.value = '';
+      App.toast(t('files.noConnection'), { type: 'warn' });
+      return;
+    }
+    const cwd = App.state.cwd || '/';
+    const total = files.length;
+    const progress = $('#upload-progress');
+    const progressText = $('#upload-progress-text');
+    const progressBar = $('#upload-progress-bar');
+    const failed = [];
+    let ok = 0;
+    let skipped = 0;
+    let interrupted = false;
+    this._uploading = true;
+    if (progress) progress.hidden = false;
+    try {
+      for (let index = 0; index < files.length; index++) {
+        if (App.state.activeId !== id) { interrupted = true; break; }
+        const file = files[index];
+        const remote = this.join(cwd, file.name);
+        const paint = (sent, size) => {
+          const percent = size > 0 ? Math.min(100, Math.floor((sent / size) * 100)) : 100;
+          if (progressText) progressText.textContent = t('upload.progress', { name: file.name, percent, index: index + 1, total });
+          if (progressBar) progressBar.value = percent;
+        };
+        const send = (overwrite) => window.api.fs.upload(id, remote, file, {
+          overwrite,
+          onProgress: (sent, size) => { if (App.state.activeId === id) paint(sent, size); },
+        });
+        paint(0, file.size);
+        try {
+          await send(false);
+          ok++;
+        } catch (e) {
+          if (App.state.activeId !== id) { interrupted = true; break; }
+          if (App.errCode(e) !== 'EEXIST') { failed.push({ name: file.name, error: e }); continue; }
+          const overwrite = await App.confirm({
+            title: t('upload.conflict.title'),
+            message: t('upload.conflict.msg', { name: file.name }),
+            danger: true,
+            okLabel: t('upload.conflict.ok'),
+          });
+          if (!overwrite) { skipped++; continue; }
+          try { await send(true); ok++; }
+          catch (retryError) { failed.push({ name: file.name, error: retryError }); }
+        }
+      }
+    } finally {
+      this._uploading = false;
+      if (progress) progress.hidden = true;
+      if (progressText) progressText.textContent = '';
+      if (progressBar) progressBar.value = 0;
+      input.value = '';
+    }
+    if (ok && App.state.activeId === id) await this.loadRoot();
+    for (const failure of failed) {
+      App.toast(App.errMsg(failure.error), { type: 'error', title: t('upload.failed', { name: failure.name }) });
+    }
+    if (interrupted) {
+      App.toast(t('upload.interrupted', { done: ok }), { type: 'warn' });
+      return;
+    }
+    if (failed.length || skipped) {
+      App.toast(t('upload.partial', { ok, failed: failed.length, skipped }), {
+        type: failed.length ? 'error' : 'warn',
+        title: t('upload.title'),
+      });
+    } else if (ok) {
+      App.toast(t('upload.done', { n: ok }), { type: 'success' });
+    }
   },
 
+  // Downloads land in the backend download directory; the caller confirms an
+  // EEXIST once and then retries with overwrite. The returned dir is surfaced
+  // in the status bar so the user can find the file.
   async download() {
     const sel = App.state.selectedEntry;
     if (!sel || sel.type === 'dir') { App.toast(t('download.selectFile'), { type: 'warn' }); return; }
     const id = App.state.activeId;
-    const local = await window.api.dialog.saveFile({ title: t('download.dialog'), defaultName: sel.name });
-    if (!local) return;
-    await App.guard(t('download.guard'), () => window.api.fs.download(id, sel.path, local));
-    App.toast(t('toast.downloaded', { path: local }), { type: 'success' });
+    if (!id) { App.toast(t('files.noConnection'), { type: 'warn' }); return; }
+    const run = (overwrite) => window.api.fs.download(id, sel.path, { fileName: sel.name, overwrite });
+    App.setStatus(t('download.guard') + '…');
+    try {
+      let result;
+      try {
+        result = await run(false);
+      } catch (e) {
+        if (App.errCode(e) !== 'EEXIST') throw e;
+        const overwrite = await App.confirm({
+          title: t('download.conflict.title'),
+          message: t('download.conflict.msg', { name: sel.name }),
+          danger: true,
+          okLabel: t('download.conflict.ok'),
+        });
+        if (!overwrite) { App.setStatus(); return; }
+        result = await run(true);
+      }
+      App.setStatus();
+      App.setStatusRight(t('download.dir', { dir: result.dir }));
+      App.toast(t('toast.downloaded', { path: result.localPath }), {
+        type: 'success',
+        title: t('toast.downloaded.title', { size: fmtBytes(result.size) }),
+      });
+    } catch (e) {
+      App.setStatus();
+      App.toast(App.errMsg(e), { type: 'error', title: t('download.failed') });
+    }
   },
 
   async rename() {
@@ -929,9 +1033,13 @@ App.files = {
   async remove() {
     const sel = App.state.selectedEntry;
     if (!sel) { App.toast(t('files.selectFirst'), { type: 'warn' }); return; }
+    // Removing a symlink unlinks the link itself; say so explicitly so nobody
+    // expects the target to go away too.
+    const dirHint = sel.type === 'symlink' ? t('files.symlink.removeHint')
+      : sel.type === 'dir' ? t('remove.dirPart') : '';
     const ok = await App.confirm({
       title: t('remove.title'), danger: true, okLabel: t('conn.delete.ok'),
-      message: t('remove.msg', { name: sel.name, dir: sel.type === 'dir' ? t('remove.dirPart') : '' }),
+      message: t('remove.msg', { name: sel.name, dir: dirHint }),
     });
     if (!ok) return;
     const id = App.state.activeId;
