@@ -15,8 +15,10 @@ App.connections = {
     }
     const counts = (App.monitor && App.monitor.counts) || {};
     for (const c of App.state.connections) {
-      const st = (App.state.sessions[c.id] && App.state.sessions[c.id].state) || 'disconnected';
-      const dotClass = st === 'connected' ? 'connected' : st === 'connecting' ? 'connecting' : st === 'error' ? 'error' : '';
+      const session = App.state.sessions[c.id] || {};
+      const st = session.state || 'disconnected';
+      const reconnecting = session.reconnect && ['waiting', 'connecting'].includes(session.reconnect.state);
+      const dotClass = st === 'connected' ? 'connected' : st === 'connecting' || reconnecting ? 'connecting' : st === 'error' ? 'error' : '';
       const nFwd = counts[c.id] || 0;
       const item = el('li', {
         class: 'conn-item' + (App.state.activeId === c.id ? ' active' : ''),
@@ -37,6 +39,7 @@ App.connections = {
           el('button', { class: 'icon-btn danger', title: t('sidebar.delete'), onclick: (e) => { e.stopPropagation(); this.remove(c.id); } }, icon('trash'))));
       list.append(item);
     }
+    if (App.files && App.files.renderRecent) App.files.renderRecent();
   },
 
   async onItemClick(id) {
@@ -47,12 +50,28 @@ App.connections = {
   },
 
   setState(id, state) {
-    App.state.sessions[id] = { state };
+    App.state.sessions[id] = { ...(App.state.sessions[id] || {}), state };
     this.render();
     if (App.state.activeId === id) {
+      const session = App.state.sessions[id];
+      const reconnecting = session.reconnect && ['waiting', 'connecting'].includes(session.reconnect.state);
       const dot = $('#conn-state');
-      dot.className = 'state-dot ' + (state === 'connected' ? 'connected' : state === 'connecting' ? 'connecting' : '');
+      dot.className = 'state-dot ' + (state === 'connected' ? 'connected' : state === 'connecting' || reconnecting ? 'connecting' : '');
     }
+    if (App.renderReconnect) App.renderReconnect();
+    if (App.ui.mini && App.mini) App.mini.render();
+  },
+
+  setReconnect(id, reconnect) {
+    App.state.sessions[id] = { ...(App.state.sessions[id] || { state: 'disconnected' }), reconnect };
+    this.render();
+    if (App.state.activeId === id) {
+      const session = App.state.sessions[id];
+      const reconnecting = ['waiting', 'connecting'].includes(reconnect.state);
+      $('#conn-state').className = 'state-dot ' + (session.state === 'connected' ? 'connected'
+        : session.state === 'connecting' || reconnecting ? 'connecting' : '');
+    }
+    if (App.renderReconnect) App.renderReconnect();
     if (App.ui.mini && App.mini) App.mini.render();
   },
 
@@ -77,6 +96,8 @@ App.connections = {
       try { await App.files.init(id); } catch (e) { App.toast(App.errMsg(e), { type: 'error', title: t('files.listFailed') }); }
       await App.ports.refresh(id);
     }
+    App.syncRestoreForwards();
+    if (App.renderReconnect) App.renderReconnect();
   },
 
   async connect(id) {
@@ -119,6 +140,7 @@ App.connections = {
     if (!ok) return;
     try {
       await window.api.connections.delete(id);
+      await App.files.forgetConnection(id);
       delete App.state.sessions[id];
       if (App.state.activeId === id) {
         App.state.activeId = null;

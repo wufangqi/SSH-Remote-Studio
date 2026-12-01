@@ -145,6 +145,11 @@
             <button id="btn-disconnect" class="ghost small"><svg class="ic"><use href="#i-power"/></svg><span data-i18n="workspace.disconnect">断开</span></button>
           </div>
         </div>
+        <div id="conn-reconnect" class="reconnect-banner" role="status" hidden>
+          <svg class="ic"><use href="#i-refresh"/></svg>
+          <span id="reconnect-text"></span>
+          <button id="btn-reconnect-now" class="ghost small" data-i18n="reconnect.now">立即重连</button>
+        </div>
 
         <section id="view-files" class="view">
           <div id="files-toolbar">
@@ -170,7 +175,7 @@
             <div id="editor-pane">
               <div id="editor-header" hidden>
                 <svg class="ic editor-file-ic"><use href="#i-file"/></svg>
-                <span id="editor-path" class="editor-path"></span>
+                <span id="editor-path" class="editor-path" role="button" tabindex="0" data-i18n-title="files.reveal.title"></span>
                 <span id="editor-modified" class="modified" hidden data-i18n-title="editor.modified">●</span>
                 <span class="spacer"></span>
                 <span id="editor-info" class="editor-info"></span>
@@ -184,9 +189,14 @@
               </div>
               <div id="markdown-preview" hidden></div>
               <div id="editor-empty">
-                <span class="empty-ic"><svg class="ic"><use href="#i-file"/></svg></span>
-                <p data-i18n="editor.empty1">从左侧目录树选择一个文件以打开</p>
-                <p class="muted" data-i18n="editor.empty2">支持查看与编辑文本文件，Ctrl+S 保存到远程</p>
+                <div id="recent-files">
+                  <div class="recent-head">
+                    <span id="recent-title" data-i18n="recent.title">最近打开</span>
+                    <button id="btn-recent-clear" type="button" data-i18n="recent.clear">清空</button>
+                  </div>
+                  <ul id="recent-list"></ul>
+                  <p id="recent-empty" class="recent-empty" hidden data-i18n="recent.empty">还没有打开过文件。从左侧目录树选择一个文件。</p>
+                </div>
               </div>
             </div>
           </div>
@@ -196,6 +206,11 @@
           <div id="ports-toolbar">
             <button id="btn-add-forward" class="primary"><svg class="ic"><use href="#i-plus"/></svg><span data-i18n="ports.add">＋ 转发端口</span></button>
             <span class="muted ports-hint" data-i18n="ports.hint">转发端口以在本地访问正在运行的服务</span>
+            <select id="fwd-group-filter" class="group-filter" data-i18n-aria="ports.group.filter" aria-label="筛选分组"></select>
+            <button id="btn-fwd-start-selected" class="ghost small" data-i18n="ports.batch.start">启动所选</button>
+            <button id="btn-fwd-stop-selected" class="ghost small" data-i18n="ports.batch.stop">停止所选</button>
+            <button id="btn-fwd-start-group" class="ghost small" data-i18n="ports.group.start" hidden>启动分组</button>
+            <button id="btn-fwd-stop-group" class="ghost small" data-i18n="ports.group.stop" hidden>停止分组</button>
             <label class="switch" data-i18n-title="ports.restore.title">
               <input type="checkbox" id="chk-restore-forwards" checked />
               <span class="switch-track"><span class="switch-thumb"></span></span>
@@ -208,7 +223,8 @@
             <table id="ports-table">
               <thead>
                 <tr>
-                  <th data-i18n="ports.th.type">类型</th><th data-i18n="ports.th.forward">转发</th><th data-i18n="ports.th.localAddr">本地地址</th><th data-i18n="ports.th.status">状态</th><th data-i18n="ports.th.connections">连接数</th><th data-i18n="ports.th.traffic">流量</th><th></th>
+                  <th class="fwd-check-col"><input type="checkbox" id="chk-select-all-forwards" data-i18n-aria="ports.selectAll" aria-label="选择全部转发" /></th>
+                  <th data-i18n="ports.th.type">类型</th><th data-i18n="ports.th.forward">转发</th><th data-i18n="ports.th.localAddr">本地地址</th><th data-i18n="ports.th.status">状态</th><th data-i18n="ports.th.connections">连接数</th><th data-i18n="ports.th.traffic">流量</th><th data-i18n="ports.th.group">分组</th><th></th>
                 </tr>
               </thead>
               <tbody id="ports-body"></tbody>

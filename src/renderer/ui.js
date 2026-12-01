@@ -23,10 +23,14 @@ window.App = {
     selected: null,      // selected remote entry path
     selectedEntry: null, // selected remote entry object
     openFile: null,      // { path, content, original, binary, size, mtime, mode, dirty }
+    legacyRestoreForwards: true,
     forwards: [],
     appInfo: null,
   },
-  ui: { theme: document.documentElement.dataset.theme || 'midnight', mini: false, pinned: true },
+  ui: {
+    theme: document.documentElement.dataset.theme || 'midnight', mini: false, pinned: true,
+    selectedForwards: new Set(), forwardGroupFilter: '__all__',
+  },
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);

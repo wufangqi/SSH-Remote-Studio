@@ -11,3 +11,9 @@ dist/
 *.bdic
 .DS_Store
 test/.tmp-*/
+src/renderer/vendor/
+tauri/node_modules/
+tauri/src-tauri/target/
+tauri/logs/
+tauri/evidence/
+tauri/dist/

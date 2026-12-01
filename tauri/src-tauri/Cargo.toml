@@ -1,0 +1,42 @@
+[package]
+name = "ssh-remote-studio-tauri"
+version = "0.3.1"
+description = "Production Tauri v2 baseline for SSH Remote Studio"
+default-run = "ssh-remote-studio-tauri"
+edition = "2021"
+rust-version = "1.90"
+
+[lib]
+name = "srs_tauri"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+smoke-bin = []
+
+[[bin]]
+name = "smoke"
+path = "src/bin/smoke.rs"
+required-features = ["smoke-bin"]
+
+[build-dependencies]
+tauri-build = { version = "=2.7.6", features = [] }
+
+[dependencies]
+tauri = { version = "=2.12.7", default-features = false, features = ["wry", "compression"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+anyhow = "=1.0.105"
+ssh-key = "=0.7.0-rc.12"
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "fs"] }
+russh = { version = "=0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh-sftp = "=4.0.0"
+keyring-core = "=1.1.0"
+windows-native-keyring-store = "=1.1.0"
+base64 = "0.22"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

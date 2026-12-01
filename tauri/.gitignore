@@ -1,0 +1,6 @@
+node_modules/
+src-tauri/target/
+logs/
+evidence/
+dist/
+src-tauri/gen/schemas/

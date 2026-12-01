@@ -1,0 +1,4081 @@
+'use strict';
+
+// Isolated Tauri startup acceptance using the EXE-relative startup-data tree.
+// The harness never resets the real user profile and removes the test data tree.
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const crypto = require('node:crypto');
+const net = require('node:net');
+const { once } = require('node:events');
+const { createInterface } = require('node:readline');
+const { spawn, spawnSync } = require('node:child_process');
+
+function option(name, fallback = null) {
+  const index = process.argv.indexOf(`--${name}`);
+  if (index < 0) return fallback;
+  const value = process.argv[index + 1];
+  if (!value) throw new Error(`Missing value for --${name}`);
+  return value;
+}
+
+const exe = path.resolve(option('exe'));
+const evidenceDir = path.resolve(option('evidence'));
+const dataRoot = path.resolve(option('data-root', path.join(path.dirname(exe), 'startup-data')));
+const config = path.resolve(option('config'));
+const label = option('label', path.basename(evidenceDir));
+const debugPort = Number(option('debug-port', '19333'));
+if (!Number.isInteger(debugPort) || debugPort < 1024 || debugPort > 65535) {
+  throw new Error('--debug-port must be an integer between 1024 and 65535');
+}
+for (const file of [exe, config]) {
+  if (!fs.existsSync(file)) throw new Error(`Required file not found: ${file}`);
+}
+const expectedDataRoot = path.resolve(path.dirname(exe), 'startup-data');
+if (dataRoot !== expectedDataRoot) throw new Error(`Data root must be the EXE-relative startup-data directory: ${expectedDataRoot}`);
+if (fs.existsSync(dataRoot)) throw new Error(`Fresh data root must not exist: ${dataRoot}`);
+
+function sha256(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+function sha256Buffer(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+// Reproducible binary payloads for byte-exact upload/download assertions.
+function deterministicBytes(size, seed) {
+  const buffer = Buffer.allocUnsafe(size);
+  for (let index = 0; index < size; index += 1) buffer[index] = (index * 31 + seed) & 0xff;
+  return buffer;
+}
+
+function fmtBytesForEvidence(value) {
+  if (!value && value !== 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let index = 0;
+  let amount = value;
+  while (amount >= 1024 && index < units.length - 1) { amount /= 1024; index += 1; }
+  return `${index === 0 ? amount : amount.toFixed(1)} ${units[index]}`;
+}
+
+function fmtTimeForEvidence(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  const pad = (part) => String(part).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function writeJson(name, value) {
+  fs.writeFileSync(path.join(evidenceDir, name), `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function powerShell(script, timeout = 20000) {
+  const child = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8', windowsHide: true, timeout,
+  });
+  if (child.error) throw child.error;
+  if (child.status !== 0) throw new Error(`PowerShell exited ${child.status}: ${child.stderr || child.stdout}`);
+  return child.stdout.trim();
+}
+
+function processInfo(pid) {
+  const script = `
+$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue
+if ($null -eq $p) { @{ found = $false } | ConvertTo-Json -Compress }
+else {
+  $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${pid}" | Select-Object Name, ProcessId, CommandLine)
+  @{ found=$true; id=$p.Id; processName=$p.ProcessName; mainWindowHandle=$p.MainWindowHandle.ToInt64();
+     mainWindowTitle=$p.MainWindowTitle; responding=$p.Responding; children=$children } | ConvertTo-Json -Compress -Depth 4
+}`;
+  return JSON.parse(powerShell(script));
+}
+
+function processIntegrity(pid) {
+  const script = `
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+public static class SrsStartupToken {
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("advapi32.dll", SetLastError=true)] public static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+  [DllImport("advapi32.dll", SetLastError=true)] public static extern bool GetTokenInformation(IntPtr token, int cls, IntPtr info, uint len, out uint used);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+  public static string IntegritySid(uint pid) {
+    IntPtr process = OpenProcess(0x1000, false, pid);
+    if (process == IntPtr.Zero) throw new Exception("OpenProcess failed: " + Marshal.GetLastWin32Error());
+    IntPtr token = IntPtr.Zero, buffer = Marshal.AllocHGlobal(64);
+    try {
+      if (!OpenProcessToken(process, 8, out token)) throw new Exception("OpenProcessToken failed: " + Marshal.GetLastWin32Error());
+      uint used;
+      if (!GetTokenInformation(token, 25, buffer, 64, out used)) throw new Exception("GetTokenInformation failed: " + Marshal.GetLastWin32Error());
+      return new SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value;
+    } finally {
+      Marshal.FreeHGlobal(buffer);
+      if (token != IntPtr.Zero) CloseHandle(token);
+      CloseHandle(process);
+    }
+  }
+}
+"@
+@{ Sid=[SrsStartupToken]::IntegritySid(${pid}) } | ConvertTo-Json -Compress`;
+  return JSON.parse(powerShell(script));
+}
+
+function webViewProcessesUsingDataRoot() {
+  const escaped = dataRoot.replace(/'/g, "''");
+  const script = `
+@(Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" |
+  Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf('${escaped}', [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+  Select-Object Name, ProcessId, ParentProcessId, CommandLine) | ConvertTo-Json -Compress -Depth 3`;
+  const output = powerShell(script);
+  if (!output) return [];
+  const value = JSON.parse(output);
+  return Array.isArray(value) ? value : value ? [value] : [];
+}
+
+async function waitForWebViewExit(timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  let processes = webViewProcessesUsingDataRoot();
+  while (processes.length > 0 && Date.now() < deadline) {
+    await sleep(250);
+    processes = webViewProcessesUsingDataRoot();
+  }
+  return { processes, timedOut: processes.length > 0 };
+}
+
+function closeWindow(hwnd) {
+  const script = `
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SrsStartupClose {
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+}
+'@
+if (-not [SrsStartupClose]::PostMessage([IntPtr]${hwnd}, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+  throw "PostMessage(WM_CLOSE) failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+}`;
+  powerShell(script);
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function startFixture() {
+  const child = spawn(process.execPath, [path.join(__dirname, 'smoke-server.js')], {
+    cwd: path.resolve(__dirname, '..'),
+    windowsHide: true,
+    // The fixture's control channel ends the authenticated client on
+    // `disconnect`, which is how a real server-side close is reproduced.
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { if (stderr.length < 32768) stderr += chunk; });
+  const lines = createInterface({ input: child.stdout });
+  try {
+    const [line] = await once(lines, 'line');
+    const endpoint = JSON.parse(line);
+    lines.close();
+    if (!endpoint.host || !endpoint.port || !endpoint.echoPort || !endpoint.root || !endpoint.userPrivateKey) {
+      throw new Error(`Invalid smoke fixture endpoint; stderr=${stderr}`);
+    }
+    return { child, endpoint, stderr: () => stderr,
+      send: (line) => { if (child.stdin && !child.stdin.destroyed) child.stdin.write(`${line}\n`); } };
+  } catch (error) {
+    child.kill();
+    throw error;
+  }
+}
+
+function autoStartValue() {
+  const output = powerShell(`$v = Get-ItemPropertyValue -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SSHRemoteStudio' -ErrorAction SilentlyContinue; if ($null -eq $v) { @{ exists = $false } | ConvertTo-Json -Compress } else { @{ exists = $true; value = $v } | ConvertTo-Json -Compress }`);
+  return JSON.parse(output);
+}
+
+function restoreAutoStart(previous) {
+  if (previous.exists) {
+    powerShell(`New-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SSHRemoteStudio' -Value '${String(previous.value).replace(/'/g, "''")}' -PropertyType String -Force | Out-Null`);
+  } else {
+    powerShell(`$key = Get-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -ErrorAction SilentlyContinue; if ($null -ne $key -and $key.GetValueNames() -contains 'SSHRemoteStudio') { Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SSHRemoteStudio' }; exit 0`);
+  }
+}
+
+function echoThrough(port, payload = 'poc\n') {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const timer = setTimeout(() => { socket.destroy(); reject(new Error('Forward echo timed out')); }, 10000);
+    let received = '';
+    socket.setEncoding('utf8');
+    socket.on('connect', () => socket.write(payload));
+    socket.on('data', (chunk) => {
+      received += chunk;
+      if (received.length >= payload.length) {
+        clearTimeout(timer);
+        socket.end();
+        resolve(received);
+      }
+    });
+    socket.on('error', (error) => { clearTimeout(timer); reject(error); });
+  });
+}
+
+function probeTcp(port, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const finish = (connected, error = null) => {
+      socket.destroy();
+      resolve({ connected, error: error ? { code: error.code || null, message: error.message } : null });
+    };
+    socket.setTimeout(timeoutMs, () => finish(false, new Error('TCP probe timed out')));
+    socket.once('connect', () => finish(true));
+    socket.once('error', (error) => finish(false, error));
+  });
+}
+
+async function rebindTcp(port) {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  return { rebound: true, port: address.port, host: address.address };
+}
+
+async function persistentForwardTraffic(port, payloads, cdp, connectionId, forwardId) {
+  const socket = net.createConnection({ host: '127.0.0.1', port });
+  socket.setEncoding('utf8');
+  let received = '';
+  let socketError = null;
+  socket.on('data', (chunk) => { received += chunk; });
+  socket.on('error', (error) => { socketError = error; });
+  const rounds = [];
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Persistent forward connection timed out')), 10000);
+      socket.once('connect', () => { clearTimeout(timer); resolve(); });
+    });
+    let previous = null;
+    for (let index = 0; index < payloads.length; index += 1) {
+      const payload = payloads[index];
+      socket.write(payload);
+      const deadline = Date.now() + 10000;
+      while (received.length < payloads.slice(0, index + 1).join('').length && Date.now() < deadline && !socketError) {
+        await sleep(25);
+      }
+      if (socketError) throw socketError;
+      if (received !== payloads.slice(0, index + 1).join('')) throw new Error(`Persistent echo mismatch at round ${index + 1}`);
+      const sample = await cdp.evaluate(`(async () => {
+        const forwards = await window.api.forward.list(${JSON.stringify(connectionId)});
+        const forward = forwards.find((item) => item.id === ${JSON.stringify(forwardId)});
+        const sessions = await window.api.session.status();
+        return { forward: forward ? { status: forward.status, bytesUp: forward.bytesUp,
+          bytesDown: forward.bytesDown, connections: forward.connections } : null,
+          session: sessions.find((item) => item.id === ${JSON.stringify(connectionId)}) || null };
+      })()`);
+      if (!sample.forward || sample.forward.status !== 'active' || sample.forward.connections < 1
+        || sample.session?.state !== 'connected' || socket.destroyed || socket.readableEnded) {
+        throw new Error(`Forward/session/socket was not live at round ${index + 1}: ${JSON.stringify(sample)}`);
+      }
+      if (previous && (sample.forward.bytesUp <= previous.bytesUp || sample.forward.bytesDown <= previous.bytesDown)) {
+        throw new Error(`Forward counters did not grow at round ${index + 1}`);
+      }
+      rounds.push({ round: index + 1, payloadBytes: Buffer.byteLength(payload), receivedBytes: received.length,
+        socketOpen: !socket.destroyed && !socket.readableEnded, ...sample });
+      previous = sample.forward;
+    }
+    return { socketOpenAtEnd: !socket.destroyed && !socket.readableEnded, rounds };
+  } finally {
+    socket.destroy();
+  }
+}
+
+function deleteCredentialTarget(target) {
+  const child = spawnSync('cmdkey.exe', ['/delete', target], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  return { target, status: child.status, output: `${child.stdout || ''}${child.stderr || ''}`.trim() };
+}
+
+function findFile(root, name) {
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const full = path.join(root, entry.name);
+    if (entry.isDirectory()) {
+      const found = findFile(full, name);
+      if (found) return found;
+    } else if (entry.name === name) return full;
+  }
+  return null;
+}
+
+async function findPageTarget(child, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`Application exited before a page target appeared (code=${child.exitCode}, signal=${child.signalCode})`);
+    }
+    try {
+      const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`, { signal: AbortSignal.timeout(750) });
+      if (response.ok) {
+        const targets = await response.json();
+        const page = targets.find((target) => target.type === 'page'
+          && target.url.startsWith('http://tauri.localhost')
+          && target.title === 'SSH Remote Studio');
+        if (page) return page;
+      }
+    } catch {
+      // The debugger endpoint appears after WebView2 starts.
+    }
+    await sleep(250);
+  }
+  throw new Error(`No isolated Tauri page target on port ${debugPort} within ${timeoutMs} ms`);
+}
+
+class Cdp {
+  constructor(url) {
+    this.url = url;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.console = [];
+    this.exceptions = [];
+    this.logs = [];
+    this.cdpErrors = [];
+  }
+
+  async connect() {
+    this.ws = new WebSocket(this.url);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WebSocket connection timed out')), 10000);
+      this.ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
+      this.ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('WebSocket connection failed')); }, { once: true });
+    });
+    this.ws.addEventListener('message', (event) => this.onMessage(event));
+    // A page target can disappear between a command and its reply (for example
+    // after WM_CLOSE). Rejecting the pending promises keeps the acceptance
+    // cleanup from waiting forever on a closed socket.
+    this.ws.addEventListener('close', () => this.rejectPending('CDP connection closed'));
+    this.ws.addEventListener('error', () => this.rejectPending('CDP connection error'));
+  }
+
+  isOpen() {
+    return !!this.ws && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  rejectPending(message) {
+    for (const { reject } of this.pending.values()) reject(new Error(message));
+    this.pending.clear();
+  }
+
+  onMessage(event) {
+    const message = JSON.parse(String(event.data));
+    if (message.id && this.pending.has(message.id)) {
+      const { resolve, reject } = this.pending.get(message.id);
+      this.pending.delete(message.id);
+      if (message.error) reject(new Error(`${message.error.message} (${message.error.code})`));
+      else resolve(message.result || {});
+      return;
+    }
+    if (message.method === 'Runtime.consoleAPICalled') {
+      this.console.push({ type: message.params.type,
+        text: message.params.args.map((arg) => arg.value ?? arg.description ?? arg.type).join(' ') });
+    } else if (message.method === 'Runtime.exceptionThrown') {
+      this.exceptions.push(message.params.exceptionDetails);
+    } else if (message.method === 'Log.entryAdded') {
+      this.logs.push(message.params.entry);
+    }
+  }
+
+  send(method, params = {}) {
+    if (!this.isOpen()) return Promise.reject(new Error('CDP connection is not open'));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      try { this.ws.send(JSON.stringify({ id, method, params })); }
+      catch (error) { this.pending.delete(id); reject(error); }
+    });
+  }
+
+  async evaluate(expression) {
+    let timer = null;
+    try {
+      const result = await Promise.race([
+        this.send('Runtime.evaluate', {
+          expression, awaitPromise: true, returnByValue: true, userGesture: true,
+        }),
+        new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('CDP evaluate timed out after 120s')), 120000);
+        }),
+      ]);
+      if (result.exceptionDetails) {
+        throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+      }
+      return result.result.value;
+    } catch (error) {
+      this.cdpErrors.push({ at: new Date().toISOString(), expression: expression.slice(0, 500), error: String(error) });
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  close() { if (this.ws) this.ws.close(); }
+}
+
+async function main() {
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  const credentialName = `srs-tauri:startup-gate:${Date.now()}:${process.pid}`;
+  const result = {
+    label,
+    startedAt: new Date().toISOString(),
+    exe,
+    exeBytes: fs.statSync(exe).size,
+    exeSha256: sha256(exe),
+    config,
+    configSha256: sha256(config),
+    userProfile: process.env.USERPROFILE,
+    userProfileIsolated: false,
+    acceptanceDataRoot: dataRoot,
+    dataRootExistedBefore: false,
+    remoteDebuggingPort: debugPort,
+    webView2UserDataFolder: null,
+    credentialName,
+    checks: {},
+    process: null,
+    integrity: null,
+    console: [],
+    exceptions: [],
+    logs: [],
+    cdpErrors: [],
+    stdout: '',
+    stderr: '',
+    exit: null,
+    passed: false,
+  };
+  let child;
+  let cdp;
+  let secondCdp;
+  let fixture;
+  let secondFixture;
+  // Started only for the delete-after-reap stage, so dropping its client
+  // cannot disturb the sessions the earlier stages depend on.
+  let thirdFixture = null;
+  let tempKeyDir = null;
+  let tempUploadDir = null;
+  const downloadDir = path.join(evidenceDir, 'downloads');
+  let previousAutoStart;
+  let heldDeletionSocket = null;
+  try {
+    fixture = await startFixture();
+    // A second, independent fixture on another ephemeral port proves that
+    // "Save & connect" re-authenticates against the edited profile instead of
+    // reusing the existing transport. Its root carries a marker the first
+    // fixture does not have.
+    secondFixture = await startFixture();
+    fs.writeFileSync(path.join(fixture.endpoint.root, 'first-target-marker.txt'), 'fixture A root\n');
+    fs.writeFileSync(path.join(secondFixture.endpoint.root, 'second-target-marker.txt'), 'fixture B root\n');
+    fs.writeFileSync(path.join(fixture.endpoint.root, 'ui.md'), '# Tauri UI\n\n```mermaid\ngraph LR\n  A[SSH] --> B[SFTP]\n```\n');
+    // A 9 MiB fixture file sits between the 8 MiB default text cap and the
+    // 20 MiB hard cap, so only a read that honours maxBytes can succeed.
+    const largeBytes = 9 * 1024 * 1024;
+    const largeBuffer = Buffer.allocUnsafe(largeBytes);
+    for (let index = 0; index < largeBytes; index += 1) largeBuffer[index] = (index * 31 + 7) & 0xff;
+    fs.writeFileSync(path.join(fixture.endpoint.root, 'large-9mib.bin'), largeBuffer);
+    const largeHeadBase64 = largeBuffer.subarray(0, 48).toString('base64');
+    const largeTailBase64 = largeBuffer.subarray(largeBytes - 48).toString('base64');
+    // Opened through the UI first, then changed behind the editor's back to
+    // exercise the expectedMtime conflict path.
+    const conflictInitial = 'conflict baseline from fixture\n';
+    fs.writeFileSync(path.join(fixture.endpoint.root, 'conflict.txt'), conflictInitial);
+    const configuredHomeDir = '/workspace/project';
+    const configuredHomeFs = path.join(fixture.endpoint.root, ...configuredHomeDir.slice(1).split('/'));
+    fs.mkdirSync(configuredHomeFs, { recursive: true });
+    fs.writeFileSync(path.join(configuredHomeFs, 'nested-note.txt'), 'nested home file\n');
+    result.fixture = { host: fixture.endpoint.host, port: fixture.endpoint.port,
+      username: fixture.endpoint.username, echoPort: fixture.endpoint.echoPort,
+      configuredHomeDir, configuredHomeFile: `${configuredHomeDir}/nested-note.txt`,
+      rsaKeyPresent: typeof fixture.endpoint.rsaUserPrivateKey === 'string'
+        && fixture.endpoint.rsaUserPrivateKey.includes('PRIVATE KEY'),
+      largeFile: '/large-9mib.bin', largeBytes, conflictFile: '/conflict.txt', conflictInitial,
+      firstMarker: '/first-target-marker.txt',
+      second: { host: secondFixture.endpoint.host, port: secondFixture.endpoint.port,
+        username: secondFixture.endpoint.username, marker: '/second-target-marker.txt' } };
+    previousAutoStart = autoStartValue();
+    result.autoStartBefore = previousAutoStart;
+    const env = {
+      ...process.env,
+      RUST_BACKTRACE: '1',
+      // Downloads must land inside this run's evidence tree instead of the real
+      // user Downloads folder, so byte-level assertions never touch user data.
+      SRS_DOWNLOAD_DIR: downloadDir,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${debugPort}`,
+    };
+    delete env.WEBVIEW2_USER_DATA_FOLDER;
+    delete env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER;
+    result.downloadDir = downloadDir;
+
+    result.launcherIntegrity = processIntegrity(process.pid);
+    child = spawn(exe, [], { cwd: path.dirname(exe), env, windowsHide: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    result.pid = child.pid;
+    result.integrityAtLaunch = processIntegrity(child.pid);
+    result.checks.mediumIntegrity = result.integrityAtLaunch.Sid === 'S-1-16-8192';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { if (result.stdout.length < 65536) result.stdout += chunk; });
+    child.stderr.on('data', (chunk) => { if (result.stderr.length < 65536) result.stderr += chunk; });
+    child.on('error', (error) => { result.spawnError = String(error); });
+
+    const target = await findPageTarget(child);
+    result.target = { id: target.id, url: target.url, title: target.title, webSocketDebuggerUrl: target.webSocketDebuggerUrl };
+    await sleep(1000);
+    result.process = processInfo(child.pid);
+    result.integrity = processIntegrity(child.pid);
+    result.checks.mediumIntegrity = result.integrity.Sid === 'S-1-16-8192';
+    result.checks.realWindow = result.process.found && result.process.mainWindowHandle > 0
+      && result.process.mainWindowTitle === 'SSH Remote Studio' && result.process.responding;
+    result.checks.webView2Children = result.process.children.some((item) => /msedgewebview2/i.test(item.Name || ''));
+
+    cdp = new Cdp(target.webSocketDebuggerUrl);
+    await cdp.connect();
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+    await cdp.send('Log.enable');
+
+    const dom = await cdp.evaluate(`(async () => {
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline && (!window.__TAURI_INTERNALS__ || typeof window.__TAURI_INTERNALS__.invoke !== 'function')) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      return { title: document.title, h1: document.querySelector('h1')?.textContent || null,
+        hasApp: !!window.App && Array.isArray(window.App.state.connections),
+        hasBridge: !!window.api && typeof window.api.session.connect === 'function',
+        hasSidebar: !!document.getElementById('conn-list'),
+        hasEditor: !!document.getElementById('editor'),
+        hasPorts: !!document.getElementById('ports-body'),
+        hasMini: !!document.getElementById('mini'),
+        hasInvoke: typeof window.__TAURI_INTERNALS__?.invoke === 'function',
+        inlineScriptNodes: document.querySelectorAll('script:not([src])').length,
+        inlineStyleAttributes: document.querySelectorAll('[style]').length };
+    })()`);
+    result.dom = dom;
+    result.checks.frontendReady = dom.hasInvoke && dom.hasApp && dom.hasBridge && dom.hasSidebar
+      && dom.hasEditor && dom.hasPorts && dom.hasMini && dom.h1 === 'SSH Remote Studio';
+
+    const ipc = await cdp.evaluate(`(async () => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const credentialName = ${JSON.stringify(credentialName)};
+      const app = await invoke('app_info');
+      const contract = await invoke('contract_info');
+      const credential = { name: credentialName };
+      credential.set = await invoke('credential_set', { name: credentialName, value: 'startup-gate' });
+      credential.exists = await invoke('credential_exists', credential);
+      credential.deleted = await invoke('credential_delete', credential);
+      credential.existsAfterDelete = await invoke('credential_exists', credential);
+      const reserved = {};
+      try { reserved.value = await invoke('credential_exists', { name: 'srs-tauri-internal:hostkey:v1:acceptance' }); reserved.ok = true; }
+      catch (error) { reserved.ok = false; reserved.code = error?.code || null; reserved.message = error?.message || String(error); }
+      const missingConnection = {};
+      try { missingConnection.value = await invoke('ssh_disconnect', { connectionId: 'acceptance-nonexistent' }); missingConnection.ok = true; }
+      catch (error) { missingConnection.ok = false; missingConnection.code = error?.code || null; missingConnection.message = error?.message || String(error); }
+      return { app, contract, credential, reserved, missingConnection };
+    })()`);
+    result.ipc = ipc;
+    result.checks.ipcRoundTrip = ipc.credential.exists === true && ipc.credential.existsAfterDelete === false
+      && !ipc.reserved.ok && ipc.reserved.code === 'credential' && /Reserved host-key credential names/.test(ipc.reserved.message)
+      && !ipc.missingConnection.ok && ipc.missingConnection.code === 'not_found' && /SSH connection not found/.test(ipc.missingConnection.message);
+    result.checks.contractRoundTrip = ipc.app.productName === 'SSH Remote Studio'
+      && ipc.contract.schemaVersion === 1
+      && ipc.contract.commands.includes('credential_set')
+      && ipc.contract.events.every((event) => event.status === 'reserved');
+
+    const shellInteraction = await cdp.evaluate(`(async () => {
+      const wait = async (predicate, label) => {
+        const deadline = Date.now() + 10000;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.querySelector('#lang-switch [data-lang="en"]').click();
+      await wait(() => getLang() === 'en', 'English language');
+      document.getElementById('theme-btn').click();
+      const daylight = [...document.querySelectorAll('#theme-menu button')].find((button) => /Daylight/i.test(button.textContent));
+      if (!daylight) throw new Error('Daylight theme option missing');
+      daylight.click();
+      await wait(async () => (await window.api.settings.get('ui.theme')) === 'daylight', 'theme persistence');
+      // B2 is complete: the five file operations are live controls, so their
+      // titles carry only the localized base text and none of them is disabled.
+      const fileOperationIds = ['btn-new-dir', 'btn-upload', 'btn-download', 'btn-rename', 'btn-delete'];
+      const fileOperations = fileOperationIds.map((id) => ({ id, disabled: document.getElementById(id).disabled,
+        title: document.getElementById(id).title, base: t(document.getElementById(id).dataset.i18nTitle),
+        b2Suffix: /B2/.test(document.getElementById(id).title) }));
+      document.getElementById('btn-add-conn').click();
+      const modal = document.getElementById('modal');
+      const policies = [...modal.querySelectorAll('select option')].map((option) => option.value);
+      const authLabels = [...modal.querySelectorAll('.radio-row label')].map((label) => label.textContent.trim());
+      const acceptLabel = [...modal.querySelectorAll('option')].find((option) => option.value === 'accept')?.textContent || null;
+      document.querySelector('#modal-overlay').click();
+      return { lang: getLang(), theme: document.documentElement.dataset.theme, fileOperations, policies, authLabels, acceptLabel };
+    })()`);
+    result.shellInteraction = shellInteraction;
+    result.checks.bilingualThemeInteraction = shellInteraction.lang === 'en' && shellInteraction.theme === 'daylight';
+    result.checks.authAndHostKeyControls = shellInteraction.authLabels.includes('Private key')
+      && shellInteraction.authLabels.includes('Agent') && shellInteraction.policies.includes('strict')
+      && shellInteraction.policies.includes('tofu') && shellInteraction.policies.includes('accept')
+      && /changed keys/i.test(shellInteraction.acceptLabel);
+    // Real B2 contract: the file toolbar is usable, its titles are the plain
+    // localized text, and no "B2 pending" suffix survives anywhere on them.
+    result.checks.fileOperationsEnabled = shellInteraction.fileOperations.length === 5
+      && shellInteraction.fileOperations.every((item) => item.disabled === false
+        && item.b2Suffix === false && !!item.base && item.title === item.base);
+
+    const diagnosticsBeforeConnection = { exceptions: cdp.exceptions.length, cdpErrors: cdp.cdpErrors.length };
+    const connectionInteraction = await cdp.evaluate(`(async () => {
+      const endpoint = ${JSON.stringify({ host: fixture.endpoint.host, port: fixture.endpoint.port, username: fixture.endpoint.username })};
+      const wait = async (predicate, label, timeout = 20000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.getElementById('btn-add-conn').click();
+      const modal = document.getElementById('modal');
+      const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+      const configuredHomeDir = ${JSON.stringify(configuredHomeDir)};
+      const values = ['B145 UI password', endpoint.host, endpoint.username, configuredHomeDir, ''];
+      textInputs.forEach((input, index) => { if (values[index] !== undefined) input.value = values[index]; });
+      modal.querySelector('input[type="number"]').value = String(endpoint.port);
+      modal.querySelector('input[type="password"]').value = 'testpass';
+      const save = [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save & connect');
+      if (!save) throw new Error('Save & connect button missing');
+      save.click();
+      await wait(() => document.getElementById('modal-overlay').hidden, 'connection modal close');
+      await wait(() => App.state.activeId && App.state.sessions[App.state.activeId]?.state === 'connected', 'password connection');
+      const connectionId = App.state.activeId;
+      const profile = App.state.connections.find((item) => item.id === connectionId);
+      await wait(() => App.state.cwd === configuredHomeDir
+        && document.querySelector('.tree-node[data-path="' + CSS.escape(configuredHomeDir + '/nested-note.txt') + '"]'),
+      'configured home cwd and tree');
+      const initialHome = { cwd: App.state.cwd, pathInput: document.getElementById('path-input').value,
+        treePaths: [...document.querySelectorAll('#tree .tree-node')].map((node) => node.dataset.path),
+        profileHomeDir: profile.homeDir };
+      const navigateInput = async (value) => {
+        const input = document.getElementById('path-input');
+        input.value = value;
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      };
+      await navigateInput('~');
+      await wait(() => App.state.cwd === '/' && document.querySelector('.tree-node[data-path="/hello.txt"]'), 'tilde navigation');
+      const tildeNavigation = { cwd: App.state.cwd, pathInput: document.getElementById('path-input').value,
+        hasHello: !!document.querySelector('.tree-node[data-path="/hello.txt"]') };
+      await navigateInput('workspace/project');
+      await wait(() => App.state.cwd === configuredHomeDir
+        && document.querySelector('.tree-node[data-path="' + CSS.escape(configuredHomeDir + '/nested-note.txt') + '"]'),
+      'relative navigation');
+      const relativeNavigation = { cwd: App.state.cwd, pathInput: document.getElementById('path-input').value,
+        hasNested: !!document.querySelector('.tree-node[data-path="' + CSS.escape(configuredHomeDir + '/nested-note.txt') + '"]') };
+      await navigateInput('/');
+      await wait(() => App.state.cwd === '/' && document.querySelector('.tree-node[data-path="/hello.txt"]'), 'SFTP tree');
+      document.querySelector('.tree-node[data-path="/hello.txt"]').click();
+      await wait(() => App.state.openFile?.path === '/hello.txt' && document.getElementById('editor').value.includes('hello from test server'), 'open hello.txt');
+      const statBeforeSave = await window.api.fs.stat(connectionId, '/hello.txt');
+      const metadataBeforeSave = { size: App.state.openFile.size, mtime: App.state.openFile.mtime,
+        info: document.getElementById('editor-info').textContent };
+      const toastsDuringSave = [];
+      const originalToast = App.toast;
+      App.toast = (message, options = {}) => {
+        toastsDuringSave.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+        return originalToast(message, options);
+      };
+      const editor = document.getElementById('editor');
+      const savedContent = 'hello from Tauri UI expanded acceptance\\n';
+      editor.value = savedContent;
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+      let saveEvaluationError = null;
+      try {
+        document.getElementById('btn-save').click();
+        await wait(() => App.state.openFile && !App.state.openFile.dirty, 'save hello.txt');
+      } catch (error) {
+        saveEvaluationError = String(error);
+        throw error;
+      } finally {
+        App.toast = originalToast;
+      }
+      const statAfterSave = await window.api.fs.stat(connectionId, '/hello.txt');
+      const metadataAfterSave = { size: App.state.openFile.size, mtime: App.state.openFile.mtime,
+        info: document.getElementById('editor-info').textContent, dirty: App.state.openFile.dirty,
+        saveEvaluationError };
+      document.getElementById('btn-refresh').click();
+      await wait(() => document.querySelector('.tree-node[data-path="/ui.md"]'), 'markdown tree entry');
+      document.querySelector('.tree-node[data-path="/ui.md"]').click();
+      await wait(() => App.state.openFile?.path === '/ui.md' && !document.getElementById('markdown-preview').hidden
+        && document.querySelector('#markdown-preview svg'), 'Mermaid preview');
+      const previewHeading = document.querySelector('#markdown-preview h1')?.cloneNode(true);
+      previewHeading?.querySelector('.md-anchor')?.remove();
+      const preview = { heading: previewHeading?.textContent || null,
+        svgCount: document.querySelectorAll('#markdown-preview svg').length,
+        rawHtml: /<script|<iframe|onerror=/i.test(document.getElementById('markdown-preview').innerHTML) };
+      return { connectionId, profile, preview, initialHome, tildeNavigation, relativeNavigation,
+        statBeforeSave, statAfterSave, metadataBeforeSave, metadataAfterSave, toastsDuringSave };
+    })()`);
+    result.connectionInteraction = { connectionId: connectionInteraction.connectionId,
+      profile: connectionInteraction.profile, preview: connectionInteraction.preview,
+      initialHome: connectionInteraction.initialHome, tildeNavigation: connectionInteraction.tildeNavigation,
+      relativeNavigation: connectionInteraction.relativeNavigation, statBeforeSave: connectionInteraction.statBeforeSave,
+      statAfterSave: connectionInteraction.statAfterSave, metadataBeforeSave: connectionInteraction.metadataBeforeSave,
+      metadataAfterSave: connectionInteraction.metadataAfterSave, toastsDuringSave: connectionInteraction.toastsDuringSave };
+    result.checks.passwordConnectionUi = !!connectionInteraction.connectionId
+      && connectionInteraction.profile.hasPassword === true
+      && !JSON.stringify(connectionInteraction.profile).includes('testpass');
+    result.checks.sftpTreeEditSave = connectionInteraction.preview.heading === 'Tauri UI';
+    result.checks.markdownMermaidSafePreview = connectionInteraction.preview.svgCount > 0
+      && connectionInteraction.preview.rawHtml === false;
+    result.savedHello = fs.readFileSync(path.join(fixture.endpoint.root, 'hello.txt'), 'utf8');
+    result.checks.sftpWriteReachedServer = result.savedHello === 'hello from Tauri UI expanded acceptance\n';
+    const home = connectionInteraction.initialHome;
+    const tilde = connectionInteraction.tildeNavigation;
+    const relative = connectionInteraction.relativeNavigation;
+    result.checks.customHomeDirInitialCwdAndTree = home.profileHomeDir === configuredHomeDir
+      && home.cwd === configuredHomeDir && home.pathInput === configuredHomeDir
+      && home.treePaths.includes(`${configuredHomeDir}/nested-note.txt`)
+      && !home.treePaths.includes('/hello.txt');
+    result.checks.homeDirTildeAndRelativeNavigation = tilde.cwd === '/' && tilde.pathInput === '/'
+      && tilde.hasHello && relative.cwd === configuredHomeDir && relative.pathInput === configuredHomeDir
+      && relative.hasNested;
+    const saveToasts = connectionInteraction.toastsDuringSave;
+    result.checks.saveNoFailureToastOrCdpEvaluateErrors = !connectionInteraction.metadataAfterSave.saveEvaluationError
+      && saveToasts.every((toast) => toast.type !== 'error' && toast.type !== 'warn')
+      && cdp.exceptions.length === diagnosticsBeforeConnection.exceptions
+      && cdp.cdpErrors.length === diagnosticsBeforeConnection.cdpErrors;
+    const beforeStat = connectionInteraction.statBeforeSave;
+    const afterStat = connectionInteraction.statAfterSave;
+    const afterMeta = connectionInteraction.metadataAfterSave;
+    const savedFileMtimeMs = fs.statSync(path.join(fixture.endpoint.root, 'hello.txt')).mtimeMs;
+    result.savedFileMtimeMs = savedFileMtimeMs;
+    result.expectedSavedFileTime = fmtTimeForEvidence(savedFileMtimeMs);
+    result.checks.saveEditorMetadataUpdated = Number.isFinite(beforeStat.mtime)
+      && Number.isFinite(afterStat.mtime) && Number.isFinite(savedFileMtimeMs)
+      && afterMeta.size === afterStat.size && afterMeta.mtime === afterStat.mtime
+      && Math.abs(afterMeta.mtime - savedFileMtimeMs) < 2000 && afterMeta.dirty === false
+      && afterMeta.info.includes(fmtBytesForEvidence(afterStat.size))
+      && afterMeta.info.includes(fmtTimeForEvidence(savedFileMtimeMs))
+      && afterMeta.info !== connectionInteraction.metadataBeforeSave.info;
+    result.checks.saveServerContentCorrect = result.savedHello === 'hello from Tauri UI expanded acceptance\n'
+      && afterStat.size === Buffer.byteLength(result.savedHello);
+
+    const sftpContract = await cdp.evaluate(`(async () => {
+      const id = ${JSON.stringify(connectionInteraction.connectionId)};
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const contract = await invoke('contract_info');
+      const home = await invoke('sftp_realpath', { connectionId: id, path: '.' });
+      const tilde = await invoke('sftp_realpath', { connectionId: id, path: '~' });
+      const tildeFile = await invoke('sftp_realpath', { connectionId: id, path: '~/hello.txt' });
+      const relativeFile = await invoke('sftp_realpath', { connectionId: id, path: 'hello.txt' });
+      const fileStat = await invoke('sftp_stat', { connectionId: id, path: '/hello.txt' });
+      const dirStat = await invoke('sftp_stat', { connectionId: id, path: ${JSON.stringify(configuredHomeDir)} });
+      return { commands: contract.commands, home, tilde, tildeFile, relativeFile, fileStat, dirStat };
+    })()`);
+    result.sftpContract = sftpContract;
+    result.checks.sftpRealpathStatContractRoundTrip = sftpContract.commands.includes('sftp_realpath')
+      && sftpContract.commands.includes('sftp_stat') && sftpContract.home === '/'
+      && sftpContract.tilde === '/' && sftpContract.tildeFile === '/hello.txt'
+      && sftpContract.relativeFile === '/hello.txt' && sftpContract.fileStat.isDir === false
+      && sftpContract.fileStat.size === Buffer.byteLength(result.savedHello)
+      && sftpContract.dirStat.isDir === true;
+
+    const forwardInteraction = await cdp.evaluate(`(async () => {
+      const echoPort = ${fixture.endpoint.echoPort};
+      const wait = async (predicate, label, timeout = 15000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.querySelector('.tab[data-tab="ports"]').click();
+      document.getElementById('btn-add-forward').click();
+      const modal = document.getElementById('modal');
+      const remote = [...modal.querySelectorAll('.radio-row label')].find((label) => /Remote/.test(label.textContent));
+      const local = [...modal.querySelectorAll('.radio-row label')].find((label) => /Local/.test(label.textContent));
+      remote.click();
+      const remoteRejected = local.classList.contains('checked') && remote.getAttribute('aria-disabled') === 'true';
+      const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+      textInputs[0].value = '127.0.0.1';
+      textInputs[1].value = '127.0.0.1';
+      const numberInputs = [...modal.querySelectorAll('input[type="number"]')];
+      numberInputs[0].value = '0';
+      numberInputs[1].value = String(echoPort);
+      textInputs[2].value = 'b145-group';
+      [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Forward').click();
+      await wait(() => document.getElementById('modal-overlay').hidden, 'forward modal close');
+      await wait(() => App.state.forwards.some((forward) => forward.status === 'active'), 'local forward active');
+      const forward = App.state.forwards.find((item) => item.status === 'active');
+      const firstForward = forward;
+      const row = document.querySelector('#ports-body tr[data-fid="' + CSS.escape(forward.id) + '"]');
+      row.querySelector('.fwd-actions button').click();
+      await wait(() => App.state.forwards.find((item) => item.id === forward.id)?.status === 'stopped', 'forward stop');
+      const filter = document.getElementById('fwd-group-filter');
+      filter.value = 'b145-group';
+      filter.dispatchEvent(new Event('change', { bubbles: true }));
+      document.getElementById('btn-fwd-start-group').click();
+      await wait(() => App.state.forwards.find((item) => item.id === forward.id)?.status === 'active', 'group batch start');
+      const activeForward = App.state.forwards.find((item) => item.id === forward.id);
+      // Auto bind port (0) must keep reporting the real listener port in
+      // bindPort while the saved definition stays 0; a group change goes
+      // through list->save and must not pin the random port either.
+      const connectionId = ${JSON.stringify(connectionInteraction.connectionId)};
+      const summarize = (item) => item ? { bindPort: item.bindPort, configuredBindPort: item.configuredBindPort,
+        group: item.group, status: item.status, type: item.type } : null;
+      await window.api.forward.setGroup(connectionId, forward.id, 'b145-auto-group');
+      const grouped = (await window.api.forward.list(connectionId)).find((item) => item.id === forward.id);
+      await window.api.forward.setGroup(connectionId, forward.id, 'b145-group');
+      const regrouped = (await window.api.forward.list(connectionId)).find((item) => item.id === forward.id);
+      const autoPort = { first: summarize(firstForward), batch: summarize(activeForward),
+        grouped: summarize(grouped), regrouped: summarize(regrouped) };
+      return { forward: activeForward, remoteRejected, autoPort };
+    })()`);
+    result.forwardInteraction = { id: forwardInteraction.forward.id, type: forwardInteraction.forward.type,
+      bindHost: forwardInteraction.forward.bindHost, bindPort: forwardInteraction.forward.bindPort,
+      destHost: forwardInteraction.forward.destHost, destPort: forwardInteraction.forward.destPort,
+      group: forwardInteraction.forward.group, status: forwardInteraction.forward.status,
+      remoteRejected: forwardInteraction.remoteRejected };
+    result.autoPort = forwardInteraction.autoPort;
+    result.checks.localForwardUiAndGroupBatch = forwardInteraction.remoteRejected
+      && forwardInteraction.forward.type === 'local' && forwardInteraction.forward.status === 'active';
+    result.checks.autoPortViewShowsLivePortConfiguredZero = [forwardInteraction.autoPort.first,
+      forwardInteraction.autoPort.batch].every((item) => item && item.configuredBindPort === 0
+      && Number.isInteger(item.bindPort) && item.bindPort > 0 && item.status === 'active');
+    const autoGrouped = forwardInteraction.autoPort.grouped;
+    const autoRegrouped = forwardInteraction.autoPort.regrouped;
+    const batchPort = forwardInteraction.autoPort.batch?.bindPort;
+    result.checks.autoPortConfiguredZeroSurvivesGroupSave = !!autoGrouped && !!autoRegrouped
+      && autoGrouped.configuredBindPort === 0 && autoGrouped.bindPort === batchPort
+      && autoGrouped.group === 'b145-auto-group' && autoGrouped.status === 'active'
+      && autoRegrouped.configuredBindPort === 0 && autoRegrouped.bindPort === batchPort
+      && autoRegrouped.group === 'b145-group' && autoRegrouped.status === 'active';
+    const restoreControlInteraction = await cdp.evaluate(`(async () => {
+      const checkbox = document.getElementById('chk-restore-forwards');
+      const label = checkbox.closest('label');
+      const hint = document.querySelector('[data-i18n="ports.restore.hint"]');
+      const snapshot = (lang) => ({ lang, disabled: checkbox.disabled, checked: checkbox.checked,
+        title: label.getAttribute('title') || '', hint: hint.textContent.trim() });
+      const english = snapshot('en');
+      document.querySelector('#lang-switch [data-lang="zh"]').click();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const chinese = snapshot('zh');
+      document.querySelector('#lang-switch [data-lang="en"]').click();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const englishAgain = snapshot('en');
+      return { english, chinese, englishAgain };
+    })()`);
+    result.restoreControlInteraction = restoreControlInteraction;
+    result.checks.autoStartForwardsDisabledAcrossLanguagesWithB3Hint = [restoreControlInteraction.english,
+      restoreControlInteraction.chinese, restoreControlInteraction.englishAgain]
+      .every((item) => item.disabled && /B3/.test(item.title) && /B3/.test(item.hint));
+    result.forwardEcho = await echoThrough(forwardInteraction.forward.bindPort);
+    result.checks.localForwardEcho = result.forwardEcho === 'poc\n';
+    let traffic = null;
+    const trafficDeadline = Date.now() + 5000;
+    while (Date.now() < trafficDeadline) {
+      traffic = await cdp.evaluate(`(async () => {
+        const forwards = await window.api.forward.list(${JSON.stringify(connectionInteraction.connectionId)});
+        const forward = forwards.find((item) => item.id === ${JSON.stringify(forwardInteraction.forward.id)});
+        return forward ? { bytesUp: forward.bytesUp, bytesDown: forward.bytesDown, connections: forward.connections } : null;
+      })()`);
+      if (traffic && traffic.bytesUp >= 4 && traffic.bytesDown >= 4) break;
+      await sleep(100);
+    }
+    result.forwardTraffic = traffic;
+    result.checks.liveForwardTraffic = !!traffic && traffic.bytesUp >= 4 && traffic.bytesDown >= 4;
+    result.persistentForwardTraffic = await persistentForwardTraffic(forwardInteraction.forward.bindPort,
+      ['persist-1\n', 'persist-22\n', 'persist-333\n'], cdp, connectionInteraction.connectionId,
+      forwardInteraction.forward.id);
+    result.checks.persistentForwardTrafficBeforeClose = result.persistentForwardTraffic.socketOpenAtEnd
+      && result.persistentForwardTraffic.rounds.length === 3
+      && result.persistentForwardTraffic.rounds.every((round, index, rounds) => round.socketOpen
+        && round.forward.status === 'active' && round.session.state === 'connected'
+        && (index === 0 || (round.forward.bytesUp > rounds[index - 1].forward.bytesUp
+          && round.forward.bytesDown > rounds[index - 1].forward.bytesDown)));
+
+    const csp = await cdp.evaluate(`(async () => {
+      window.__srsCspViolations = [];
+      document.addEventListener('securitypolicyviolation', (event) => {
+        window.__srsCspViolations.push({ directive: event.violatedDirective, blockedUri: event.blockedURI });
+      });
+      const script = document.createElement('script');
+      script.textContent = 'window.__srsCspInlineExecuted = true';
+      document.body.appendChild(script);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const inlineExecuted = window.__srsCspInlineExecuted === true;
+      script.remove();
+      delete window.__srsCspInlineExecuted;
+      return { inlineExecuted, violations: window.__srsCspViolations };
+    })()`);
+    result.csp = csp;
+    result.checks.cspBlocksInlineScript = csp.inlineExecuted === false
+      && csp.violations.some((item) => /script/.test(item.directive));
+
+    const miniInteraction = await cdp.evaluate(`(async () => {
+      const wait = async (predicate, label) => {
+        const deadline = Date.now() + 10000;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.getElementById('btn-mini').click();
+      await wait(() => App.ui.mini && !document.getElementById('mini').hidden, 'mini enter');
+      document.getElementById('mini-pin').click();
+      await wait(async () => (await window.api.window.state()).pinned === false, 'mini unpin');
+      const miniState = await window.api.window.state();
+      const miniSize = { width: window.innerWidth, height: window.innerHeight };
+      document.getElementById('mini-expand').click();
+      await wait(() => !App.ui.mini && document.getElementById('mini').hidden, 'mini exit');
+      const fullState = await window.api.window.state();
+      return { miniState, miniSize, fullState };
+    })()`);
+    result.miniInteraction = miniInteraction;
+    result.checks.miniWindowRoundTrip = miniInteraction.miniState.mini === true
+      && miniInteraction.miniSize.width === 360 && miniInteraction.miniSize.height === 540
+      && miniInteraction.fullState.mini === false;
+
+    const keyFormInteraction = await cdp.evaluate(`(async () => {
+      const endpoint = ${JSON.stringify({ host: fixture.endpoint.host, port: fixture.endpoint.port, username: fixture.endpoint.username })};
+      const privateKey = ${JSON.stringify(fixture.endpoint.userPrivateKey)};
+      const wait = async (predicate, label) => {
+        const deadline = Date.now() + 10000;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.getElementById('btn-add-conn').click();
+      const modal = document.getElementById('modal');
+      [...modal.querySelectorAll('.radio-row label')].find((label) => label.textContent.trim() === 'Private key').click();
+      const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+      const values = ['B145 UI key', endpoint.host, endpoint.username, '', ''];
+      textInputs.forEach((input, index) => { if (values[index] !== undefined) input.value = values[index]; });
+      modal.querySelector('input[type="number"]').value = String(endpoint.port);
+      modal.querySelector('textarea').value = privateKey;
+      [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save').click();
+      await wait(() => document.getElementById('modal-overlay').hidden, 'key connection modal close');
+      await wait(() => App.state.connections.some((item) => item.name === 'B145 UI key'), 'key profile saved');
+      const profile = App.state.connections.find((item) => item.name === 'B145 UI key');
+      let proxyJumpError = null;
+      try {
+        await window.__TAURI_INTERNALS__.invoke('session_connect', { request: { host: endpoint.host, port: endpoint.port,
+          username: endpoint.username, authType: 'password', password: 'testpass', jump: [{ host: endpoint.host, port: endpoint.port, username: endpoint.username, authType: 'password' }] } });
+      } catch (error) { proxyJumpError = error?.message || String(error); }
+      return { profile, proxyJumpError };
+    })()`);
+    result.keyFormInteraction = { profile: keyFormInteraction.profile, proxyJumpError: keyFormInteraction.proxyJumpError };
+    result.checks.privateKeyFormPersistsReference = keyFormInteraction.profile.authType === 'key'
+      && keyFormInteraction.profile.hasPrivateKey === true
+      && !JSON.stringify(keyFormInteraction.profile).includes('BEGIN OPENSSH PRIVATE KEY');
+    result.checks.proxyJumpExplicitlyDeferred = /B2|ProxyJump|proxyjump|not.*available|unsupported/i.test(keyFormInteraction.proxyJumpError);
+
+    await cdp.evaluate(`window.__TAURI_INTERNALS__.invoke('settings_set', { key: 'autoStart', value: true })`);
+    result.autoStartEnabled = autoStartValue();
+    result.checks.autoStartRegistryEnabled = result.autoStartEnabled.exists === true
+      && result.autoStartEnabled.value.includes(exe);
+    await cdp.evaluate(`window.__TAURI_INTERNALS__.invoke('settings_set', { key: 'autoStart', value: false })`);
+    result.autoStartDisabled = autoStartValue();
+    result.checks.autoStartRegistryDisabled = result.autoStartDisabled.exists === false;
+
+    const configPath = findFile(dataRoot, 'config.json');
+    if (!configPath) throw new Error('Persisted config.json was not created');
+    const configText = fs.readFileSync(configPath, 'utf8');
+    const persistedConfig = JSON.parse(configText);
+    result.persistence = { configPath, bytes: Buffer.byteLength(configText),
+      containsPassword: configText.includes('testpass'), containsPrivateKey: configText.includes('BEGIN OPENSSH PRIVATE KEY'),
+      connectionCount: (configText.match(/"authType"/g) || []).length,
+      configuredHomeDir: persistedConfig.connections.find((item) => item.id === connectionInteraction.connectionId)?.homeDir || null,
+      forwardCount: persistedConfig.connections.find((item) => item.id === connectionInteraction.connectionId)?.forwards?.length ?? null };
+    result.checks.secretsNotPersistedInConfig = !result.persistence.containsPassword && !result.persistence.containsPrivateKey;
+
+    // --- 20 MiB SFTP read cap: the 9 MiB fixture is rejected by the 8 MiB
+    // default text limit with a structured ETOOLARGE (code plus size/maxBytes
+    // details and a localized message), but must be read in full when maxBytes
+    // asks for 20 MiB.
+    const largeRead = await cdp.evaluate(`(async () => {
+      const id = ${JSON.stringify(connectionInteraction.connectionId)};
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const path = '/large-9mib.bin';
+      const maxBytes = 20 * 1024 * 1024;
+      let defaultError = null;
+      try {
+        await invoke('sftp_read', { connectionId: id, path });
+      } catch (error) {
+        const details = App.errFrom(error);
+        defaultError = {
+          code: App.errCode(error),
+          message: details.message,
+          size: details.size,
+          maxBytes: details.maxBytes,
+          localized: App.errMsg(error),
+        };
+      }
+      const started = performance.now();
+      const result = await invoke('sftp_read', { connectionId: id, path, maxBytes });
+      return { maxBytes, bytes: result.bytes, base64Length: result.base64.length,
+        headBase64: result.base64.slice(0, 64), tailBase64: result.base64.slice(-64),
+        elapsedMs: Math.round(performance.now() - started), defaultError };
+    })()`);
+    result.largeRead = largeRead;
+    result.checks.sftpRead20MiBMaxBytes = largeRead.bytes === largeBytes
+      && largeRead.base64Length === Math.ceil(largeBytes / 3) * 4
+      && largeRead.headBase64 === largeHeadBase64 && largeRead.tailBase64 === largeTailBase64
+      && !!largeRead.defaultError
+      && largeRead.defaultError.code === 'ETOOLARGE'
+      && largeRead.defaultError.maxBytes === 8388608
+      && largeRead.defaultError.size === 9437184
+      && /8388608|8(?:\.0+)?\s*MiB/i.test(largeRead.defaultError.localized || '')
+      && largeRead.defaultError.localized !== largeRead.defaultError.message;
+
+    // --- Save conflict: open through the UI, change the server file behind the
+    // editor's back, then save without force. The first save must surface the
+    // conflict dialog; Cancel must keep the external content; Overwrite must
+    // replace the server file with the editor content.
+    const conflictPath = path.join(fixture.endpoint.root, 'conflict.txt');
+    const conflictUiContent = 'edited only in the Tauri UI\n';
+    const conflictExternalContent = `edited directly on the fixture server ${Date.now()}\n`;
+    const conflictOpen = await cdp.evaluate(`(async () => {
+      const wait = async (predicate, label, timeout = 15000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.getElementById('btn-refresh').click();
+      await wait(() => document.querySelector('.tree-node[data-path="/conflict.txt"]'), 'conflict tree row');
+      document.querySelector('.tree-node[data-path="/conflict.txt"]').click();
+      await wait(() => App.state.openFile && App.state.openFile.path === '/conflict.txt', 'conflict.txt open');
+      const editor = document.getElementById('editor');
+      editor.value = ${JSON.stringify(conflictUiContent)};
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+      return { path: App.state.openFile.path, content: App.state.openFile.content,
+        mtime: App.state.openFile.mtime, dirty: App.state.openFile.dirty };
+    })()`);
+    const conflictOpenDiskMtimeMs = fs.statSync(conflictPath).mtimeMs;
+    fs.writeFileSync(conflictPath, conflictExternalContent);
+    const conflictBumpedTime = new Date(Date.now() + 5000);
+    fs.utimesSync(conflictPath, conflictBumpedTime, conflictBumpedTime);
+    const conflictHelpers = `
+      const wait = async (predicate, label, timeout = 15000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      const overlay = document.getElementById('modal-overlay');
+      const modal = document.getElementById('modal');
+      const dialogTitle = () => (modal.querySelector('.modal-head') || {}).textContent || '';
+      const dialogButtons = () => [...modal.querySelectorAll('.modal-foot button')];`;
+    const conflictCancel = await cdp.evaluate(`(async () => {
+      ${conflictHelpers}
+      document.getElementById('btn-save').click();
+      await wait(() => !overlay.hidden && /File changed on remote/.test(dialogTitle()), 'save conflict dialog');
+      const snapshot = { title: dialogTitle(), labels: dialogButtons().map((button) => button.textContent.trim()),
+        message: ((modal.querySelector('.modal-body') || {}).textContent || '').trim() };
+      const cancel = dialogButtons().find((button) => button.textContent.trim() === 'Cancel');
+      if (!cancel) throw new Error('Conflict Cancel button missing: ' + snapshot.labels.join(','));
+      cancel.click();
+      await wait(() => overlay.hidden, 'conflict dialog close');
+      const server = await window.api.fs.read(${JSON.stringify(connectionInteraction.connectionId)}, '/conflict.txt');
+      return { snapshot, dialogClosed: overlay.hidden, dirty: App.state.openFile.dirty,
+        editorValue: document.getElementById('editor').value,
+        openFileContent: App.state.openFile.content, serverContent: server.content };
+    })()`);
+    const conflictDiskAfterCancel = fs.readFileSync(conflictPath, 'utf8');
+    const conflictOverwrite = await cdp.evaluate(`(async () => {
+      ${conflictHelpers}
+      document.getElementById('btn-save').click();
+      await wait(() => !overlay.hidden && /File changed on remote/.test(dialogTitle()), 'second save conflict dialog');
+      const overwrite = dialogButtons().find((button) => button.textContent.trim() === 'Overwrite');
+      if (!overwrite) throw new Error('Conflict Overwrite button missing');
+      overwrite.click();
+      await wait(() => overlay.hidden && App.state.openFile && App.state.openFile.dirty === false, 'forced conflict save');
+      const server = await window.api.fs.read(${JSON.stringify(connectionInteraction.connectionId)}, '/conflict.txt');
+      return { dialogClosed: overlay.hidden, dirty: App.state.openFile.dirty,
+        editorValue: document.getElementById('editor').value,
+        openFileContent: App.state.openFile.content, serverContent: server.content, serverSize: server.size,
+        mtime: App.state.openFile.mtime };
+    })()`);
+    const conflictDiskAfterOverwrite = fs.readFileSync(conflictPath, 'utf8');
+    result.conflict = { path: conflictPath, initial: conflictInitial, uiContent: conflictUiContent,
+      externalContent: conflictExternalContent, open: conflictOpen, cancel: conflictCancel,
+      diskAfterCancel: conflictDiskAfterCancel, overwrite: conflictOverwrite,
+      diskAfterOverwrite: conflictDiskAfterOverwrite };
+    result.checks.saveConflictDialogAndCancelPreservesRemote = conflictOpen.content === conflictInitial
+      && conflictOpen.mtime === Math.floor(conflictOpenDiskMtimeMs / 1000) * 1000
+      && conflictCancel.snapshot.title === 'File changed on remote'
+      && conflictCancel.snapshot.labels.includes('Cancel') && conflictCancel.snapshot.labels.includes('Overwrite')
+      && /modified by another process/.test(conflictCancel.snapshot.message)
+      && conflictCancel.dialogClosed === true && conflictCancel.dirty === true
+      && conflictCancel.editorValue === conflictUiContent
+      && conflictCancel.serverContent === conflictExternalContent
+      && conflictDiskAfterCancel === conflictExternalContent;
+    result.checks.saveConflictOverwriteWritesUiContent = conflictOverwrite.dialogClosed === true
+      && conflictOverwrite.dirty === false
+      && conflictOverwrite.openFileContent === conflictUiContent
+      && conflictOverwrite.serverContent === conflictUiContent
+      && conflictOverwrite.serverSize === Buffer.byteLength(conflictUiContent)
+      && conflictDiskAfterOverwrite === conflictUiContent;
+
+    // --- RSA private key login through the real connection form. The fixture
+    // only accepts its own RSA key with an rsa-sha2-256/512 signature and
+    // rejects the legacy ssh-rsa/SHA-1 path, so a connected SFTP tree proves
+    // the RSA key path did not fall back to SHA-1.
+    const rsaAttempt = await cdp.evaluate(`(async () => {
+      const endpoint = ${JSON.stringify({ host: fixture.endpoint.host, port: fixture.endpoint.port, username: fixture.endpoint.username })};
+      const privateKey = ${JSON.stringify(fixture.endpoint.rsaUserPrivateKey)};
+      const wait = async (predicate, label, timeout = 25000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      const attempt = { name: 'B145 RSA UI', formOpened: false, buttonLabels: [], saveError: null,
+        connectError: null, profile: null, sessionState: null, sessionStatus: null, cwd: null, treePaths: [] };
+      document.getElementById('btn-add-conn').click();
+      const modal = document.getElementById('modal');
+      const keyRadio = [...modal.querySelectorAll('.radio-row label')].find((label) => label.textContent.trim() === 'Private key');
+      if (!keyRadio) { attempt.saveError = 'Private key auth option missing'; return attempt; }
+      keyRadio.click();
+      const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+      [attempt.name, endpoint.host, endpoint.username, '', ''].forEach((value, index) => {
+        if (textInputs[index]) textInputs[index].value = value;
+      });
+      modal.querySelector('input[type="number"]').value = String(endpoint.port);
+      modal.querySelector('textarea').value = privateKey;
+      attempt.formOpened = true;
+      attempt.buttonLabels = [...modal.querySelectorAll('button')].map((button) => button.textContent.trim());
+      const saveConnect = [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save & connect');
+      if (!saveConnect) { attempt.saveError = 'Save & connect button missing'; return attempt; }
+      saveConnect.click();
+      // Either the form closes (profile saved) or the inline error line fills
+      // in; a failing save must not abort the remaining checks.
+      const saveDeadline = Date.now() + 20000;
+      while (Date.now() < saveDeadline) {
+        if (document.getElementById('modal-overlay').hidden) break;
+        const errorNode = modal.querySelector('.form-error');
+        if (errorNode && errorNode.textContent.trim()) { attempt.saveError = errorNode.textContent.trim(); break; }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (!attempt.saveError && !document.getElementById('modal-overlay').hidden) {
+        attempt.saveError = 'Save & connect did not close the form within 20s';
+      }
+      if (attempt.saveError) return attempt;
+      try {
+        await wait(() => App.state.connections.some((item) => item.name === attempt.name), 'RSA profile saved');
+        const profile = App.state.connections.find((item) => item.name === attempt.name);
+        attempt.profile = { id: profile.id, authType: profile.authType, hasPrivateKey: profile.hasPrivateKey,
+          hasPassword: profile.hasPassword, hasPassphrase: profile.hasPassphrase,
+          leaksKeyMaterial: /PRIVATE KEY/.test(JSON.stringify(profile)) };
+        await wait(() => App.state.activeId === profile.id && App.state.sessions[profile.id]?.state === 'connected', 'RSA session connected');
+        await wait(() => App.state.cwd === '/' && document.querySelector('.tree-node[data-path="/hello.txt"]'), 'RSA file tree');
+        const sessions = await window.api.session.status();
+        // Switching the active session can clear and re-render the tree while
+        // the session status is awaited, so only sample after it settles.
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'RSA file tree settled');
+        attempt.sessionState = App.state.sessions[profile.id] ? App.state.sessions[profile.id].state : null;
+        attempt.sessionStatus = sessions.find((item) => item.id === profile.id) || null;
+        attempt.cwd = App.state.cwd;
+        attempt.treePaths = [...document.querySelectorAll('#tree .tree-node')].map((node) => node.dataset.path);
+      } catch (error) {
+        attempt.connectError = String(error && error.message ? error.message : error);
+      }
+      return attempt;
+    })()`);
+    // Captured before cleanup: on success this shows the RSA session's file
+    // tree (the fixture rejects legacy SHA-1 RSA signatures), on failure it
+    // keeps the form's credential error visible as evidence.
+    const rsaScreenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    const rsaScreenshotPath = path.join(evidenceDir, 'window-rsa-login.png');
+    fs.writeFileSync(rsaScreenshotPath, Buffer.from(rsaScreenshot.data, 'base64'));
+    const rsaCleanup = await cdp.evaluate(`(async () => {
+      const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+      const name = ${JSON.stringify('B145 RSA UI')};
+      const wait = async (predicate, label, timeout = 20000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      const overlay = document.getElementById('modal-overlay');
+      if (overlay && !overlay.hidden) {
+        const cancel = [...document.querySelectorAll('#modal .modal-foot button')].find((button) => button.textContent.trim() === 'Cancel');
+        if (cancel) cancel.click();
+        await wait(() => overlay.hidden, 'RSA form close');
+      }
+      // A failed credential save can leave the committed profile behind (the
+      // store re-commits recomputed credential flags); remove it so the
+      // two-connection assertions after the restart stay meaningful.
+      const leftovers = (await window.api.connections.list()).filter((item) => item.name === name);
+      const cleanupErrors = [];
+      for (const item of leftovers) {
+        try { await window.api.connections.delete(item.id); }
+        catch (error) { cleanupErrors.push(String(error && error.message ? error.message : error)); }
+      }
+      await App.connections.refresh();
+      const remaining = await window.api.connections.list();
+      const sessions = await window.api.session.status();
+      if (App.state.activeId !== passwordId && App.state.sessions[passwordId]?.state === 'connected') {
+        try { await App.connections.setActive(passwordId); } catch (error) { cleanupErrors.push(String(error)); }
+      }
+      return { leftoverIds: leftovers.map((item) => item.id), cleanupErrors, remaining: remaining.length,
+        sessions: sessions.map((item) => ({ id: item.id, state: item.state })), activeId: App.state.activeId };
+    })()`);
+    const configAfterRsa = fs.readFileSync(configPath, 'utf8');
+    result.rsaLogin = { attempt: rsaAttempt, screenshot: rsaScreenshotPath,
+      screenshotSha256: sha256(rsaScreenshotPath), cleanup: rsaCleanup,
+      configContainsRsaKey: /PRIVATE KEY/.test(configAfterRsa),
+      configContainsRsaProfileName: configAfterRsa.includes('B145 RSA UI') };
+    result.checks.rsaPrivateKeyUiLogin = !rsaAttempt.saveError && !rsaAttempt.connectError
+      && rsaAttempt.sessionState === 'connected'
+      && rsaAttempt.sessionStatus?.state === 'connected'
+      && rsaAttempt.profile?.authType === 'key' && rsaAttempt.profile?.hasPrivateKey === true
+      && rsaAttempt.profile?.hasPassword === false && rsaAttempt.profile?.hasPassphrase === false
+      && rsaAttempt.profile?.leaksKeyMaterial === false
+      && rsaAttempt.cwd === '/' && rsaAttempt.treePaths.includes('/hello.txt')
+      && rsaCleanup.remaining === 2
+      && rsaCleanup.sessions.length === 2
+      && !rsaCleanup.sessions.some((item) => item.id === rsaAttempt.profile?.id)
+      && rsaCleanup.sessions.find((item) => item.id === connectionInteraction.connectionId)?.state === 'connected'
+      && !/PRIVATE KEY/.test(configAfterRsa) && !configAfterRsa.includes('B145 RSA UI');
+
+    // --- F1/F2/F3/F4/F5 acceptance: directory-tree descent, edit-and-reconnect
+    // against a second fixture port, server-side close/reconnect, explicit
+    // credential clearing, and the B2 hint after repeated language switches.
+    // Each stage records its own evidence so one product failure cannot hide
+    // the rest of the suite.
+    const newCoverage = { startedAt: new Date().toISOString() };
+    result.newCoverage = newCoverage;
+    const targetSwitchName = `B146 target switch ${Date.now()}`;
+    const clearPasswordName = `B146 clear password ${Date.now()}`;
+    const keyPathName = `B146 key path ${Date.now()}`;
+    tempKeyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'srs-accept-key-'));
+    const tempKeyPath = path.join(tempKeyDir, 'fixture-user-key');
+    fs.writeFileSync(tempKeyPath, fixture.endpoint.userPrivateKey);
+    newCoverage.tempKeyPath = tempKeyPath;
+    let targetProfileId = null;
+    let clearPasswordProfileId = null;
+    let keyPathProfileId = null;
+
+    // F1: roots and directories must expand/list instead of opening as files.
+    try {
+      const f1 = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 20000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+        const input = document.getElementById('path-input');
+        input.value = '/';
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/' && document.querySelector('.tree-node[data-path="/workspace"]'), 'root tree with workspace');
+        const workspaceNode = document.querySelector('.tree-node[data-path="/workspace"]');
+        const stat = await window.api.fs.stat(passwordId, '/workspace');
+        const entries = (await window.api.fs.list(passwordId, '/')).entries;
+        const entry = entries.find((item) => item.path === '/workspace') || null;
+        const openBefore = App.state.openFile ? App.state.openFile.path : null;
+        const toasts = [];
+        const originalToast = App.toast;
+        App.toast = (message, options = {}) => {
+          toasts.push({ message: String(message), type: options.type || 'info' });
+          return originalToast(message, options);
+        };
+        try {
+          workspaceNode.click();
+          await wait(() => {
+            const list = workspaceNode.parentElement.querySelector('ul');
+            return list && !list.hidden && !!list.querySelector('.tree-node[data-path="/workspace/project"]');
+          }, 'workspace children');
+          const workspaceList = workspaceNode.parentElement.querySelector('ul');
+          const projectNode = workspaceList.querySelector('.tree-node[data-path="/workspace/project"]');
+          const workspaceChildren = [...workspaceList.children]
+            .map((li) => li.querySelector('.tree-node')).filter(Boolean).map((node) => node.dataset.path);
+          projectNode.click();
+          await wait(() => {
+            const list = projectNode.parentElement.querySelector('ul');
+            return list && !list.hidden && !!list.querySelector('.tree-node[data-path="/workspace/project/nested-note.txt"]');
+          }, 'project children');
+          const projectList = projectNode.parentElement.querySelector('ul');
+          const projectChildren = [...projectList.children]
+            .map((li) => li.querySelector('.tree-node')).filter(Boolean).map((node) => node.dataset.path);
+          return {
+            cwd: App.state.cwd,
+            workspace: { exists: !!workspaceNode, statType: stat.type, listType: entry ? entry.type : null,
+              hasTwisty: !!workspaceNode.querySelector('.twisty'),
+              twistyOpen: workspaceNode.querySelector('.twisty').classList.contains('open') },
+            workspaceChildren, projectChildren,
+            openBefore, openAfter: App.state.openFile ? App.state.openFile.path : null,
+            selected: App.state.selected, toasts,
+          };
+        } finally { App.toast = originalToast; }
+      })()`);
+      newCoverage.f1 = f1;
+    } catch (error) {
+      newCoverage.f1Error = String(error && error.stack ? error.stack : error);
+    }
+    const f1 = newCoverage.f1;
+    result.checks.f1DirectoryTreeExpandAndDescend = !!f1 && f1.cwd === '/'
+      && f1.workspace.exists === true && f1.workspace.statType === 'dir' && f1.workspace.listType === 'dir'
+      && f1.workspace.hasTwisty === true && f1.workspace.twistyOpen === true
+      && f1.workspaceChildren.includes('/workspace/project')
+      && f1.projectChildren.includes('/workspace/project/nested-note.txt')
+      && f1.openBefore === f1.openAfter
+      && f1.toasts.every((toast) => toast.type !== 'error' && toast.type !== 'warn');
+
+    // F2/F3: both stages depend on the same throwaway profile, so they share a
+    // try block; the follow-up cleanup below always runs.
+    try {
+      const f2Create = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(targetSwitchName)};
+        const first = ${JSON.stringify({ host: fixture.endpoint.host, port: fixture.endpoint.port, username: fixture.endpoint.username })};
+        const secondPort = ${fixture.endpoint ? secondFixture.endpoint.port : 0};
+        const firstMarker = ${JSON.stringify('/first-target-marker.txt')};
+        const secondMarker = ${JSON.stringify('/second-target-marker.txt')};
+        const overlay = document.getElementById('modal-overlay');
+        document.getElementById('btn-add-conn').click();
+        const modal = document.getElementById('modal');
+        const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+        [name, first.host, first.username, '', ''].forEach((value, index) => {
+          if (textInputs[index]) textInputs[index].value = value;
+        });
+        modal.querySelector('input[type="number"]').value = String(first.port);
+        modal.querySelector('input[type="password"]').value = 'testpass';
+        const saveConnect = [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save & connect');
+        if (!saveConnect) throw new Error('Save & connect button missing');
+        saveConnect.click();
+        await wait(() => overlay.hidden, 'target profile modal close');
+        await wait(() => App.state.connections.some((item) => item.name === name), 'target profile saved');
+        const profile = App.state.connections.find((item) => item.name === name);
+        await wait(() => App.state.activeId === profile.id && App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'connected', 'target session connected');
+        await wait(() => document.querySelector('.tree-node[data-path="' + CSS.escape(firstMarker) + '"]'), 'first fixture tree');
+        const sessionStatus = await window.api.session.status();
+        const created = { profileId: profile.id, profilePort: profile.port, activeId: App.state.activeId,
+          session: sessionStatus.find((item) => item.id === profile.id) || null,
+          cwd: App.state.cwd,
+          treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((node) => node.dataset.path),
+          hasFirstMarker: !!document.querySelector('.tree-node[data-path="' + CSS.escape(firstMarker) + '"]'),
+          hasSecondMarker: !!document.querySelector('.tree-node[data-path="' + CSS.escape(secondMarker) + '"]') };
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(profile.id) + '"]');
+        if (!row) throw new Error('Target profile row missing for edit');
+        row.querySelector('.icon-btn:not(.danger)').click();
+        await wait(() => !overlay.hidden, 'target edit modal');
+        const editModal = document.getElementById('modal');
+        const portInput = editModal.querySelector('input[type="number"]');
+        const portBefore = portInput.value;
+        portInput.value = String(secondPort);
+        const editSave = [...editModal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save & connect');
+        if (!editSave) throw new Error('Edit Save & connect button missing');
+        editSave.click();
+        await wait(() => overlay.hidden, 'target edit modal close');
+        await wait(() => {
+          const current = App.state.connections.find((item) => item.id === profile.id);
+          return current && current.port === secondPort;
+        }, 'edited port persisted');
+        await wait(() => document.querySelector('.tree-node[data-path="' + CSS.escape(secondMarker) + '"]'), 'second fixture tree');
+        await wait(() => App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'connected', 'rebuilt session connected');
+        const switchedProfile = App.state.connections.find((item) => item.id === profile.id);
+        const switchedStatus = await window.api.session.status();
+        return { created, portBefore, switched: { profilePort: switchedProfile.port, activeId: App.state.activeId,
+          session: switchedStatus.find((item) => item.id === profile.id) || null,
+          cwd: App.state.cwd,
+          treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((node) => node.dataset.path),
+          hasFirstMarker: !!document.querySelector('.tree-node[data-path="' + CSS.escape(firstMarker) + '"]'),
+          hasSecondMarker: !!document.querySelector('.tree-node[data-path="' + CSS.escape(secondMarker) + '"]') } };
+      })()`);
+      targetProfileId = f2Create.created.profileId;
+      newCoverage.f2Create = f2Create;
+
+      const f2Click = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 20000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+        const targetId = ${JSON.stringify(targetSwitchName)};
+        const profile = App.state.connections.find((item) => item.name === targetId);
+        if (!profile) throw new Error('Target profile missing before click check');
+        await App.connections.setActive(passwordId, { force: true });
+        await wait(() => App.state.activeId === passwordId, 'main session active');
+        const activeSessionsBefore = await window.api.settings.get('activeSessions', []);
+        let connectCalls = 0;
+        let disconnectCalls = 0;
+        const realConnect = window.api.session.connect;
+        const realDisconnect = window.api.session.disconnect;
+        window.api.session.connect = (...args) => { connectCalls += 1; return realConnect.apply(null, args); };
+        window.api.session.disconnect = (...args) => { disconnectCalls += 1; return realDisconnect.apply(null, args); };
+        try {
+          const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(profile.id) + '"]');
+          if (!row) throw new Error('Target profile row missing');
+          row.click();
+          await wait(() => App.state.activeId === profile.id, 'target activated by plain click');
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          await wait(() => document.querySelector('.tree-node[data-path="/second-target-marker.txt"]'), 'target tree after plain click');
+          const status = await window.api.session.status();
+          return { activeSessionsBefore, connectCalls, disconnectCalls, activeId: App.state.activeId,
+            session: status.find((item) => item.id === profile.id) || null,
+            hasSecondMarker: !!document.querySelector('.tree-node[data-path="/second-target-marker.txt"]'),
+            treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((node) => node.dataset.path) };
+        } finally {
+          window.api.session.connect = realConnect;
+          window.api.session.disconnect = realDisconnect;
+        }
+      })()`);
+      newCoverage.f2Click = f2Click;
+      if (!targetProfileId) targetProfileId = await cdp.evaluate(`(async () => {
+        const name = ${JSON.stringify(targetSwitchName)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === name);
+        return profile ? profile.id : null;
+      })()`);
+
+      result.checks.f2SaveConnectRebuildsSessionTarget = !!targetProfileId
+        && f2Create.created.profilePort === fixture.endpoint.port
+        && f2Create.created.session?.state === 'connected'
+        && f2Create.created.hasFirstMarker === true && f2Create.created.hasSecondMarker === false
+        && Number(f2Create.portBefore) === fixture.endpoint.port
+        && f2Create.switched.profilePort === secondFixture.endpoint.port
+        && f2Create.switched.session?.state === 'connected'
+        && f2Create.switched.hasSecondMarker === true && f2Create.switched.hasFirstMarker === false;
+      result.checks.f2PlainClickKeepsConnectedSession = !!f2Click
+        && f2Click.activeSessionsBefore.includes(targetProfileId)
+        && f2Click.connectCalls === 0 && f2Click.disconnectCalls === 0
+        && f2Click.activeId === targetProfileId
+        && f2Click.session?.state === 'connected'
+        && f2Click.hasSecondMarker === true;
+
+      // F3a: server-side close. The fixture ends the authenticated client and
+      // the app must reap the stale handle on the next status poll.
+      secondFixture.send('disconnect');
+      const f3Close = await cdp.evaluate(`(async () => {
+        const id = ${JSON.stringify(targetSwitchName)};
+        const wait = async (predicate, label, timeout = 20000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const profile = (await window.api.connections.list()).find((item) => item.name === id);
+        if (!profile) throw new Error('Target profile disappeared before close check');
+        const activeBefore = await window.api.settings.get('activeSessions', []);
+        let observed = null;
+        await wait(async () => {
+          const statuses = await window.api.session.status();
+          const active = await window.api.settings.get('activeSessions', []);
+          observed = { session: statuses.find((item) => item.id === profile.id) || null, activeSessions: active,
+            uiState: App.state.sessions[profile.id] ? App.state.sessions[profile.id].state : null };
+          return observed.session && observed.session.state === 'disconnected' && !active.includes(profile.id);
+        }, 'server close -> disconnected');
+        await wait(() => App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'disconnected', 'ui disconnected');
+        return { profileId: profile.id, activeBefore, observed,
+          uiState: App.state.sessions[profile.id] ? App.state.sessions[profile.id].state : null };
+      })()`);
+      newCoverage.f3Close = f3Close;
+
+      const f3UiReconnect = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(targetSwitchName)};
+        const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === id);
+        if (!profile) throw new Error('Target profile missing before UI reconnect');
+        // Clicking the row of the *active* disconnected connection short-circuits
+        // in onItemClick, so switch the workspace away first and then use the
+        // normal sidebar reconnect path.
+        await App.connections.setActive(passwordId, { force: true });
+        await wait(() => App.state.activeId === passwordId, 'main active before sidebar reconnect');
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(profile.id) + '"]');
+        if (!row) throw new Error('Target row missing before UI reconnect');
+        row.click();
+        await wait(() => App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'connected', 'ui reconnect connected');
+        await wait(() => document.querySelector('.tree-node[data-path="/second-target-marker.txt"]'), 'ui reconnect tree');
+        const statuses = await window.api.session.status();
+        const active = await window.api.settings.get('activeSessions', []);
+        return { profileId: profile.id, session: statuses.find((item) => item.id === profile.id) || null,
+          activeSessions: active, activeId: App.state.activeId,
+          hasSecondMarker: !!document.querySelector('.tree-node[data-path="/second-target-marker.txt"]'),
+          uiState: App.state.sessions[profile.id] ? App.state.sessions[profile.id].state : null };
+      })()`);
+      newCoverage.f3UiReconnect = f3UiReconnect;
+
+      // F3b: the "Reconnect now" handler calls api.session.reconnect, which
+      // tears down any dead handle and authenticates again.
+      secondFixture.send('disconnect');
+      const f3ApiReconnect = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(targetSwitchName)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === id);
+        if (!profile) throw new Error('Target profile missing before API reconnect');
+        let observed = null;
+        await wait(async () => {
+          const statuses = await window.api.session.status();
+          const active = await window.api.settings.get('activeSessions', []);
+          observed = { session: statuses.find((item) => item.id === profile.id) || null, activeSessions: active };
+          return observed.session && observed.session.state === 'disconnected' && !active.includes(profile.id);
+        }, 'second server close -> disconnected');
+        await wait(() => App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'disconnected', 'ui second disconnected');
+        const returned = await window.api.session.reconnect(profile.id);
+        const statuses = await window.api.session.status();
+        const active = await window.api.settings.get('activeSessions', []);
+        const entries = (await window.api.fs.list(profile.id, '/')).entries;
+        return { profileId: profile.id, observed, returned,
+          session: statuses.find((item) => item.id === profile.id) || null, activeSessions: active,
+          hasSecondMarker: entries.some((entry) => entry.path === '/second-target-marker.txt') };
+      })()`);
+      newCoverage.f3ApiReconnect = f3ApiReconnect;
+
+      result.checks.f3ServerCloseMarksDisconnectedAndDeactivates = !!f3Close
+        && f3Close.activeBefore.includes(targetProfileId)
+        && f3Close.observed.session?.state === 'disconnected'
+        && !f3Close.observed.activeSessions.includes(targetProfileId)
+        && f3Close.uiState === 'disconnected';
+      result.checks.f3ReconnectRestoresConnected = !!f3UiReconnect && !!f3ApiReconnect
+        && f3UiReconnect.session?.state === 'connected'
+        && f3UiReconnect.uiState === 'connected'
+        && f3UiReconnect.activeSessions.includes(targetProfileId)
+        && f3UiReconnect.hasSecondMarker === true
+        && f3ApiReconnect.observed.session?.state === 'disconnected'
+        && !f3ApiReconnect.observed.activeSessions.includes(targetProfileId)
+        && f3ApiReconnect.returned === targetProfileId
+        && f3ApiReconnect.session?.state === 'connected'
+        && f3ApiReconnect.activeSessions.includes(targetProfileId)
+        && f3ApiReconnect.hasSecondMarker === true;
+    } catch (error) {
+      newCoverage.f2f3Error = String(error && error.stack ? error.stack : error);
+      result.checks.f2SaveConnectRebuildsSessionTarget = result.checks.f2SaveConnectRebuildsSessionTarget || false;
+      result.checks.f2PlainClickKeepsConnectedSession = result.checks.f2PlainClickKeepsConnectedSession || false;
+      result.checks.f3ServerCloseMarksDisconnectedAndDeactivates = result.checks.f3ServerCloseMarksDisconnectedAndDeactivates || false;
+      result.checks.f3ReconnectRestoresConnected = result.checks.f3ReconnectRestoresConnected || false;
+    }
+
+    // F4a: clearing a saved password removes the credential and leaves the
+    // profile unable to reconnect without a new password.
+    try {
+      const f4PasswordSave = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(clearPasswordName)};
+        const endpoint = ${JSON.stringify({ host: fixture.endpoint.host, port: fixture.endpoint.port, username: fixture.endpoint.username })};
+        const overlay = document.getElementById('modal-overlay');
+        document.getElementById('btn-add-conn').click();
+        const modal = document.getElementById('modal');
+        const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+        [name, endpoint.host, endpoint.username, '', ''].forEach((value, index) => {
+          if (textInputs[index]) textInputs[index].value = value;
+        });
+        modal.querySelector('input[type="number"]').value = String(endpoint.port);
+        modal.querySelector('input[type="password"]').value = 'testpass';
+        [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save & connect').click();
+        await wait(() => overlay.hidden, 'clear-password profile modal close');
+        await wait(() => App.state.connections.some((item) => item.name === name), 'clear-password profile saved');
+        const profile = App.state.connections.find((item) => item.name === name);
+        await wait(() => App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'connected', 'clear-password session connected');
+        const secretName = 'srs-tauri:connection:' + profile.id + ':password';
+        const credentialBefore = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName });
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(profile.id) + '"]');
+        if (!row) throw new Error('Clear-password row missing');
+        row.querySelector('.icon-btn:not(.danger)').click();
+        await wait(() => !overlay.hidden, 'clear-password edit modal');
+        const editModal = document.getElementById('modal');
+        const clearLabel = [...editModal.querySelectorAll('label.check-row')]
+          .find((label) => /Clear saved password|清除已保存的密码/i.test(label.textContent));
+        const clearInput = clearLabel ? clearLabel.querySelector('input[type="checkbox"]') : null;
+        const passwordInput = editModal.querySelector('input[type="password"]');
+        if (!clearInput) throw new Error('Clear saved password checkbox missing');
+        const rowState = { present: true, label: clearLabel.textContent.trim(),
+          passwordPlaceholder: passwordInput ? passwordInput.placeholder : null };
+        clearInput.click();
+        const checked = { checked: clearInput.checked, passwordDisabled: passwordInput.disabled,
+          passwordValue: passwordInput.value };
+        const save = [...editModal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save');
+        if (!save) throw new Error('Edit Save button missing');
+        save.click();
+        await wait(() => overlay.hidden, 'clear-password save close');
+        await wait(async () => {
+          const current = (await window.api.connections.list()).find((item) => item.id === profile.id);
+          return current && current.has_password === false;
+        }, 'has_password false after clear');
+        const current = (await window.api.connections.list()).find((item) => item.id === profile.id);
+        const credentialAfter = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName });
+        return { profileId: profile.id, profileName: name, credentialName: secretName,
+          before: { hasPassword: profile.has_password, credential: credentialBefore },
+          rowState, checked,
+          after: { hasPassword: current.has_password, hasPassphrase: current.has_passphrase,
+            hasPrivateKey: current.has_private_key, authType: current.authType },
+          credentialAfter };
+      })()`);
+      clearPasswordProfileId = f4PasswordSave.profileId;
+      newCoverage.f4PasswordSave = f4PasswordSave;
+      const configAfterClear = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const configProfile = configAfterClear.connections.find((item) => item.id === clearPasswordProfileId);
+      newCoverage.f4PasswordConfig = { hasPassword: configProfile?.hasPassword ?? null,
+        passwordField: configProfile ? Object.prototype.hasOwnProperty.call(configProfile, 'password') : null };
+      const f4PasswordReconnect = await cdp.evaluate(`(async () => {
+        const id = ${JSON.stringify(clearPasswordProfileId)};
+        const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+        const credentialName = ${JSON.stringify(f4PasswordSave.credentialName)};
+        await window.api.session.disconnect(id);
+        const statusAfterDisconnect = await window.api.session.status();
+        let reconnectError = null;
+        try {
+          await window.api.session.connect(id);
+        } catch (error) {
+          let code = null;
+          if (error && typeof error.code === 'string') code = error.code;
+          else {
+            try { code = JSON.parse(String(error && error.message)).code || null; } catch { code = null; }
+          }
+          reconnectError = { code, message: error && error.message != null ? String(error.message) : String(error) };
+        }
+        const statusAfterAttempt = await window.api.session.status();
+        const credentialStill = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: credentialName });
+        await App.connections.setActive(passwordId, { force: true });
+        await window.api.connections.delete(id);
+        await App.connections.refresh();
+        const remaining = (await window.api.connections.list()).map((item) => item.id);
+        return { reconnectError, credentialStill, remaining,
+          afterDisconnect: statusAfterDisconnect.find((item) => item.id === id) || null,
+          afterAttempt: statusAfterAttempt.find((item) => item.id === id) || null };
+      })()`);
+      newCoverage.f4PasswordReconnect = f4PasswordReconnect;
+      result.checks.f4ClearSavedPassword = f4PasswordSave.before.hasPassword === true
+        && f4PasswordSave.before.credential === true
+        && f4PasswordSave.rowState.present === true
+        && /Clear saved password|清除已保存的密码/i.test(f4PasswordSave.rowState.label)
+        && f4PasswordSave.checked.checked === true && f4PasswordSave.checked.passwordDisabled === true
+        && f4PasswordSave.checked.passwordValue === ''
+        && f4PasswordSave.after.hasPassword === false
+        && f4PasswordSave.credentialAfter === false
+        && newCoverage.f4PasswordConfig.hasPassword === false
+        && newCoverage.f4PasswordConfig.passwordField === false
+        && f4PasswordReconnect.afterDisconnect?.state === 'disconnected'
+        && f4PasswordReconnect.afterAttempt?.state === 'disconnected'
+        && f4PasswordReconnect.credentialStill === false
+        && f4PasswordReconnect.reconnectError?.code === 'validation'
+        && /Password .*required/i.test(f4PasswordReconnect.reconnectError?.message || '')
+        && !f4PasswordReconnect.remaining.includes(clearPasswordProfileId);
+    } catch (error) {
+      newCoverage.f4PasswordError = String(error && error.stack ? error.stack : error);
+      result.checks.f4ClearSavedPassword = false;
+    }
+
+    // F4b: a stored inline key must be dropped when the user saves a key file
+    // path instead; the path itself then authenticates.
+    try {
+      const f4KeySave = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(keyPathName)};
+        const endpoint = ${JSON.stringify({ host: fixture.endpoint.host, port: fixture.endpoint.port, username: fixture.endpoint.username })};
+        const privateKey = ${JSON.stringify(fixture.endpoint.userPrivateKey)};
+        const keyPath = ${JSON.stringify(tempKeyPath)};
+        const overlay = document.getElementById('modal-overlay');
+        document.getElementById('btn-add-conn').click();
+        const modal = document.getElementById('modal');
+        const keyRadio = [...modal.querySelectorAll('.radio-row label')].find((label) => label.textContent.trim() === 'Private key');
+        if (!keyRadio) throw new Error('Private key auth option missing');
+        keyRadio.click();
+        const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+        [name, endpoint.host, endpoint.username, '', ''].forEach((value, index) => {
+          if (textInputs[index]) textInputs[index].value = value;
+        });
+        modal.querySelector('input[type="number"]').value = String(endpoint.port);
+        modal.querySelector('textarea').value = privateKey;
+        [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save').click();
+        await wait(() => overlay.hidden, 'inline-key modal close');
+        await wait(() => App.state.connections.some((item) => item.name === name), 'inline-key profile saved');
+        let profile = (await window.api.connections.list()).find((item) => item.name === name);
+        const secretName = 'srs-tauri:connection:' + profile.id + ':privateKey';
+        const credentialBefore = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName });
+        const before = { profileId: profile.id, hasPrivateKey: profile.has_private_key,
+          hasPassword: profile.has_password, credential: credentialBefore, privateKeyPath: profile.privateKeyPath };
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(profile.id) + '"]');
+        if (!row) throw new Error('Inline-key row missing');
+        row.querySelector('.icon-btn:not(.danger)').click();
+        await wait(() => !overlay.hidden, 'inline-key edit modal');
+        const editModal = document.getElementById('modal');
+        const editTexts = [...editModal.querySelectorAll('input[type="text"]')];
+        editTexts[4].value = keyPath;
+        editModal.querySelector('textarea').value = '';
+        [...editModal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save').click();
+        await wait(() => overlay.hidden, 'key-path save close');
+        await wait(async () => {
+          const current = (await window.api.connections.list()).find((item) => item.id === profile.id);
+          return current && current.privateKeyPath === keyPath && current.has_private_key === false;
+        }, 'key path saved without inline key');
+        profile = (await window.api.connections.list()).find((item) => item.id === profile.id);
+        const credentialAfter = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName });
+        return { profileId: profile.id, profileName: name, secretName, before,
+          after: { hasPrivateKey: profile.has_private_key, hasPassword: profile.has_password,
+            privateKeyPath: profile.privateKeyPath, authType: profile.authType },
+          credentialAfter };
+      })()`);
+      keyPathProfileId = f4KeySave.profileId;
+      newCoverage.f4KeySave = f4KeySave;
+      const configAfterKeyPath = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const keyConfigProfile = configAfterKeyPath.connections.find((item) => item.id === keyPathProfileId);
+      newCoverage.f4KeyConfig = { hasPrivateKey: keyConfigProfile?.hasPrivateKey ?? null,
+        privateKeyPath: keyConfigProfile?.privateKeyPath ?? null,
+        containsInlineKey: /PRIVATE KEY/.test(JSON.stringify(keyConfigProfile || {})) };
+      const f4KeyConnect = await cdp.evaluate(`(async () => {
+        const id = ${JSON.stringify(keyPathProfileId)};
+        const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+        const returned = await window.api.session.connect(id);
+        const statuses = await window.api.session.status();
+        const entries = (await window.api.fs.list(id, '/')).entries;
+        await window.api.session.disconnect(id);
+        await window.api.connections.delete(id);
+        await App.connections.refresh();
+        const remaining = (await window.api.connections.list()).map((item) => item.id);
+        return { returned, session: statuses.find((item) => item.id === id) || null,
+          hasFirstMarker: entries.some((entry) => entry.path === '/first-target-marker.txt'), remaining };
+      })()`);
+      newCoverage.f4KeyConnect = f4KeyConnect;
+      result.checks.f4InlineKeyClearedWhenPathSaved = f4KeySave.before.hasPrivateKey === true
+        && f4KeySave.before.credential === true
+        && f4KeySave.after.hasPrivateKey === false
+        && f4KeySave.after.authType === 'key'
+        && f4KeySave.after.privateKeyPath === tempKeyPath
+        && f4KeySave.credentialAfter === false
+        && newCoverage.f4KeyConfig.hasPrivateKey === false
+        && newCoverage.f4KeyConfig.privateKeyPath === tempKeyPath
+        && newCoverage.f4KeyConfig.containsInlineKey === false
+        && f4KeyConnect.returned === keyPathProfileId
+        && f4KeyConnect.session?.state === 'connected'
+        && f4KeyConnect.hasFirstMarker === true
+        && !f4KeyConnect.remaining.includes(keyPathProfileId);
+    } catch (error) {
+      newCoverage.f4KeyError = String(error && error.stack ? error.stack : error);
+      result.checks.f4InlineKeyClearedWhenPathSaved = false;
+    }
+
+    // F5: the file-toolbar titles must track the active language exactly. After
+    // every switch each title has to equal the current language's base text,
+    // with no leftover base text from the previous language and no B2 suffix.
+    try {
+      const f5 = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 10000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const ids = ['btn-new-dir', 'btn-upload', 'btn-download', 'btn-rename', 'btn-delete'];
+        const snapshot = () => ids.map((id) => {
+          const button = document.getElementById(id);
+          const key = button ? button.dataset.i18nTitle : null;
+          const base = key ? t(key) : '';
+          const title = button ? button.title : '';
+          return { id, key, disabled: button ? button.disabled : null, base, title,
+            exact: !!base && title === base,
+            b2Count: (title.match(/B2/g) || []).length };
+        });
+        const startSnap = snapshot();
+        const startLang = getLang();
+        const snapshots = [];
+        for (const lang of ['zh', 'en']) {
+          document.querySelector('#lang-switch [data-lang="' + lang + '"]').click();
+          await wait(() => getLang() === lang, 'f5 switch ' + lang);
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          snapshots.push({ lang, items: snapshot() });
+        }
+        return { startLang, startSnap, snapshots, endLang: getLang() };
+      })()`);
+      newCoverage.f5 = f5;
+      result.checks.f5FileTitlesMatchCurrentLanguage = !!f5
+        && f5.startLang === 'en'
+        && f5.startSnap.length === 5
+        && f5.snapshots.length === 2
+        && f5.snapshots[0].lang === 'zh' && f5.snapshots[1].lang === 'en'
+        && f5.endLang === 'en'
+        && f5.snapshots.every((snapshot) => snapshot.items.length === 5
+          && snapshot.items.every((item) => !!item.base && item.exact === true
+            && item.b2Count === 0 && item.disabled === false))
+        // Every title differs between zh and en, so "no old-language residue"
+        // is observable: an unchanged title cannot match both bases.
+        && f5.snapshots[0].items.every((item, index) => item.base !== f5.snapshots[1].items[index].base
+          && item.title !== f5.snapshots[1].items[index].base
+          && f5.snapshots[1].items[index].title !== item.base)
+        // The switch away from the starting (en) titles must not leave the
+        // starting language's text behind either.
+        && f5.startSnap.every((item, index) => f5.snapshots[0].items[index].title !== item.base);
+    } catch (error) {
+      newCoverage.f5Error = String(error && error.stack ? error.stack : error);
+      result.checks.f5FileTitlesMatchCurrentLanguage = false;
+    }
+
+    // F6: a fixture-side close leaves the same profile active. Clicking that
+    // row in the sidebar must rebuild the transport instead of short-circuiting
+    // as "already open"; a following click on the rebuilt, connected row must
+    // stay a no-op and never call session.connect/disconnect again.
+    const f6RowMarkerName = 'f6-active-row-refresh.txt';
+    try {
+      const f6Pre = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(targetSwitchName)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) throw new Error('F6 target profile missing');
+        const statuses = await window.api.session.status();
+        const live = statuses.find((item) => item.id === profile.id);
+        if (!live || live.state !== 'connected') await window.api.session.connect(profile.id);
+        App.connections.setState(profile.id, 'connected');
+        await App.connections.setActive(profile.id, { force: true });
+        await wait(() => App.state.activeId === profile.id
+          && !!App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'connected',
+          'f6 precondition');
+        return { profileId: profile.id, activeId: App.state.activeId,
+          uiState: App.state.sessions[profile.id] ? App.state.sessions[profile.id].state : null };
+      })()`);
+      newCoverage.f6Pre = f6Pre;
+      secondFixture.send('disconnect');
+      const f6Dropped = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 20000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(targetSwitchName)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) throw new Error('F6 target profile missing after drop');
+        await wait(async () => {
+          const statuses = await window.api.session.status();
+          const live = statuses.find((item) => item.id === profile.id);
+          return !!live && live.state === 'disconnected'
+            && !!App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'disconnected';
+        }, 'f6 fixture close -> disconnected');
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(profile.id) + '"]');
+        return { profileId: profile.id, activeId: App.state.activeId,
+          uiState: App.state.sessions[profile.id] ? App.state.sessions[profile.id].state : null,
+          rowActive: !!row && row.classList.contains('active'),
+          bannerHidden: document.getElementById('conn-reconnect').hidden,
+          activeInSettings: (await window.api.settings.get('activeSessions', [])).includes(profile.id) };
+      })()`);
+      newCoverage.f6Dropped = f6Dropped;
+      // Created only after the drop, so the pre-drop tree cannot satisfy the
+      // post-click assertion and only a real reload can surface this node.
+      fs.writeFileSync(path.join(secondFixture.endpoint.root, f6RowMarkerName), 'f6 active-row refresh\n');
+      const f6Click = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(targetSwitchName)};
+        const marker = ${JSON.stringify(`/${f6RowMarkerName}`)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) throw new Error('F6 target profile missing before click');
+        const profileId = profile.id;
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(profileId) + '"]');
+        if (!row) throw new Error('F6 active row missing');
+        const rowWasActive = row.classList.contains('active');
+        let connectCalls = 0;
+        let disconnectCalls = 0;
+        const realConnect = window.api.session.connect;
+        const realDisconnect = window.api.session.disconnect;
+        window.api.session.connect = (...args) => { connectCalls += 1; return realConnect.apply(null, args); };
+        window.api.session.disconnect = (...args) => { disconnectCalls += 1; return realDisconnect.apply(null, args); };
+        try {
+          const activeBefore = App.state.activeId;
+          row.click();
+          await wait(() => !!App.state.sessions[profileId] && App.state.sessions[profileId].state === 'connected',
+            'f6 active-row rebuild connected');
+          await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(marker) + '"]'), 'f6 rebuilt tree');
+          const statuses = await window.api.session.status();
+          const afterRebuild = { rowWasActive, activeBefore, connectCalls, disconnectCalls,
+            activeId: App.state.activeId,
+            uiState: App.state.sessions[profileId] ? App.state.sessions[profileId].state : null,
+            hasMarker: !!document.querySelector('.tree-node[data-path="' + CSS.escape(marker) + '"]'),
+            activeInSettings: (await window.api.settings.get('activeSessions', [])).includes(profileId),
+            backend: statuses.find((item) => item.id === profileId) || null };
+          const rowAgain = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(profileId) + '"]');
+          if (!rowAgain) throw new Error('F6 row missing before second click');
+          rowAgain.click();
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          const statusesSecond = await window.api.session.status();
+          const secondClick = { connectCalls, disconnectCalls, activeId: App.state.activeId,
+            rowActive: rowAgain.classList.contains('active'),
+            uiState: App.state.sessions[profileId] ? App.state.sessions[profileId].state : null,
+            backend: statusesSecond.find((item) => item.id === profileId) || null };
+          return { profileId, afterRebuild, secondClick };
+        } finally {
+          window.api.session.connect = realConnect;
+          window.api.session.disconnect = realDisconnect;
+        }
+      })()`);
+      newCoverage.f6Click = f6Click;
+      result.checks.f6ActiveDisconnectedClickRebuilds = !!f6Pre && !!f6Dropped && !!f6Click
+        && f6Pre.activeId === targetProfileId
+        && f6Dropped.activeId === targetProfileId
+        && f6Dropped.uiState === 'disconnected'
+        && f6Dropped.rowActive === true
+        && f6Dropped.bannerHidden === false
+        && f6Click.afterRebuild.rowWasActive === true
+        && f6Click.afterRebuild.activeBefore === targetProfileId
+        && f6Click.afterRebuild.connectCalls >= 1
+        && f6Click.afterRebuild.activeId === targetProfileId
+        && f6Click.afterRebuild.uiState === 'connected'
+        && f6Click.afterRebuild.backend?.state === 'connected'
+        && f6Click.afterRebuild.hasMarker === true
+        && f6Click.afterRebuild.activeInSettings === true
+        && f6Click.secondClick.connectCalls === f6Click.afterRebuild.connectCalls
+        && f6Click.secondClick.disconnectCalls === f6Click.afterRebuild.disconnectCalls
+        && f6Click.secondClick.uiState === 'connected'
+        && f6Click.secondClick.backend?.state === 'connected'
+        && f6Click.secondClick.activeId === targetProfileId;
+    } catch (error) {
+      newCoverage.f6Error = String(error && error.stack ? error.stack : error);
+      result.checks.f6ActiveDisconnectedClickRebuilds = false;
+    }
+
+    // F7: the manual reconnect banner must appear for the active dropped
+    // session, and #btn-reconnect-now must restore the transport, hide the
+    // banner and refresh both the file tree and the forwards panel.
+    const f7MarkerName = 'f7-manual-reconnect-refresh.txt';
+    try {
+      const f7Pre = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(targetSwitchName)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) throw new Error('F7 target profile missing');
+        const statuses = await window.api.session.status();
+        const live = statuses.find((item) => item.id === profile.id);
+        if (!live || live.state !== 'connected') await window.api.session.connect(profile.id);
+        App.connections.setState(profile.id, 'connected');
+        await App.connections.setActive(profile.id, { force: true });
+        await wait(() => App.state.activeId === profile.id
+          && !!App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'connected',
+          'f7 precondition');
+        return { profileId: profile.id, activeId: App.state.activeId,
+          bannerHidden: document.getElementById('conn-reconnect').hidden };
+      })()`);
+      newCoverage.f7Pre = f7Pre;
+      secondFixture.send('disconnect');
+      const f7Banner = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 20000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(targetSwitchName)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) throw new Error('F7 target profile missing after drop');
+        await wait(async () => {
+          const statuses = await window.api.session.status();
+          const live = statuses.find((item) => item.id === profile.id);
+          return !!live && live.state === 'disconnected'
+            && !!App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'disconnected';
+        }, 'f7 fixture close -> disconnected');
+        await wait(() => document.getElementById('conn-reconnect').hidden === false, 'f7 banner shown');
+        const banner = document.getElementById('conn-reconnect');
+        const button = document.getElementById('btn-reconnect-now');
+        return { profileId: profile.id, activeId: App.state.activeId, lang: getLang(),
+          expectedText: t('reconnect.disconnected'),
+          banner: { hidden: banner.hidden, state: banner.dataset.state || null },
+          text: document.getElementById('reconnect-text').textContent,
+          button: { disabled: button.disabled, text: button.textContent.trim() },
+          activeInSettings: (await window.api.settings.get('activeSessions', [])).includes(profile.id) };
+      })()`);
+      newCoverage.f7Banner = f7Banner;
+      fs.writeFileSync(path.join(secondFixture.endpoint.root, f7MarkerName), 'f7 manual reconnect refresh\n');
+      const f7Retry = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(targetSwitchName)};
+        const marker = ${JSON.stringify(`/${f7MarkerName}`)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) throw new Error('F7 target profile missing before retry');
+        const profileId = profile.id;
+        const banner = document.getElementById('conn-reconnect');
+        let loadRootCalls = 0;
+        let portsRefreshCalls = 0;
+        const realLoadRoot = App.files.loadRoot;
+        const realPortsRefresh = App.ports.refresh;
+        App.files.loadRoot = async function (...args) { loadRootCalls += 1; return realLoadRoot.apply(App.files, args); };
+        App.ports.refresh = async function (...args) { portsRefreshCalls += 1; return realPortsRefresh.apply(App.ports, args); };
+        try {
+          const forwardsBefore = (App.state.forwards || []).length;
+          document.getElementById('btn-reconnect-now').click();
+          await wait(() => !!App.state.sessions[profileId] && App.state.sessions[profileId].state === 'connected',
+            'f7 manual retry connected');
+          await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(marker) + '"]'), 'f7 refreshed tree');
+          await wait(() => banner.hidden === true, 'f7 banner hidden');
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          const statuses = await window.api.session.status();
+          return { profileId, bannerHidden: banner.hidden, loadRootCalls, portsRefreshCalls,
+            forwardsBefore, forwardsAfter: (App.state.forwards || []).length,
+            activeId: App.state.activeId,
+            uiState: App.state.sessions[profileId] ? App.state.sessions[profileId].state : null,
+            hasMarker: !!document.querySelector('.tree-node[data-path="' + CSS.escape(marker) + '"]'),
+            activeInSettings: (await window.api.settings.get('activeSessions', [])).includes(profileId),
+            backend: statuses.find((item) => item.id === profileId) || null };
+        } finally {
+          App.files.loadRoot = realLoadRoot;
+          App.ports.refresh = realPortsRefresh;
+        }
+      })()`);
+      newCoverage.f7Retry = f7Retry;
+      result.checks.f7ReconnectBannerManualRetry = !!f7Banner && !!f7Retry
+        && f7Banner.activeId === targetProfileId
+        && f7Banner.banner.hidden === false
+        && f7Banner.banner.state === 'failed'
+        && !!f7Banner.expectedText && f7Banner.expectedText.length > 0
+        && f7Banner.expectedText !== 'reconnect.disconnected'
+        && f7Banner.text === f7Banner.expectedText
+        && f7Banner.button.disabled === false
+        && f7Retry.activeId === targetProfileId
+        && f7Retry.bannerHidden === true
+        && f7Retry.loadRootCalls >= 1
+        && f7Retry.portsRefreshCalls >= 1
+        && f7Retry.uiState === 'connected'
+        && f7Retry.backend?.state === 'connected'
+        && f7Retry.hasMarker === true
+        && f7Retry.activeInSettings === true;
+    } catch (error) {
+      newCoverage.f7Error = String(error && error.stack ? error.stack : error);
+      result.checks.f7ReconnectBannerManualRetry = false;
+    }
+
+    // F8: on top of F5, switching zh -> en and back must leave each title
+    // strictly equal to the new language's base text, never the other
+    // language's text and never a B2 suffix, in both directions.
+    try {
+      const f8 = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 10000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const ids = ['btn-new-dir', 'btn-upload', 'btn-download', 'btn-rename', 'btn-delete'];
+        const snapshot = () => ids.map((id) => {
+          const button = document.getElementById(id);
+          const key = button ? button.dataset.i18nTitle : null;
+          const base = key ? t(key) : '';
+          const title = button ? button.title : '';
+          return { id, key, base, title, disabled: button ? button.disabled : null,
+            b2Count: (title.match(/B2/g) || []).length,
+            exact: !!base && title === base };
+        });
+        const startLang = getLang();
+        const snapshots = [];
+        for (const lang of ['zh', 'en']) {
+          document.querySelector('#lang-switch [data-lang="' + lang + '"]').click();
+          await wait(() => getLang() === lang, 'f8 switch ' + lang);
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          snapshots.push({ lang, items: snapshot() });
+        }
+        return { startLang, endLang: getLang(), snapshots };
+      })()`);
+      newCoverage.f8 = f8;
+      result.checks.f8FileTitleLocaleStrictAcrossSwitches = !!f8
+        && f8.startLang === 'en'
+        && f8.endLang === 'en'
+        && f8.snapshots.length === 2
+        && f8.snapshots[0].lang === 'zh' && f8.snapshots[1].lang === 'en'
+        && f8.snapshots.every((snapshot) => snapshot.items.length === 5
+          && snapshot.items.every((item) => item.disabled === false
+            && !!item.base && item.exact === true && item.b2Count === 0))
+        && f8.snapshots[0].items.every((item, index) => item.base !== f8.snapshots[1].items[index].base
+          && item.title !== f8.snapshots[1].items[index].base
+          && f8.snapshots[1].items[index].title !== item.base);
+    } catch (error) {
+      newCoverage.f8Error = String(error && error.stack ? error.stack : error);
+      result.checks.f8FileTitleLocaleStrictAcrossSwitches = false;
+    }
+
+    // F9a/F9b: browsing a private-key FILE loads its content into the form and
+    // saves it as an inline credential (no file path is persisted). Reopening
+    // the profile and saving it verbatim must keep that inline key; only
+    // editing the key path to a different full path may drop it, after which
+    // the path itself has to authenticate.
+    const browseKeyName = `B147 browse key ${Date.now()}`;
+    const deleteDisconnectedName = `B147 delete disconnected ${Date.now()}`;
+    const deleteReapedName = `B147 delete reaped ${Date.now()}`;
+    const changedKeyPath = path.join(tempKeyDir, 'changed-user-key');
+    fs.writeFileSync(changedKeyPath, fixture.endpoint.userPrivateKey);
+    newCoverage.changedKeyPath = changedKeyPath;
+    newCoverage.browsedKeyFile = tempKeyPath;
+    let browseKeyProfileId = null;
+    let deleteDisconnectedId = null;
+    let deleteReapedId = null;
+    try {
+      await cdp.send('DOM.enable');
+      const f9Form = await cdp.evaluate(`(async () => {
+        const endpoint = ${JSON.stringify({ host: fixture.endpoint.host, port: fixture.endpoint.port, username: fixture.endpoint.username })};
+        const name = ${JSON.stringify(browseKeyName)};
+        document.getElementById('btn-add-conn').click();
+        const modal = document.getElementById('modal');
+        const keyRadio = [...modal.querySelectorAll('.radio-row label')].find((label) => label.textContent.trim() === 'Private key');
+        if (!keyRadio) throw new Error('Private key auth option missing for the browse check');
+        keyRadio.click();
+        const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+        [name, endpoint.host, endpoint.username, '', ''].forEach((value, index) => {
+          if (textInputs[index]) textInputs[index].value = value;
+        });
+        modal.querySelector('input[type="number"]').value = String(endpoint.port);
+        const fileInput = modal.querySelector('input[type="file"]');
+        const browseButton = [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === t('conn.browse'));
+        return { hasFileInput: !!fileInput, hasBrowseButton: !!browseButton,
+          browseLabel: browseButton ? browseButton.textContent.trim() : null,
+          keyRadioChecked: keyRadio.classList.contains('checked') };
+      })()`);
+      newCoverage.f9Form = f9Form;
+      // Real file selection through the browser's file-input plumbing instead
+      // of writing .value, so the page's own change handler reads the file.
+      const f9Document = await cdp.send('DOM.getDocument', { depth: 1 });
+      const f9Node = await cdp.send('DOM.querySelector', {
+        nodeId: f9Document.root.nodeId, selector: '#modal input[type="file"]',
+      });
+      if (!f9Node.nodeId) throw new Error('Private key file input not found in the connection form');
+      await cdp.send('DOM.setFileInputFiles', { files: [tempKeyPath], nodeId: f9Node.nodeId });
+      const f9Browse = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 15000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const modal = document.getElementById('modal');
+        await wait(() => {
+          const area = modal.querySelector('textarea');
+          return !!area && area.value.includes('PRIVATE KEY');
+        }, 'browsed key content in the form');
+        const textarea = modal.querySelector('textarea');
+        const fileInput = modal.querySelector('input[type="file"]');
+        const hint = fileInput ? fileInput.nextElementSibling : null;
+        const keyPathInput = [...modal.querySelectorAll('input[type="text"]')][4];
+        return { characters: textarea.value.length,
+          hasKeyHeader: textarea.value.includes('BEGIN OPENSSH PRIVATE KEY'),
+          hint: hint ? hint.textContent : null,
+          expectedHint: t('conn.browse.loaded', { name: ${JSON.stringify(path.basename(tempKeyPath))} }),
+          keyPathValue: keyPathInput ? keyPathInput.value : null,
+          selectedFileName: fileInput && fileInput.files && fileInput.files[0] ? fileInput.files[0].name : null,
+          selectedFileSize: fileInput && fileInput.files && fileInput.files[0] ? fileInput.files[0].size : null };
+      })()`);
+      newCoverage.f9Browse = f9Browse;
+      const f9Saved = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(browseKeyName)};
+        const overlay = document.getElementById('modal-overlay');
+        const modal = document.getElementById('modal');
+        const saveButton = [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === t('conn.save'));
+        if (!saveButton) throw new Error('Save button missing in the browse-key form');
+        saveButton.click();
+        await wait(() => overlay.hidden, 'browse key save close');
+        await wait(() => App.state.connections.some((item) => item.name === name), 'browse key profile saved');
+        const profile = App.state.connections.find((item) => item.name === name);
+        const secretName = 'srs-tauri:connection:' + profile.id + ':privateKey';
+        return { profileId: profile.id, profileName: name, secretName,
+          authType: profile.authType, hasPrivateKey: profile.has_private_key,
+          hasPassword: profile.has_password, hasPassphrase: profile.has_passphrase,
+          privateKeyPath: profile.privateKeyPath,
+          credential: await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName }),
+          leaksKeyMaterial: JSON.stringify(profile).includes('PRIVATE KEY') };
+      })()`);
+      browseKeyProfileId = f9Saved.profileId;
+      newCoverage.f9Saved = f9Saved;
+      const configAfterBrowse = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const browseConfig = configAfterBrowse.connections.find((item) => item.id === browseKeyProfileId);
+      newCoverage.f9Config = { hasPrivateKey: browseConfig?.hasPrivateKey ?? null,
+        privateKeyPath: browseConfig?.privateKeyPath ?? null,
+        containsInlineKey: /PRIVATE KEY/.test(JSON.stringify(browseConfig || {})) };
+      const f9Connect = await cdp.evaluate(`(async () => {
+        const id = ${JSON.stringify(f9Saved.profileId)};
+        const returned = await window.api.session.connect(id);
+        const statuses = await window.api.session.status();
+        const entries = (await window.api.fs.list(id, '/')).entries;
+        return { returned, session: statuses.find((item) => item.id === id) || null,
+          hasFirstMarker: entries.some((entry) => entry.path === '/first-target-marker.txt') };
+      })()`);
+      newCoverage.f9Connect = f9Connect;
+      const f9Resave = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(f9Saved.profileId)};
+        const secretName = ${JSON.stringify(f9Saved.secretName)};
+        const overlay = document.getElementById('modal-overlay');
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(id) + '"]');
+        if (!row) throw new Error('Browse-key row missing before the unchanged resave');
+        row.querySelector('.icon-btn:not(.danger)').click();
+        await wait(() => !overlay.hidden, 'browse key edit modal');
+        const modal = document.getElementById('modal');
+        const textarea = modal.querySelector('textarea');
+        const keyPathInput = [...modal.querySelectorAll('input[type="text"]')][4];
+        const clearRow = [...modal.querySelectorAll('label.check-row')]
+          .find((label) => /Clear saved private-key content|清除已保存的私钥内容/i.test(label.textContent));
+        const form = { clearRowPresent: !!clearRow, clearLabel: clearRow ? clearRow.textContent.trim() : null,
+          textareaCharacters: textarea.value.length,
+          keyPathValue: keyPathInput ? keyPathInput.value : null };
+        const saveButton = [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === t('conn.save'));
+        if (!saveButton) throw new Error('Save button missing in the browse-key edit form');
+        saveButton.click();
+        await wait(() => overlay.hidden, 'unchanged resave close');
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        const profile = (await window.api.connections.list()).find((item) => item.id === id);
+        const credential = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName });
+        const reconnectReturned = await window.api.session.reconnect(id);
+        const statuses = await window.api.session.status();
+        const entries = (await window.api.fs.list(id, '/')).entries;
+        return { form, after: { hasPrivateKey: profile.has_private_key, privateKeyPath: profile.privateKeyPath,
+            authType: profile.authType, hasPassword: profile.has_password },
+          credential, reconnectReturned,
+          session: statuses.find((item) => item.id === id) || null,
+          hasFirstMarker: entries.some((entry) => entry.path === '/first-target-marker.txt') };
+      })()`);
+      newCoverage.f9Resave = f9Resave;
+      const configAfterResave = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const resaveConfig = configAfterResave.connections.find((item) => item.id === browseKeyProfileId);
+      newCoverage.f9ResaveConfig = { hasPrivateKey: resaveConfig?.hasPrivateKey ?? null,
+        privateKeyPath: resaveConfig?.privateKeyPath ?? null,
+        containsInlineKey: /PRIVATE KEY/.test(JSON.stringify(resaveConfig || {})) };
+      const f9Changed = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(f9Saved.profileId)};
+        const secretName = ${JSON.stringify(f9Saved.secretName)};
+        const nextPath = ${JSON.stringify(changedKeyPath)};
+        const overlay = document.getElementById('modal-overlay');
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(id) + '"]');
+        if (!row) throw new Error('Browse-key row missing before the changed-path save');
+        row.querySelector('.icon-btn:not(.danger)').click();
+        await wait(() => !overlay.hidden, 'changed key path edit modal');
+        const modal = document.getElementById('modal');
+        const keyPathInput = [...modal.querySelectorAll('input[type="text"]')][4];
+        keyPathInput.value = nextPath;
+        const saveButton = [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === t('conn.save'));
+        if (!saveButton) throw new Error('Save button missing in the changed-path form');
+        saveButton.click();
+        await wait(() => overlay.hidden, 'changed key path save close');
+        await wait(async () => {
+          const current = (await window.api.connections.list()).find((item) => item.id === id);
+          return !!current && current.privateKeyPath === nextPath && current.has_private_key === false;
+        }, 'changed key path cleared the inline key');
+        const profile = (await window.api.connections.list()).find((item) => item.id === id);
+        const credential = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName });
+        const reconnectReturned = await window.api.session.reconnect(id);
+        const statuses = await window.api.session.status();
+        const entries = (await window.api.fs.list(id, '/')).entries;
+        await window.api.session.disconnect(id);
+        await window.api.connections.delete(id);
+        await App.connections.refresh();
+        return { after: { hasPrivateKey: profile.has_private_key, privateKeyPath: profile.privateKeyPath,
+            authType: profile.authType },
+          credential, reconnectReturned,
+          session: statuses.find((item) => item.id === id) || null,
+          hasFirstMarker: entries.some((entry) => entry.path === '/first-target-marker.txt'),
+          remaining: (await window.api.connections.list()).map((item) => item.id),
+          sessionAfterDelete: (await window.api.session.status()).find((item) => item.id === id) || null };
+      })()`);
+      newCoverage.f9Changed = f9Changed;
+      const configAfterChanged = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const changedConfig = configAfterChanged.connections.find((item) => item.id === browseKeyProfileId);
+      newCoverage.f9ChangedConfig = { present: !!changedConfig,
+        hasPrivateKey: changedConfig?.hasPrivateKey ?? null,
+        privateKeyPath: changedConfig?.privateKeyPath ?? null,
+        containsInlineKey: /PRIVATE KEY/.test(JSON.stringify(changedConfig || {})) };
+      result.checks.f9BrowseKeyFileResaveKeepsInlineKey = f9Form.hasFileInput === true
+        && f9Form.hasBrowseButton === true && f9Form.keyRadioChecked === true
+        && f9Browse.characters > 0 && f9Browse.hasKeyHeader === true
+        && f9Browse.hint === f9Browse.expectedHint
+        && f9Browse.selectedFileName === path.basename(tempKeyPath)
+        && f9Browse.keyPathValue === ''
+        && f9Saved.authType === 'key' && f9Saved.hasPrivateKey === true
+        && f9Saved.hasPassword === false && f9Saved.hasPassphrase === false
+        && f9Saved.privateKeyPath === '' && f9Saved.credential === true
+        && f9Saved.leaksKeyMaterial === false
+        && newCoverage.f9Config.hasPrivateKey === true
+        && newCoverage.f9Config.privateKeyPath === ''
+        && newCoverage.f9Config.containsInlineKey === false
+        && f9Connect.session?.state === 'connected' && f9Connect.hasFirstMarker === true
+        && f9Resave.form.clearRowPresent === true
+        && f9Resave.form.textareaCharacters === 0
+        && f9Resave.form.keyPathValue === ''
+        && f9Resave.after.hasPrivateKey === true && f9Resave.after.authType === 'key'
+        && f9Resave.after.privateKeyPath === ''
+        && f9Resave.credential === true
+        && newCoverage.f9ResaveConfig.hasPrivateKey === true
+        && newCoverage.f9ResaveConfig.containsInlineKey === false
+        && f9Resave.session?.state === 'connected' && f9Resave.hasFirstMarker === true;
+      result.checks.f9ChangedKeyPathClearsInlineKey = f9Changed.after.hasPrivateKey === false
+        && f9Changed.after.authType === 'key'
+        && f9Changed.after.privateKeyPath === changedKeyPath
+        && f9Changed.credential === false
+        && newCoverage.f9ChangedConfig.present === false
+        && newCoverage.f9ChangedConfig.containsInlineKey === false
+        && f9Changed.session?.state === 'connected' && f9Changed.hasFirstMarker === true
+        && !f9Changed.remaining.includes(browseKeyProfileId)
+        && !f9Changed.sessionAfterDelete;
+    } catch (error) {
+      newCoverage.f9Error = String(error && error.stack ? error.stack : error);
+      result.checks.f9BrowseKeyFileResaveKeepsInlineKey = false;
+      result.checks.f9ChangedKeyPathClearsInlineKey = false;
+    }
+
+    // F10: a manual reconnect from the banner must lock the button, report the
+    // in-flight state, and stay single-flight: repeated clicks may not start a
+    // second session_connect. The bridge call is slowed by the harness (not by
+    // the product) so the in-flight window is observable.
+    const f10MarkerName = 'f10-manual-reconnect-single-flight.txt';
+    try {
+      const f10Pre = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(targetSwitchName)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) throw new Error('F10 target profile missing');
+        const statuses = await window.api.session.status();
+        const live = statuses.find((item) => item.id === profile.id);
+        if (!live || live.state !== 'connected') await window.api.session.connect(profile.id);
+        App.connections.setState(profile.id, 'connected');
+        await App.connections.setActive(profile.id, { force: true });
+        await wait(() => App.state.activeId === profile.id
+          && !!App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'connected',
+          'f10 precondition');
+        return { profileId: profile.id, activeId: App.state.activeId,
+          bannerHidden: document.getElementById('conn-reconnect').hidden };
+      })()`);
+      newCoverage.f10Pre = f10Pre;
+      secondFixture.send('disconnect');
+      const f10Dropped = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 20000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(targetSwitchName)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) throw new Error('F10 target profile missing after drop');
+        await wait(async () => {
+          const statuses = await window.api.session.status();
+          const live = statuses.find((item) => item.id === profile.id);
+          return !!live && live.state === 'disconnected'
+            && !!App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'disconnected';
+        }, 'f10 fixture close -> disconnected');
+        await wait(() => document.getElementById('conn-reconnect').hidden === false, 'f10 banner shown');
+        const banner = document.getElementById('conn-reconnect');
+        const button = document.getElementById('btn-reconnect-now');
+        return { profileId: profile.id, activeId: App.state.activeId,
+          sessionState: App.state.sessions[profile.id] ? App.state.sessions[profile.id].state : null,
+          banner: { hidden: banner.hidden, state: banner.dataset.state || null },
+          buttonDisabled: button.disabled };
+      })()`);
+      newCoverage.f10Dropped = f10Dropped;
+      // Created only after the drop so the post-reconnect tree can prove the
+      // workspace was really reloaded by the manual retry.
+      fs.writeFileSync(path.join(secondFixture.endpoint.root, f10MarkerName), 'f10 single-flight reconnect\n');
+      const f10Click = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 40000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(targetSwitchName)};
+        const marker = ${JSON.stringify(`/${f10MarkerName}`)};
+        const profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) throw new Error('F10 target profile missing before manual retry');
+        const profileId = profile.id;
+        const banner = document.getElementById('conn-reconnect');
+        const button = document.getElementById('btn-reconnect-now');
+        const expectedManualText = t('reconnect.manualConnecting');
+        let reconnectCalls = 0;
+        let connectCalls = 0;
+        const realReconnect = window.api.session.reconnect;
+        const realConnect = window.api.session.connect;
+        window.api.session.reconnect = async (...args) => {
+          reconnectCalls += 1;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          return realReconnect.apply(null, args);
+        };
+        window.api.session.connect = (...args) => { connectCalls += 1; return realConnect.apply(null, args); };
+        const sessionState = () => (App.state.sessions[profileId] ? App.state.sessions[profileId].state : null);
+        try {
+          const startedAt = Date.now();
+          button.click();
+          await wait(() => sessionState() === 'connecting', 'f10 in-flight connecting state', 5000);
+          const inFlight = { disabled: button.disabled, bannerHidden: banner.hidden,
+            bannerState: banner.dataset.state || null, sessionState: sessionState(),
+            text: document.getElementById('reconnect-text').textContent,
+            pending: App.connections.pending.has(profileId),
+            reconnectCalls, connectCalls };
+          // A disabled button swallows real clicks, so re-enable it to make the
+          // second click reach the handler and prove the guard itself is what
+          // prevents a parallel session_connect.
+          button.disabled = false;
+          button.click();
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          const secondClick = { reconnectCalls, connectCalls, sessionState: sessionState(),
+            text: document.getElementById('reconnect-text').textContent,
+            bannerState: banner.dataset.state || null };
+          button.click();
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          const thirdClick = { reconnectCalls, connectCalls };
+          await wait(() => sessionState() === 'connected', 'f10 manual reconnect connected');
+          await wait(() => banner.hidden === true, 'f10 banner hidden after retry');
+          await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(marker) + '"]'), 'f10 tree reloaded');
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          const elapsedMs = Date.now() - startedAt;
+          const statuses = await window.api.session.status();
+          return { profileId, elapsedMs, inFlight, secondClick, thirdClick,
+            reconnectCalls, connectCalls, expectedManualText,
+            bannerHidden: banner.hidden, buttonDisabled: button.disabled,
+            bannerState: banner.dataset.state || null,
+            sessionState: sessionState(), activeId: App.state.activeId,
+            pendingAfter: App.connections.pending.has(profileId),
+            backend: statuses.find((item) => item.id === profileId) || null,
+            hasMarker: !!document.querySelector('.tree-node[data-path="' + CSS.escape(marker) + '"]'),
+            activeInSettings: (await window.api.settings.get('activeSessions', [])).includes(profileId) };
+        } finally {
+          window.api.session.reconnect = realReconnect;
+          window.api.session.connect = realConnect;
+        }
+      })()`);
+      newCoverage.f10Click = f10Click;
+      result.checks.f10ManualReconnectSingleFlight = !!f10Pre && !!f10Dropped && !!f10Click
+        && f10Pre.activeId === targetProfileId && f10Pre.bannerHidden === true
+        && f10Dropped.activeId === targetProfileId
+        && f10Dropped.sessionState === 'disconnected'
+        && f10Dropped.banner.hidden === false && f10Dropped.banner.state === 'failed'
+        && f10Dropped.buttonDisabled === false
+        && f10Click.inFlight.sessionState === 'connecting'
+        && f10Click.inFlight.disabled === true
+        && f10Click.inFlight.bannerHidden === false
+        && f10Click.inFlight.bannerState === 'connecting'
+        && f10Click.inFlight.text === f10Click.expectedManualText
+        && f10Click.inFlight.pending === true
+        && f10Click.inFlight.reconnectCalls === 1 && f10Click.inFlight.connectCalls === 0
+        && f10Click.secondClick.reconnectCalls === 1 && f10Click.secondClick.connectCalls === 0
+        && f10Click.secondClick.sessionState === 'connecting'
+        && f10Click.thirdClick.reconnectCalls === 1 && f10Click.thirdClick.connectCalls === 0
+        && f10Click.reconnectCalls === 1 && f10Click.connectCalls === 1
+        && f10Click.elapsedMs >= 1500
+        && f10Click.sessionState === 'connected'
+        && f10Click.bannerHidden === true
+        && f10Click.buttonDisabled === false
+        && f10Click.pendingAfter === false
+        && f10Click.backend?.state === 'connected'
+        && f10Click.hasMarker === true
+        && f10Click.activeInSettings === true;
+    } catch (error) {
+      newCoverage.f10Error = String(error && error.stack ? error.stack : error);
+      result.checks.f10ManualReconnectSingleFlight = false;
+    }
+
+    // F11: deleting a profile whose session is already gone (explicitly
+    // disconnected, or reaped after the server closed it) must still clear the
+    // configuration and credentials. The reaped case is proven to be the
+    // "not found" path first, so the delete cannot rely on a live handle.
+    let f11Evidence = null;
+    try {
+      thirdFixture = await startFixture();
+      fs.writeFileSync(path.join(thirdFixture.endpoint.root, 'delete-reaped-marker.txt'), 'reaped delete marker\n');
+      const f11Disconnected = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 20000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const endpoint = ${JSON.stringify({ host: fixture.endpoint.host, port: fixture.endpoint.port, username: fixture.endpoint.username })};
+        const name = ${JSON.stringify(deleteDisconnectedName)};
+        const created = await window.api.connections.save({ name, host: endpoint.host,
+          port: endpoint.port, username: endpoint.username, authType: 'password', password: 'testpass' });
+        const id = created.id;
+        const connectReturned = await window.api.session.connect(id);
+        const connectedStatus = (await window.api.session.status()).find((item) => item.id === id) || null;
+        await window.api.session.disconnect(id);
+        const afterDisconnect = (await window.api.session.status()).find((item) => item.id === id) || null;
+        const codeOf = (error) => {
+          if (error && typeof error.code === 'string') return error.code;
+          const raw = error && error.message != null ? String(error.message) : '';
+          try { return (JSON.parse(raw) || {}).code || null; } catch { return null; }
+        };
+        let secondDisconnect = { ok: false, code: null };
+        try { await window.api.session.disconnect(id); secondDisconnect.ok = true; }
+        catch (error) { secondDisconnect.code = codeOf(error); }
+        await App.connections.refresh();
+        const toasts = [];
+        const originalToast = App.toast;
+        App.toast = (message, options = {}) => {
+          toasts.push({ message: String(message), type: options.type || 'info', title: options.title || null });
+          return originalToast(message, options);
+        };
+        let deleteError = null;
+        try {
+          const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(id) + '"]');
+          if (!row) throw new Error('Disconnected row missing before deletion');
+          row.querySelector('.icon-btn.danger').click();
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'disconnected delete confirm open');
+          const confirm = [...document.querySelectorAll('#modal .modal-foot button')]
+            .find((button) => /^(Delete|删除)$/.test(button.textContent.trim()));
+          if (!confirm) throw new Error('Delete confirmation button missing');
+          confirm.click();
+          await wait(() => !App.state.connections.some((item) => item.id === id), 'disconnected profile deleted');
+        } catch (error) {
+          deleteError = String(error && error.message ? error.message : error);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        App.toast = originalToast;
+        const secretName = 'srs-tauri:connection:' + id + ':password';
+        const credentialAfter = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName });
+        return { id, secretName, connectReturned, connectedStatus, afterDisconnect, secondDisconnect,
+          deleteError, toasts, credentialAfter,
+          remaining: (await window.api.connections.list()).map((item) => item.id),
+          sessionAfter: (await window.api.session.status()).find((item) => item.id === id) || null,
+          uiStatePresent: !!App.state.sessions[id] };
+      })()`);
+      deleteDisconnectedId = f11Disconnected.id;
+      const configAfterDisconnected = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      newCoverage.f11Disconnected = { ...f11Disconnected,
+        configPresent: configAfterDisconnected.connections.some((item) => item.id === deleteDisconnectedId) };
+      const f11ReapedConnect = await cdp.evaluate(`(async () => {
+        const endpoint = ${JSON.stringify({ host: thirdFixture.endpoint.host, port: thirdFixture.endpoint.port, username: thirdFixture.endpoint.username })};
+        const name = ${JSON.stringify(deleteReapedName)};
+        const created = await window.api.connections.save({ name, host: endpoint.host,
+          port: endpoint.port, username: endpoint.username, authType: 'password', password: 'testpass' });
+        const returned = await window.api.session.connect(created.id);
+        const status = (await window.api.session.status()).find((item) => item.id === created.id) || null;
+        return { id: created.id, returned, status };
+      })()`);
+      deleteReapedId = f11ReapedConnect.id;
+      newCoverage.f11ReapedConnect = f11ReapedConnect;
+      thirdFixture.send('disconnect');
+      const f11Reaped = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(f11ReapedConnect.id)};
+        const name = ${JSON.stringify(deleteReapedName)};
+        const codeOf = (error) => {
+          if (error && typeof error.code === 'string') return error.code;
+          const raw = error && error.message != null ? String(error.message) : '';
+          try { return (JSON.parse(raw) || {}).code || null; } catch { return null; }
+        };
+        let reapedStatus = null;
+        await wait(async () => {
+          reapedStatus = (await window.api.session.status()).find((item) => item.id === id) || null;
+          return !!reapedStatus && reapedStatus.state === 'disconnected';
+        }, 'f11 reaped status');
+        let directDisconnect = { ok: false, code: null };
+        try { await window.api.session.disconnect(id); directDisconnect.ok = true; }
+        catch (error) { directDisconnect.code = codeOf(error); }
+        await App.connections.refresh();
+        const toasts = [];
+        const originalToast = App.toast;
+        App.toast = (message, options = {}) => {
+          toasts.push({ message: String(message), type: options.type || 'info', title: options.title || null });
+          return originalToast(message, options);
+        };
+        let deleteError = null;
+        try {
+          const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(id) + '"]');
+          if (!row) throw new Error('Reaped row missing before deletion');
+          row.querySelector('.icon-btn.danger').click();
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'reaped delete confirm open');
+          const confirm = [...document.querySelectorAll('#modal .modal-foot button')]
+            .find((button) => /^(Delete|删除)$/.test(button.textContent.trim()));
+          if (!confirm) throw new Error('Delete confirmation button missing');
+          confirm.click();
+          await wait(() => !App.state.connections.some((item) => item.id === id), 'reaped profile deleted');
+        } catch (error) {
+          deleteError = String(error && error.message ? error.message : error);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        App.toast = originalToast;
+        const secretName = 'srs-tauri:connection:' + id + ':password';
+        const credentialAfter = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName });
+        return { id, name, secretName, reapedStatus, directDisconnect, deleteError, toasts, credentialAfter,
+          remaining: (await window.api.connections.list()).map((item) => item.id),
+          sessionAfter: (await window.api.session.status()).find((item) => item.id === id) || null,
+          uiStatePresent: !!App.state.sessions[id] };
+      })()`);
+      const configAfterReaped = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      newCoverage.f11Reaped = { ...f11Reaped,
+        configPresent: configAfterReaped.connections.some((item) => item.id === f11Reaped.id) };
+      const noErrorToast = (toasts) => Array.isArray(toasts)
+        && !toasts.some((toast) => toast.type === 'error')
+        && toasts.some((toast) => toast.type === 'success');
+      result.checks.f11DeleteClearsDisconnectedAndReapedSessions =
+        f11Disconnected.connectReturned === f11Disconnected.id
+        && f11Disconnected.connectedStatus?.state === 'connected'
+        && f11Disconnected.afterDisconnect?.state === 'disconnected'
+        && f11Disconnected.secondDisconnect.ok === false
+        && f11Disconnected.secondDisconnect.code === 'not_found'
+        && !f11Disconnected.deleteError
+        && noErrorToast(f11Disconnected.toasts)
+        && f11Disconnected.credentialAfter === false
+        && newCoverage.f11Disconnected.configPresent === false
+        && !f11Disconnected.remaining.includes(f11Disconnected.id)
+        && f11Disconnected.sessionAfter === null
+        && f11Disconnected.uiStatePresent === false
+        && f11ReapedConnect.returned === f11ReapedConnect.id
+        && f11ReapedConnect.status?.state === 'connected'
+        && f11Reaped.reapedStatus?.state === 'disconnected'
+        && f11Reaped.directDisconnect.ok === false
+        && f11Reaped.directDisconnect.code === 'not_found'
+        && !f11Reaped.deleteError
+        && noErrorToast(f11Reaped.toasts)
+        && f11Reaped.credentialAfter === false
+        && newCoverage.f11Reaped.configPresent === false
+        && !f11Reaped.remaining.includes(f11Reaped.id)
+        && f11Reaped.sessionAfter === null
+        && f11Reaped.uiStatePresent === false;
+      f11Evidence = { disconnected: newCoverage.f11Disconnected, reaped: newCoverage.f11Reaped };
+    } catch (error) {
+      newCoverage.f11Error = String(error && error.stack ? error.stack : error);
+      result.checks.f11DeleteClearsDisconnectedAndReapedSessions = false;
+    }
+    result.f11Evidence = f11Evidence;
+    newCoverage.browseKeyProfileId = browseKeyProfileId;
+    newCoverage.deleteProfileIds = { disconnected: deleteDisconnectedId, reaped: deleteReapedId };
+
+    // Remove every throwaway profile even if a stage above failed, and leave
+    // the main session active for the restart/screenshot checks.
+    try {
+      const cleanupTemps = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 10000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const overlay = document.getElementById('modal-overlay');
+        if (overlay && !overlay.hidden) {
+          const cancel = [...document.querySelectorAll('#modal .modal-foot button')]
+            .find((button) => /^(Cancel|取消)$/.test(button.textContent.trim()));
+          if (cancel) cancel.click();
+          await wait(() => overlay.hidden, 'cleanup modal close');
+        }
+        const prefixes = ${JSON.stringify([targetSwitchName, clearPasswordName, keyPathName, browseKeyName, deleteDisconnectedName, deleteReapedName])};
+        const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+        const removed = [];
+        const cleanupErrors = [];
+        const list = await window.api.connections.list();
+        for (const item of list) {
+          if (!prefixes.some((prefix) => item.name.startsWith(prefix))) continue;
+          try { await window.api.session.disconnect(item.id); } catch { /* already gone */ }
+          try { await window.api.connections.delete(item.id); removed.push(item.id); }
+          catch (error) { cleanupErrors.push(String(error && error.message ? error.message : error)); }
+        }
+        await App.connections.refresh();
+        if (App.state.sessions[passwordId] && App.state.sessions[passwordId].state === 'connected') {
+          try { await App.connections.setActive(passwordId, { force: true }); }
+          catch (error) { cleanupErrors.push(String(error && error.message ? error.message : error)); }
+        }
+        const remaining = (await window.api.connections.list()).map((item) => ({ id: item.id, name: item.name }));
+        const sessions = await window.api.session.status();
+        return { removed, remaining, cleanupErrors, activeId: App.state.activeId,
+          sessions: sessions.map((item) => ({ id: item.id, state: item.state })) };
+      })()`);
+      newCoverage.cleanup = cleanupTemps;
+      const removedIds = new Set([...(cleanupTemps.removed || [])]);
+      if (clearPasswordProfileId) removedIds.add(clearPasswordProfileId);
+      if (keyPathProfileId) removedIds.add(keyPathProfileId);
+      if (targetProfileId) removedIds.add(targetProfileId);
+      if (browseKeyProfileId) removedIds.add(browseKeyProfileId);
+      if (deleteDisconnectedId) removedIds.add(deleteDisconnectedId);
+      if (deleteReapedId) removedIds.add(deleteReapedId);
+      newCoverage.profileIds = [...removedIds];
+    } catch (error) {
+      newCoverage.cleanupError = String(error && error.stack ? error.stack : error);
+    }
+    // ---- B2 real-interaction acceptance -------------------------------------
+    // Directory maintenance, chunked upload, download, symlink removal and the
+    // exec tab are all driven through the real UI. Every result is also checked
+    // against the fixture root on disk (or the per-run download directory), so a
+    // UI-only illusion cannot satisfy any of these checks.
+    const b2 = { startedAt: new Date().toISOString() };
+    newCoverage.b2 = b2;
+    const mainId = connectionInteraction.connectionId;
+    const b2Stamp = Date.now();
+    const fsPathOf = (remote) => path.join(fixture.endpoint.root, ...String(remote).split('/').filter(Boolean));
+    const lstatOrNull = (remote) => { try { return fs.lstatSync(fsPathOf(remote)); } catch { return null; } };
+    const readOrNull = (remote) => { try { return fs.readFileSync(fsPathOf(remote)); } catch { return null; } };
+
+    // A) Directory maintenance through the toolbar: create (nested), rename,
+    // then delete one empty and one non-empty directory.
+    const dirA = `/b2-dir-${b2Stamp}`;
+    const dirAName = `b2-dir-${b2Stamp}`;
+    const dirARenamedName = `${dirAName}-renamed`;
+    const dirARenamed = `/${dirARenamedName}`;
+    const dirB = `${dirA}/nested`;
+    const dirC = `${dirB}/deep`;
+    const notePath = `${dirC}/note.txt`;
+    const emptyDirName = `b2-empty-${b2Stamp}`;
+    const emptyDir = `/${emptyDirName}`;
+    const dirMain = { dirA, dirARenamed, dirB, dirC, notePath, emptyDir };
+    b2.directory = dirMain;
+    try {
+      await cdp.send('DOM.enable');
+      const createPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const status = await window.api.session.status();
+        const mainId = ${JSON.stringify(mainId)};
+        const live = status.find((item) => item.id === mainId);
+        if (!live || live.state !== 'connected') throw new Error('Main fixture session is not connected');
+        if (App.state.activeId !== mainId || !App.state.sessions[mainId]
+          || App.state.sessions[mainId].state !== 'connected') {
+          await App.connections.setActive(mainId, { force: true });
+        }
+        await wait(() => App.state.activeId === mainId, 'main session active');
+        document.querySelector('.tab[data-tab="files"]').click();
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'files root');
+        const footButtons = () => [...document.querySelectorAll('#modal .modal-foot button')];
+        const titles = [];
+        const promptFor = async (value, label) => {
+          await wait(() => !document.getElementById('modal-overlay').hidden, label + ' modal');
+          const modal = document.getElementById('modal');
+          titles.push(modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '');
+          const input = modal.querySelector('input[type="text"]');
+          if (!input) throw new Error(label + ' prompt input missing');
+          input.value = value;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          const buttons = footButtons();
+          if (buttons.length !== 2) throw new Error(label + ' prompt button count: ' + buttons.length);
+          buttons[1].click();
+          await wait(() => document.getElementById('modal-overlay').hidden, label + ' modal close');
+        };
+        const newFolder = async (name, parent, label) => {
+          document.getElementById('btn-new-dir').click();
+          await promptFor(name, label);
+          await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(parent + '/' + name) + '"]'), label + ' tree node');
+        };
+        const navigate = async (target) => {
+          pathInput.value = target;
+          pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          await wait(() => App.state.cwd === target, 'cwd ' + target);
+        };
+        document.getElementById('btn-new-dir').click();
+        await promptFor(${JSON.stringify(dirAName)}, 'create root folder');
+        await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(dirA)}) + '"]'), 'root folder node');
+        await navigate(${JSON.stringify(dirA)});
+        await newFolder('nested', ${JSON.stringify(dirA)}, 'create nested folder');
+        await navigate(${JSON.stringify(dirB)});
+        await newFolder('deep', ${JSON.stringify(dirB)}, 'create deep folder');
+        await navigate(${JSON.stringify(dirC)});
+        document.getElementById('btn-new-file').click();
+        await promptFor('note.txt', 'create note file');
+        await wait(() => App.state.openFile && App.state.openFile.path === ${JSON.stringify(notePath)}, 'note file open');
+        const noteOpened = { path: App.state.openFile.path, content: App.state.openFile.content, dirty: App.state.openFile.dirty };
+        document.getElementById('btn-close-file').click();
+        await wait(() => App.state.openFile === null, 'note file closed');
+        await navigate('/');
+        const dirRow = document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(dirA)}) + '"]');
+        if (!dirRow) throw new Error('Root folder row missing before rename');
+        dirRow.click();
+        await wait(() => App.state.selectedEntry && App.state.selectedEntry.path === ${JSON.stringify(dirA)}, 'root folder selected');
+        document.getElementById('btn-rename').click();
+        await wait(() => !document.getElementById('modal-overlay').hidden, 'rename modal');
+        const renameInput = document.querySelector('#modal input[type="text"]');
+        if (!renameInput) throw new Error('Rename prompt input missing');
+        const renamePrefill = renameInput.value;
+        renameInput.value = ${JSON.stringify(dirARenamedName)};
+        renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+        titles.push(document.querySelector('#modal .modal-head').textContent);
+        footButtons()[1].click();
+        await wait(() => document.getElementById('modal-overlay').hidden, 'rename modal close');
+        await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(dirARenamed)}) + '"]')
+          && !document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(dirA)}) + '"]'), 'renamed tree node');
+        return { cwd: App.state.cwd, promptTitles: titles, renamePrefill, noteOpened,
+          treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((node) => node.dataset.path),
+          selectedAfterRename: App.state.selectedEntry };
+      })()`);
+      dirMain.create = createPhase;
+      // The folder tree was renamed after the file was written, so the note now
+      // lives under the renamed directory; the pre-rename path must be gone.
+      const renamedNotePath = `${dirARenamed}/nested/deep/note.txt`;
+      dirMain.renamedNotePath = renamedNotePath;
+      dirMain.diskAfterCreate = {
+        originalGone: lstatOrNull(dirA) === null,
+        renamedIsDir: !!lstatOrNull(dirARenamed) && lstatOrNull(dirARenamed).isDirectory(),
+        noteExists: !!lstatOrNull(renamedNotePath),
+        noteSize: lstatOrNull(renamedNotePath) ? lstatOrNull(renamedNotePath).size : null,
+        preRenameNoteGone: lstatOrNull(notePath) === null,
+      };
+      const deletePhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const selectRow = async (path) => {
+          const row = document.querySelector('.tree-node[data-path="' + CSS.escape(path) + '"]');
+          if (!row) throw new Error('Tree row missing: ' + path);
+          row.click();
+          await wait(() => App.state.selectedEntry && App.state.selectedEntry.path === path, 'selected ' + path);
+        };
+        const confirmDelete = async (label) => {
+          await wait(() => !document.getElementById('modal-overlay').hidden, label + ' delete modal');
+          const modal = document.getElementById('modal');
+          const title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+          const message = modal.querySelector('.modal-body') ? modal.querySelector('.modal-body').textContent : '';
+          const buttons = [...modal.querySelectorAll('.modal-foot button')];
+          if (buttons.length !== 2) throw new Error(label + ' confirm button count: ' + buttons.length);
+          const okButton = buttons[buttons.length - 1];
+          const okIsDanger = okButton.classList.contains('danger');
+          okButton.click();
+          await wait(() => document.getElementById('modal-overlay').hidden, label + ' delete modal close');
+          return { title, message, okIsDanger };
+        };
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/', 'root cwd before delete');
+        const toasts = [];
+        const originalToast = App.toast;
+        App.toast = (message, options = {}) => {
+          toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return originalToast(message, options);
+        };
+        try {
+          document.getElementById('btn-new-dir').click();
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'empty folder modal');
+          const input = document.querySelector('#modal input[type="text"]');
+          input.value = ${JSON.stringify(emptyDirName)};
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          [...document.querySelectorAll('#modal .modal-foot button')][1].click();
+          await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(emptyDir)}) + '"]'), 'empty folder node');
+          await selectRow(${JSON.stringify(emptyDir)});
+          document.getElementById('btn-delete').click();
+          const emptyConfirm = await confirmDelete('empty dir');
+          await wait(() => !document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(emptyDir)}) + '"]'), 'empty folder node gone');
+          await selectRow(${JSON.stringify(dirARenamed)});
+          document.getElementById('btn-delete').click();
+          const treeConfirm = await confirmDelete('non-empty dir');
+          await wait(() => !document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(dirARenamed)}) + '"]'), 'tree folder node gone');
+          return { emptyConfirm, treeConfirm, toasts,
+            expectedRemoveTitle: t('remove.title'),
+            expectedDirHint: t('remove.dirPart'),
+            expectedRemoved: t('toast.removed'),
+            treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((node) => node.dataset.path) };
+        } finally { App.toast = originalToast; }
+      })()`);
+      dirMain.delete = deletePhase;
+      dirMain.diskAfterDelete = {
+        emptyGone: lstatOrNull(emptyDir) === null,
+        treeGone: lstatOrNull(dirARenamed) === null,
+        nestedGone: lstatOrNull(`${dirARenamed}/nested`) === null,
+        noteGone: lstatOrNull(`${dirARenamed}/nested/deep/note.txt`) === null,
+        preRenameNoteGone: lstatOrNull(notePath) === null,
+      };
+      const created = dirMain.create || {};
+      const deleted = dirMain.delete || {};
+      const diskCreate = dirMain.diskAfterCreate;
+      const diskDelete = dirMain.diskAfterDelete;
+      result.checks.directoryMaintenanceRoundTrip = !!createPhase && !!deletePhase
+        && created.cwd === '/'
+        && created.renamePrefill === dirAName
+        && created.noteOpened.path === notePath && created.noteOpened.content === ''
+        && created.noteOpened.dirty === false
+        && created.treePaths.includes(dirARenamed)
+        && !created.treePaths.includes(dirA)
+        && diskCreate.originalGone === true
+        && diskCreate.renamedIsDir === true && diskCreate.noteExists === true && diskCreate.noteSize === 0
+        && diskCreate.preRenameNoteGone === true
+        && deleted.emptyConfirm.title === deleted.expectedRemoveTitle
+        && deleted.emptyConfirm.message.includes(emptyDirName)
+        && deleted.emptyConfirm.okIsDanger === true
+        && deleted.treeConfirm.title === deleted.expectedRemoveTitle
+        && deleted.treeConfirm.message.includes(dirARenamedName)
+        && deleted.treeConfirm.message.includes(deleted.expectedDirHint.trim())
+        && diskDelete.emptyGone === true && diskDelete.treeGone === true
+        && diskDelete.nestedGone === true && diskDelete.noteGone === true
+        && !deleted.treePaths.includes(dirARenamed)
+        && deleted.toasts.every((toast) => toast.type !== 'error')
+        && deleted.toasts.some((toast) => toast.message === deleted.expectedRemoved);
+    } catch (error) {
+      dirMain.error = String(error && error.stack ? error.stack : error);
+      result.checks.directoryMaintenanceRoundTrip = false;
+    }
+
+    // B) Chunked upload through the hidden file input: three files of different
+    // sizes (one above 1 MiB) are pushed by CDP into #upload-input, then the
+    // same remote name is uploaded again to force the overwrite confirmation
+    // (cancel keeps the old bytes, confirm replaces them).
+    const uploadSmallName = `b2-upload-small-${b2Stamp}.txt`;
+    const uploadMediumName = `b2-upload-medium-${b2Stamp}.bin`;
+    const uploadLargeName = `b2-upload-large-${b2Stamp}.bin`;
+    const smallA = Buffer.from(`b2 upload first revision ${b2Stamp}\n`);
+    const smallB = Buffer.from(`b2 upload second revision ${b2Stamp} ${'x'.repeat(96)}\n`);
+    const mediumContent = deterministicBytes(200 * 1024, 17);
+    const largeContent = deterministicBytes(Math.floor(1.25 * 1024 * 1024), 29);
+    const upload = { names: { small: uploadSmallName, medium: uploadMediumName, large: uploadLargeName },
+      sizes: { smallA: smallA.length, smallB: smallB.length, medium: mediumContent.length, large: largeContent.length },
+      smallShaA: sha256Buffer(smallA), smallShaB: sha256Buffer(smallB),
+      mediumSha: sha256Buffer(mediumContent), largeSha: sha256Buffer(largeContent) };
+    b2.upload = upload;
+    try {
+      tempUploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'srs-accept-upload-'));
+      const sourceDir = (label, name, content) => {
+        const dir = path.join(tempUploadDir, label);
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, name);
+        fs.writeFileSync(file, content);
+        return file;
+      };
+      const uploadFirst = sourceDir('a', uploadSmallName, smallA);
+      const uploadCancel = sourceDir('b', uploadSmallName, smallB);
+      const uploadConfirm = sourceDir('c', uploadSmallName, smallB);
+      const uploadMedium = sourceDir('a', uploadMediumName, mediumContent);
+      const uploadLarge = sourceDir('a', uploadLargeName, largeContent);
+      upload.sources = { first: uploadFirst, cancel: uploadCancel, confirm: uploadConfirm,
+        medium: uploadMedium, large: uploadLarge, dir: tempUploadDir };
+      const selectFileInput = async (files) => {
+        const documentNode = await cdp.send('DOM.getDocument', { depth: 1 });
+        const node = await cdp.send('DOM.querySelector', { nodeId: documentNode.root.nodeId, selector: '#upload-input' });
+        if (!node.nodeId) throw new Error('#upload-input was not found in the file toolbar');
+        await cdp.send('DOM.setFileInputFiles', { files, nodeId: node.nodeId });
+      };
+
+      const uploadSetup = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        document.querySelector('.tab[data-tab="files"]').click();
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'files root before upload');
+        window.__srsB2Upload = { toasts: [], samples: [], originalToast: App.toast, timer: null };
+        App.toast = (message, options = {}) => {
+          window.__srsB2Upload.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2Upload.originalToast(message, options);
+        };
+        window.__srsB2Upload.timer = setInterval(() => {
+          const wrap = document.getElementById('upload-progress');
+          const text = document.getElementById('upload-progress-text');
+          const bar = document.getElementById('upload-progress-bar');
+          window.__srsB2Upload.samples.push({ hidden: wrap ? wrap.hidden : null,
+            text: text ? text.textContent : null, value: bar ? Number(bar.value) : null });
+        }, 10);
+        return { cwd: App.state.cwd, uploading: App.files._uploading };
+      })()`);
+      upload.setup = uploadSetup;
+      await selectFileInput([uploadFirst, uploadMedium, uploadLarge]);
+      const uploadDone = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const names = ${JSON.stringify([uploadSmallName, uploadMediumName, uploadLargeName])};
+        try {
+          await wait(() => !App.files._uploading
+            && window.__srsB2Upload.toasts.some((toast) => toast.type === 'success'), 'multi-file upload');
+          await wait(() => names.every((name) => !!document.querySelector('.tree-node[data-path="/' + CSS.escape(name) + '"]')), 'uploaded tree entries');
+        } finally {
+          const state = window.__srsB2Upload;
+          clearInterval(state.timer);
+          App.toast = state.originalToast;
+        }
+        const state = window.__srsB2Upload;
+        return { toasts: state.toasts,
+          progressSeen: state.samples.some((sample) => sample.hidden === false && !!sample.text && /%/.test(sample.text)),
+          progressNamed: state.samples.some((sample) => sample.hidden === false && !!sample.text
+            && sample.text.includes(${JSON.stringify(uploadSmallName)})),
+          progressMax: state.samples.reduce((max, sample) => Math.max(max, sample.value || 0), 0),
+          progressFinished: state.samples.some((sample) => sample.hidden === false && sample.value === 100),
+          sampleCount: state.samples.length,
+          samples: state.samples.filter((sample, index) => index % 10 === 0).slice(0, 24),
+          treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((node) => node.dataset.path),
+          progressHiddenAfter: document.getElementById('upload-progress').hidden,
+          expectedDone: t('upload.done', { n: 3 }),
+          uploading: App.files._uploading };
+      })()`);
+      upload.done = uploadDone;
+      const uploadSmall = readOrNull(`/${uploadSmallName}`);
+      const uploadMediumRemote = readOrNull(`/${uploadMediumName}`);
+      const uploadLargeRemote = readOrNull(`/${uploadLargeName}`);
+      upload.disk = {
+        small: uploadSmall ? { size: uploadSmall.length, sha256: sha256Buffer(uploadSmall) } : null,
+        medium: uploadMediumRemote ? { size: uploadMediumRemote.length, sha256: sha256Buffer(uploadMediumRemote) } : null,
+        large: uploadLargeRemote ? { size: uploadLargeRemote.length, sha256: sha256Buffer(uploadLargeRemote) } : null,
+        partFiles: fs.readdirSync(fixture.endpoint.root).filter((name) => name.endsWith('.part')),
+      };
+      await cdp.evaluate(`(async () => {
+        window.__srsB2Overwrite = { toasts: [], originalToast: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsB2Overwrite.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2Overwrite.originalToast(message, options);
+        };
+        return true;
+      })()`);
+      await selectFileInput([uploadCancel]);
+      const uploadCancelPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        let title = '';
+        let message = '';
+        try {
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'upload overwrite confirm');
+          const modal = document.getElementById('modal');
+          title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+          message = modal.querySelector('.modal-body') ? modal.querySelector('.modal-body').textContent : '';
+          const buttons = [...modal.querySelectorAll('.modal-foot button')];
+          if (buttons.length !== 2) throw new Error('upload overwrite button count: ' + buttons.length);
+          const cancel = buttons.find((button) => /^(Cancel|取消)$/.test(button.textContent.trim()));
+          if (!cancel) throw new Error('upload overwrite cancel button missing');
+          cancel.click();
+          await wait(() => document.getElementById('modal-overlay').hidden, 'upload overwrite closed');
+          await wait(() => !App.files._uploading, 'upload cancelled');
+        } finally {
+          App.toast = window.__srsB2Overwrite.originalToast;
+        }
+        const state = window.__srsB2Overwrite;
+        return { title, message, toasts: state.toasts,
+          expectedTitle: t('upload.conflict.title'),
+          expectedPartial: t('upload.partial', { ok: 0, failed: 0, skipped: 1 }) };
+      })()`);
+      upload.cancelPhase = uploadCancelPhase;
+      upload.diskAfterCancel = (() => {
+        const file = readOrNull(`/${uploadSmallName}`);
+        return file ? { size: file.length, sha256: sha256Buffer(file) } : null;
+      })();
+
+      await cdp.evaluate(`(async () => {
+        window.__srsB2OverwriteConfirm = { toasts: [], originalToast: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsB2OverwriteConfirm.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2OverwriteConfirm.originalToast(message, options);
+        };
+        return true;
+      })()`);
+      await selectFileInput([uploadConfirm]);
+      const uploadConfirmPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        let title = '';
+        try {
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'upload overwrite confirm (accept)');
+          const modal = document.getElementById('modal');
+          title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+          const buttons = [...modal.querySelectorAll('.modal-foot button')];
+          const ok = buttons.find((button) => button.classList.contains('danger')) || buttons[buttons.length - 1];
+          if (!ok) throw new Error('upload overwrite accept button missing');
+          ok.click();
+          await wait(() => document.getElementById('modal-overlay').hidden, 'upload overwrite accept closed');
+          await wait(() => !App.files._uploading
+            && window.__srsB2OverwriteConfirm.toasts.some((toast) => toast.type === 'success'), 'upload overwrite finished');
+        } finally {
+          App.toast = window.__srsB2OverwriteConfirm.originalToast;
+        }
+        return { title, toasts: window.__srsB2OverwriteConfirm.toasts,
+          expectedDone: t('upload.done', { n: 1 }) };
+      })()`);
+      upload.confirmPhase = uploadConfirmPhase;
+      upload.diskAfterConfirm = (() => {
+        const file = readOrNull(`/${uploadSmallName}`);
+        return file ? { size: file.length, sha256: sha256Buffer(file) } : null;
+      })();
+      upload.partFilesAfter = fs.readdirSync(fixture.endpoint.root).filter((name) => name.endsWith('.part'));
+      result.checks.uploadViaFileInput = !!uploadDone && !!uploadCancelPhase && !!uploadConfirmPhase
+        && upload.setup.cwd === '/'
+        && uploadDone.uploading === false && uploadDone.progressHiddenAfter === true
+        && uploadDone.progressSeen === true && uploadDone.progressNamed === true
+        && uploadDone.progressMax >= 1
+        && uploadDone.sampleCount > 0
+        && uploadDone.toasts.some((toast) => toast.type === 'success' && toast.message === uploadDone.expectedDone)
+        && uploadDone.toasts.every((toast) => toast.type !== 'error')
+        && [uploadSmallName, uploadMediumName, uploadLargeName].every((name) => uploadDone.treePaths.includes(`/${name}`))
+        && upload.disk.small && upload.disk.small.size === smallA.length && upload.disk.small.sha256 === upload.smallShaA
+        && upload.disk.medium && upload.disk.medium.size === mediumContent.length && upload.disk.medium.sha256 === upload.mediumSha
+        && upload.disk.large && upload.disk.large.size === largeContent.length && upload.disk.large.sha256 === upload.largeSha
+        && upload.disk.large.size > 1024 * 1024
+        && upload.disk.partFiles.length === 0
+        // Cancel keeps the first revision untouched.
+        && uploadCancelPhase.title === uploadCancelPhase.expectedTitle
+        && uploadCancelPhase.message.includes(uploadSmallName)
+        && upload.diskAfterCancel && upload.diskAfterCancel.sha256 === upload.smallShaA
+        && uploadCancelPhase.toasts.some((toast) => toast.message === uploadCancelPhase.expectedPartial)
+        && uploadCancelPhase.toasts.every((toast) => toast.type !== 'success')
+        // Confirm replaces the bytes with the second revision.
+        && uploadConfirmPhase.title === uploadCancelPhase.expectedTitle
+        && upload.diskAfterConfirm && upload.diskAfterConfirm.size === smallB.length
+        && upload.diskAfterConfirm.sha256 === upload.smallShaB
+        && uploadConfirmPhase.toasts.some((toast) => toast.type === 'success' && toast.message === uploadConfirmPhase.expectedDone)
+        && upload.partFilesAfter.length === 0;
+    } catch (error) {
+      upload.error = String(error && error.stack ? error.stack : error);
+      result.checks.uploadViaFileInput = false;
+    }
+
+    // C) Download into SRS_DOWNLOAD_DIR: the backend writes the remote bytes
+    // into this run's evidence tree and the UI reports that path. A second
+    // download of the same name must ask before overwriting: cancel keeps the
+    // tampered local copy, confirm restores the remote bytes.
+    const downloadName = `b2-download-${b2Stamp}.txt`;
+    const downloadRemote = `/${downloadName}`;
+    const downloadContent = Buffer.from(Array.from({ length: 1400 }, (_, i) => `download line ${i} ${'d'.repeat(40)}`).join('\n') + '\n');
+    const downloadLocal = path.join(downloadDir, downloadName);
+    const download = { remotePath: downloadRemote, localPath: downloadLocal, dir: downloadDir,
+      remoteBytes: downloadContent.length, remoteSha256: sha256Buffer(downloadContent) };
+    b2.download = download;
+    try {
+      fs.writeFileSync(fsPathOf(downloadRemote), downloadContent);
+      const downloadPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const remote = ${JSON.stringify(downloadRemote)};
+        const name = ${JSON.stringify(downloadName)};
+        document.querySelector('.tab[data-tab="files"]').click();
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'files root before download');
+        document.getElementById('btn-refresh').click();
+        await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(remote) + '"]'), 'download fixture listed');
+        const row = document.querySelector('.tree-node[data-path="' + CSS.escape(remote) + '"]');
+        App.files.select({ path: remote, name, type: 'file' }, row);
+        const dirInfo = await window.api.fs.downloadDir();
+        window.__srsB2Download = { toasts: [], originalToast: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsB2Download.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2Download.originalToast(message, options);
+        };
+        let title = '';
+        let message = '';
+        let toasts = [];
+        try {
+          document.getElementById('btn-download').click();
+          await wait(() => window.__srsB2Download.toasts.some((toast) => toast.type === 'success'), 'download success toast');
+        } finally {
+          App.toast = window.__srsB2Download.originalToast;
+          toasts = window.__srsB2Download.toasts;
+        }
+        return { toasts, dir: dirInfo.dir, statusRight: document.getElementById('status-right').textContent,
+          statusText: document.getElementById('status-text').textContent,
+          expectedDirStatus: t('download.dir', { dir: dirInfo.dir }),
+          expectedTitle: t('toast.downloaded.title', { size: fmtBytes(${downloadContent.length}) }),
+          localPathReported: toasts.filter((toast) => toast.type === 'success').map((toast) => toast.message) };
+      })()`);
+      download.first = downloadPhase;
+      const localAfterFirst = fs.existsSync(downloadLocal) ? fs.readFileSync(downloadLocal) : null;
+      download.diskAfterFirst = localAfterFirst ? { size: localAfterFirst.length, sha256: sha256Buffer(localAfterFirst) } : null;
+
+      // Tamper with the local copy so the cancel/confirm paths are observable.
+      const tampered = Buffer.from(`tampered local copy ${b2Stamp}\n`);
+      fs.writeFileSync(downloadLocal, tampered);
+      const cancelPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        window.__srsB2DownloadCancel = { toasts: [], originalToast: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsB2DownloadCancel.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2DownloadCancel.originalToast(message, options);
+        };
+        let title = '';
+        let message = '';
+        try {
+          document.getElementById('btn-download').click();
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'download overwrite confirm');
+          const modal = document.getElementById('modal');
+          title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+          message = modal.querySelector('.modal-body') ? modal.querySelector('.modal-body').textContent : '';
+          const buttons = [...modal.querySelectorAll('.modal-foot button')];
+          if (buttons.length !== 2) throw new Error('download overwrite button count: ' + buttons.length);
+          const cancel = buttons.find((button) => /^(Cancel|取消)$/.test(button.textContent.trim()));
+          if (!cancel) throw new Error('download overwrite cancel button missing');
+          cancel.click();
+          await wait(() => document.getElementById('modal-overlay').hidden, 'download overwrite closed');
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        } finally {
+          App.toast = window.__srsB2DownloadCancel.originalToast;
+        }
+        return { title, message, toasts: window.__srsB2DownloadCancel.toasts,
+          expectedTitle: t('download.conflict.title'),
+          statusRight: document.getElementById('status-right').textContent,
+          statusText: document.getElementById('status-text').textContent };
+      })()`);
+      download.cancelPhase = cancelPhase;
+      const localAfterCancel = fs.readFileSync(downloadLocal);
+      download.diskAfterCancel = { size: localAfterCancel.length, sha256: sha256Buffer(localAfterCancel) };
+      download.tamperedSha256 = sha256Buffer(tampered);
+
+      const confirmPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        window.__srsB2DownloadConfirm = { toasts: [], originalToast: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsB2DownloadConfirm.toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return window.__srsB2DownloadConfirm.originalToast(message, options);
+        };
+        let title = '';
+        try {
+          document.getElementById('btn-download').click();
+          await wait(() => !document.getElementById('modal-overlay').hidden, 'download overwrite confirm (accept)');
+          const modal = document.getElementById('modal');
+          title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+          const buttons = [...modal.querySelectorAll('.modal-foot button')];
+          const ok = buttons.find((button) => button.classList.contains('danger')) || buttons[buttons.length - 1];
+          if (!ok) throw new Error('download overwrite accept button missing');
+          ok.click();
+          await wait(() => document.getElementById('modal-overlay').hidden, 'download overwrite accept closed');
+          await wait(() => window.__srsB2DownloadConfirm.toasts.some((toast) => toast.type === 'success'), 'download overwrite success');
+        } finally {
+          App.toast = window.__srsB2DownloadConfirm.originalToast;
+        }
+        return { title, toasts: window.__srsB2DownloadConfirm.toasts,
+          expectedTitle: t('download.conflict.title') };
+      })()`);
+      download.confirmPhase = confirmPhase;
+      const localAfterConfirm = fs.readFileSync(downloadLocal);
+      download.diskAfterConfirm = { size: localAfterConfirm.length, sha256: sha256Buffer(localAfterConfirm) };
+      download.partFiles = fs.existsSync(downloadDir)
+        ? fs.readdirSync(downloadDir).filter((name) => name.endsWith('.part')) : [];
+      const downloadSuccess = download.first.toasts.find((toast) => toast.type === 'success') || null;
+      result.checks.downloadWritesLocalFile = !!downloadPhase && !!cancelPhase && !!confirmPhase
+        && download.first.dir === downloadDir
+        && download.first.statusRight === download.first.expectedDirStatus
+        && !!downloadSuccess
+        && downloadSuccess.message.includes(downloadDir)
+        && downloadSuccess.message.endsWith(downloadName)
+        && downloadSuccess.title === download.first.expectedTitle
+        && download.diskAfterFirst && download.diskAfterFirst.size === downloadContent.length
+        && download.diskAfterFirst.sha256 === download.remoteSha256
+        && cancelPhase.title === cancelPhase.expectedTitle
+        && cancelPhase.message.includes(downloadName)
+        && download.diskAfterCancel.sha256 === download.tamperedSha256
+        && cancelPhase.toasts.length === 0
+        && confirmPhase.title === confirmPhase.expectedTitle
+        && confirmPhase.toasts.some((toast) => toast.type === 'success')
+        && download.diskAfterConfirm.size === downloadContent.length
+        && download.diskAfterConfirm.sha256 === download.remoteSha256
+        && download.partFiles.length === 0;
+    } catch (error) {
+      download.error = String(error && error.stack ? error.stack : error);
+      result.checks.downloadWritesLocalFile = false;
+    }
+
+    // D) Symlink removal: the fixture control channel creates the link on the
+    // server side (a junction on Windows, so no symlink privilege is needed).
+    // Deleting it through the toolbar must unlink only the link; the target
+    // directory and the file inside it have to survive.
+    const linkTargetDir = `/b2-symlink-target-${b2Stamp}`;
+    const linkTargetFile = `${linkTargetDir}/inside.txt`;
+    const linkPath = `/b2-symlink-${b2Stamp}`;
+    const linkTargetContent = Buffer.from(`symlink target payload ${b2Stamp}\n`);
+    const symlink = { targetDir: linkTargetDir, targetFile: linkTargetFile, link: linkPath,
+      targetSha256: sha256Buffer(linkTargetContent) };
+    b2.symlink = symlink;
+    try {
+      fs.mkdirSync(fsPathOf(linkTargetDir), { recursive: true });
+      fs.writeFileSync(fsPathOf(linkTargetFile), linkTargetContent);
+      fixture.send(`symlink ${linkTargetDir} ${linkPath}`);
+      const linkDeadline = Date.now() + 10000;
+      while (lstatOrNull(linkPath) === null && Date.now() < linkDeadline) await sleep(100);
+      symlink.createdOnDisk = !!lstatOrNull(linkPath) && lstatOrNull(linkPath).isSymbolicLink();
+      if (!symlink.createdOnDisk) throw new Error(`Fixture could not create the symlink ${linkPath}`);
+      const symlinkPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 25000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const link = ${JSON.stringify(linkPath)};
+        document.querySelector('.tab[data-tab="files"]').click();
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'files root before symlink');
+        document.getElementById('btn-refresh').click();
+        await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(link) + '"]'), 'symlink tree entry');
+        const entries = (await window.api.fs.list(${JSON.stringify(mainId)}, '/')).entries;
+        const entry = entries.find((item) => item.path === link) || null;
+        const node = document.querySelector('.tree-node[data-path="' + CSS.escape(link) + '"]');
+        const iconNode = node ? node.querySelector('.ticon') : null;
+        App.files.select(entry, node);
+        await wait(() => App.state.selectedEntry && App.state.selectedEntry.path === link, 'symlink selected');
+        document.getElementById('btn-delete').click();
+        await wait(() => !document.getElementById('modal-overlay').hidden, 'symlink delete confirm');
+        const modal = document.getElementById('modal');
+        const title = modal.querySelector('.modal-head') ? modal.querySelector('.modal-head').textContent : '';
+        const message = modal.querySelector('.modal-body') ? modal.querySelector('.modal-body').textContent : '';
+        const buttons = [...modal.querySelectorAll('.modal-foot button')];
+        if (buttons.length !== 2) throw new Error('symlink delete button count: ' + buttons.length);
+        buttons[buttons.length - 1].click();
+        await wait(() => document.getElementById('modal-overlay').hidden, 'symlink delete closed');
+        await wait(() => !document.querySelector('.tree-node[data-path="' + CSS.escape(link) + '"]'), 'symlink node gone');
+        return { entryType: entry ? entry.type : null, iconClass: iconNode ? iconNode.className : null,
+          title, message, expectedTitle: t('remove.title'),
+          expectedHint: t('files.symlink.removeHint').trim(),
+          treePaths: [...document.querySelectorAll('#tree > li > .tree-node')].map((item) => item.dataset.path),
+          deletedToastExpected: t('toast.removed') };
+      })()`);
+      symlink.ui = symlinkPhase;
+      symlink.diskAfterDelete = {
+        linkGone: lstatOrNull(linkPath) === null,
+        targetDirExists: !!lstatOrNull(linkTargetDir) && lstatOrNull(linkTargetDir).isDirectory(),
+        targetFile: readOrNull(linkTargetFile) ? sha256Buffer(readOrNull(linkTargetFile)) : null,
+      };
+      result.checks.symlinkRemoveKeepsTarget = symlink.createdOnDisk === true
+        && symlinkPhase.entryType === 'symlink'
+        && /(^|\s)link(\s|$)/.test(symlinkPhase.iconClass || '')
+        && symlinkPhase.title === symlinkPhase.expectedTitle
+        && symlinkPhase.message.includes(symlinkPhase.expectedHint)
+        && !symlinkPhase.treePaths.includes(linkPath)
+        && symlink.diskAfterDelete.linkGone === true
+        && symlink.diskAfterDelete.targetDirExists === true
+        && symlink.diskAfterDelete.targetFile === symlink.targetSha256;
+    } catch (error) {
+      symlink.error = String(error && error.stack ? error.stack : error);
+      result.checks.symlinkRemoveKeepsTarget = false;
+    }
+
+    // E) Exec tab: each command goes through the real input/Run button and the
+    // rendered status/notice/output are asserted. The harness only tightens the
+    // documented per-request budget (timeout 1.2 s, 1 KiB capture) so the
+    // timeout and truncation paths are reachable in a few seconds; both values
+    // are restored inside the page afterwards.
+    const execEchoText = `b2-exec-echo-${b2Stamp}`;
+    const exec = { echoText: execEchoText, timeoutMs: 1200, maxBytes: 1024 };
+    b2.exec = exec;
+    try {
+      const execPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 90000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        document.querySelector('.tab[data-tab="exec"]').click();
+        await wait(() => !document.getElementById('view-exec').hidden && !App.exec._running, 'exec tab visible');
+        const input = document.getElementById('exec-command');
+        const runButton = document.getElementById('btn-exec-run');
+        const read = () => ({
+          status: document.getElementById('exec-status').textContent,
+          statusClass: document.getElementById('exec-status').className,
+          duration: document.getElementById('exec-duration').textContent,
+          notice: document.getElementById('exec-notice').textContent,
+          noticeClass: document.getElementById('exec-notice').className,
+          noticeHidden: document.getElementById('exec-notice').hidden,
+          output: document.getElementById('exec-output').textContent,
+          outputHidden: document.getElementById('exec-output').hidden,
+          metaHidden: document.getElementById('exec-meta').hidden,
+        });
+        const run = async (command) => {
+          input.value = command;
+          runButton.click();
+          await wait(() => !App.exec._running && App.exec._last && App.exec._last.command === command, 'exec finished: ' + command);
+          const last = App.exec._last;
+          return { command, ...read(),
+            resultCode: last && last.result ? last.result.code : null,
+            resultTruncated: last && last.result ? last.result.truncated : null,
+            errorCode: last && last.error ? App.errCode(last.error) : null,
+            errorMessage: last && last.error ? App.errMsg(last.error) : null };
+        };
+        const echo = await run('echo ' + ${JSON.stringify(execEchoText)});
+        const exitSeven = await run('exit 7');
+        const stderr = await run('stderr hello');
+        const realTimeout = App.exec.TIMEOUT_MS;
+        const realMaxBytes = App.exec.MAX_BYTES;
+        let timedOut = null;
+        let truncated = null;
+        try {
+          App.exec.TIMEOUT_MS = ${exec.timeoutMs};
+          const started = performance.now();
+          timedOut = await run('sleep 5');
+          timedOut.elapsedMs = Math.round(performance.now() - started);
+        } finally { App.exec.TIMEOUT_MS = realTimeout; }
+        try {
+          App.exec.MAX_BYTES = ${exec.maxBytes};
+          truncated = await run('yes 262144');
+        } finally { App.exec.MAX_BYTES = realMaxBytes; }
+        const statuses = await window.api.session.status();
+        const active = statuses.find((item) => item.id === App.state.activeId) || null;
+        return { echo, exitSeven, stderr, timedOut, truncated,
+          tabVisible: !document.getElementById('view-exec').hidden,
+          uiTimeoutMs: App.exec.TIMEOUT_MS, uiMaxBytes: App.exec.MAX_BYTES,
+          sessionState: active ? active.state : null,
+          expected: {
+            exit0: t('exec.exit', { code: 0 }),
+            exit7: t('exec.exit', { code: 7 }),
+            failed: t('exec.failed'),
+            timeout: t('exec.timeout'),
+            truncated: t('exec.truncated'),
+            stderrLabel: t('exec.stderrLabel'),
+            noOutput: t('exec.noOutput'),
+            running: t('exec.running'),
+          } };
+      })()`);
+      exec.evidence = execPhase;
+      const expected = execPhase.expected;
+      result.checks.execTabRoundTrip = execPhase.tabVisible === true
+        && execPhase.uiTimeoutMs === 30000 && execPhase.uiMaxBytes === 1024 * 1024
+        && execPhase.sessionState === 'connected'
+        // echo: stdout plus a clean exit 0
+        && execPhase.echo.metaHidden === false && execPhase.echo.outputHidden === false
+        && execPhase.echo.output === `${execEchoText}\n`
+        && execPhase.echo.resultCode === 0 && execPhase.echo.errorCode === null
+        && execPhase.echo.status === expected.exit0 && execPhase.echo.statusClass.includes('ok')
+        && execPhase.echo.noticeHidden === true
+        // nonzero exit code is reported, not treated as an error
+        && execPhase.exitSeven.resultCode === 7 && execPhase.exitSeven.errorCode === null
+        && execPhase.exitSeven.status === expected.exit7
+        && execPhase.exitSeven.statusClass.includes('err')
+        && execPhase.exitSeven.output === expected.noOutput
+        // stderr is labelled and kept separate from stdout
+        && execPhase.stderr.resultCode === 0
+        && execPhase.stderr.output === `${expected.stderrLabel}\nhello\n`
+        && execPhase.stderr.noticeHidden === true
+        // bounded wait: the timeout notice, before the 5 s command would finish
+        && execPhase.timedOut.errorCode === 'ETIMEDOUT'
+        && execPhase.timedOut.status === expected.failed
+        && execPhase.timedOut.notice === expected.timeout
+        && execPhase.timedOut.noticeClass.includes('warn')
+        && execPhase.timedOut.noticeHidden === false
+        && execPhase.timedOut.elapsedMs >= 800 && execPhase.timedOut.elapsedMs <= 5000
+        // byte budget: truncation notice and exactly 1 KiB captured
+        && execPhase.truncated.resultCode === 0 && execPhase.truncated.resultTruncated === true
+        && execPhase.truncated.status === expected.exit0
+        && execPhase.truncated.output.length === 1024
+        && execPhase.truncated.notice === expected.truncated
+        && execPhase.truncated.noticeClass.includes('warn')
+        && execPhase.truncated.noticeHidden === false
+        // the session survives a timed-out command
+        && execPhase.sessionState === 'connected';
+      const execScreenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      const execScreenshotPath = path.join(evidenceDir, 'window-exec.png');
+      fs.writeFileSync(execScreenshotPath, Buffer.from(execScreenshot.data, 'base64'));
+      exec.screenshot = execScreenshotPath;
+      await cdp.evaluate(`document.querySelector('.tab[data-tab="files"]').click()`);
+    } catch (error) {
+      exec.error = String(error && error.stack ? error.stack : error);
+      result.checks.execTabRoundTrip = false;
+    }
+
+    newCoverage.finishedAt = new Date().toISOString();
+
+    const screenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    const screenshotPath = path.join(evidenceDir, 'window.png');
+    fs.writeFileSync(screenshotPath, Buffer.from(screenshot.data, 'base64'));
+    result.screenshot = screenshotPath;
+    result.screenshotSha256 = sha256(screenshotPath);
+
+    await sleep(5000);
+    result.processAfterStability = processInfo(child.pid);
+    result.checks.stableForFiveSeconds = child.exitCode === null && child.signalCode === null
+      && result.processAfterStability.found && result.processAfterStability.responding;
+
+    closeWindow(result.process.mainWindowHandle);
+    result.exit = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Application did not exit within 15 seconds after WM_CLOSE')), 15000);
+      child.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
+    });
+    result.checks.gracefulClose = result.exit.code === 0 && result.exit.signal === null;
+    result.firstExit = result.exit;
+
+    child = spawn(exe, [], { cwd: path.dirname(exe), env, windowsHide: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    result.secondPid = child.pid;
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { if (result.stdout.length < 65536) result.stdout += chunk; });
+    child.stderr.on('data', (chunk) => { if (result.stderr.length < 65536) result.stderr += chunk; });
+    const secondTarget = await findPageTarget(child);
+    secondCdp = new Cdp(secondTarget.webSocketDebuggerUrl);
+    await secondCdp.connect();
+    await secondCdp.send('Runtime.enable');
+    await secondCdp.send('Page.enable');
+    await secondCdp.send('Log.enable');
+    const restored = await secondCdp.evaluate(`(async () => {
+      const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+      const keyId = ${JSON.stringify(keyFormInteraction.profile.id)};
+      const wait = async (predicate, label, timeout = 25000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      await wait(() => window.App && App.state.connections.length === 2, 'persisted connections load');
+      await wait(async () => (await window.api.session.status()).some((session) => session.id === passwordId && session.state === 'connected'), 'session restart recovery');
+      const theme = await window.api.settings.get('ui.theme');
+      const lang = await window.api.settings.get('ui.lang');
+      const recent = await window.api.settings.get('recentFiles', []);
+      // Persisted definitions are replayed asynchronously on the second
+      // launch, so a single list call can observe an empty array. Poll until
+      // the definition is restored instead of indexing forwards[0] blindly.
+      let forwards = [];
+      await wait(async () => {
+        forwards = await window.api.forward.list(passwordId);
+        return forwards.length > 0;
+      }, 'persisted forward list');
+      const windowState = await window.api.window.state();
+      const sessions = await window.api.session.status();
+      const passwordSecretName = 'srs-tauri:connection:' + passwordId + ':password';
+      const keySecretName = 'srs-tauri:connection:' + keyId + ':privateKey';
+      const passwordSecretBefore = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: passwordSecretName });
+      const keySecretBefore = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: keySecretName });
+      await App.connections.setActive(passwordId);
+      document.querySelector('.tab[data-tab="ports"]').click();
+      // App.ports.refresh() is asynchronous, so the table row appears after
+      // the tab click returns. Poll until both the app state and the rendered
+      // row reflect the restored definition before asserting on it.
+      await wait(() => (App.state.forwards || []).some((forward) => forward.id === forwards[0].id)
+        && !!document.querySelector('#ports-body tr[data-fid="' + CSS.escape(forwards[0].id) + '"]'),
+      'persisted forward row before active-tunnel deletion');
+      const activeRow = document.querySelector('#ports-body tr[data-fid="' + CSS.escape(forwards[0].id) + '"]');
+      if (!activeRow) throw new Error('Persisted forward row missing before active-tunnel deletion');
+      window.__srsAcceptanceForwardToasts = [];
+      const originalToast = App.toast;
+      App.toast = (message, options = {}) => {
+        window.__srsAcceptanceForwardToasts.push({ message: String(message), type: options.type || 'info' });
+        return originalToast(message, options);
+      };
+      try {
+        activeRow.querySelector('.fwd-actions button').click();
+        await wait(async () => (await window.api.forward.list(passwordId))
+          .some((forward) => forward.id === forwards[0].id && forward.status === 'active'), 'active tunnel before deletion');
+      } finally { App.toast = originalToast; }
+      const activeForwardBeforeDelete = (await window.api.forward.list(passwordId))
+        .find((forward) => forward.id === forwards[0].id);
+      const sessionStatusBeforeDelete = await window.api.session.status();
+      return { theme, lang, recent, forwards, windowState, sessions, passwordSecretBefore, keySecretBefore,
+        activeForwardBeforeDelete, sessionStatusBeforeDelete };
+    })()`);
+    const restartedConfigPath = findFile(dataRoot, 'config.json');
+    const restartedConfig = JSON.parse(fs.readFileSync(restartedConfigPath, 'utf8'));
+    const restartedPasswordConfig = restartedConfig.connections.find((item) => item.id === connectionInteraction.connectionId);
+    const restartedKeyConfig = restartedConfig.connections.find((item) => item.id === keyFormInteraction.profile.id);
+    result.restartRecovery = { theme: restored.theme, lang: restored.lang,
+      recent: restored.recent, windowState: restored.windowState, sessions: restored.sessions,
+      forwards: restored.forwards.map((forward) => ({ id: forward.id, status: forward.status, group: forward.group,
+        bindPort: forward.bindPort, configuredBindPort: forward.configuredBindPort })),
+      activeForwardBeforeDelete: restored.activeForwardBeforeDelete,
+      sessionStatusBeforeDelete: restored.sessionStatusBeforeDelete,
+      restartedConfig: { path: restartedConfigPath, connectionCount: restartedConfig.connections.length,
+        passwordHomeDir: restartedPasswordConfig?.homeDir || null,
+        passwordForwardCount: restartedPasswordConfig?.forwards?.length ?? null,
+        passwordForwardBindPort: restartedPasswordConfig?.forwards?.[0]?.bindPort ?? null,
+        keyAuthType: restartedKeyConfig?.authType || null } };
+    result.checks.configCompleteAfterSaveAndRestart = restartedConfig.connections.length === 2
+      && restartedPasswordConfig?.homeDir === configuredHomeDir
+      && restartedPasswordConfig?.forwards?.length === 1
+      && restartedPasswordConfig?.forwards?.[0]?.id === forwardInteraction.forward.id
+      && restartedKeyConfig?.authType === 'key';
+    // The persisted definition must still be 0 after a restart; a random
+    // listener port captured during the earlier list->save round-trip would
+    // show up here (and in the config.json read above).
+    result.checks.autoPortConfiguredZeroAfterRestart = restartedPasswordConfig?.forwards?.length === 1
+      && restartedPasswordConfig.forwards[0].bindPort === 0
+      && restartedPasswordConfig.forwards[0].id === forwardInteraction.forward.id
+      && restored.forwards.length === 1 && restored.forwards[0].id === forwardInteraction.forward.id
+      && restored.forwards[0].status === 'stopped' && restored.forwards[0].bindPort === 0
+      && restored.forwards[0].configuredBindPort === 0;
+
+    heldDeletionSocket = net.createConnection({ host: '127.0.0.1',
+      port: restored.activeForwardBeforeDelete.bindPort });
+    heldDeletionSocket.on('error', () => {});
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Held deletion tunnel connection timed out')), 10000);
+      heldDeletionSocket.once('connect', () => { clearTimeout(timer); resolve(); });
+    });
+    const deletionInteraction = await secondCdp.evaluate(`(async () => {
+      const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+      const keyId = ${JSON.stringify(keyFormInteraction.profile.id)};
+      const wait = async (predicate, label, timeout = 20000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      const removeProfile = async (id) => {
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(id) + '"]');
+        if (!row) throw new Error('Connection row missing for deletion: ' + id);
+        row.querySelector('.icon-btn.danger').click();
+        const deleteButton = [...document.querySelectorAll('#modal button')].find((button) => button.textContent.trim() === 'Delete');
+        if (!deleteButton) throw new Error('Delete confirmation button missing');
+        deleteButton.click();
+        await wait(() => !App.state.connections.some((item) => item.id === id), 'profile deletion');
+      };
+      await removeProfile(keyId);
+      await removeProfile(passwordId);
+      const remaining = await window.api.connections.list();
+      const passwordSecretName = 'srs-tauri:connection:' + passwordId + ':password';
+      const keySecretName = 'srs-tauri:connection:' + keyId + ':privateKey';
+      const passwordSecretAfter = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: passwordSecretName });
+      const keySecretAfter = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: keySecretName });
+      const sessionStatusAfterDelete = await window.api.session.status();
+      return { remaining, passwordSecretAfter, keySecretAfter, sessionStatusAfterDelete };
+    })()`);
+    result.restartRecovery.remaining = deletionInteraction.remaining;
+    result.restartRecovery.passwordSecretAfter = deletionInteraction.passwordSecretAfter;
+    result.restartRecovery.keySecretAfter = deletionInteraction.keySecretAfter;
+    result.restartRecovery.sessionStatusAfterDelete = deletionInteraction.sessionStatusAfterDelete;
+    result.checks.settingsAndRecentPersist = restored.theme === 'daylight' && restored.lang === 'en'
+      && restored.windowState.pinned === false
+      && Array.isArray(restored.recent) && restored.recent.some((item) => (item.path || item) === '/ui.md');
+    result.checks.sessionRestartRecovery = restored.sessions.some((session) => session.id === connectionInteraction.connectionId
+      && session.state === 'connected');
+    result.checks.forwardDefinitionPersists = restored.forwards.length === 1
+      && restored.forwards[0].group === 'b145-group' && restored.forwards[0].status === 'stopped';
+    result.checks.deletionCleanup = deletionInteraction.remaining.length === 0
+      && restored.passwordSecretBefore === true && restored.keySecretBefore === true
+      && deletionInteraction.passwordSecretAfter === false && deletionInteraction.keySecretAfter === false;
+    const deletedForwardId = restored.activeForwardBeforeDelete.id;
+    const deletedPort = restored.activeForwardBeforeDelete.bindPort;
+    const heldSocketClosed = await Promise.race([
+      heldDeletionSocket.closed ? true : new Promise((resolve) => heldDeletionSocket.once('close', () => resolve(true))),
+      sleep(5000).then(() => false),
+    ]);
+    const deletedPortProbe = await probeTcp(deletedPort);
+    const deletedPortRebind = await rebindTcp(deletedPort);
+    heldDeletionSocket.destroy();
+    const configAfterDelete = JSON.parse(fs.readFileSync(restartedConfigPath, 'utf8'));
+    result.activeTunnelDeletion = { connectionId: connectionInteraction.connectionId,
+      forwardId: deletedForwardId, port: deletedPort, activeBeforeDelete: restored.activeForwardBeforeDelete.status,
+      heldSocketClosed, deletedPortProbe, deletedPortRebind,
+      sessionBefore: restored.sessionStatusBeforeDelete, sessionAfter: deletionInteraction.sessionStatusAfterDelete,
+      configAfterDelete: { connectionCount: configAfterDelete.connections.length,
+        containsConnection: configAfterDelete.connections.some((item) => item.id === connectionInteraction.connectionId),
+        containsForward: JSON.stringify(configAfterDelete).includes(deletedForwardId) },
+      credentialsAfterDelete: { password: deletionInteraction.passwordSecretAfter, privateKey: deletionInteraction.keySecretAfter },
+      remainingProfiles: deletionInteraction.remaining };
+    result.checks.activeTunnelDeletedFromSessionStatus = restored.activeForwardBeforeDelete.status === 'active'
+      && restored.sessionStatusBeforeDelete.some((session) => session.id === connectionInteraction.connectionId
+        && session.state === 'connected')
+      && !deletionInteraction.sessionStatusAfterDelete.some((session) => session.id === connectionInteraction.connectionId);
+    result.checks.deletedForwardPortReleasedAndRebindable = heldSocketClosed
+      && deletedPortProbe.connected === false && deletedPortRebind.rebound === true
+      && deletedPortRebind.port === deletedPort;
+    result.checks.deletedConnectionConfigAndCredentialsRemovedNoOrphans = configAfterDelete.connections.length === 0
+      && !result.activeTunnelDeletion.configAfterDelete.containsConnection
+      && !result.activeTunnelDeletion.configAfterDelete.containsForward
+      && deletionInteraction.passwordSecretAfter === false && deletionInteraction.keySecretAfter === false
+      && deletionInteraction.remaining.length === 0;
+    const secondProcess = processInfo(child.pid);
+    result.secondProcess = secondProcess;
+    result.checks.secondLaunchRealWindow = secondProcess.found && secondProcess.mainWindowHandle > 0 && secondProcess.responding;
+    const secondScreenshot = await secondCdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    const secondScreenshotPath = path.join(evidenceDir, 'window-restarted.png');
+    fs.writeFileSync(secondScreenshotPath, Buffer.from(secondScreenshot.data, 'base64'));
+    result.restartScreenshot = secondScreenshotPath;
+    result.restartScreenshotSha256 = sha256(secondScreenshotPath);
+    closeWindow(secondProcess.mainWindowHandle);
+    result.exit = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Restarted application did not exit within 15 seconds after WM_CLOSE')), 15000);
+      child.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
+    });
+    result.checks.secondGracefulClose = result.exit.code === 0 && result.exit.signal === null;
+    result.console = cdp.console;
+    result.exceptions = cdp.exceptions;
+    result.logs = cdp.logs;
+    result.console.push(...secondCdp.console);
+    result.exceptions.push(...secondCdp.exceptions);
+    result.logs.push(...secondCdp.logs);
+    result.cdpErrors.push(...cdp.cdpErrors, ...secondCdp.cdpErrors);
+
+    result.dataRootExistsAfter = fs.existsSync(dataRoot);
+    result.webViewDataDirExistsAfter = fs.existsSync(path.join(dataRoot, 'EBWebView'));
+    result.checks.automaticDataDirectoryCreation = result.dataRootExistsAfter && result.webViewDataDirExistsAfter;
+    result.checks.noRuntimeExceptions = result.exceptions.length === 0;
+    result.checks.noRendererConsoleErrors = result.console.every((item) => item.type !== 'error');
+  } catch (error) {
+    result.error = error instanceof Error ? error.stack : String(error);
+    if (cdp) {
+      result.console = cdp.console;
+      result.exceptions = cdp.exceptions;
+      result.logs = cdp.logs;
+      result.cdpErrors = cdp.cdpErrors;
+    }
+    if (secondCdp) {
+      result.console = result.console || [];
+      result.exceptions = result.exceptions || [];
+      result.logs = result.logs || [];
+      result.cdpErrors = result.cdpErrors || [];
+      result.console.push(...secondCdp.console);
+      result.exceptions.push(...secondCdp.exceptions);
+      result.logs.push(...secondCdp.logs);
+      result.cdpErrors.push(...secondCdp.cdpErrors);
+    }
+    // The failure can happen after the first app exited. Cleanup must use the
+    // CDP connection that still belongs to the running child, and it must never
+    // wait forever on a closed page target.
+    const cleanupCdp = [secondCdp, cdp].find((candidate) => candidate && candidate.isOpen());
+    if (cleanupCdp && child && child.exitCode === null && child.signalCode === null) {
+      try {
+        result.forwardStartToasts = await Promise.race([
+          cleanupCdp.evaluate('window.__srsAcceptanceForwardToasts || []'),
+          sleep(5000).then(() => null),
+        ]);
+      } catch (diagnosticError) {
+        result.forwardStartToastsError = String(diagnosticError);
+      }
+      try {
+        const deleted = await Promise.race([
+          cleanupCdp.evaluate(`window.__TAURI_INTERNALS__.invoke('credential_delete', { name: ${JSON.stringify(credentialName)} })`).then(() => true),
+          sleep(10000).then(() => false),
+        ]);
+        result.credentialCleanupAttempted = deleted;
+      } catch (cleanupError) {
+        result.credentialCleanupAttempted = false;
+        result.credentialCleanupError = String(cleanupError);
+      }
+    }
+    if (child && child.exitCode === null && child.signalCode === null) {
+      try {
+        const currentProcess = processInfo(child.pid);
+        if (currentProcess.mainWindowHandle) closeWindow(currentProcess.mainWindowHandle);
+        await Promise.race([new Promise((resolve) => child.once('exit', resolve)), sleep(5000)]);
+      } catch { /* best effort */ }
+      if (child.exitCode === null) {
+        spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 10000 });
+      }
+    }
+    result.exit ||= child && child.exitCode !== null ? { code: child.exitCode, signal: child.signalCode } : null;
+  } finally {
+    if (heldDeletionSocket) heldDeletionSocket.destroy();
+    if (cdp) cdp.close();
+    if (secondCdp) secondCdp.close();
+    if (previousAutoStart) {
+      try { restoreAutoStart(previousAutoStart); result.autoStartRestored = autoStartValue(); }
+      catch (error) { result.autoStartRestoreError = String(error); }
+    }
+    if (fixture) {
+      const targets = [credentialName,
+        `srs-tauri-internal:hostkey:v1:${fixture.endpoint.host}:${fixture.endpoint.port}`];
+      if (secondFixture) targets.push(`srs-tauri-internal:hostkey:v1:${secondFixture.endpoint.host}:${secondFixture.endpoint.port}`);
+      if (thirdFixture) targets.push(`srs-tauri-internal:hostkey:v1:${thirdFixture.endpoint.host}:${thirdFixture.endpoint.port}`);
+      for (const profile of [result.connectionInteraction?.profile, result.keyFormInteraction?.profile]) {
+        if (!profile || !profile.id) continue;
+        for (const field of ['password', 'passphrase', 'privateKey']) targets.push(`srs-tauri:connection:${profile.id}:${field}`);
+      }
+      for (const id of result.newCoverage?.profileIds || []) {
+        for (const field of ['password', 'passphrase', 'privateKey']) targets.push(`srs-tauri:connection:${id}:${field}`);
+      }
+      if (result.rsaLogin) {
+        const rsaIds = new Set();
+        if (result.rsaLogin.attempt?.profile?.id) rsaIds.add(result.rsaLogin.attempt.profile.id);
+        for (const id of result.rsaLogin.cleanup?.leftoverIds || []) rsaIds.add(id);
+        for (const id of rsaIds) {
+          for (const field of ['password', 'passphrase', 'privateKey']) targets.push(`srs-tauri:connection:${id}:${field}`);
+        }
+      }
+      result.credentialCleanup = [...new Set(targets)].map(deleteCredentialTarget);
+      try { fixture.child.kill(); } catch { /* best effort */ }
+      try { fs.rmSync(fixture.endpoint.root, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    if (secondFixture) {
+      try { secondFixture.child.kill(); } catch { /* best effort */ }
+      try { fs.rmSync(secondFixture.endpoint.root, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    if (thirdFixture) {
+      try { thirdFixture.child.kill(); } catch { /* best effort */ }
+      try { fs.rmSync(thirdFixture.endpoint.root, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    if (tempKeyDir) {
+      try { fs.rmSync(tempKeyDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    if (tempUploadDir) {
+      try { fs.rmSync(tempUploadDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      result.uploadSourceCleanup = { dir: tempUploadDir, removed: !fs.existsSync(tempUploadDir) };
+    }
+    // The downloaded bytes are hashed into summary.json, so the temporary local
+    // copies can go without losing evidence.
+    try {
+      if (fs.existsSync(downloadDir)) fs.rmSync(downloadDir, { recursive: true, force: true });
+      result.downloadCleanup = { dir: downloadDir, removed: !fs.existsSync(downloadDir) };
+    } catch (error) {
+      result.downloadCleanup = { dir: downloadDir, removed: false, error: String(error) };
+    }
+    result.cleanup = { dataRoot, dataRootExistedBefore: false, removed: false, error: null };
+    try {
+      result.cleanup.webView2Exit = await waitForWebViewExit();
+      fs.rmSync(dataRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 });
+      result.cleanup.removed = !fs.existsSync(dataRoot);
+    } catch (error) {
+      result.cleanup.error = String(error);
+    }
+    result.checks.dataDirectoryCleaned = result.cleanup.removed;
+    const requiredChecks = [
+      'mediumIntegrity',
+      'realWindow',
+      'webView2Children',
+      'frontendReady',
+      'ipcRoundTrip',
+      'contractRoundTrip',
+      'bilingualThemeInteraction',
+      'authAndHostKeyControls',
+      'fileOperationsEnabled',
+      'passwordConnectionUi',
+      'sftpTreeEditSave',
+      'sftpWriteReachedServer',
+      'markdownMermaidSafePreview',
+      'localForwardUiAndGroupBatch',
+      'localForwardEcho',
+      'liveForwardTraffic',
+      'miniWindowRoundTrip',
+      'privateKeyFormPersistsReference',
+      'proxyJumpExplicitlyDeferred',
+      'autoStartRegistryEnabled',
+      'autoStartRegistryDisabled',
+      'secretsNotPersistedInConfig',
+      'cspBlocksInlineScript',
+      'stableForFiveSeconds',
+      'gracefulClose',
+      'secondLaunchRealWindow',
+      'settingsAndRecentPersist',
+      'sessionRestartRecovery',
+      'forwardDefinitionPersists',
+      'deletionCleanup',
+      'secondGracefulClose',
+      'automaticDataDirectoryCreation',
+      'noRuntimeExceptions',
+      'noRendererConsoleErrors',
+      'dataDirectoryCleaned',
+      'customHomeDirInitialCwdAndTree',
+      'homeDirTildeAndRelativeNavigation',
+      'saveNoFailureToastOrCdpEvaluateErrors',
+      'saveEditorMetadataUpdated',
+      'saveServerContentCorrect',
+      'autoStartForwardsDisabledAcrossLanguagesWithB3Hint',
+      'persistentForwardTrafficBeforeClose',
+      'configCompleteAfterSaveAndRestart',
+      'sftpRealpathStatContractRoundTrip',
+      'activeTunnelDeletedFromSessionStatus',
+      'deletedForwardPortReleasedAndRebindable',
+      'deletedConnectionConfigAndCredentialsRemovedNoOrphans',
+      'rsaPrivateKeyUiLogin',
+      'saveConflictDialogAndCancelPreservesRemote',
+      'saveConflictOverwriteWritesUiContent',
+      'autoPortViewShowsLivePortConfiguredZero',
+      'autoPortConfiguredZeroSurvivesGroupSave',
+      'autoPortConfiguredZeroAfterRestart',
+      'sftpRead20MiBMaxBytes',
+      'f1DirectoryTreeExpandAndDescend',
+      'f2SaveConnectRebuildsSessionTarget',
+      'f2PlainClickKeepsConnectedSession',
+      'f3ServerCloseMarksDisconnectedAndDeactivates',
+      'f3ReconnectRestoresConnected',
+      'f4ClearSavedPassword',
+      'f4InlineKeyClearedWhenPathSaved',
+      'f5FileTitlesMatchCurrentLanguage',
+      'f6ActiveDisconnectedClickRebuilds',
+      'f7ReconnectBannerManualRetry',
+      'f8FileTitleLocaleStrictAcrossSwitches',
+      'directoryMaintenanceRoundTrip',
+      'execTabRoundTrip',
+      'uploadViaFileInput',
+      'downloadWritesLocalFile',
+      'symlinkRemoveKeepsTarget',
+      'f9BrowseKeyFileResaveKeepsInlineKey',
+      'f9ChangedKeyPathClearsInlineKey',
+      'f10ManualReconnectSingleFlight',
+      'f11DeleteClearsDisconnectedAndReapedSessions',
+    ];
+    for (const name of requiredChecks) {
+      if (result.checks[name] === undefined) result.checks[name] = false;
+    }
+    result.checks.allRequired = !result.error && requiredChecks.every((name) => result.checks[name] === true);
+    result.passed = result.checks.allRequired;
+    result.finishedAt = new Date().toISOString();
+    writeJson('summary.json', result);
+    fs.writeFileSync(path.join(evidenceDir, 'stdout.log'), result.stdout);
+    fs.writeFileSync(path.join(evidenceDir, 'stderr.log'), result.stderr);
+  }
+
+  const failed = Object.entries(result.checks).filter(([, value]) => !value).map(([name]) => name);
+  process.stdout.write(`${result.passed ? 'PASS' : 'FAIL'} ${label}\n`);
+  process.stdout.write(`${JSON.stringify({ passed: result.passed, exeSha256: result.exeSha256,
+    integrity: result.integrity, checks: result.checks, failed, error: result.error || null,
+    exit: result.exit, cleanup: result.cleanup }, null, 2)}\n`);
+  if (!result.passed || !result.cleanup.removed) process.exitCode = 1;
+}
+
+main().catch((error) => {
+  process.stderr.write(`${error.stack || error}\n`);
+  process.exitCode = 1;
+});

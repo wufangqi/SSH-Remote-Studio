@@ -1,0 +1,803 @@
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+
+use crate::commands::{
+    self, AppState, DownloadDir, ExecResult, SftpContent, SftpDownload, SftpEntry, SftpMetadata,
+    SftpPathResult, SftpRemoveResult, SftpRenameResult, SftpUploadAbort, SftpUploadBegin,
+    SftpUploadChunk, TunnelStarted,
+};
+use crate::contract::{
+    app_info as build_app_info, contract_info as build_contract_info, AppError, AppInfo,
+    ContractInfo,
+};
+use crate::model::{
+    ConnectRequest, ConnectionInput, ConnectionProfile, ForwardDefinition, ForwardView,
+    SessionStatus, SshConfigPreview,
+};
+
+fn ssh_error(message: String) -> AppError {
+    let code = if message.contains("host key") || message.contains("Host key") {
+        "host_key"
+    } else if message.contains("authentication") || message.contains("Authentication") {
+        "authentication"
+    } else if message.contains("must not be empty")
+        || message.contains("must be between")
+        || message.contains("is required")
+    {
+        "validation"
+    } else {
+        "internal"
+    };
+    AppError::new(code, message)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowMode {
+    pub mini: bool,
+    pub pinned: bool,
+}
+
+#[tauri::command]
+pub fn window_state(state: State<'_, std::sync::Arc<AppState>>) -> WindowMode {
+    WindowMode {
+        mini: state.mini.load(std::sync::atomic::Ordering::Acquire),
+        pinned: state.mini_pinned.load(std::sync::atomic::Ordering::Acquire),
+    }
+}
+
+#[tauri::command]
+pub fn window_set_mini(
+    app: AppHandle,
+    state: State<'_, std::sync::Arc<AppState>>,
+    mini: bool,
+    pinned: bool,
+) -> Result<WindowMode, AppError> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| AppError::new("internal", "Main window is unavailable".to_string()))?;
+    if mini {
+        let current = window
+            .inner_size()
+            .map_err(|error| AppError::new("internal", error.to_string()))?;
+        let mut restore = state
+            .restore_size
+            .lock()
+            .map_err(|_| AppError::new("internal", "Window state lock poisoned".to_string()))?;
+        if restore.is_none() {
+            *restore = Some((current.width, current.height));
+        }
+        window
+            .set_size(tauri::PhysicalSize::new(360u32, 540u32))
+            .map_err(|error| AppError::new("internal", error.to_string()))?;
+    } else {
+        let restore = *state
+            .restore_size
+            .lock()
+            .map_err(|_| AppError::new("internal", "Window state lock poisoned".to_string()))?;
+        if let Some((width, height)) = restore {
+            window
+                .set_size(tauri::PhysicalSize::new(width, height))
+                .map_err(|error| AppError::new("internal", error.to_string()))?;
+            state
+                .restore_size
+                .lock()
+                .map_err(|_| AppError::new("internal", "Window state lock poisoned".to_string()))?
+                .take();
+        }
+    }
+    window
+        .set_always_on_top(mini && pinned)
+        .map_err(|error| AppError::new("internal", error.to_string()))?;
+    window
+        .center()
+        .map_err(|error| AppError::new("internal", error.to_string()))?;
+    state.mini.store(mini, std::sync::atomic::Ordering::Release);
+    state
+        .mini_pinned
+        .store(pinned, std::sync::atomic::Ordering::Release);
+    commands::settings_set(
+        state.inner(),
+        "miniPinned".into(),
+        serde_json::json!(pinned),
+    )
+    .map_err(|message| AppError::new("internal", message))?;
+    Ok(WindowMode { mini, pinned })
+}
+
+#[tauri::command]
+pub fn app_info() -> AppInfo {
+    build_app_info()
+}
+
+#[tauri::command]
+pub fn contract_info() -> Result<ContractInfo, AppError> {
+    build_contract_info()
+}
+
+#[tauri::command]
+pub async fn ssh_connect(
+    state: State<'_, std::sync::Arc<AppState>>,
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    credential_name: Option<String>,
+) -> Result<String, AppError> {
+    commands::ssh_connect(
+        state.inner(),
+        host,
+        port,
+        username,
+        password,
+        credential_name,
+    )
+    .await
+    .map_err(ssh_error)
+}
+
+#[tauri::command]
+pub async fn session_connect(
+    state: State<'_, std::sync::Arc<AppState>>,
+    request: ConnectRequest,
+) -> Result<String, AppError> {
+    commands::session_connect(state.inner(), request)
+        .await
+        .map_err(ssh_error)
+}
+
+#[tauri::command]
+pub fn connections_list(
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<Vec<ConnectionProfile>, AppError> {
+    commands::connections_list(state.inner()).map_err(ssh_error)
+}
+
+#[tauri::command]
+pub fn connection_save(
+    state: State<'_, std::sync::Arc<AppState>>,
+    input: ConnectionInput,
+) -> Result<ConnectionProfile, AppError> {
+    commands::connection_save(state.inner(), input).map_err(ssh_error)
+}
+
+#[tauri::command]
+pub async fn connection_delete(
+    state: State<'_, std::sync::Arc<AppState>>,
+    id: String,
+) -> Result<bool, AppError> {
+    commands::connection_delete(state.inner(), id)
+        .await
+        .map_err(|message| {
+            if message.contains("not found") {
+                AppError::new("not_found", message)
+            } else {
+                ssh_error(message)
+            }
+        })
+}
+
+#[tauri::command]
+pub fn connection_set_restore_forwards(
+    state: State<'_, std::sync::Arc<AppState>>,
+    id: String,
+    enabled: bool,
+) -> Result<bool, AppError> {
+    commands::connection_set_restore_forwards(state.inner(), id, enabled).map_err(ssh_error)
+}
+
+/// Exec failures keep their own domain: an empty command is a validation error,
+/// a bounded command that ran out of time is ETIMEDOUT, a missing session is
+/// not_found, and anything else (channel setup, transport) is `exec`.
+fn exec_error(message: String) -> AppError {
+    if let Some(detail) = message
+        .strip_prefix(commands::EXEC_TIMEOUT_CODE)
+        .and_then(|rest| rest.strip_prefix(": "))
+    {
+        AppError::new(commands::EXEC_TIMEOUT_CODE, detail.to_string())
+    } else if message.contains("must not be empty") {
+        AppError::new("validation", message)
+    } else if message.contains("not found") {
+        AppError::new("not_found", message)
+    } else {
+        AppError::new("exec", message)
+    }
+}
+
+#[tauri::command]
+pub async fn exec(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    command: String,
+    timeout_ms: Option<u64>,
+    max_bytes: Option<usize>,
+) -> Result<ExecResult, AppError> {
+    commands::exec(state.inner(), connection_id, command, timeout_ms, max_bytes)
+        .await
+        .map_err(exec_error)
+}
+
+#[tauri::command]
+pub async fn forwards_list(
+    state: State<'_, std::sync::Arc<AppState>>,
+    id: String,
+) -> Result<Vec<ForwardView>, AppError> {
+    commands::forwards_list(state.inner(), id)
+        .await
+        .map_err(ssh_error)
+}
+
+#[tauri::command]
+pub fn forwards_save(
+    state: State<'_, std::sync::Arc<AppState>>,
+    id: String,
+    forwards: Vec<ForwardDefinition>,
+) -> Result<Vec<ForwardDefinition>, AppError> {
+    commands::forwards_save(state.inner(), id, forwards).map_err(ssh_error)
+}
+
+#[tauri::command]
+pub fn settings_get(
+    state: State<'_, std::sync::Arc<AppState>>,
+    key: String,
+    default: serde_json::Value,
+) -> Result<serde_json::Value, AppError> {
+    commands::settings_get(state.inner(), key, default).map_err(ssh_error)
+}
+
+#[tauri::command]
+pub fn settings_set(
+    state: State<'_, std::sync::Arc<AppState>>,
+    key: String,
+    value: serde_json::Value,
+) -> Result<serde_json::Value, AppError> {
+    commands::settings_set(state.inner(), key, value).map_err(ssh_error)
+}
+
+#[tauri::command]
+pub fn ssh_config_preview() -> SshConfigPreview {
+    commands::ssh_config_preview()
+}
+
+#[tauri::command]
+pub fn ssh_config_import(
+    state: State<'_, std::sync::Arc<AppState>>,
+    names: Vec<String>,
+) -> Result<Vec<ConnectionProfile>, AppError> {
+    commands::ssh_config_import(state.inner(), names).map_err(ssh_error)
+}
+
+#[tauri::command]
+pub async fn session_status(
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<Vec<SessionStatus>, AppError> {
+    commands::session_status(state.inner())
+        .await
+        .map_err(ssh_error)
+}
+
+#[tauri::command]
+pub async fn ssh_disconnect(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+) -> Result<(), AppError> {
+    commands::ssh_disconnect(state.inner(), connection_id)
+        .await
+        .map_err(|message| {
+            if message.contains("not found") {
+                AppError::new("not_found", message)
+            } else {
+                AppError::new("internal", message)
+            }
+        })
+}
+
+#[tauri::command]
+pub async fn sftp_list(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+) -> Result<Vec<SftpEntry>, AppError> {
+    commands::sftp_list(state.inner(), connection_id, path)
+        .await
+        .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_realpath(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+) -> Result<String, AppError> {
+    commands::sftp_realpath(state.inner(), connection_id, path)
+        .await
+        .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_stat(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+) -> Result<SftpMetadata, AppError> {
+    commands::sftp_stat(state.inner(), connection_id, path)
+        .await
+        .map_err(file_error)
+}
+
+fn sftp_error(message: String) -> AppError {
+    if message.contains("not found") {
+        AppError::new("not_found", message)
+    } else if let Some(detail) = message.strip_prefix("ECONFLICT: ") {
+        // The renderer matches code ECONFLICT to offer an explicit overwrite.
+        AppError::new(commands::CONFLICT_ERROR_CODE, detail.to_string())
+    } else if message.contains("Permission denied") {
+        AppError::new("EACCES", message)
+    } else {
+        AppError::new("sftp", message)
+    }
+}
+
+/// Lift the `CODE: detail` markers of the SFTP write-side commands into the
+/// structured error codes the renderer localizes (EEXIST/ENOTEMPTY/EISDIR/
+/// ETOOLARGE/ETREELIMIT/ENOENT/EINVAL). ETOOLARGE carries size/maxBytes and
+/// ETREELIMIT carries entry/depth counts plus the removed count, so the
+/// messages can interpolate the real numbers.
+fn file_error(message: String) -> AppError {
+    if let Some((code, detail)) = commands::split_coded_error(&message) {
+        match code {
+            commands::EXISTS_ERROR_CODE
+            | commands::NOT_EMPTY_ERROR_CODE
+            | commands::IS_DIRECTORY_ERROR_CODE
+            | commands::NOT_FOUND_ERROR_CODE
+            | commands::INVALID_INPUT_ERROR_CODE
+            | "validation" => {
+                return AppError::new(code, detail.to_string());
+            }
+            commands::TOO_LARGE_ERROR_CODE => {
+                let detail = detail.to_string();
+                return match size_details(&detail) {
+                    Some(details) => AppError::with_details(code, detail, details),
+                    None => AppError::new(code, detail),
+                };
+            }
+            commands::TREE_LIMIT_ERROR_CODE => {
+                let detail = detail.to_string();
+                return match tree_limit_details(&detail) {
+                    Some(details) => AppError::with_details(code, detail, details),
+                    None => AppError::new(code, detail),
+                };
+            }
+            _ => {}
+        }
+    }
+    // A remote status of PermissionDenied (or a local EACCES) is actionable on
+    // its own, so do not fold it into the generic transport code.
+    if message.contains("Permission denied") {
+        return AppError::new("EACCES", message);
+    }
+    if message.contains("not found") {
+        AppError::new("not_found", message)
+    } else {
+        AppError::new("sftp", message)
+    }
+}
+
+/// Parse the `size=<n> maxBytes=<n>` tokens emitted by the ETOOLARGE marker.
+fn size_details(detail: &str) -> Option<serde_json::Value> {
+    let mut size = None;
+    let mut max_bytes = None;
+    for token in detail.split_whitespace() {
+        if let Some(value) = token.strip_prefix("size=") {
+            size = value
+                .trim_matches(|character: char| !character.is_ascii_digit())
+                .parse::<u64>()
+                .ok();
+        } else if let Some(value) = token.strip_prefix("maxBytes=") {
+            max_bytes = value
+                .trim_matches(|character: char| !character.is_ascii_digit())
+                .parse::<u64>()
+                .ok();
+        }
+    }
+    match (size, max_bytes) {
+        (Some(size), Some(max_bytes)) => Some(serde_json::json!({
+            "size": size,
+            "maxBytes": max_bytes,
+        })),
+        _ => None,
+    }
+}
+
+/// Parse the count/depth tokens emitted by the ETREELIMIT marker. The removed
+/// count and partial flag let the renderer say how much was already deleted.
+fn tree_limit_details(detail: &str) -> Option<serde_json::Value> {
+    fn number(detail: &str, key: &str) -> Option<u64> {
+        let prefix = format!("{key}=");
+        detail.split_whitespace().find_map(|token| {
+            let value = token.strip_prefix(&prefix)?;
+            value
+                .trim_matches(|character: char| !character.is_ascii_digit())
+                .parse::<u64>()
+                .ok()
+        })
+    }
+    let entries = number(detail, "entries")?;
+    let max_entries = number(detail, "maxEntries")?;
+    let depth = number(detail, "depth")?;
+    let max_depth = number(detail, "maxDepth")?;
+    let removed = number(detail, "removed")?;
+    let partial = detail
+        .split_whitespace()
+        .any(|token| token == "partial=true");
+    Some(serde_json::json!({
+        "entries": entries,
+        "maxEntries": max_entries,
+        "depth": depth,
+        "maxDepth": max_depth,
+        "removed": removed,
+        "partial": partial,
+    }))
+}
+
+#[tauri::command]
+pub async fn sftp_read(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+    max_bytes: Option<usize>,
+) -> Result<SftpContent, AppError> {
+    commands::sftp_read(state.inner(), connection_id, path, max_bytes)
+        .await
+        .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_write(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+    base64: String,
+    expected_mtime: Option<u64>,
+    mode: Option<u32>,
+) -> Result<SftpMetadata, AppError> {
+    commands::sftp_write(
+        state.inner(),
+        connection_id,
+        path,
+        base64,
+        expected_mtime,
+        mode,
+    )
+    .await
+    .map_err(sftp_error)
+}
+
+#[tauri::command]
+pub async fn sftp_mkdir(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+    recursive: Option<bool>,
+) -> Result<SftpPathResult, AppError> {
+    commands::sftp_mkdir(
+        state.inner(),
+        connection_id,
+        path,
+        recursive.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_rename(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    old_path: String,
+    new_path: String,
+    overwrite: Option<bool>,
+) -> Result<SftpRenameResult, AppError> {
+    commands::sftp_rename(
+        state.inner(),
+        connection_id,
+        old_path,
+        new_path,
+        overwrite.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_remove(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+    recursive: Option<bool>,
+) -> Result<SftpRemoveResult, AppError> {
+    commands::sftp_remove(
+        state.inner(),
+        connection_id,
+        path,
+        recursive.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_upload_begin(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    path: String,
+    size: u64,
+    overwrite: Option<bool>,
+) -> Result<SftpUploadBegin, AppError> {
+    commands::sftp_upload_begin(
+        state.inner(),
+        connection_id,
+        path,
+        size,
+        overwrite.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_upload_chunk(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    upload_id: String,
+    base64: String,
+) -> Result<SftpUploadChunk, AppError> {
+    commands::sftp_upload_chunk(state.inner(), connection_id, upload_id, base64)
+        .await
+        .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_upload_finish(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    upload_id: String,
+) -> Result<SftpMetadata, AppError> {
+    commands::sftp_upload_finish(state.inner(), connection_id, upload_id)
+        .await
+        .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_upload_abort(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    upload_id: String,
+) -> Result<SftpUploadAbort, AppError> {
+    commands::sftp_upload_abort(state.inner(), connection_id, upload_id)
+        .await
+        .map_err(file_error)
+}
+
+#[tauri::command]
+pub fn local_download_dir() -> Result<DownloadDir, AppError> {
+    commands::local_download_dir().map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn sftp_download(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    remote_path: String,
+    file_name: String,
+    overwrite: Option<bool>,
+) -> Result<SftpDownload, AppError> {
+    commands::sftp_download(
+        state.inner(),
+        connection_id,
+        remote_path,
+        file_name,
+        overwrite.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
+}
+
+#[tauri::command]
+pub async fn tunnel_start(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    local_port: u16,
+    remote_host: String,
+    remote_port: u16,
+    forward_id: Option<String>,
+) -> Result<TunnelStarted, AppError> {
+    commands::tunnel_start(
+        state.inner(),
+        connection_id,
+        local_port,
+        remote_host,
+        remote_port,
+        forward_id,
+    )
+    .await
+    .map_err(|message| {
+        if message.contains("not found") {
+            AppError::new("not_found", message)
+        } else if message.contains("must not be empty") || message.contains("must be between") {
+            AppError::new("validation", message)
+        } else {
+            AppError::new("forward", message)
+        }
+    })
+}
+
+#[tauri::command]
+pub async fn tunnel_stop(
+    state: State<'_, std::sync::Arc<AppState>>,
+    tunnel_id: String,
+) -> Result<(), AppError> {
+    commands::tunnel_stop(state.inner(), tunnel_id)
+        .await
+        .map_err(|message| {
+            if message.contains("not found") {
+                AppError::new("not_found", message)
+            } else {
+                AppError::new("forward", message)
+            }
+        })
+}
+
+#[tauri::command]
+pub fn credential_set(name: String, value: String) -> Result<(), AppError> {
+    commands::credential_set(&name, &value).map_err(|message| AppError::new("credential", message))
+}
+
+#[tauri::command]
+pub fn credential_delete(name: String) -> Result<(), AppError> {
+    commands::credential_delete(&name).map_err(|message| AppError::new("credential", message))
+}
+
+#[tauri::command]
+pub fn credential_exists(name: String) -> Result<bool, AppError> {
+    commands::credential_exists(&name).map_err(|message| AppError::new("credential", message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_messages_surface_as_econflict_code() {
+        // The renderer matches code ECONFLICT to offer an explicit overwrite, so
+        // the marker must move from the command message into the error code.
+        let error = sftp_error(format!(
+            "{}: remote file changed since it was opened (expected mtime 1000 ms, actual 2000 ms)",
+            commands::CONFLICT_ERROR_CODE
+        ));
+        assert_eq!(error.code, commands::CONFLICT_ERROR_CODE);
+        assert!(
+            !error.message.contains(commands::CONFLICT_ERROR_CODE),
+            "the marker belongs in the code, not the message"
+        );
+        assert!(error.message.contains("1000 ms"));
+    }
+
+    #[test]
+    fn sftp_errors_keep_their_distinct_codes() {
+        assert_eq!(
+            sftp_error("SSH connection not found".into()).code,
+            "not_found"
+        );
+        assert_eq!(sftp_error("SFTP open failed: denied".into()).code, "sftp");
+        assert_eq!(
+            sftp_error("SFTP write failed: Permission denied: read-only".into()).code,
+            "EACCES"
+        );
+        assert_eq!(
+            ssh_error("SSH authentication was rejected".into()).code,
+            "authentication"
+        );
+        assert_eq!(ssh_error("SSH host key mismatch".into()).code, "host_key");
+    }
+
+    #[test]
+    fn file_errors_keep_their_codes_and_toolarge_details() {
+        let exists = file_error("EEXIST: /a.txt already exists".into());
+        assert_eq!(exists.code, "EEXIST");
+        assert_eq!(exists.message, "/a.txt already exists");
+
+        let empty = file_error("ENOTEMPTY: /dir: directory not empty".into());
+        assert_eq!(empty.code, "ENOTEMPTY");
+        assert_eq!(
+            file_error("EISDIR: /dir is a directory".into()).code,
+            "EISDIR"
+        );
+        assert_eq!(file_error("ENOENT: /missing".into()).code, "ENOENT");
+        assert_eq!(
+            file_error("EINVAL: Refusing to modify the remote root".into()).code,
+            "EINVAL"
+        );
+        assert_eq!(
+            file_error("validation: Invalid download file name: CON".into()).code,
+            "validation"
+        );
+
+        let large = file_error(
+            "ETOOLARGE: size=20971521 maxBytes=20971520 (file exceeds the read limit)".into(),
+        );
+        assert_eq!(large.code, "ETOOLARGE");
+        assert!(!large.message.starts_with("ETOOLARGE: "));
+        let details = large.details.expect("size details must survive");
+        assert_eq!(details["size"], 20_971_521u64);
+        assert_eq!(details["maxBytes"], 20_971_520u64);
+
+        // A tree limit has its own code and carries counts, not bytes.
+        let tree = file_error(
+            "ETREELIMIT: entries=65 maxEntries=50000 depth=65 maxDepth=64 removed=0 partial=false (directory tree exceeds the entry/depth limit)"
+                .into(),
+        );
+        assert_eq!(tree.code, "ETREELIMIT");
+        assert!(!tree.message.starts_with("ETREELIMIT: "));
+        assert!(!tree.message.contains("bytes"));
+        let tree_details = tree.details.expect("tree details must survive");
+        assert_eq!(tree_details["entries"], 65);
+        assert_eq!(tree_details["maxEntries"], 50_000);
+        assert_eq!(tree_details["depth"], 65);
+        assert_eq!(tree_details["maxDepth"], 64);
+        assert_eq!(tree_details["removed"], 0);
+        assert_eq!(tree_details["partial"], false);
+
+        // A mid-delete limit keeps the already-removed count.
+        let partial = file_error(
+            "ETREELIMIT: entries=50001 maxEntries=50000 depth=3 maxDepth=64 removed=42 partial=true (directory tree exceeds the entry/depth limit)"
+                .into(),
+        );
+        assert_eq!(partial.code, "ETREELIMIT");
+        let partial_details = partial.details.expect("partial tree details");
+        assert_eq!(partial_details["removed"], 42);
+        assert_eq!(partial_details["partial"], true);
+
+        // Permission failures get their own actionable code.
+        let denied = file_error("SFTP open failed for /root: Permission denied: denied".into());
+        assert_eq!(denied.code, "EACCES");
+        assert!(denied.message.contains("Permission denied"));
+
+        // Prose with a colon is not a code and falls back like before.
+        assert_eq!(file_error("SFTP open failed: denied".into()).code, "sftp");
+        assert_eq!(
+            file_error("SSH connection not found".into()).code,
+            "not_found"
+        );
+        assert_eq!(
+            file_error("Upload session not found".into()).code,
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn exec_errors_map_to_their_contract_codes() {
+        let timeout = exec_error(format!(
+            "{}: command timed out after 30000 ms",
+            commands::EXEC_TIMEOUT_CODE
+        ));
+        assert_eq!(timeout.code, "ETIMEDOUT");
+        assert!(!timeout
+            .message
+            .contains(&format!("{}:", commands::EXEC_TIMEOUT_CODE)));
+        assert_eq!(timeout.message, "command timed out after 30000 ms");
+
+        assert_eq!(
+            exec_error("Command must not be empty".into()).code,
+            "validation"
+        );
+        assert_eq!(
+            exec_error("SSH connection not found".into()).code,
+            "not_found"
+        );
+        assert_eq!(
+            exec_error("Could not open SSH channel: connection lost".into()).code,
+            "exec"
+        );
+    }
+}

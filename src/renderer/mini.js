@@ -45,7 +45,10 @@ App.monitor = {
       // Keep a sticky renderer-side 'error' while the manager idles, so the
       // failure stays visible until the next connect attempt.
       const next = (cur && cur.state === 'error' && s.state === 'disconnected') ? 'error' : s.state;
-      if (!cur || cur.state !== next) { App.state.sessions[s.id] = { state: next }; changed = true; }
+      if (!cur || cur.state !== next) {
+        App.state.sessions[s.id] = { ...(cur || {}), state: next };
+        changed = true;
+      }
     }
     for (const id of Object.keys(App.state.sessions)) {
       if (!seen.has(id) && App.state.sessions[id].state !== 'connecting') {

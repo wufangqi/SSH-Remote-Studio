@@ -1,0 +1,23 @@
+{
+  "name": "ssh-remote-studio-tauri",
+  "version": "0.3.1",
+  "private": true,
+  "description": "Production Tauri v2 baseline for SSH Remote Studio",
+  "scripts": {
+    "contract:check": "node scripts/sync-contract.cjs --check",
+    "contract:sync": "node scripts/sync-contract.cjs --write",
+    "prepare:medium": "node scripts/prepare-medium-workspace.cjs",
+    "test:contract": "node --test test/contract.test.js",
+    "test:renderer": "node --test test/renderer-ui.test.js",
+    "check": "cargo +stable-x86_64-pc-windows-msvc check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc",
+    "test": "node --test test/renderer-ui.test.js && cargo +stable-x86_64-pc-windows-msvc test --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc",
+    "smoke": "cargo +stable-x86_64-pc-windows-msvc run --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --features smoke-bin --bin smoke",
+    "build": "node build.cjs",
+    "accept:startup": "node accept-startup.cjs",
+    "accept:installed": "node accept-installed-startup.cjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.6",
+    "@tauri-apps/api": "2.12.5"
+  }
+}

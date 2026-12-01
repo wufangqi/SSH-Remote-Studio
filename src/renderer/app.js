@@ -61,7 +61,21 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); App.files.save(); }
   });
   $('#btn-save').addEventListener('click', () => App.files.save());
+  const editorPath = $('#editor-path');
+  if (editorPath) {
+    const revealOpenFile = () => {
+      const f = App.state.openFile;
+      if (f && f.path) App.files.revealInTree(f.path);
+    };
+    editorPath.addEventListener('click', revealOpenFile);
+    editorPath.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      revealOpenFile();
+    });
+  }
   $('#btn-md-mode').addEventListener('click', () => App.files.toggleMdMode());
+  $('#btn-recent-clear').addEventListener('click', () => App.files.clearRecent());
   $('#btn-close-file').addEventListener('click', async () => {
     const f = App.state.openFile;
     if (f && f.dirty) {
@@ -75,8 +89,79 @@
   $('#btn-add-forward').addEventListener('click', () => App.ports.openForm());
   $('#btn-add-forward-empty').addEventListener('click', () => App.ports.openForm());
   $('#btn-refresh-ports').addEventListener('click', () => App.ports.refresh());
+  $('#fwd-group-filter').addEventListener('change', (e) => {
+    App.ui.forwardGroupFilter = e.target.value;
+    App.ui.selectedForwards.clear();
+    App.ports.render();
+  });
+  $('#chk-select-all-forwards').addEventListener('change', (e) => {
+    $all('#ports-body .fwd-check').forEach((box) => {
+      box.checked = e.target.checked;
+      if (box.checked) App.ui.selectedForwards.add(box.dataset.fid);
+      else App.ui.selectedForwards.delete(box.dataset.fid);
+    });
+    App.ports.updateSelection();
+  });
+  $('#btn-fwd-start-selected').addEventListener('click', () => App.ports.runBatch('start', [...App.ui.selectedForwards]));
+  $('#btn-fwd-stop-selected').addEventListener('click', () => App.ports.runBatch('stop', [...App.ui.selectedForwards]));
+  $('#btn-fwd-start-group').addEventListener('click', () => App.ports.runBatch('start', null, App.ui.forwardGroupFilter));
+  $('#btn-fwd-stop-group').addEventListener('click', () => App.ports.runBatch('stop', null, App.ui.forwardGroupFilter));
+  // The switch belongs to the active connection. Connections that have never
+  // been toggled still follow the old global setting.
+  App.syncRestoreForwards = () => {
+    const box = $('#chk-restore-forwards');
+    if (!box) return;
+    const id = App.state.activeId;
+    const c = id && App.state.connections.find((x) => x.id === id);
+    if (c && typeof c.restoreForwards === 'boolean') box.checked = c.restoreForwards;
+    else box.checked = App.state.legacyRestoreForwards !== false;
+  };
+  App.setRestoreForwards = async (enabled) => {
+    const id = App.state.activeId;
+    const box = $('#chk-restore-forwards');
+    if (!id) return false;
+    try {
+      await api.connections.setRestoreForwards(id, enabled);
+      const c = App.state.connections.find((x) => x.id === id);
+      if (c) c.restoreForwards = !!enabled;
+      if (box) box.checked = !!enabled;
+      return true;
+    } catch {
+      if (box) box.checked = !enabled;
+      return false;
+    }
+  };
   $('#chk-restore-forwards').addEventListener('change', (e) => {
-    api.settings.set('restoreForwards', e.target.checked).catch(() => {});
+    App.setRestoreForwards(e.target.checked);
+  });
+
+  // ---------- reconnect diagnostics ----------
+  App.renderReconnect = () => {
+    const banner = $('#conn-reconnect');
+    const id = App.state.activeId;
+    const session = id && App.state.sessions[id];
+    const reconnect = session && session.reconnect;
+    if (!reconnect || !['waiting', 'connecting', 'failed'].includes(reconnect.state)) {
+      banner.hidden = true;
+      return;
+    }
+    banner.hidden = false;
+    banner.dataset.state = reconnect.state;
+    const seconds = Math.max(0, Math.ceil((reconnect.nextRetryAt ? reconnect.nextRetryAt - Date.now() : reconnect.delayMs || 0) / 1000));
+    const key = reconnect.state === 'waiting' ? 'reconnect.waiting'
+      : reconnect.state === 'connecting' ? 'reconnect.connecting' : 'reconnect.failed';
+    let text = t(key, { attempt: reconnect.attempt || 1, seconds });
+    if (reconnect.lastError && reconnect.lastError.message) {
+      text += ' · ' + t('reconnect.lastError', { error: reconnect.lastError.message });
+    }
+    $('#reconnect-text').textContent = text;
+    $('#btn-reconnect-now').disabled = reconnect.state === 'connecting';
+  };
+  $('#btn-reconnect-now').addEventListener('click', async () => {
+    const id = App.state.activeId;
+    if (!id) return;
+    try { await api.session.reconnect(id); }
+    catch (e) { App.toast(App.errMsg(e), { type: 'error', title: t('reconnect.failedTitle') }); }
   });
 
   // ---------- theme ----------
@@ -119,6 +204,7 @@
     renderThemeButton();
     buildThemeMenu();
     if (App.ui.mini) App.mini.drawSpark();
+    if (App.files && !$('#markdown-preview').hidden) App.files.renderMarkdownPreview();
     try { await api.settings.set('ui.theme', id); } catch { /* non-fatal */ }
   };
 
@@ -143,6 +229,7 @@
     renderEncState();
     App.connections.render();
     App.ports.render();
+    App.renderReconnect();
     if (App.ui.mini) App.mini.render();
     App.setStatus();
     try { await api.settings.set('ui.lang', getLang()); } catch { /* non-fatal */ }
@@ -204,11 +291,30 @@
 
   // ---------- main-process events ----------
   api.on('state', ({ id, state }) => App.connections.setState(id, state));
-  api.on('ready', ({ id }) => App.connections.setState(id, 'connected'));
+  api.on('ready', async ({ id }) => {
+    App.connections.setState(id, 'connected');
+    if (App.state.activeId === id) {
+      // Keep unsaved editor content; only refresh the remote tree and tunnels.
+      try { await App.files.loadRoot(); } catch { /* reconnect banner carries session diagnostics */ }
+      await App.ports.refresh(id);
+    }
+  });
   api.on('close', ({ id }) => {
     App.connections.setState(id, 'disconnected');
-    if (App.state.activeId === id) App.toast(t('toast.connClosed'), { type: 'warn', title: t('toast.connClosed.title') });
+    if (App.state.activeId === id) {
+      // The reconnect event follows close; defer so an expected automatic retry
+      // is reported as recovery rather than a terminal disconnection.
+      setTimeout(() => {
+        const r = App.state.sessions[id] && App.state.sessions[id].reconnect;
+        if (r && ['waiting', 'connecting'].includes(r.state)) {
+          App.toast(t('toast.connRecovering'), { type: 'info', title: t('toast.connClosed.title') });
+        } else {
+          App.toast(t('toast.connClosed'), { type: 'warn', title: t('toast.connClosed.title') });
+        }
+      }, 0);
+    }
   });
+  api.on('reconnect', ({ id, ...reconnect }) => App.connections.setReconnect(id, reconnect));
   api.on('session-error', ({ error }) => App.toast(App.errMsg(error), { type: 'error', title: t('toast.sessionError') }));
   api.on('hostkey-new', ({ host, port, fingerprint }) => {
     App.toast(t('toast.hostkeyNew', { host: `${host}:${port}`, fp: fingerprint }), { type: 'info', title: t('toast.hostkeyNew.title'), timeout: 6000 });
@@ -252,6 +358,8 @@
       renderLangSeg();
       renderPinBtn();
 
+      await App.files.ensureRecent();
+      App.files.renderRecent();
       await App.connections.refresh();
 
       // Restore mini state if the window was reloaded while compact.
@@ -281,7 +389,8 @@
           await new Promise((r) => setTimeout(r, 250));
         }
       }
-      $('#chk-restore-forwards').checked = (await api.settings.get('restoreForwards', true)) !== false;
+      App.state.legacyRestoreForwards = (await api.settings.get('restoreForwards', true)) !== false;
+      App.syncRestoreForwards();
       App.setStatus();
     } catch (e) {
       App.toast(App.errMsg(e), { type: 'error', title: t('init.failed') });
