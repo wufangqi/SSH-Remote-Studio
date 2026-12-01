@@ -20,18 +20,45 @@ App.ports = {
     const active = forwards.filter((f) => f.status === 'active').length;
     badge.textContent = active;
     badge.hidden = active === 0;
+    this.renderGroupFilter(forwards);
+    const filter = App.ui.forwardGroupFilter || '__all__';
+    const visible = forwards.filter((f) => filter === '__all__'
+      || (filter === '__ungrouped__' ? !f.group : f.group === filter));
+    if (!App.ui.selectedForwards) App.ui.selectedForwards = new Set();
+    const visibleIds = new Set(visible.map((f) => f.id));
+    for (const id of App.ui.selectedForwards) if (!visibleIds.has(id)) App.ui.selectedForwards.delete(id);
     $('#ports-empty').hidden = forwards.length > 0;
     $('#ports-table').hidden = forwards.length === 0;
 
     const typeLabel = { local: t('fwd.local'), remote: t('fwd.remote'), dynamic: t('fwd.dynamic') };
-    const statusText = (f) => {
-      if (f.status === 'active') return t('fwd.status.active');
-      if (f.status === 'starting') return t('fwd.status.starting');
-      if (f.status === 'error') return t('fwd.status.retrying', { n: Math.max(1, f.attempts || 1), max: f.maxAttempts || 5 });
-      return t('fwd.status.disconnected');
-    };
+    const statusText = (f) => this.statusText(f);
+    const groups = [...new Set(forwards.map((f) => f.group).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 
-    for (const f of forwards) {
+    for (const f of visible) {
+      const check = el('input', { type: 'checkbox', class: 'fwd-check', 'data-fid': f.id,
+        'aria-label': t('ports.select', { label: f.label }) });
+      check.checked = App.ui.selectedForwards.has(f.id);
+      check.addEventListener('change', () => {
+        if (check.checked) App.ui.selectedForwards.add(f.id);
+        else App.ui.selectedForwards.delete(f.id);
+        this.updateSelection();
+      });
+      const groupSelect = el('select', { class: 'fwd-group-select', 'data-fid': f.id,
+        'aria-label': t('ports.group.set', { label: f.label }) });
+      for (const group of groups) groupSelect.append(el('option', { value: group }, group));
+      if (f.group && !groups.includes(f.group)) groupSelect.append(el('option', { value: f.group }, f.group));
+      groupSelect.append(el('option', { value: '' }, t('ports.group.none')));
+      groupSelect.value = f.group || '';
+      groupSelect.addEventListener('change', async () => {
+        groupSelect.disabled = true;
+        try {
+          await window.api.forward.setGroup(App.state.activeId, f.id, groupSelect.value);
+          await this.refresh();
+        } catch (e) {
+          groupSelect.value = f.group || '';
+          App.toast(App.errMsg(e), { type: 'error', title: t('ports.group.failed') });
+        } finally { groupSelect.disabled = false; }
+      });
       const actions = el('td', { class: 'fwd-actions' });
       if (f.status === 'active') {
         actions.append(el('button', {
@@ -53,20 +80,88 @@ App.ports = {
         onclick: () => this.copyAddr(`${f.bindHost}:${f.bindPort}`),
       }, icon('copy'));
       const tr = el('tr', { 'data-fid': f.id },
+        el('td', { class: 'fwd-check-col' }, check),
         el('td', {}, el('span', { class: 'fwd-type ' + f.type }, typeLabel[f.type] || f.type)),
         el('td', {}, el('span', { class: 'fwd-label', title: App.fwdErr(f) || f.label }, f.label)),
         el('td', {}, el('span', { class: 'fwd-addr-wrap' }, el('span', { class: 'fwd-addr' }, `${f.bindHost}:${f.bindPort}`), copyBtn)),
-        el('td', {}, el('span', { class: 'status-pill ' + f.status, title: App.fwdErr(f) }, el('span', { class: 'sd' }), statusText(f))),
+        el('td', {}, el('span', { class: 'status-pill ' + f.status, title: App.fwdErr(f) }, el('span', { class: 'sd' }), el('span', { class: 'fwd-status-text' }, statusText(f))),
+          el('div', { class: 'fwd-health' }, this.healthText(f))),
         el('td', { class: 'mono' }, String(f.connections || 0)),
         el('td', {},
           el('div', { class: 'fwd-traffic' },
             el('span', { class: 't-up' }, `↑ ${fmtBytes(f.bytesUp || 0)}`), ' ',
             el('span', { class: 't-down' }, `↓ ${fmtBytes(f.bytesDown || 0)}`)),
           el('div', { class: 'fwd-rate', 'data-rate': f.id }, '')),
+        el('td', {}, groupSelect),
         actions);
       body.append(tr);
     }
+    this.updateSelection();
     this.updateLive();
+  },
+
+  renderGroupFilter(forwards) {
+    const select = $('#fwd-group-filter');
+    const current = App.ui.forwardGroupFilter || '__all__';
+    const groups = [...new Set(forwards.map((f) => f.group).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    select.innerHTML = '';
+    select.append(el('option', { value: '__all__' }, t('ports.group.all')));
+    select.append(el('option', { value: '__ungrouped__' }, t('ports.group.none')));
+    for (const group of groups) select.append(el('option', { value: group }, group));
+    if (!['__all__', '__ungrouped__', ...groups].includes(current)) App.ui.forwardGroupFilter = '__all__';
+    select.value = App.ui.forwardGroupFilter || '__all__';
+    const grouped = select.value !== '__all__' && select.value !== '__ungrouped__';
+    $('#btn-fwd-start-group').hidden = !grouped;
+    $('#btn-fwd-stop-group').hidden = !grouped;
+  },
+
+  updateSelection() {
+    const rows = $all('#ports-body .fwd-check');
+    const selected = rows.filter((c) => c.checked).length;
+    const all = $('#chk-select-all-forwards');
+    all.checked = rows.length > 0 && selected === rows.length;
+    all.indeterminate = selected > 0 && selected < rows.length;
+    all.disabled = rows.length === 0;
+    $('#btn-fwd-start-selected').disabled = selected === 0;
+    $('#btn-fwd-stop-selected').disabled = selected === 0;
+  },
+
+  statusText(f) {
+    if (f.status === 'active') return t('fwd.status.active');
+    if (f.status === 'starting') return t('fwd.status.starting');
+    if (f.status === 'error') {
+      if (f.nextRetryAt) return t('fwd.health.retrying', { n: f.healthFailures || 1, max: f.maxHealthAttempts || 3 });
+      if (!f.healthFailures) return t('fwd.status.retrying', { n: Math.max(1, f.attempts || 1), max: f.maxAttempts || 5 });
+      return t('fwd.status.error');
+    }
+    if (f.healthFailures) return t('fwd.health.failed', { n: f.healthFailures, max: f.maxHealthAttempts || 3 });
+    return t('fwd.status.disconnected');
+  },
+
+  healthText(f) {
+    const parts = [];
+    if (f.lastCheckedAt) parts.push(t('fwd.health.checked', { time: fmtTime(f.lastCheckedAt) }));
+    if (f.nextRetryAt) parts.push(t('fwd.health.next', { seconds: Math.max(0, Math.ceil((f.nextRetryAt - Date.now()) / 1000)) }));
+    if (f.lastErrorAt && f.error) parts.push(t('fwd.health.lastError', { error: App.fwdErr(f) }));
+    return parts.join(' · ');
+  },
+
+  async runBatch(action, ids, group) {
+    const id = App.state.activeId;
+    if (!id) return;
+    try {
+      const result = await window.api.forward.batch(id, { action, ...(ids ? { ids } : { group }) });
+      App.state.forwards = result.forwards;
+      App.ui.selectedForwards.clear();
+      this.render();
+      const failed = result.failed.length;
+      App.toast(failed
+        ? t('ports.batch.partial', { ok: result.succeeded, failed })
+        : t('ports.batch.done', { n: result.succeeded }),
+        { type: failed ? 'warn' : 'success' });
+    } catch (e) {
+      App.toast(App.errMsg(e), { type: 'error', title: t('ports.batch.failed') });
+    }
   },
 
   // Targeted per-second traffic/rate refresh without rebuilding rows.
@@ -85,6 +180,10 @@ App.ports = {
           el('span', { class: 't-up' }, `↑ ${fmtBytes(f.bytesUp || 0)}`), ' ',
           el('span', { class: 't-down' }, `↓ ${fmtBytes(f.bytesDown || 0)}`));
       }
+      const statusEl = row.querySelector('.fwd-status-text');
+      if (statusEl) statusEl.textContent = this.statusText(f);
+      const healthEl = row.querySelector('.fwd-health');
+      if (healthEl) healthEl.textContent = this.healthText(f);
       const rateEl = row.querySelector('.fwd-rate');
       const r = mon.rates[(sid || '') + '/' + f.id];
       if (rateEl) {
@@ -163,6 +262,7 @@ App.ports = {
     let curType = 'local';
 
     const bindHost = el('input', { type: 'text', value: '127.0.0.1' });
+    const group = el('input', { type: 'text', value: '', maxlength: '80', placeholder: t('ph.group') });
     const bindPort = el('input', { type: 'number', value: '8080', min: '0', max: '65535' });
     const destHost = el('input', { type: 'text', value: '127.0.0.1' });
     const destPort = el('input', { type: 'number', value: '80', min: '1', max: '65535' });
@@ -233,6 +333,8 @@ App.ports = {
       bindWarn,
       destRow,
       autoHint,
+      el('div', { class: 'field' }, el('label', {}, t('ports.group')), group,
+        el('div', { class: 'field-hint' }, t('ports.group.hint'))),
       errLine);
     selectType('local');
 
@@ -241,6 +343,7 @@ App.ports = {
         type: curType,
         bindHost: bindHost.value.trim() || '127.0.0.1',
         bindPort: Number(bindPort.value),
+        group: group.value.trim().slice(0, 80),
       };
       if (curType !== 'dynamic') {
         def.destHost = destHost.value.trim() || '127.0.0.1';

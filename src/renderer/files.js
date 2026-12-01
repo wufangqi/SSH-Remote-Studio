@@ -851,7 +851,8 @@ App.files = {
   },
 
   // Only the visible slice of line numbers is materialized: rebuilding the
-  // whole gutter on every keystroke stalls on files near the 8 MiB read cap.
+  // whole gutter on every keystroke stalls on files near the 8 MiB default
+  // text-read cap (Markdown images may request up to 20 MiB separately).
   syncGutter() {
     const editor = $('#editor');
     const gutter = $('#gutter');

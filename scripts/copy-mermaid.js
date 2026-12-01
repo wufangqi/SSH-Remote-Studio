@@ -8,10 +8,26 @@ const src = path.join(__dirname, '..', 'node_modules', 'mermaid', 'dist', 'merma
 const destDir = path.join(__dirname, '..', 'src', 'renderer', 'vendor');
 const dest = path.join(destDir, 'mermaid.min.js');
 
-if (!fs.existsSync(src)) {
-  console.warn('copy-mermaid: mermaid.min.js not found, skipping');
-  process.exit(0);
+function fail(message, error) {
+  console.error(`copy-mermaid: ${message}`);
+  console.error(`  source: ${src}`);
+  console.error(`  target: ${dest}`);
+  if (error) console.error(`  ${error.message}`);
+  process.exitCode = 1;
 }
-fs.mkdirSync(destDir, { recursive: true });
-fs.copyFileSync(src, dest);
-console.log('copy-mermaid:', dest);
+
+if (!fs.existsSync(src)) {
+  fail('mermaid.min.js source file not found');
+} else {
+  try {
+    fs.mkdirSync(destDir, { recursive: true });
+    fs.copyFileSync(src, dest);
+    if (fs.statSync(dest).size === 0) {
+      fail('copied target file is empty');
+    } else {
+      console.log('copy-mermaid:', dest);
+    }
+  } catch (error) {
+    fail('failed to copy mermaid.min.js', error);
+  }
+}

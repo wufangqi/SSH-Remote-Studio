@@ -20,15 +20,18 @@ fn validated_name(name: &str) -> Result<&str, String> {
 }
 
 pub fn set(name: &str, value: &str) -> Result<(), String> {
-    credential_store::set(&credential_store::user_entry(validated_name(name)?)?, value)
+    credential_store::set(
+        &credential_store::user_secret(validated_name(name)?)?,
+        value,
+    )
 }
 
 pub fn get_optional(name: &str) -> Result<Option<String>, String> {
-    credential_store::get_optional(&credential_store::user_entry(validated_name(name)?)?)
+    credential_store::get_optional(&credential_store::user_secret(validated_name(name)?)?)
 }
 
 pub fn get(name: &str) -> Result<String, String> {
-    credential_store::get(&credential_store::user_entry(validated_name(name)?)?)
+    credential_store::get(&credential_store::user_secret(validated_name(name)?)?)
 }
 
 pub fn exists(name: &str) -> Result<bool, String> {
@@ -36,5 +39,5 @@ pub fn exists(name: &str) -> Result<bool, String> {
 }
 
 pub fn delete(name: &str) -> Result<(), String> {
-    credential_store::delete(&credential_store::user_entry(validated_name(name)?)?)
+    credential_store::delete(&credential_store::user_secret(validated_name(name)?)?)
 }

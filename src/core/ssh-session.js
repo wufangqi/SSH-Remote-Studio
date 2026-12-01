@@ -4,6 +4,7 @@
 const { Client } = require('ssh2');
 const EventEmitter = require('node:events');
 const fs = require('node:fs');
+const { isDeepStrictEqual } = require('node:util');
 const { fingerprint, genId, friendlyError } = require('./util');
 
 const STATE = {
@@ -56,12 +57,18 @@ class SshSession extends EventEmitter {
     this.client = null;
     this._sftp = null;
     this._sftpPromise = null;
+    this._sftpRequest = null;
     this._connectPromise = null;
     this._hostKeyStore = opts.hostKeyStore || null;
     // A per-connection policy overrides the manager-wide default.
     this._hostKeyPolicy = this.config.hostKeyPolicy || opts.hostKeyPolicy || 'tofu';
     this._jumpClients = [];
     this.lastError = null;
+    // Manual disconnect/destroy invalidates in-flight handshakes. Without this
+    // generation guard a late ready event can resurrect a cancelled session.
+    this._generation = 0;
+    this._destroyed = false;
+    this._manualDisconnect = false;
   }
 
   _setState(s) {
@@ -128,7 +135,7 @@ class SshSession extends EventEmitter {
   // Start one ssh2 client and resolve when its handshake completes. For the
   // final target `sock` is the last ProxyJump channel; for the first hop it is
   // null and ssh2 opens a normal TCP socket.
-  _startClient(cfg, sock, { label = '连接', isTarget = false } = {}) {
+  _startClient(cfg, sock, { label = '连接', isTarget = false, generation = this._generation } = {}) {
     const client = new Client();
     if (isTarget) this.client = client;
     const readyTimeout = cfg.readyTimeout || 20000;
@@ -153,7 +160,7 @@ class SshSession extends EventEmitter {
       client.on('error', (err) => {
         // A superseded client can still emit while a newer one is live; its
         // failures must not surface as errors of the current connection.
-        if (isTarget && this.client !== client) return;
+        if (generation !== this._generation || (isTarget && this.client !== client)) return;
         const fe = friendlyError(err, label);
         this.lastError = fe;
         if (!settled) finish(fe);
@@ -180,12 +187,22 @@ class SshSession extends EventEmitter {
     return { client, ready };
   }
 
-  _forwardOut(client, host, port, label) {
+  _forwardOut(client, host, port, label, timeoutMs = 20000) {
     return new Promise((resolve, reject) => {
-      client.forwardOut('127.0.0.1', 0, host, port, (err, stream) => {
+      let settled = false;
+      const finish = (err, stream) => {
+        if (settled) { if (stream) { try { stream.destroy(); } catch {} } return; }
+        settled = true;
+        clearTimeout(timer);
         if (err) reject(friendlyError(err, label));
         else resolve(stream);
-      });
+      };
+      const timer = setTimeout(() => finish(Object.assign(
+        new Error(`跳板通道建立超时 (${timeoutMs}ms): ${host}:${port}`), { code: 'ETIMEDOUT' },
+      )), timeoutMs);
+      try {
+        client.forwardOut('127.0.0.1', 0, host, port, finish);
+      } catch (e) { finish(e); }
     });
   }
 
@@ -196,53 +213,122 @@ class SshSession extends EventEmitter {
     this._jumpClients = [];
   }
 
+  _invalidateSftp() {
+    const sftp = this._sftp;
+    const request = this._sftpRequest;
+    this._sftp = null;
+    this._sftpPromise = null;
+    this._sftpRequest = null;
+    if (request && request.cancel) request.cancel();
+    if (sftp) { try { sftp.end(); } catch {} }
+  }
+
   _attachTargetLifecycle(client) {
     client.on('close', () => {
       // Same guard: a late 'close' from an old client must not tear down the
       // state (or the forwards) of the connection that replaced it.
       if (this.client !== client) return;
-      this._sftp = null;
-      this._sftpPromise = null;
+      const manual = this._manualDisconnect;
+      this.client = null;
+      this._invalidateSftp();
       this._connectPromise = null;
       this._cleanupJumps();
       this._setState(STATE.DISCONNECTED);
-      this.emit('close', this.id);
+      this.emit('close', this.id, { reason: manual ? 'manual' : 'remote' });
     });
-    client.on('end', () => this.emit('end', this.id));
-    client.on('banner', (b) => this.emit('banner', b, this.id));
+    client.on('end', () => { if (this.client === client) this.emit('end', this.id); });
+    client.on('banner', (b) => { if (this.client === client) this.emit('banner', b, this.id); });
+  }
+
+  // Apply persisted edits before a reconnect without replacing this session's
+  // identity or its host-key policy instance.
+  updateConfig(config) {
+    if (this._destroyed) throw Object.assign(new Error('会话已销毁'), { code: 'ECANCELLED' });
+    const next = normalizeConfig(config);
+    if (next.id !== this.id) throw Object.assign(new Error('不能更改会话 ID'), { code: 'EINVAL' });
+    const { id: _oldId, name: _oldName, ...oldConnection } = this.config;
+    const { id: _newId, name: _newName, ...newConnection } = next;
+    const changed = !isDeepStrictEqual(oldConnection, newConnection);
+    this.config = next;
+    if (next.hostKeyPolicy) this._hostKeyPolicy = next.hostKeyPolicy;
+    if (changed) {
+      // Invalidate callbacks and end the old transport before connect() can
+      // select a new attempt. Metadata-only edits keep the live connection.
+      this._generation++;
+      this._manualDisconnect = true;
+      this._connectPromise = null;
+      this._invalidateSftp();
+      this._cleanupJumps();
+      const client = this.client;
+      // The old client's close callback is generation-guarded and therefore
+      // cannot notify ForwardService. Invalidate its resources synchronously
+      // before a replacement transport is allowed to connect. A ProxyJump may
+      // still be pending here, so client can legitimately be null.
+      this.emit('transport-invalidated', { client, generation: this._generation, reason: 'config' });
+      this.client = null;
+      try { if (client) client.end(); } catch {}
+      this._setState(STATE.DISCONNECTED);
+    }
+    return this;
   }
 
   connect() {
+    if (this._destroyed) return Promise.reject(Object.assign(new Error('会话已销毁'), { code: 'ECANCELLED' }));
     if (this.state === STATE.CONNECTED) return Promise.resolve(this);
     if (this._connectPromise) return this._connectPromise;
+    const generation = this._generation;
+    const config = this.config;
+    const attemptClients = [];
+    const cleanupAttempt = () => {
+      if (this.client && attemptClients.includes(this.client)) this.client = null;
+      for (const client of attemptClients) {
+        this._jumpClients = this._jumpClients.filter((c) => c !== client);
+        try { client.end(); } catch {}
+      }
+    };
+    const assertCurrent = (client) => {
+      if (generation !== this._generation || this._destroyed || this._manualDisconnect) {
+        try { if (client) client.end(); } catch {}
+        throw Object.assign(new Error('连接已取消'), { code: 'ECANCELLED' });
+      }
+    };
+    this._manualDisconnect = false;
     this._setState(STATE.CONNECTING);
-    this._sftp = null;
-    this._sftpPromise = null;
+    this._invalidateSftp();
     this.lastError = null;
 
     this._connectPromise = (async () => {
       try {
         let sock = null;
-        const jumps = Array.isArray(this.config.jump) ? this.config.jump : [];
+        const jumps = Array.isArray(config.jump) ? config.jump : [];
         for (let i = 0; i < jumps.length; i++) {
           const hop = jumps[i];
-          const { client, ready } = this._startClient(hop, sock, { label: `跳板机 ${i + 1}` });
+          const { client, ready } = this._startClient(hop, sock, { label: `跳板机 ${i + 1}`, generation });
+          // Register before awaiting either handshake or channel creation so a
+          // synchronous disconnect can end every in-flight jump socket.
           this._jumpClients.push(client);
+          attemptClients.push(client);
           await ready;
-          const next = jumps[i + 1] || this.config;
-          sock = await this._forwardOut(client, next.host, next.port, `跳板机 ${i + 1}`);
+          assertCurrent(client);
+          const next = jumps[i + 1] || config;
+          sock = await this._forwardOut(client, next.host, next.port, `跳板机 ${i + 1}`,
+            Math.max(1000, Number(hop.readyTimeout) || 20000));
+          assertCurrent(client);
         }
 
-        const { client, ready } = this._startClient(this.config, sock, { label: '连接', isTarget: true });
+        const { client, ready } = this._startClient(config, sock, { label: '连接', isTarget: true, generation });
+        attemptClients.push(client);
         this._attachTargetLifecycle(client);
         await ready;
+        assertCurrent(client);
         this._setState(STATE.CONNECTED);
         this.emit('ready', this.id);
         return this;
       } catch (e) {
+        const cancelled = generation !== this._generation || this._destroyed || this._manualDisconnect;
+        cleanupAttempt();
+        if (cancelled) throw Object.assign(new Error('连接已取消'), { code: 'ECANCELLED' });
         this.lastError = e;
-        this._cleanupJumps();
-        try { if (this.client) this.client.end(); } catch {}
         this.client = null;
         this._connectPromise = null;
         this._setState(STATE.DISCONNECTED);
@@ -253,25 +339,64 @@ class SshSession extends EventEmitter {
     return this._connectPromise;
   }
 
+  _sftpRequestCurrent(request) {
+    return !this._destroyed && this.state === STATE.CONNECTED && this.client === request.client
+      && this._generation === request.generation
+      && (!request.promise || this._sftpPromise === request.promise);
+  }
+
   // Concurrent callers share one in-flight channel request instead of each
-  // opening its own SFTP subsystem.
+  // opening its own SFTP subsystem. Every callback is tied to the client and
+  // generation that started it so a late A response cannot mutate B's cache.
   async getSftp() {
     if (this._sftp) return this._sftp;
     if (this.state !== STATE.CONNECTED) await this.connect();
     if (this._sftp) return this._sftp;
+    const client = this.client;
+    const generation = this._generation;
+    if (!client || this.state !== STATE.CONNECTED || this._destroyed) {
+      throw Object.assign(new Error('SFTP 请求已取消'), { code: 'ECANCELLED' });
+    }
     if (!this._sftpPromise) {
-      this._sftpPromise = new Promise((resolve, reject) => {
-        this.client.sftp((err, s) => (err ? reject(friendlyError(err, 'SFTP')) : resolve(s)));
-      }).then((sftp) => {
-        this._sftpPromise = null;
+      const request = { client, generation, promise: null, cancel: null };
+      const cancelled = () => Object.assign(new Error('SFTP 请求已取消'), { code: 'ECANCELLED' });
+      const pending = new Promise((resolve, reject) => {
+        request.cancel = () => reject(cancelled());
+        try {
+          client.sftp((err, sftp) => {
+            if (!this._sftpRequestCurrent(request)) {
+              if (sftp) { try { sftp.end(); } catch {} }
+              reject(err ? friendlyError(err, 'SFTP') : cancelled());
+              return;
+            }
+            if (err) reject(friendlyError(err, 'SFTP'));
+            else resolve(sftp);
+          });
+        } catch (error) {
+          reject(friendlyError(error, 'SFTP'));
+        }
+      });
+      request.promise = pending.then((sftp) => {
+        const current = this._sftpRequestCurrent(request);
+        if (this._sftpPromise === request.promise) this._sftpPromise = null;
+        if (this._sftpRequest === request) this._sftpRequest = null;
+        if (!current) {
+          try { sftp.end(); } catch {}
+          throw cancelled();
+        }
         this._sftp = sftp;
         sftp.on('close', () => { if (this._sftp === sftp) this._sftp = null; });
-        sftp.on('error', (e) => this.emit('error', friendlyError(e, 'SFTP'), this.id));
+        sftp.on('error', (e) => {
+          if (this._sftp === sftp) this.emit('error', friendlyError(e, 'SFTP'), this.id);
+        });
         return sftp;
-      }, (e) => {
-        this._sftpPromise = null;
-        throw e;
+      }, (error) => {
+        if (this._sftpPromise === request.promise) this._sftpPromise = null;
+        if (this._sftpRequest === request) this._sftpRequest = null;
+        throw error;
       });
+      this._sftpPromise = request.promise;
+      this._sftpRequest = request;
     }
     return this._sftpPromise;
   }
@@ -320,18 +445,45 @@ class SshSession extends EventEmitter {
     });
   }
 
-  disconnect() {
+  // End a transport for a protocol/lifecycle failure without marking it as a
+  // user-initiated disconnect. ForwardService is invalidated synchronously
+  // before callbacks from the old generation can commit state; RemoteManager
+  // then applies its normal automatic-reconnect policy.
+  invalidateTransport({ reason = 'transport-invalidated', error = null } = {}) {
+    if (this._destroyed || this._manualDisconnect) return false;
+    this._generation++;
     this._connectPromise = null;
-    this._sftp = null;
-    this._sftpPromise = null;
+    this._invalidateSftp();
     this._cleanupJumps();
-    if (this.client) {
-      try { this.client.end(); } catch {}
+    const client = this.client;
+    this.emit('transport-invalidated', { client, generation: this._generation, reason, error });
+    // Clear the identity before end(): a late close from this client must not
+    // be mistaken for the replacement connection or emit a duplicate close.
+    this.client = null;
+    try { if (client) client.end(); } catch {}
+    if (error) this.lastError = error;
+    this._setState(STATE.DISCONNECTED);
+    this.emit('close', this.id, { reason: 'remote', cause: 'transport-invalidated', invalidatedReason: reason, error });
+    return true;
+  }
+
+  disconnect() {
+    this._generation++;
+    this._manualDisconnect = true;
+    this._connectPromise = null;
+    this._invalidateSftp();
+    this._cleanupJumps();
+    const client = this.client;
+    if (client) {
+      try { client.end(); } catch {}
     }
     this._setState(STATE.DISCONNECTED);
   }
 
   destroy() {
+    this._generation++;
+    this._destroyed = true;
+    this._manualDisconnect = true;
     this.disconnect();
     this.removeAllListeners();
   }

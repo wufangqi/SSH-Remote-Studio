@@ -67,6 +67,10 @@
     ],
     "asar": true,
     "npmRebuild": false,
+    "electronLanguages": [
+      "en-US",
+      "zh-CN"
+    ],
     "win": {
       "target": [
         {

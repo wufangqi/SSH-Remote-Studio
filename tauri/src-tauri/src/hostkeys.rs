@@ -42,11 +42,39 @@ pub(crate) fn credential_name(host: &str, port: u16) -> Result<String, String> {
     ))
 }
 
-fn entry(host: &str, port: u16) -> Result<keyring_core::Entry, String> {
-    credential_store::hostkey_entry(&credential_name(host, port)?)
+fn entry(host: &str, port: u16) -> Result<credential_store::Secret, String> {
+    credential_store::hostkey_secret(&credential_name(host, port)?)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostKeyPolicy {
+    Tofu,
+    Strict,
+    Accept,
+}
+
+impl HostKeyPolicy {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "tofu" => Ok(Self::Tofu),
+            "strict" => Ok(Self::Strict),
+            "accept" => Ok(Self::Accept),
+            _ => Err("Host key policy must be tofu, strict, or accept".into()),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn verify_or_pin(host: &str, port: u16, actual: &str) -> Result<(), String> {
+    verify_with_policy(host, port, actual, HostKeyPolicy::Tofu)
+}
+
+pub(crate) fn verify_with_policy(
+    host: &str,
+    port: u16,
+    actual: &str,
+    policy: HostKeyPolicy,
+) -> Result<(), String> {
     if actual.is_empty() {
         return Err("SSH host key fingerprint must not be empty".into());
     }
@@ -63,6 +91,11 @@ pub(crate) fn verify_or_pin(host: &str, port: u16, actual: &str) -> Result<(), S
             "SSH host key changed; connection rejected (stored credential was not replaced)".into(),
         ),
         None => {
+            if policy == HostKeyPolicy::Strict {
+                return Err(
+                    "SSH host key is not pinned; strict policy rejected first contact".into(),
+                );
+            }
             credential_store::set(&entry, actual)?;
             match credential_store::get_optional(&entry)? {
                 Some(stored) if stored == actual => Ok(()),
@@ -100,6 +133,14 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn host_key_policy_parser_rejects_unknown_values() {
+        assert_eq!(HostKeyPolicy::parse("tofu"), Ok(HostKeyPolicy::Tofu));
+        assert_eq!(HostKeyPolicy::parse("strict"), Ok(HostKeyPolicy::Strict));
+        assert_eq!(HostKeyPolicy::parse("accept"), Ok(HostKeyPolicy::Accept));
+        assert!(HostKeyPolicy::parse("ask").is_err());
+    }
 
     #[test]
     fn host_names_are_canonicalized() {
@@ -154,8 +195,8 @@ mod tests {
         }
         let name = credential_name(&host, port).unwrap();
         let stored =
-            credential_store::get_optional(&credential_store::hostkey_entry(&name).unwrap());
-        let _ = credential_store::delete(&credential_store::hostkey_entry(&name).unwrap());
+            credential_store::get_optional(&credential_store::hostkey_secret(&name).unwrap());
+        let _ = credential_store::delete(&credential_store::hostkey_secret(&name).unwrap());
         let stored = stored.unwrap();
 
         assert_eq!(accepted.len(), 1, "exactly one first-contact key must win");

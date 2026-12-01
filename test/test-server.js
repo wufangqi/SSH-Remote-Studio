@@ -48,22 +48,60 @@ function modeString(mode) {
 }
 
 class TestSshServer {
-  constructor({ root, username = 'tester', password = 'testpass' } = {}) {
+  constructor({ root, username = 'tester', password = 'testpass', remoteBindPolicy = 'allow' } = {}) {
     this.root = root;
     this.username = username;
     this.password = password;
+    this.remoteBindPolicy = remoteBindPolicy;
     this.server = null;
     this.port = 0;
     this._client = null;
     this._clients = new Set();
     this._handles = new Map();
     this._handleSeq = 0;
+    // Remote forwards are scoped to one SSH connection. Keep the owner sets so
+    // duplicate-bind policy and close cleanup match a real sshd.
     this._remoteBindings = new Map();
+    this._clientRemoteBindings = new Map();
     const host = utils.generateKeyPairSync('ed25519');
     const user = utils.generateKeyPairSync('ed25519');
+    // A second, RSA user key exercises the RSA signature-hash path
+    // (rsa-sha2-256/512 instead of legacy ssh-rsa/SHA-1).
+    const rsaUser = utils.generateKeyPairSync('rsa', { bits: 2048 });
     this.hostPrivateKey = host.private;
     this.userPrivateKey = user.private;
     this.userPublicKey = user.public;
+    this.rsaUserPrivateKey = rsaUser.private;
+    this.rsaUserPublicKey = rsaUser.public;
+    // The RSA user-key blob is kept separately so the server can require an
+    // RFC 8332 rsa-sha2-* signature for it. Without that check a client that
+    // still defaults to legacy ssh-rsa/SHA-1 would authenticate successfully,
+    // which would make the RSA coverage vacuous.
+    this._rsaUserKeyBlob = Buffer.from(rsaUser.public.split(' ')[1], 'base64');
+    this._userKeyBlobs = [
+      Buffer.from(user.public.split(' ')[1], 'base64'),
+      this._rsaUserKeyBlob,
+    ];
+  }
+
+  // Public-key auth is limited to the keys this fixture generated: the
+  // ed25519 key used by most tests and the RSA key used by the hash-alg test.
+  _isUserKey(ctxKey) {
+    const blob = ctxKey && ctxKey.data;
+    return Buffer.isBuffer(blob)
+      && this._userKeyBlobs.some((known) => known.length === blob.length && known.equals(blob));
+  }
+
+  // RFC 8332: an RSA user key must sign with rsa-sha2-256/512. ssh2 exposes the
+  // hash parsed from the public-key algorithm name as ctx.hashAlgo and leaves it
+  // undefined for the legacy ssh-rsa/SHA-1 signature, so rejecting that case
+  // fails any client that still negotiates SHA-1 for RSA.
+  _usesLegacyRsaSignature(ctx) {
+    const blob = ctx.key && ctx.key.data;
+    const isRsaKey = Buffer.isBuffer(blob)
+      && this._rsaUserKeyBlob.length === blob.length
+      && this._rsaUserKeyBlob.equals(blob);
+    return isRsaKey && !ctx.hashAlgo;
   }
 
   _toFs(remote) {
@@ -100,7 +138,13 @@ class TestSshServer {
           if (ctx.method === 'password') {
             return ctx.password === this.password ? ctx.accept() : ctx.reject(['password', 'publickey']);
           }
-          if (ctx.method === 'publickey') return ctx.accept();
+          if (ctx.method === 'publickey') {
+            if (!this._isUserKey(ctx.key)) return ctx.reject(['password', 'publickey']);
+            // Enforce rsa-sha2-* for the RSA user key instead of accepting the
+            // legacy ssh-rsa/SHA-1 signature.
+            if (this._usesLegacyRsaSignature(ctx)) return ctx.reject(['password', 'publickey']);
+            return ctx.accept();
+          }
           if (ctx.method === 'none') return ctx.reject(['password', 'publickey']);
           return ctx.reject(['password', 'publickey']);
         });
@@ -123,10 +167,30 @@ class TestSshServer {
           });
           client.on('request', (accept, reject, name, data) => {
             if (name === 'tcpip-forward') {
-              this._remoteBindings.set(`${data.bindAddr}:${data.bindPort}`, data);
+              const key = `${data.bindAddr}:${data.bindPort}`;
+              let owners = this._remoteBindings.get(key);
+              if (!owners) {
+                owners = new Set();
+                this._remoteBindings.set(key, owners);
+              }
+              if (this.remoteBindPolicy === 'reject' && owners.has(client)) return reject();
+              let owned = this._clientRemoteBindings.get(client);
+              if (!owned) {
+                owned = new Set();
+                this._clientRemoteBindings.set(client, owned);
+              }
+              owners.add(client);
+              owned.add(key);
               accept(data.bindPort);
             } else if (name === 'cancel-tcpip-forward') {
-              this._remoteBindings.delete(`${data.bindAddr}:${data.bindPort}`);
+              const key = `${data.bindAddr}:${data.bindPort}`;
+              const owners = this._remoteBindings.get(key);
+              if (owners) {
+                owners.delete(client);
+                if (!owners.size) this._remoteBindings.delete(key);
+              }
+              const owned = this._clientRemoteBindings.get(client);
+              if (owned) owned.delete(key);
               accept();
             } else if (accept) accept();
             else if (reject) reject();
@@ -142,7 +206,20 @@ class TestSshServer {
             stream.on('close', () => socket.destroy());
           });
         });
-        client.on('close', () => { if (this._client === client) this._client = null; });
+        client.on('close', () => {
+          if (this._client === client) this._client = null;
+          const owned = this._clientRemoteBindings.get(client);
+          if (owned) {
+            for (const key of owned) {
+              const owners = this._remoteBindings.get(key);
+              if (owners) {
+                owners.delete(client);
+                if (!owners.size) this._remoteBindings.delete(key);
+              }
+            }
+            this._clientRemoteBindings.delete(client);
+          }
+        });
       });
       this.server.on('error', reject);
       this.server.listen(port, '127.0.0.1', () => {
@@ -154,6 +231,8 @@ class TestSshServer {
           password: this.password,
           userPrivateKey: this.userPrivateKey,
           userPublicKey: this.userPublicKey,
+          rsaUserPrivateKey: this.rsaUserPrivateKey,
+          rsaUserPublicKey: this.rsaUserPublicKey,
         });
       });
     });
@@ -302,10 +381,12 @@ class TestSshServer {
   // Simulate a host on the "remote" side connecting to a forwarded (-R) port.
   // Opens a forwarded-tcpip channel to the client and returns the bytes that
   // come back (the client should pipe them to its destHost:destPort).
-  simulateRemote(bindPort, payload, { bindAddr = '127.0.0.1', timeoutMs = 5000 } = {}) {
+  simulateRemote(bindPort, payload, { bindAddr = '127.0.0.1', timeoutMs = 5000, client = this._client } = {}) {
     return new Promise((resolve, reject) => {
-      const client = this._client;
       if (!client) return reject(new Error('no authenticated client'));
+      if (client !== this._client) return reject(new Error('expected client is not the current authenticated client'));
+      const owners = this._remoteBindings.get(`${bindAddr}:${bindPort}`);
+      if (!owners || !owners.has(client)) return reject(new Error('remote forward is not bound to the expected client'));
       const timer = setTimeout(() => reject(new Error('simulateRemote timeout')), timeoutMs);
       client.forwardOut(bindAddr, bindPort, '127.0.0.1', 40000 + (bindPort % 1000), (err, stream) => {
         if (err) { clearTimeout(timer); return reject(err); }
@@ -325,6 +406,15 @@ class TestSshServer {
         stream.write(target);
       });
     });
+  }
+
+  // Drop the authenticated target without closing the listening socket. Used
+  // to exercise real client close events and reconnect against the same host.
+  disconnectClient() {
+    const client = this._client;
+    if (!client) return false;
+    try { client.end(); } catch {}
+    return true;
   }
 
   stop() {

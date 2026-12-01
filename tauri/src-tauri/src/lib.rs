@@ -3,24 +3,88 @@ pub mod commands;
 mod contract;
 mod credential_store;
 mod hostkeys;
+mod model;
 pub mod secrets;
+mod sshconfig;
+mod store;
+mod system;
+pub use model::ConnectRequest;
 
 #[cfg(feature = "smoke-bin")]
 pub use hostkeys::{
     smoke_delete as smoke_delete_hostkey, smoke_exists as smoke_hostkey_exists,
     smoke_overwrite as smoke_overwrite_hostkey,
 };
+#[cfg(feature = "smoke-bin")]
+pub use model::{ConnectionInput, ForwardDefinition};
+
+/// Smoke-only: attach a temporary configuration store so flows that persist
+/// connection/forward definitions (save conflict, auto bind port) can run
+/// against the same code paths the app uses.
+#[cfg(feature = "smoke-bin")]
+pub fn smoke_configure_store(
+    state: &commands::AppState,
+    dir: impl AsRef<std::path::Path>,
+) -> Result<(), String> {
+    let store = std::sync::Arc::new(store::Store::new(dir)?);
+    *state
+        .store
+        .lock()
+        .map_err(|_| "Store lock poisoned".to_string())? = Some(store);
+    Ok(())
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(commands::AppState::default())
+        .setup(|app| {
+            use tauri::Manager;
+            let data_dir = app.path().app_data_dir().map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+            })?;
+            let store = std::sync::Arc::new(
+                store::Store::new(data_dir)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?,
+            );
+            let state = std::sync::Arc::new(commands::AppState::default());
+            let mini_pinned = store
+                .get_setting("miniPinned", serde_json::Value::Bool(true))?
+                .as_bool()
+                .unwrap_or(true);
+            state
+                .mini_pinned
+                .store(mini_pinned, std::sync::atomic::Ordering::Release);
+            state
+                .store
+                .lock()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Store lock poisoned"))?
+                .replace(store);
+            app.manage(state.clone());
+            tauri::async_runtime::spawn(async move { commands::restore_sessions(state).await });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             api::app_info,
             api::contract_info,
+            api::window_state,
+            api::window_set_mini,
             api::ssh_connect,
+            api::session_connect,
+            api::session_status,
+            api::connections_list,
+            api::connection_save,
+            api::connection_delete,
+            api::connection_set_restore_forwards,
+            api::forwards_list,
+            api::forwards_save,
+            api::settings_get,
+            api::settings_set,
+            api::ssh_config_preview,
+            api::ssh_config_import,
             api::ssh_disconnect,
             api::sftp_list,
+            api::sftp_realpath,
+            api::sftp_stat,
             api::sftp_read,
             api::sftp_write,
             api::tunnel_start,

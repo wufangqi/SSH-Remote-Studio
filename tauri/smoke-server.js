@@ -13,7 +13,12 @@ const { TestSshServer, startEchoServer } = require('../test/test-server');
   const ssh = new TestSshServer({ root });
   const info = await ssh.start(0);
   const echo = await startEchoServer();
-  console.log(JSON.stringify({ ...info, echoPort: echo.port, root }));
+  console.log(JSON.stringify({
+    ...info,
+    rsaUserPrivateKey: info.rsaUserPrivateKey,
+    echoPort: echo.port,
+    root,
+  }));
   const stop = async () => {
     echo.close();
     await ssh.stop();
@@ -22,4 +27,11 @@ const { TestSshServer, startEchoServer } = require('../test/test-server');
   };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
+  // Smoke-only control channel: letting the fixture end the authenticated
+  // client exercises a transport that closes under the app (real EOF), which is
+  // what the closed-session reaper must detect.
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    if (String(chunk).includes('disconnect')) ssh.disconnectClient();
+  });
 })().catch((error) => { console.error(error); process.exit(1); });

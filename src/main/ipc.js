@@ -59,6 +59,7 @@ function registerIpc({ manager, store, getWindow, rebuildMenu }) {
   manager.on('session-error', (p) => send('event:session-error', p));
   manager.on('close', (p) => send('event:close', p));
   manager.on('ready', (p) => send('event:ready', p));
+  manager.on('reconnect', (p) => send('event:reconnect', p));
   manager.on('hostkey-new', (p) => send('event:hostkey-new', p));
   manager.on('hostkey-mismatch', (p) => send('event:hostkey-mismatch', p));
   manager.on('forward-added', (p) => send('event:forward-added', p));
@@ -70,6 +71,7 @@ function registerIpc({ manager, store, getWindow, rebuildMenu }) {
     code: (e && e.code) || null,
   });
   manager.on('forward-error', (p) => send('event:forward-error', { id: p.id, error: errPayload(p.error) }));
+  manager.on('forward-health', (p) => send('event:forward-health', p));
   manager.on('forward-changed', (p) => send('event:forward-changed', p));
 
   // ---- connections ----
@@ -108,6 +110,7 @@ function registerIpc({ manager, store, getWindow, rebuildMenu }) {
   // ---- sessions ----
   handle('session:connect', (configOrId) => manager.connect(configOrId));
   handle('session:disconnect', (id) => manager.disconnect(id));
+  handle('session:reconnect', (id) => manager.reconnectNow(id));
   handle('session:status', () => manager.status());
 
   // ---- filesystem ----
@@ -130,6 +133,9 @@ function registerIpc({ manager, store, getWindow, rebuildMenu }) {
   handle('forward:restart', (id, fid) => manager.restartForward(id, fid));
   handle('forward:remove', (id, fid) => manager.removeForward(id, fid));
   handle('forward:list', (id) => manager.listForwards(id));
+  handle('forward:checkHealth', (id) => manager.checkForwardHealth(id));
+  handle('forward:setGroup', (id, fid, group) => manager.setForwardGroup(id, fid, group));
+  handle('forward:batch', (id, input) => manager.batchForwards(id, input));
 
   // ---- settings ----
   handle('settings:get', (key, def) => store.getSetting(key, def));

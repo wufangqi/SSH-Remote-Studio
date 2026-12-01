@@ -20,12 +20,104 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
+      "name": "window_state",
+      "domain": "window",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "window_set_mini",
+      "domain": "window",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
       "name": "ssh_connect",
       "domain": "session",
       "status": "implemented",
       "sensitiveInputs": [
         "password"
       ]
+    },
+    {
+      "name": "session_connect",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": [
+        "password",
+        "privateKey",
+        "passphrase"
+      ]
+    },
+    {
+      "name": "session_status",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "connections_list",
+      "domain": "connection",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "connection_save",
+      "domain": "connection",
+      "status": "implemented",
+      "sensitiveInputs": [
+        "password",
+        "privateKey",
+        "passphrase"
+      ]
+    },
+    {
+      "name": "connection_delete",
+      "domain": "connection",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "connection_set_restore_forwards",
+      "domain": "connection",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "forwards_list",
+      "domain": "forward",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "forwards_save",
+      "domain": "forward",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "settings_get",
+      "domain": "settings",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "settings_set",
+      "domain": "settings",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "ssh_config_preview",
+      "domain": "connection",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "ssh_config_import",
+      "domain": "connection",
+      "status": "implemented",
+      "sensitiveInputs": []
     },
     {
       "name": "ssh_disconnect",
@@ -35,6 +127,18 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
     },
     {
       "name": "sftp_list",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_realpath",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "sftp_stat",
       "domain": "filesystem",
       "status": "implemented",
       "sensitiveInputs": []
@@ -154,6 +258,7 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "host_key",
       "credential",
       "sftp",
+      "ECONFLICT",
       "forward",
       "cancelled",
       "internal"

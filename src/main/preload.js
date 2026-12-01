@@ -24,9 +24,9 @@ async function call(channel, ...args) {
 }
 
 const EVENT_NAMES = [
-  'state', 'session-error', 'close', 'ready',
+  'state', 'session-error', 'close', 'ready', 'reconnect',
   'hostkey-new', 'hostkey-mismatch',
-  'forward-added', 'forward-removed', 'forward-error', 'forward-changed',
+  'forward-added', 'forward-removed', 'forward-error', 'forward-changed', 'forward-health',
   'menu-new-connection', 'menu-toggle-mini',
 ];
 
@@ -44,6 +44,7 @@ const api = {
   session: {
     connect: (configOrId) => call('session:connect', configOrId),
     disconnect: (id) => call('session:disconnect', id),
+    reconnect: (id) => call('session:reconnect', id),
     status: () => call('session:status'),
   },
   fs: {
@@ -66,6 +67,9 @@ const api = {
     restart: (id, fid) => call('forward:restart', id, fid),
     remove: (id, fid) => call('forward:remove', id, fid),
     list: (id) => call('forward:list', id),
+    checkHealth: (id) => call('forward:checkHealth', id),
+    setGroup: (id, fid, group) => call('forward:setGroup', id, fid, group),
+    batch: (id, input) => call('forward:batch', id, input),
   },
   settings: {
     get: (key, def) => call('settings:get', key, def),

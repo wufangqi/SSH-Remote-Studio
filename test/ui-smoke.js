@@ -293,6 +293,27 @@ app.whenReady().then(async () => {
   await sleep(500);
   check('start revives the forward as active', await exec(`document.querySelector('#ports-body tr .status-pill.active') !== null`));
 
+  // ---- M2b: group assignment, selected/group batch controls, real reconnect ----
+  await exec(`(async()=>{await window.api.forward.setGroup('${connId}','${fwdId}','smoke-group');await App.ports.refresh();})()`);
+  check('forward group is editable and persisted in the row', await exec(`document.querySelector('#ports-body .fwd-group-select').value === 'smoke-group'`));
+  await exec(`document.querySelector('#ports-body .fwd-check').click()`);
+  await exec(`document.getElementById('btn-fwd-stop-selected').click()`);
+  await sleep(350);
+  check('batch stop acts on selected forwards', await exec(`document.querySelector('#ports-body tr .status-pill.stopped') !== null`));
+  await exec(`(()=>{const s=document.getElementById('fwd-group-filter');s.value='smoke-group';s.dispatchEvent(new Event('change'));})()`);
+  check('group filter exposes group batch controls', await exec(`!document.getElementById('btn-fwd-start-group').hidden && !document.getElementById('btn-fwd-stop-group').hidden`));
+  await exec(`document.getElementById('btn-fwd-start-group').click()`);
+  await sleep(400);
+  check('batch start revives the filtered group', await exec(`document.querySelector('#ports-body tr .status-pill.active') !== null`));
+
+  check('test server accepted the disconnect request', server.disconnectClient());
+  const reconnectBanner = await exec(`new Promise((resolve)=>{const t=setInterval(()=>{const b=document.getElementById('conn-reconnect');if(!b.hidden){clearInterval(t);resolve(b.textContent);}},25);setTimeout(()=>{clearInterval(t);resolve('');},2500);})`);
+  check('unexpected close shows actionable reconnect diagnostics', !!reconnectBanner && reconnectBanner.includes(await exec(`t('reconnect.now')`)));
+  const reconnected = await exec(`new Promise((resolve)=>{const t=setInterval(()=>{const s=App.state.sessions['${connId}'];if(s&&s.state==='connected'&&s.reconnect&&s.reconnect.state==='connected'&&document.getElementById('conn-reconnect').hidden){clearInterval(t);resolve(true);}},25);setTimeout(()=>{clearInterval(t);resolve(false);},6000);})`);
+  check('renderer receives reconnect success and clears the banner', reconnected);
+  const restoredAfterUiReconnect = await exec(`window.api.forward.list('${connId}').then(l=>l.length===1&&l[0].status==='active')`);
+  check('UI reconnect restores the live forward', restoredAfterUiReconnect);
+
   // ---- switching connections switches the workspace ----
   const conn2Id = await exec(`(async()=>{const s=await window.api.connections.save({host:'${info.host}',port:${info.port},username:'${info.username}',password:'${info.password}',name:'second-host'});await App.connections.refresh();return s.id;})()`);
   await exec(`App.connections.onItemClick('${conn2Id}')`);
