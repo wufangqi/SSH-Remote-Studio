@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::model::{ConnectionInput, ForwardDefinition, JumpHost, SshConfigHost, SshConfigPreview};
+use crate::model::{
+    ConnectionInput, ForwardDefinition, JumpHostInput, SshConfigHost, SshConfigPreview,
+};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -25,7 +27,7 @@ struct Resolved {
     port: u16,
     username: String,
     identity_file: String,
-    jump: Vec<JumpHost>,
+    jump: Vec<JumpHostInput>,
     forwards: Vec<ForwardDefinition>,
 }
 
@@ -423,7 +425,10 @@ fn resolve(
                 };
                 let mut nested = resolve(parsed, &jump_alias, &mut seen.clone(), warnings);
                 jump.append(&mut nested.jump);
-                jump.push(JumpHost {
+                // Imported hops keep their key/agent semantics; credentials are
+                // not part of an ssh config, so the secret fields stay empty and
+                // the store starts the hop without stored credentials.
+                jump.push(JumpHostInput {
                     host: nested.host,
                     port: jump_port.unwrap_or(nested.port),
                     username: jump_user.unwrap_or(nested.username),
@@ -433,6 +438,13 @@ fn resolve(
                         "key".into()
                     },
                     private_key_path: nested.identity_file,
+                    agent: String::new(),
+                    password: None,
+                    passphrase: None,
+                    private_key: None,
+                    clear_password: false,
+                    clear_passphrase: false,
+                    clear_private_key: false,
                 });
             }
         }
@@ -590,5 +602,32 @@ mod tests {
     fn forward_parser_supports_dynamic_and_ipv6() {
         assert!(parse_forward("1080", "dynamic", "f1".into()).is_some());
         assert!(parse_forward("[::1]:8080 [::1]:5432", "local", "f2".into()).is_some());
+    }
+
+    #[test]
+    fn proxy_jump_hops_keep_key_and_agent_semantics_without_secrets() {
+        let parsed = parse(
+            "Host target\n HostName target.example\n ProxyJump bastion,keyed\n\
+             Host bastion\n HostName bastion.example\n Port 2222\n\
+             Host keyed\n HostName keyed.example\n IdentityFile ~/.ssh/id_jump\n",
+        );
+        let mut warnings = Vec::new();
+        let host = resolve(&parsed, "target", &mut HashSet::new(), &mut warnings);
+        assert_eq!(host.jump.len(), 2);
+        assert_eq!(host.jump[0].host, "bastion.example");
+        assert_eq!(host.jump[0].port, 2222);
+        assert_eq!(host.jump[0].auth_type, "agent");
+        assert!(host.jump[0].private_key_path.is_empty());
+        assert_eq!(host.jump[1].host, "keyed.example");
+        assert_eq!(host.jump[1].auth_type, "key");
+        assert!(host.jump[1].private_key_path.ends_with("id_jump"));
+        // A ProxyJump import never carries credential material.
+        for hop in &host.jump {
+            assert!(hop.agent.is_empty());
+            assert!(hop.password.is_none());
+            assert!(hop.passphrase.is_none());
+            assert!(hop.private_key.is_none());
+            assert!(!hop.clear_password && !hop.clear_passphrase && !hop.clear_private_key);
+        }
     }
 }
