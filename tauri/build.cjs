@@ -8,6 +8,21 @@ const { spawnSync } = require('node:child_process');
 
 const root = __dirname;
 const repoRoot = path.resolve(root, '..');
+
+// Windows keeps its Medium Integrity / NSIS verification pipeline. Other
+// platforms use their native Tauri bundles (dmg on macOS, AppImage/deb/rpm on
+// Linux) through the matching script.
+if (process.platform !== 'win32') {
+  const script = process.platform === 'darwin' ? 'build-mac.cjs' : 'build-linux.cjs';
+  const delegated = spawnSync(process.execPath, [path.join(root, script)], {
+    cwd: root,
+    stdio: 'inherit',
+    env: process.env,
+  });
+  if (delegated.error) throw delegated.error;
+  process.exit(delegated.status === null ? 1 : delegated.status);
+}
+
 const configPath = path.join(root, 'src-tauri', 'tauri.conf.json');
 const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
 const cargoManifest = fs.readFileSync(path.join(root, 'src-tauri', 'Cargo.toml'), 'utf8');

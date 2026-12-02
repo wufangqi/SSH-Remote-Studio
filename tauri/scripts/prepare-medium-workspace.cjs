@@ -18,10 +18,16 @@ function copyDirectory(source, destination) {
   });
 }
 
-function junction(target, destination) {
-  if (!fs.existsSync(target)) throw new Error(`Junction target not found: ${target}`);
+function linkDirectory(target, destination) {
+  if (!fs.existsSync(target)) throw new Error(`Dependency directory not found: ${target}`);
   fs.mkdirSync(path.dirname(destination), { recursive: true });
-  fs.symlinkSync(target, destination, 'junction');
+  if (process.platform === 'win32') {
+    fs.symlinkSync(target, destination, 'junction');
+  } else {
+    // POSIX has no junction; a directory symlink keeps the staging workspace
+    // free of a second copy of node_modules.
+    fs.symlinkSync(target, destination, 'dir');
+  }
 }
 
 copyDirectory(sourceRoot, stagedTauri);
@@ -33,8 +39,8 @@ const rootNodeModules = path.join(repoRoot, 'node_modules');
 const tauriNodeModules = fs.existsSync(path.join(sourceRoot, 'node_modules'))
   ? path.join(sourceRoot, 'node_modules')
   : path.join(repoRoot, 'release-size-audit', 'tauri-poc', 'node_modules');
-junction(rootNodeModules, path.join(workspace, 'node_modules'));
-junction(tauriNodeModules, path.join(stagedTauri, 'node_modules'));
+linkDirectory(rootNodeModules, path.join(workspace, 'node_modules'));
+linkDirectory(tauriNodeModules, path.join(stagedTauri, 'node_modules'));
 
 const metadata = {
   createdAt: new Date().toISOString(),

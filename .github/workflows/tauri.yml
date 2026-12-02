@@ -1,0 +1,251 @@
+name: Tauri cross-platform
+
+on:
+  push:
+    branches: [main, develop]
+    tags: ['tauri-v*']
+    paths:
+      - 'tauri/**'
+      - 'test/test-server.js'
+      - 'test/fixtures/**'
+      - '.github/workflows/tauri.yml'
+  pull_request:
+    paths:
+      - 'tauri/**'
+      - 'test/test-server.js'
+      - 'test/fixtures/**'
+      - '.github/workflows/tauri.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    env:
+      # The root test fixture only needs the ssh2 dependency.
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tauri/package-lock.json
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libdbus-1-dev \
+            pkg-config
+
+      - name: Root dependencies (SSH smoke fixture)
+        run: npm ci --ignore-scripts
+
+      - name: Tauri CLI dependencies
+        working-directory: tauri
+        run: npm ci
+
+      - name: Contract check
+        working-directory: tauri
+        run: npm run contract:check
+
+      - name: Renderer tests
+        working-directory: tauri
+        run: npm run test:renderer
+
+      - name: Cargo tests (native keyring)
+        if: runner.os != 'Linux'
+        working-directory: tauri
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Cargo tests (mock keyring, no Secret Service in CI)
+        if: runner.os == 'Linux'
+        working-directory: tauri
+        env:
+          SRS_TAURI_TEST_MOCK_KEYRING: '1'
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: SSH/SFTP smoke (Linux, mock keyring)
+        if: runner.os == 'Linux'
+        working-directory: tauri
+        env:
+          SRS_SMOKE_MOCK_KEYRING: '1'
+        run: cargo run --manifest-path src-tauri/Cargo.toml --features smoke-bin --bin smoke
+
+  release:
+    name: create prerelease
+    if: startsWith(github.ref, 'refs/tags/tauri-v')
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create the tauri-v prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" \
+              --verify-tag \
+              --title "SSH Remote Studio Tauri $tag" \
+              --prerelease \
+              --notes "Unsigned beta builds of the Tauri 2 rewrite. Windows is verified on this repository; macOS and Linux artifacts are built on their native runners but have not completed the 88-item Windows WebView2 acceptance suite."
+
+  package:
+    name: package (${{ matrix.os }}, unsigned beta)
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/tauri-v')
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            script: build:win
+          - os: macos-latest
+            script: build:mac
+          - os: ubuntu-latest
+            script: build:linux
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tauri/package-lock.json
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libdbus-1-dev \
+            pkg-config \
+            rpm \
+            xvfb \
+            libfuse2
+
+      - name: Root dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Tauri CLI dependencies
+        working-directory: tauri
+        run: npm ci
+
+      - name: Build unsigned bundles
+        working-directory: tauri
+        run: npm run ${{ matrix.script }}
+
+      - name: Collect artifacts and SHA256SUMS
+        shell: bash
+        run: |
+          : > SHA256SUMS
+          find tauri/src-tauri/target -path '*/release/bundle/*' -type f \
+            \( -name '*.exe' -o -name '*.dmg' -o -name '*.zip' \
+               -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
+            -print0 | sort -z | xargs -0 -r sha256sum >> SHA256SUMS
+          test -s SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Install and launch smoke (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -Recurse -Filter '*_x64-setup.exe' tauri/src-tauri/target | Select-Object -First 1
+          if (-not $setup) { throw 'NSIS installer not found' }
+          $dir = Join-Path $env:RUNNER_TEMP 'srs-install'
+          $p = Start-Process $setup.FullName -ArgumentList '/S', "/D=$dir" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "installer exit $($p.ExitCode)" }
+          $exe = Join-Path $dir 'ssh-remote-studio.exe'
+          if (-not (Test-Path $exe)) { throw 'installed exe missing' }
+          $app = Start-Process $exe -PassThru
+          Start-Sleep -Seconds 5
+          if ($app.HasExited) { throw 'installed app exited early' }
+          Stop-Process -Id $app.Id -Force
+          $u = Join-Path $dir 'uninstall.exe'
+          if (Test-Path $u) { Start-Process $u -ArgumentList '/S' -Wait }
+
+      - name: Install and launch smoke (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          dmg=$(find tauri/src-tauri/target -name '*.dmg' | head -1)
+          test -n "$dmg"
+          mount=$(mktemp -d)
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
+          app=$(find "$mount" -maxdepth 1 -name '*.app' | head -1)
+          test -n "$app"
+          dest="$RUNNER_TEMP/SSH Remote Studio.app"
+          cp -R "$app" "$dest"
+          hdiutil detach "$mount"
+          codesign --verify --deep --strict "$dest" || true
+          "$dest/Contents/MacOS/ssh-remote-studio" &
+          pid=$!
+          sleep 5
+          kill -0 "$pid"
+          test -d "$HOME/Library/Application Support/com.sshremotestudio.tauri"
+          kill "$pid" || true
+
+      - name: Install and launch smoke (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          deb=$(find tauri/src-tauri/target -name '*.deb' | head -1)
+          test -n "$deb"
+          sudo dpkg -i "$deb" || sudo apt-get install -f -y
+          xvfb-run -a env WEBKIT_DISABLE_COMPOSITING_MODE=1 ssh-remote-studio >/tmp/srs-linux.log 2>&1 &
+          pid=$!
+          sleep 6
+          kill -0 "$pid"
+          test -d "$HOME/.local/share/com.sshremotestudio.tauri"
+          kill "$pid" || true
+          sudo dpkg -r ssh-remote-studio || true
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-${{ matrix.os }}-unsigned
+          path: |
+            tauri/src-tauri/target/**/release/bundle/**/*.exe
+            tauri/src-tauri/target/**/release/bundle/**/*.dmg
+            tauri/src-tauri/target/**/release/bundle/**/*.AppImage
+            tauri/src-tauri/target/**/release/bundle/**/*.deb
+            tauri/src-tauri/target/**/release/bundle/**/*.rpm
+            SHA256SUMS
+
+      - name: Upload artifacts to the tauri-v prerelease
+        if: startsWith(github.ref, 'refs/tags/tauri-v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          find tauri/src-tauri/target -path '*/release/bundle/*' -type f \
+            \( -name '*.exe' -o -name '*.dmg' -o -name '*.zip' \
+               -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
+            -print0 | xargs -0 -r gh release upload "$tag" --clobber
+          gh release upload "$tag" --clobber SHA256SUMS
