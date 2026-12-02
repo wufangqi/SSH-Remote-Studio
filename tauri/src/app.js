@@ -121,21 +121,46 @@
   $('#btn-fwd-stop-selected').addEventListener('click', () => App.ports.runBatch('stop', [...App.ui.selectedForwards]));
   $('#btn-fwd-start-group').addEventListener('click', () => App.ports.runBatch('start', null, App.ui.forwardGroupFilter));
   $('#btn-fwd-stop-group').addEventListener('click', () => App.ports.runBatch('stop', null, App.ui.forwardGroupFilter));
-  // B3 restart recovery is not implemented. Keep the saved per-connection
-  // value visible, but never imply that the runtime will act on it yet.
+  // Restart recovery is a real per-connection setting: the backend restores a
+  // profile's saved forwards after a connect when this switch is on. The
+  // checkbox mirrors the active profile, stays disabled without one, and writes
+  // through to config.json.
   App.syncRestoreForwards = () => {
     const box = $('#chk-restore-forwards');
     if (!box) return;
-    box.disabled = true;
     const id = App.state.activeId;
     const c = id && App.state.connections.find((x) => x.id === id);
+    box.disabled = !c;
     if (c && typeof c.restoreForwards === 'boolean') box.checked = c.restoreForwards;
     else box.checked = App.state.legacyRestoreForwards !== false;
   };
-  App.setRestoreForwards = async () => {
-    App.syncRestoreForwards();
-    return false;
+  App.setRestoreForwards = async (enabled) => {
+    const id = App.state.activeId;
+    const c = id && App.state.connections.find((x) => x.id === id);
+    if (!c) {
+      App.syncRestoreForwards();
+      return false;
+    }
+    const box = $('#chk-restore-forwards');
+    if (box) box.disabled = true;
+    try {
+      await api.connections.setRestoreForwards(id, enabled);
+      c.restoreForwards = enabled;
+      App.toast(t(enabled ? 'toast.restoreOn' : 'toast.restoreOff'), { type: 'success', timeout: 1800 });
+      return true;
+    } catch (e) {
+      App.toast(App.errMsg(e), { type: 'error', title: t('ports.restore') });
+      return false;
+    } finally {
+      App.syncRestoreForwards();
+    }
   };
+  {
+    const box = $('#chk-restore-forwards');
+    if (box) {
+      box.addEventListener('change', () => App.setRestoreForwards(box.checked));
+    }
+  }
 
   // ---------- reconnect diagnostics ----------
   App.renderReconnect = () => {

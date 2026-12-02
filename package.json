@@ -28,6 +28,7 @@
     "test:integration": "node --test test/integration.test.js",
     "test:sshconfig": "node --test test/ssh-config.test.js",
     "test:markdown": "node --test test/markdown.test.js",
+    "test:fixture": "node --test test/test-server-remote.test.js",
     "smoke": "electron test/ui-smoke.js",
     "smoke:headless": "xvfb-run -a electron test/ui-smoke.js --no-sandbox --disable-gpu",
     "tauri:contract": "npm --prefix tauri run contract:check",

@@ -285,7 +285,10 @@ pub(crate) fn delete(secret: &Secret) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
+/// A user secret whose overflow blob is pinned to `dir`. The configuration
+/// store uses this so its secrets always resolve beside its own configuration:
+/// the process-wide [`configure_overflow`] directory only serves one-off
+/// credentials (`ssh_connect` with a credential name) and is last-writer-wins.
 pub(crate) fn user_secret_in(dir: &Path, name: &str) -> Result<Secret, String> {
     Ok(Secret {
         overflow_dir: Some(dir.to_path_buf()),

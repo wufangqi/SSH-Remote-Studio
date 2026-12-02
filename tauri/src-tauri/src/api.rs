@@ -23,8 +23,13 @@ fn ssh_error(message: String) -> AppError {
     } else if message.contains("must not be empty")
         || message.contains("must be between")
         || message.contains("is required")
+        || message.contains("must not exceed")
+        || message.contains("hop must not point at")
+        || message.contains("duplicate of the previous hop")
     {
         "validation"
+    } else if message.contains("timed out after") {
+        "ETIMEDOUT"
     } else {
         "internal"
     };
@@ -141,7 +146,9 @@ pub async fn session_connect(
     state: State<'_, std::sync::Arc<AppState>>,
     request: ConnectRequest,
 ) -> Result<String, AppError> {
-    commands::session_connect(state.inner(), request)
+    // The Arc form also restores the profile's saved forwards in the background;
+    // the command still returns the session id without waiting for them.
+    commands::session_connect_restore(state.inner().clone(), request)
         .await
         .map_err(ssh_error)
 }
@@ -225,6 +232,42 @@ pub async fn forwards_list(
     commands::forwards_list(state.inner(), id)
         .await
         .map_err(ssh_error)
+}
+
+/// Forward start failures keep the codes the renderer localizes: a refused
+/// remote bind is `forward`, an abandoned global request is `ETIMEDOUT`, and a
+/// missing definition/connection stays `not_found`.
+fn forward_error(message: String) -> AppError {
+    if let Some((code, detail)) = commands::split_coded_error(&message) {
+        match code {
+            "forward"
+            | commands::EXEC_TIMEOUT_CODE
+            | commands::INVALID_INPUT_ERROR_CODE
+            | "validation"
+            | "not_found" => {
+                return AppError::new(code, detail.to_string());
+            }
+            _ => {}
+        }
+    }
+    if message.contains("not found") {
+        AppError::new("not_found", message)
+    } else if message.contains("must not be empty") || message.contains("must be between") {
+        AppError::new("validation", message)
+    } else {
+        AppError::new(commands::FORWARD_ERROR_CODE, message)
+    }
+}
+
+#[tauri::command]
+pub async fn forward_start(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    forward_id: String,
+) -> Result<ForwardView, AppError> {
+    commands::forward_start(state.inner(), connection_id, forward_id)
+        .await
+        .map_err(forward_error)
 }
 
 #[tauri::command]
@@ -702,6 +745,38 @@ mod tests {
     }
 
     #[test]
+    fn jump_chain_errors_keep_their_contract_codes() {
+        assert_eq!(
+            ssh_error("ProxyJump chain must not exceed 4 hops".into()).code,
+            "validation"
+        );
+        assert_eq!(
+            ssh_error("Jump host 1: hop must not point at the connection target".into()).code,
+            "validation"
+        );
+        assert_eq!(
+            ssh_error("Jump host 2: duplicate of the previous hop".into()).code,
+            "validation"
+        );
+        assert_eq!(
+            ssh_error("Jump host 1 (127.0.0.1:2222): SSH authentication was rejected".into()).code,
+            "authentication"
+        );
+        assert_eq!(
+            ssh_error(
+                "Jump host 1 (127.0.0.1:2222): SSH host key changed; connection rejected".into()
+            )
+            .code,
+            "host_key"
+        );
+        let timeout = ssh_error(
+            "Jump host 1 (127.0.0.1:2222): SSH handshake timed out after 20 seconds".into(),
+        );
+        assert_eq!(timeout.code, "ETIMEDOUT");
+        assert!(timeout.message.contains("Jump host 1"));
+    }
+
+    #[test]
     fn file_errors_keep_their_codes_and_toolarge_details() {
         let exists = file_error("EEXIST: /a.txt already exists".into());
         assert_eq!(exists.code, "EEXIST");
@@ -773,6 +848,42 @@ mod tests {
             file_error("Upload session not found".into()).code,
             "not_found"
         );
+    }
+
+    #[test]
+    fn forward_errors_keep_the_codes_the_renderer_localizes() {
+        // A refused remote bind carries `forward` so the row explains the port
+        // being in use or forwarding being disabled server-side.
+        let refused = forward_error(
+            "forward: Remote forward was refused (administratively prohibited); the port may already be in use or the server may have disabled remote forwarding"
+                .into(),
+        );
+        assert_eq!(refused.code, "forward");
+        assert!(!refused.message.starts_with("forward: "));
+
+        // Validation failures keep EINVAL instead of falling back to `forward`.
+        let invalid = forward_error(
+            "EINVAL: Remote forward destination port must be between 1 and 65535".into(),
+        );
+        assert_eq!(invalid.code, "EINVAL");
+        assert_eq!(
+            invalid.message,
+            "Remote forward destination port must be between 1 and 65535"
+        );
+
+        // A fixed-port timeout stays ETIMEDOUT and keeps the specific message.
+        let timeout = forward_error(format!(
+            "{}: {}",
+            commands::EXEC_TIMEOUT_CODE,
+            commands::fixed_remote_forward_timeout_message()
+        ));
+        assert_eq!(timeout.code, "ETIMEDOUT");
+        assert!(timeout.message.contains("远端转发请求超时"));
+
+        // Uncoded prose still falls back to `forward`.
+        let prose = forward_error("something unexpected happened".into());
+        assert_eq!(prose.code, commands::FORWARD_ERROR_CODE);
+        assert_eq!(prose.message, "something unexpected happened");
     }
 
     #[test]

@@ -182,6 +182,14 @@ async function startFixture() {
     if (!endpoint.host || !endpoint.port || !endpoint.echoPort || !endpoint.root || !endpoint.userPrivateKey) {
       throw new Error(`Invalid smoke fixture endpoint; stderr=${stderr}`);
     }
+    // The ProxyJump stages need two independent hop servers (each with its own
+    // username, password, root and host key), so a fixture without them is not
+    // a usable acceptance environment.
+    if (!Array.isArray(endpoint.jumps) || endpoint.jumps.length !== 2
+      || endpoint.jumps.some((hop) => !hop.host || !hop.port || !hop.username || !hop.password
+        || !hop.root || !hop.userPrivateKey)) {
+      throw new Error(`Invalid smoke fixture jump endpoints; stderr=${stderr}`);
+    }
     return { child, endpoint, stderr: () => stderr,
       send: (line) => { if (child.stdin && !child.stdin.destroyed) child.stdin.write(`${line}\n`); } };
   } catch (error) {
@@ -246,6 +254,113 @@ async function rebindTcp(port) {
   return { rebound: true, port: address.port, host: address.address };
 }
 
+// Minimal unauthenticated SOCKS5 client for the dynamic (-D) acceptance
+// stage. It mirrors what a real consumer does: greeting with the no-auth
+// method, CONNECT to an IPv4 target, then payload relay. The caller asserts
+// the reply code and the echoed bytes, so a listener that accepts TCP but
+// cannot dial through the session fails the check.
+function socks5Echo(port, targetHost, targetPort, payload = 'poc\n') {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const timer = setTimeout(() => { socket.destroy(); reject(new Error('SOCKS5 proxy timed out')); }, 10000);
+    const fail = (error) => { clearTimeout(timer); socket.destroy(); reject(error); };
+    const octets = targetHost.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((value) => !Number.isInteger(value) || value < 0 || value > 255)) {
+      clearTimeout(timer);
+      socket.destroy();
+      reject(new Error(`SOCKS5 target must be an IPv4 address, got ${targetHost}`));
+      return;
+    }
+    let stage = 'greeting';
+    let buffer = Buffer.alloc(0);
+    let method = null;
+    let replyCode = null;
+    let echo = '';
+    socket.on('connect', () => socket.write(Buffer.from([0x05, 0x01, 0x00])));
+    socket.on('error', fail);
+    socket.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (stage === 'greeting') {
+        if (buffer.length < 2) return;
+        const version = buffer[0];
+        method = buffer[1];
+        buffer = buffer.subarray(2);
+        if (version !== 0x05 || method !== 0x00) {
+          fail(new Error(`SOCKS5 greeting failed: version=${version} method=${method}`));
+          return;
+        }
+        stage = 'reply';
+        socket.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x01]), Buffer.from(octets),
+          Buffer.from([(targetPort >> 8) & 0xff, targetPort & 0xff])]));
+      }
+      if (stage === 'reply') {
+        if (buffer.length < 10) return;
+        replyCode = buffer[1];
+        buffer = buffer.subarray(10);
+        if (replyCode !== 0x00) {
+          fail(new Error(`SOCKS5 CONNECT refused with reply ${replyCode}`));
+          return;
+        }
+        stage = 'payload';
+        socket.write(payload);
+      }
+      if (stage === 'payload' && buffer.length > 0) {
+        echo += buffer.toString('utf8');
+        buffer = Buffer.alloc(0);
+        if (echo.length >= payload.length) {
+          clearTimeout(timer);
+          socket.end();
+          resolve({ method, replyCode, echo });
+        }
+      }
+    });
+  });
+}
+
+// Closed listeners answer with ECONNREFUSED; a stop that only removed the row
+// would keep accepting, so the caller also proves the port can be rebound.
+async function probeClosed(port, attempts = 5) {
+  let last = null;
+  for (let index = 0; index < attempts; index += 1) {
+    last = await probeTcp(port);
+    if (last.connected === false && last.error?.code === 'ECONNREFUSED') return last;
+    await sleep(200);
+  }
+  return last;
+}
+
+async function forwardTrafficSample(cdp, connectionId, forwardId, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  let sample = null;
+  while (Date.now() < deadline) {
+    sample = await cdp.evaluate(`(async () => {
+      const forwards = await window.api.forward.list(${JSON.stringify(connectionId)});
+      const forward = forwards.find((item) => item.id === ${JSON.stringify(forwardId)});
+      return forward ? { status: forward.status, bytesUp: forward.bytesUp, bytesDown: forward.bytesDown,
+        connections: forward.connections } : null;
+    })()`);
+    if (sample && sample.bytesUp >= 4 && sample.bytesDown >= 4) break;
+    await sleep(100);
+  }
+  return sample;
+}
+
+// config.json is written by the product, not by this harness, so a check that
+// observes a settings write-through polls the file instead of assuming the
+// write landed before the IPC call resolved.
+async function waitForConfigValue(file, predicate, label, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    try { last = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { last = null; }
+    if (last && predicate(last)) return last;
+    await sleep(100);
+  }
+  throw new Error(`Timed out waiting for ${label}; last config=${JSON.stringify(last && last.connections
+    ? last.connections.map((item) => ({ id: item.id, restoreForwards: item.restoreForwards,
+      forwards: (item.forwards || []).length })) : last)}`);
+}
+
 async function persistentForwardTraffic(port, payloads, cdp, connectionId, forwardId) {
   const socket = net.createConnection({ host: '127.0.0.1', port });
   socket.setEncoding('utf8');
@@ -295,8 +410,66 @@ async function persistentForwardTraffic(port, payloads, cdp, connectionId, forwa
 }
 
 function deleteCredentialTarget(target) {
-  const child = spawnSync('cmdkey.exe', ['/delete', target], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  // cmdkey only accepts the colon form for deletion; the space-separated form
+  // prints its usage help and still exits 0 without deleting anything.
+  const child = spawnSync('cmdkey.exe', [`/delete:${target}`], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
   return { target, status: child.status, output: `${child.stdout || ''}${child.stderr || ''}`.trim() };
+}
+
+// A ProxyJump hop pins its host key under the same reserved name the product
+// uses, and the product refuses to expose reserved names through its credential
+// commands. The harness therefore prepares/removes a tampered hop pin through
+// the Windows credential vault directly (cmdkey), which is exactly the state a
+// real key change leaves behind.
+function writeHostKeyTarget(target, value) {
+  const child = spawnSync('cmdkey.exe', [`/generic:${target}`, '/user:hostkey', `/pass:${value}`],
+    { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  return { target, status: child.status, output: `${child.stdout || ''}${child.stderr || ''}`.trim() };
+}
+
+function hostKeyTargetListed(target) {
+  const child = spawnSync('cmdkey.exe', [`/list:${target}`], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  const output = String(child.stdout || '');
+  // cmdkey echoes "<target> ... credentials:" in its header even when the
+  // vault holds no such entry ("* NONE *"), so a plain substring test always
+  // looks positive. A stored entry repeats the target on its own "Target:"/
+  // "目标:" line, so require the second occurrence instead of the header.
+  const occurrences = output.split(target).length - 1;
+  return { target, status: child.status, listed: occurrences >= 2, output: output.trim() };
+}
+
+function hostKeyTargetName(host, port) {
+  return `srs-tauri-internal:hostkey:v1:${String(host).trim().toLowerCase()}:${port}`;
+}
+
+// Mirrors store::jump_identity: sha256(lowercased username@canonical host:port)
+// truncated to its first 16 bytes, hex encoded. Hop credentials are addressed
+// by this identity, so the harness can prove a hop secret was removed.
+function jumpSecretIdentity(host, username, port) {
+  const canonical = `${String(username).trim().toLowerCase()}@${String(host).trim().toLowerCase()}:${port}`;
+  return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 32);
+}
+
+function jumpCredentialName(connectionId, host, username, port, field) {
+  return `srs-tauri:connection:${connectionId}:jump:${jumpSecretIdentity(host, username, port)}:${field}`;
+}
+
+// A UI stage runs on whichever session is active, so a stage that must prove
+// the ProxyJump chain has to bind to the jump profile id explicitly. This
+// probe records the renderer's active id and every session state so a failed
+// stage still shows whether it sampled the wrong session.
+async function sessionBinding(instance) {
+  try {
+    return await instance.evaluate(`(async () => ({
+      activeId: window.App ? App.state.activeId : null,
+      sessions: (await window.api.session.status()).map((item) => ({ id: item.id, state: item.state })),
+      uiStates: Object.fromEntries(Object.entries((window.App && App.state.sessions) || {})
+        .map(([key, value]) => [key, value && value.state])),
+    }))()`);
+  } catch (error) {
+    return { activeId: null, sessions: [], uiStates: {},
+      error: String(error && error.message != null ? error.message : error) };
+  }
 }
 
 function findFile(root, name) {
@@ -463,6 +636,11 @@ async function main() {
   let thirdFixture = null;
   let tempKeyDir = null;
   let tempUploadDir = null;
+  let jumpUploadDir = null;
+  // Profiles created by the ProxyJump stages. The main scope keeps them for the
+  // cleanup block, which runs even when a stage threw.
+  const jumpProfileIds = [];
+  let jumpUploadFile = null;
   const downloadDir = path.join(evidenceDir, 'downloads');
   let previousAutoStart;
   let heldDeletionSocket = null;
@@ -494,6 +672,10 @@ async function main() {
     fs.writeFileSync(path.join(configuredHomeFs, 'nested-note.txt'), 'nested home file\n');
     result.fixture = { host: fixture.endpoint.host, port: fixture.endpoint.port,
       username: fixture.endpoint.username, echoPort: fixture.endpoint.echoPort,
+      // Hop credentials stay out of the evidence; the hosts/ports/usernames
+      // identify the chain and the assertions read the live endpoint object.
+      jumps: fixture.endpoint.jumps.map((hop) => ({ host: hop.host, port: hop.port,
+        username: hop.username, root: hop.root })),
       configuredHomeDir, configuredHomeFile: `${configuredHomeDir}/nested-note.txt`,
       rsaKeyPresent: typeof fixture.endpoint.rsaUserPrivateKey === 'string'
         && fixture.endpoint.rsaUserPrivateKey.includes('PRIVATE KEY'),
@@ -802,8 +984,20 @@ async function main() {
       const modal = document.getElementById('modal');
       const remote = [...modal.querySelectorAll('.radio-row label')].find((label) => /Remote/.test(label.textContent));
       const local = [...modal.querySelectorAll('.radio-row label')].find((label) => /Local/.test(label.textContent));
+      const dynamic = [...modal.querySelectorAll('.radio-row label')].find((label) => /Dynamic/.test(label.textContent));
+      // B3 is shipped: local/remote/dynamic are real, selectable options. The
+      // remote selector must behave like the others instead of being a
+      // disabled placeholder.
+      const typeOptions = [local, remote, dynamic].map((label) => ({ name: label.textContent.trim(),
+        disabled: label.getAttribute('aria-disabled') }));
       remote.click();
-      const remoteRejected = local.classList.contains('checked') && remote.getAttribute('aria-disabled') === 'true';
+      const remoteSelectable = remote.classList.contains('checked')
+        && remote.getAttribute('aria-disabled') === 'false'
+        && !local.classList.contains('checked');
+      local.click();
+      const localSelectedAgain = local.classList.contains('checked')
+        && remote.getAttribute('aria-disabled') === 'false'
+        && dynamic.getAttribute('aria-disabled') === 'false';
       const textInputs = [...modal.querySelectorAll('input[type="text"]')];
       textInputs[0].value = '127.0.0.1';
       textInputs[1].value = '127.0.0.1';
@@ -813,8 +1007,8 @@ async function main() {
       textInputs[2].value = 'b145-group';
       [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Forward').click();
       await wait(() => document.getElementById('modal-overlay').hidden, 'forward modal close');
-      await wait(() => App.state.forwards.some((forward) => forward.status === 'active'), 'local forward active');
-      const forward = App.state.forwards.find((item) => item.status === 'active');
+      await wait(() => App.state.forwards.some((forward) => forward.type === 'local' && forward.status === 'active'), 'local forward active');
+      const forward = App.state.forwards.find((item) => item.type === 'local' && item.status === 'active');
       const firstForward = forward;
       const row = document.querySelector('#ports-body tr[data-fid="' + CSS.escape(forward.id) + '"]');
       row.querySelector('.fwd-actions button').click();
@@ -837,15 +1031,18 @@ async function main() {
       const regrouped = (await window.api.forward.list(connectionId)).find((item) => item.id === forward.id);
       const autoPort = { first: summarize(firstForward), batch: summarize(activeForward),
         grouped: summarize(grouped), regrouped: summarize(regrouped) };
-      return { forward: activeForward, remoteRejected, autoPort };
+      return { forward: activeForward, typeOptions, remoteSelectable, localSelectedAgain, autoPort };
     })()`);
     result.forwardInteraction = { id: forwardInteraction.forward.id, type: forwardInteraction.forward.type,
       bindHost: forwardInteraction.forward.bindHost, bindPort: forwardInteraction.forward.bindPort,
       destHost: forwardInteraction.forward.destHost, destPort: forwardInteraction.forward.destPort,
       group: forwardInteraction.forward.group, status: forwardInteraction.forward.status,
-      remoteRejected: forwardInteraction.remoteRejected };
+      typeOptions: forwardInteraction.typeOptions, remoteSelectable: forwardInteraction.remoteSelectable,
+      localSelectedAgain: forwardInteraction.localSelectedAgain };
     result.autoPort = forwardInteraction.autoPort;
-    result.checks.localForwardUiAndGroupBatch = forwardInteraction.remoteRejected
+    result.checks.localForwardUiAndGroupBatch = forwardInteraction.typeOptions.length === 3
+      && forwardInteraction.typeOptions.every((item) => item.disabled === 'false')
+      && forwardInteraction.remoteSelectable === true && forwardInteraction.localSelectedAgain === true
       && forwardInteraction.forward.type === 'local' && forwardInteraction.forward.status === 'active';
     result.checks.autoPortViewShowsLivePortConfiguredZero = [forwardInteraction.autoPort.first,
       forwardInteraction.autoPort.batch].every((item) => item && item.configuredBindPort === 0
@@ -858,6 +1055,9 @@ async function main() {
       && autoGrouped.group === 'b145-auto-group' && autoGrouped.status === 'active'
       && autoRegrouped.configuredBindPort === 0 && autoRegrouped.bindPort === batchPort
       && autoRegrouped.group === 'b145-group' && autoRegrouped.status === 'active';
+    // The restore toggle is a real per-profile setting now: it stays enabled
+    // for the active connection in both languages, carries no B3 placeholder,
+    // and a change goes through App.setRestoreForwards into config.json.
     const restoreControlInteraction = await cdp.evaluate(`(async () => {
       const checkbox = document.getElementById('chk-restore-forwards');
       const label = checkbox.closest('label');
@@ -871,12 +1071,396 @@ async function main() {
       document.querySelector('#lang-switch [data-lang="en"]').click();
       await new Promise((resolve) => setTimeout(resolve, 150));
       const englishAgain = snapshot('en');
-      return { english, chinese, englishAgain };
+      // Observe the write-through itself, not only the resulting config value:
+      // every change handler call is recorded with its argument and outcome.
+      window.__srsRestoreCalls = [];
+      const originalSetRestore = App.setRestoreForwards;
+      App.setRestoreForwards = async (enabled) => {
+        const ok = await originalSetRestore(enabled);
+        window.__srsRestoreCalls.push({ enabled, ok });
+        return ok;
+      };
+      return { english, chinese, englishAgain, initialChecked: checkbox.checked };
     })()`);
-    result.restoreControlInteraction = restoreControlInteraction;
-    result.checks.autoStartForwardsDisabledAcrossLanguagesWithB3Hint = [restoreControlInteraction.english,
+    const toggleRestore = (enabled) => cdp.evaluate(`(async () => {
+      const wait = async (predicate, label) => {
+        const deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      const checkbox = document.getElementById('chk-restore-forwards');
+      checkbox.checked = ${enabled ? 'true' : 'false'};
+      checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+      const id = ${JSON.stringify(connectionInteraction.connectionId)};
+      await wait(() => {
+        const profile = App.state.connections.find((item) => item.id === id);
+        return !!profile && profile.restoreForwards === ${enabled ? 'true' : 'false'};
+      }, 'profile restoreForwards=${enabled ? 'true' : 'false'}');
+      return { calls: window.__srsRestoreCalls.slice(), disabled: checkbox.disabled, checked: checkbox.checked };
+    })()`);
+    const restoreConfigPath = findFile(dataRoot, 'config.json');
+    if (!restoreConfigPath) throw new Error('Persisted config.json was not created before the restore toggle stage');
+    const restoreOff = await toggleRestore(false);
+    const restoreConfigOff = await waitForConfigValue(restoreConfigPath,
+      (value) => value.connections.some((item) => item.id === connectionInteraction.connectionId
+        && item.restoreForwards === false), 'restoreForwards=false write-through');
+    const restoreOn = await toggleRestore(true);
+    const restoreConfigOn = await waitForConfigValue(restoreConfigPath,
+      (value) => value.connections.some((item) => item.id === connectionInteraction.connectionId
+        && item.restoreForwards === true), 'restoreForwards=true write-through');
+    const restoreConfigFlag = (value) => value.connections
+      .find((item) => item.id === connectionInteraction.connectionId)?.restoreForwards;
+    result.restoreControlInteraction = { ...restoreControlInteraction, off: restoreOff, on: restoreOn,
+      configAfterOff: restoreConfigFlag(restoreConfigOff), configAfterOn: restoreConfigFlag(restoreConfigOn) };
+    result.checks.restoreForwardsToggleEnabled = [restoreControlInteraction.english,
       restoreControlInteraction.chinese, restoreControlInteraction.englishAgain]
-      .every((item) => item.disabled && /B3/.test(item.title) && /B3/.test(item.hint));
+      .every((item) => item.disabled === false && !/B3/.test(item.title) && !/B3/.test(item.hint)
+        && item.title.trim().length > 0 && item.hint.trim().length > 0)
+      && restoreControlInteraction.chinese.hint !== restoreControlInteraction.english.hint
+      && restoreControlInteraction.initialChecked === true
+      && restoreOff.calls.some((call) => call.enabled === false && call.ok === true)
+      && restoreOn.calls.some((call) => call.enabled === true && call.ok === true)
+      && result.restoreControlInteraction.configAfterOff === false
+      && result.restoreControlInteraction.configAfterOn === true;
+
+    // Remote (-R): the form creates a bindPort=0 definition, the backend asks
+    // the fixture server to bind an ephemeral port, and the acceptance process
+    // reaches that live port over real TCP. Echo proves the whole chain
+    // (server listener -> forwarded-tcpip -> client dial to the echo fixture).
+    const remoteForwardInteraction = await cdp.evaluate(`(async () => {
+      const echoPort = ${fixture.endpoint.echoPort};
+      const wait = async (predicate, label, timeout = 20000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.querySelector('.tab[data-tab="ports"]').click();
+      // The local batch stage left a group filter selected; a new row in
+      // another group would not be rendered (and its row button unreachable)
+      // until the filter is back to "all".
+      const groupFilter = document.getElementById('fwd-group-filter');
+      groupFilter.value = '__all__';
+      groupFilter.dispatchEvent(new Event('change', { bubbles: true }));
+      document.getElementById('btn-add-forward').click();
+      const modal = document.getElementById('modal');
+      [...modal.querySelectorAll('.radio-row label')].find((label) => /^Remote/.test(label.textContent.trim())).click();
+      const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+      textInputs[0].value = '127.0.0.1';
+      textInputs[1].value = '127.0.0.1';
+      const numberInputs = [...modal.querySelectorAll('input[type="number"]')];
+      numberInputs[0].value = '0';
+      numberInputs[1].value = String(echoPort);
+      textInputs[2].value = 'b145-remote-group';
+      [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Forward').click();
+      await wait(() => document.getElementById('modal-overlay').hidden, 'remote forward modal close');
+      await wait(() => App.state.forwards.some((forward) => forward.type === 'remote' && forward.status === 'active'),
+        'remote forward active');
+      const view = App.state.forwards.find((item) => item.type === 'remote' && item.status === 'active');
+      const row = document.querySelector('#ports-body tr[data-fid="' + CSS.escape(view.id) + '"]');
+      return { view, addrText: row ? row.querySelector('.fwd-addr').textContent : null };
+    })()`);
+    result.remoteForward = { id: remoteForwardInteraction.view.id, type: remoteForwardInteraction.view.type,
+      bindHost: remoteForwardInteraction.view.bindHost, bindPort: remoteForwardInteraction.view.bindPort,
+      configuredBindPort: remoteForwardInteraction.view.configuredBindPort,
+      destHost: remoteForwardInteraction.view.destHost, destPort: remoteForwardInteraction.view.destPort,
+      group: remoteForwardInteraction.view.group, status: remoteForwardInteraction.view.status,
+      addrText: remoteForwardInteraction.addrText };
+    result.remoteForwardEcho = await echoThrough(remoteForwardInteraction.view.bindPort);
+    result.remoteForwardTraffic = await forwardTrafficSample(cdp, connectionInteraction.connectionId,
+      remoteForwardInteraction.view.id);
+    result.checks.remoteForwardUiAndEcho = remoteForwardInteraction.view.type === 'remote'
+      && remoteForwardInteraction.view.status === 'active'
+      && remoteForwardInteraction.view.configuredBindPort === 0
+      && Number.isInteger(remoteForwardInteraction.view.bindPort) && remoteForwardInteraction.view.bindPort > 0
+      && remoteForwardInteraction.view.bindPort !== fixture.endpoint.echoPort
+      && remoteForwardInteraction.view.destPort === fixture.endpoint.echoPort
+      && remoteForwardInteraction.addrText === '127.0.0.1:' + remoteForwardInteraction.view.bindPort
+      && result.remoteForwardEcho === 'poc\n'
+      && !!result.remoteForwardTraffic && result.remoteForwardTraffic.bytesUp >= 4
+      && result.remoteForwardTraffic.bytesDown >= 4;
+
+    // Dynamic (-D): a real SOCKS5 listener created through the form. The
+    // acceptance process speaks the unauthenticated handshake against the
+    // fixture echo service and must receive its own bytes back.
+    const dynamicForwardInteraction = await cdp.evaluate(`(async () => {
+      const wait = async (predicate, label, timeout = 20000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.querySelector('.tab[data-tab="ports"]').click();
+      const groupFilter = document.getElementById('fwd-group-filter');
+      groupFilter.value = '__all__';
+      groupFilter.dispatchEvent(new Event('change', { bubbles: true }));
+      document.getElementById('btn-add-forward').click();
+      const modal = document.getElementById('modal');
+      [...modal.querySelectorAll('.radio-row label')].find((label) => /^Dynamic/.test(label.textContent.trim())).click();
+      const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+      const numberInputs = [...modal.querySelectorAll('input[type="number"]')];
+      const destRowHidden = numberInputs[1].closest('.field-row').hidden;
+      textInputs[0].value = '127.0.0.1';
+      numberInputs[0].value = '0';
+      textInputs[2].value = 'b145-dynamic-group';
+      [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Forward').click();
+      // A rejected definition leaves the modal open with the backend message in
+      // .form-error; record that text and close the dialog so the remaining
+      // stages can still run. The check itself still demands a live listener.
+      const submitDeadline = Date.now() + 8000;
+      while (Date.now() < submitDeadline && !document.getElementById('modal-overlay').hidden) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      const modalClosed = document.getElementById('modal-overlay').hidden;
+      const errLine = (modal.querySelector('.form-error')?.textContent || '').trim();
+      if (!modalClosed) {
+        const cancel = [...modal.querySelectorAll('.modal-foot button')]
+          .find((button) => !button.classList.contains('primary'));
+        if (cancel) cancel.click();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      let view = null;
+      if (modalClosed) {
+        await wait(() => App.state.forwards.some((forward) => forward.type === 'dynamic' && forward.status === 'active'),
+          'dynamic forward active');
+        view = App.state.forwards.find((item) => item.type === 'dynamic' && item.status === 'active');
+      }
+      const row = view ? document.querySelector('#ports-body tr[data-fid="' + CSS.escape(view.id) + '"]') : null;
+      return { view, modalClosed, errLine, destRowHidden,
+        addrText: row ? row.querySelector('.fwd-addr').textContent : null,
+        overlayHidden: document.getElementById('modal-overlay').hidden };
+    })()`);
+    const dynamicView = dynamicForwardInteraction.view;
+    result.dynamicForward = { created: !!dynamicView, modalClosed: dynamicForwardInteraction.modalClosed,
+      errLine: dynamicForwardInteraction.errLine, overlayHidden: dynamicForwardInteraction.overlayHidden,
+      id: dynamicView?.id || null, type: dynamicView?.type || null,
+      bindHost: dynamicView?.bindHost || null, bindPort: dynamicView?.bindPort || null,
+      configuredBindPort: dynamicView?.configuredBindPort ?? null,
+      group: dynamicView?.group || null, status: dynamicView?.status || null,
+      destRowHidden: dynamicForwardInteraction.destRowHidden, addrText: dynamicForwardInteraction.addrText };
+    result.dynamicSocks = dynamicView
+      ? await socks5Echo(dynamicView.bindPort, '127.0.0.1', fixture.endpoint.echoPort) : null;
+    result.dynamicForwardTraffic = dynamicView
+      ? await forwardTrafficSample(cdp, connectionInteraction.connectionId, dynamicView.id) : null;
+    result.checks.dynamicSocksUiProxy = !!dynamicView && dynamicView.type === 'dynamic'
+      && dynamicView.status === 'active'
+      && dynamicView.configuredBindPort === 0
+      && Number.isInteger(dynamicView.bindPort) && dynamicView.bindPort > 0
+      && dynamicForwardInteraction.destRowHidden === true
+      && dynamicForwardInteraction.addrText === '127.0.0.1:' + dynamicView.bindPort
+      && result.dynamicSocks?.method === 0x00 && result.dynamicSocks?.replyCode === 0x00
+      && result.dynamicSocks?.echo === 'poc\n'
+      && !!result.dynamicForwardTraffic && result.dynamicForwardTraffic.bytesUp >= 4
+      && result.dynamicForwardTraffic.bytesDown >= 4;
+
+    // Stopping through the UI row must release the real listener: the live
+    // port is refused and can be bound again. Both kinds share tunnel_stop, so
+    // one check covers the remote listener and the SOCKS5 listener.
+    const stopReleaseInteraction = await cdp.evaluate(`(async () => {
+      const connectionId = ${JSON.stringify(connectionInteraction.connectionId)};
+      const wait = async (predicate, label, timeout = 20000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      const stopByRow = async (id) => {
+        const groupFilter = document.getElementById('fwd-group-filter');
+        if (groupFilter.value !== '__all__') {
+          groupFilter.value = '__all__';
+          groupFilter.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        await App.ports.refresh();
+        const row = document.querySelector('#ports-body tr[data-fid="' + CSS.escape(id) + '"]');
+        if (!row) throw new Error('Forward row missing for stop: ' + id);
+        row.querySelector('.fwd-actions button').click();
+        await wait(() => (App.state.forwards.find((item) => item.id === id) || {}).status === 'stopped',
+          'forward stopped: ' + id);
+        const view = (await window.api.forward.list(connectionId)).find((item) => item.id === id);
+        return view ? { id: view.id, type: view.type, status: view.status,
+          bindPort: view.bindPort, configuredBindPort: view.configuredBindPort } : null;
+      };
+      const remote = await stopByRow(${JSON.stringify(remoteForwardInteraction.view.id)});
+      const dynamicId = ${JSON.stringify(dynamicForwardInteraction.view?.id || '')};
+      const dynamic = dynamicId ? await stopByRow(dynamicId) : null;
+      return { remote, dynamic };
+    })()`);
+    const stoppedRemotePort = remoteForwardInteraction.view.bindPort;
+    const stoppedDynamicPort = dynamicForwardInteraction.view?.bindPort || null;
+    const remoteStopProbe = await probeClosed(stoppedRemotePort);
+    const remoteStopRebind = await rebindTcp(stoppedRemotePort)
+      .catch((error) => ({ rebound: false, error: String(error) }));
+    const dynamicStopProbe = stoppedDynamicPort
+      ? await probeClosed(stoppedDynamicPort)
+      : { connected: null, error: null, blocked: 'dynamic forward was not created' };
+    const dynamicStopRebind = stoppedDynamicPort
+      ? await rebindTcp(stoppedDynamicPort).catch((error) => ({ rebound: false, error: String(error) }))
+      : { rebound: false, blocked: 'dynamic forward was not created' };
+    result.forwardStopRelease = { remote: { stopped: stopReleaseInteraction.remote, livePort: stoppedRemotePort,
+      probe: remoteStopProbe, rebind: remoteStopRebind },
+    dynamic: { stopped: stopReleaseInteraction.dynamic, livePort: stoppedDynamicPort,
+      probe: dynamicStopProbe, rebind: dynamicStopRebind, blocked: !stoppedDynamicPort } };
+    result.checks.remoteForwardStopReleasesPort = stopReleaseInteraction.remote?.status === 'stopped'
+      && stopReleaseInteraction.dynamic?.status === 'stopped'
+      && remoteStopProbe.connected === false && remoteStopProbe.error?.code === 'ECONNREFUSED'
+      && remoteStopRebind.rebound === true && remoteStopRebind.port === stoppedRemotePort
+      && !!stoppedDynamicPort
+      && dynamicStopProbe.connected === false && dynamicStopProbe.error?.code === 'ECONNREFUSED'
+      && dynamicStopRebind.rebound === true && dynamicStopRebind.port === stoppedDynamicPort;
+
+    // Persisted definitions can bind a local or remote network interface. The
+    // ports table must warn on those rows before the forward is ever started,
+    // with the localized tooltip, while a loopback definition stays clean. A
+    // temporary profile keeps the main connection's definitions (and the
+    // restart stages below) intact; only connection_save/forwards_save run, so
+    // no listener is created for these exposed definitions.
+    let exposureInteraction;
+    try {
+      exposureInteraction = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 15000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        const mainId = ${JSON.stringify(connectionInteraction.connectionId)};
+        const originalLang = getLang();
+        const ids = { dynamic: 'b3-exposed-dynamic', remote: 'b3-exposed-remote',
+          loopback: 'b3-loopback-dynamic' };
+        const definitions = [
+          { id: ids.dynamic, type: 'dynamic', bindHost: '0.0.0.0', bindPort: 1080, group: '' },
+          { id: ids.remote, type: 'remote', bindHost: '0.0.0.0', bindPort: 9000,
+            destHost: '127.0.0.1', destPort: 80, group: '' },
+          { id: ids.loopback, type: 'dynamic', bindHost: '127.0.0.1', bindPort: 1081, group: '' },
+        ];
+        const out = { created: false, tempId: null, failure: null, cleanupErrors: [],
+          zh: null, en: null, cleanup: {}, restored: {} };
+        let tempId = null;
+        let forwardsCleared = false;
+        try {
+          const saved = await invoke('connection_save', { input: {
+            name: 'b3-exposed-probe-' + Date.now(), host: '127.0.0.1', port: 22, username: 'b3-probe',
+            authType: 'password', hostKeyPolicy: 'tofu',
+          } });
+          tempId = saved.id;
+          out.tempId = tempId;
+          await invoke('forwards_save', { id: tempId, forwards: definitions });
+          out.created = true;
+          App.ui.forwardGroupFilter = '__all__';
+          App.state.activeId = tempId;
+          await App.ports.refresh(tempId);
+          document.querySelector('.tab[data-tab="ports"]').click();
+          await wait(() => !!document.querySelector('#ports-body tr[data-fid="' + CSS.escape(ids.dynamic) + '"]'),
+            'exposed forward rows rendered');
+          const snapshot = (lang) => {
+            const rows = {};
+            for (const definition of definitions) {
+              const row = document.querySelector('#ports-body tr[data-fid="' + CSS.escape(definition.id) + '"]');
+              const badge = row ? row.querySelector('.fwd-exposed') : null;
+              const view = App.state.forwards.find((item) => item.id === definition.id) || {};
+              rows[definition.id] = {
+                exists: !!row,
+                addr: row && row.querySelector('.fwd-addr') ? row.querySelector('.fwd-addr').textContent : null,
+                status: view.status || null,
+                exposed: !!badge,
+                title: badge ? badge.getAttribute('title') : null,
+                ariaLabel: badge ? badge.getAttribute('aria-label') : null,
+              };
+            }
+            return { lang, rows, rowCount: document.querySelectorAll('#ports-body tr[data-fid]').length };
+          };
+          document.querySelector('#lang-switch [data-lang="zh"]').click();
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          out.zh = snapshot('zh');
+          document.querySelector('#lang-switch [data-lang="en"]').click();
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          out.en = snapshot('en');
+        } catch (error) {
+          out.failure = String(error && error.stack ? error.stack : error);
+        } finally {
+          try {
+            if (tempId) {
+              // Clear the definitions first so a refused connection delete
+              // cannot leave bind definitions that a restore would start.
+              await invoke('forwards_save', { id: tempId, forwards: [] });
+              forwardsCleared = true;
+              await invoke('connection_delete', { id: tempId });
+              await App.connections.refresh();
+              const remaining = await invoke('connections_list');
+              out.cleanup.profileGone = !remaining.some((item) => item.id === tempId);
+            }
+          } catch (error) {
+            out.cleanupErrors.push(String(error && error.stack ? error.stack : error));
+          }
+          out.cleanup.forwardsCleared = forwardsCleared;
+          out.cleanup.connectionDeleted = out.cleanup.profileGone === true;
+          try {
+            await App.setLang(originalLang);
+          } catch (error) {
+            out.cleanupErrors.push('setLang: ' + String(error));
+          }
+          try {
+            App.state.activeId = mainId;
+            await App.ports.refresh(mainId);
+            out.restored = { activeId: App.state.activeId,
+              forwardIds: App.state.forwards.map((item) => item.id), lang: getLang() };
+          } catch (error) {
+            out.cleanupErrors.push('restore active: ' + String(error));
+          }
+        }
+        return out;
+      })()`);
+    } catch (error) {
+      exposureInteraction = { created: false, failure: String(error && error.stack ? error.stack : error) };
+    }
+    result.forwardExposureWarnings = {
+      tempId: exposureInteraction.tempId || null,
+      created: exposureInteraction.created === true,
+      failure: exposureInteraction.failure || null,
+      cleanup: exposureInteraction.cleanup, cleanupErrors: exposureInteraction.cleanupErrors,
+      restored: exposureInteraction.restored, zh: exposureInteraction.zh, en: exposureInteraction.en,
+    };
+    const exposureExpected = {
+      zh: { dynamic: 'SOCKS5 未认证，将对网络开放', network: '监听地址将对局域网/远端网络开放' },
+      en: { dynamic: 'SOCKS5 is unauthenticated and exposed to the network',
+        network: 'Listen address is exposed to the local or remote network' },
+    };
+    const exposureRowsOk = (lang) => {
+      const snapshot = exposureInteraction[lang];
+      if (!snapshot || snapshot.rowCount !== 3) return false;
+      const expected = exposureExpected[lang];
+      const dynamic = snapshot.rows['b3-exposed-dynamic'] || {};
+      const remote = snapshot.rows['b3-exposed-remote'] || {};
+      const loopback = snapshot.rows['b3-loopback-dynamic'] || {};
+      return dynamic.exposed === true && dynamic.title === expected.dynamic
+        && dynamic.ariaLabel === expected.dynamic && dynamic.addr === '0.0.0.0:1080'
+        && dynamic.status === 'stopped'
+        && remote.exposed === true && remote.title === expected.network
+        && remote.ariaLabel === expected.network && remote.addr === '0.0.0.0:9000'
+        && remote.status === 'stopped'
+        && loopback.exposed === false && loopback.title === null && loopback.ariaLabel === null
+        && loopback.addr === '127.0.0.1:1081' && loopback.status === 'stopped';
+    };
+    result.checks.forwardExposureWarnings = !exposureInteraction.failure
+      && exposureInteraction.created === true
+      && exposureInteraction.cleanup?.forwardsCleared === true
+      && exposureInteraction.cleanup?.profileGone === true
+      && exposureInteraction.restored?.activeId === connectionInteraction.connectionId
+      && Array.isArray(exposureInteraction.restored?.forwardIds)
+      && exposureInteraction.restored.forwardIds.includes(forwardInteraction.forward.id)
+      && exposureRowsOk('zh') && exposureRowsOk('en');
     result.forwardEcho = await echoThrough(forwardInteraction.forward.bindPort);
     result.checks.localForwardEcho = result.forwardEcho === 'poc\n';
     let traffic = null;
@@ -968,18 +1552,12 @@ async function main() {
       await wait(() => document.getElementById('modal-overlay').hidden, 'key connection modal close');
       await wait(() => App.state.connections.some((item) => item.name === 'B145 UI key'), 'key profile saved');
       const profile = App.state.connections.find((item) => item.name === 'B145 UI key');
-      let proxyJumpError = null;
-      try {
-        await window.__TAURI_INTERNALS__.invoke('session_connect', { request: { host: endpoint.host, port: endpoint.port,
-          username: endpoint.username, authType: 'password', password: 'testpass', jump: [{ host: endpoint.host, port: endpoint.port, username: endpoint.username, authType: 'password' }] } });
-      } catch (error) { proxyJumpError = error?.message || String(error); }
-      return { profile, proxyJumpError };
+      return { profile };
     })()`);
-    result.keyFormInteraction = { profile: keyFormInteraction.profile, proxyJumpError: keyFormInteraction.proxyJumpError };
+    result.keyFormInteraction = { profile: keyFormInteraction.profile };
     result.checks.privateKeyFormPersistsReference = keyFormInteraction.profile.authType === 'key'
       && keyFormInteraction.profile.hasPrivateKey === true
       && !JSON.stringify(keyFormInteraction.profile).includes('BEGIN OPENSSH PRIVATE KEY');
-    result.checks.proxyJumpExplicitlyDeferred = /B2|ProxyJump|proxyjump|not.*available|unsupported/i.test(keyFormInteraction.proxyJumpError);
 
     await cdp.evaluate(`window.__TAURI_INTERNALS__.invoke('settings_set', { key: 'autoStart', value: true })`);
     result.autoStartEnabled = autoStartValue();
@@ -1374,11 +1952,26 @@ async function main() {
         modal.querySelector('input[type="password"]').value = 'testpass';
         const saveConnect = [...modal.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Save & connect');
         if (!saveConnect) throw new Error('Save & connect button missing');
+        // "Save & connect" marks the session connected before setActive() has
+        // finished the first file-tree load. This target and the connection
+        // already on screen share the same fixture root, so the marker alone
+        // can already be visible while the target tree is still loading. Track
+        // init() completion so the sample below reads the finished target tree
+        // instead of a transient loading state. The assertions themselves are
+        // unchanged; only the sample timing is synchronized.
+        const originalInit = App.files.init;
+        const initIds = [];
+        App.files.init = async (...args) => {
+          try { return await originalInit.apply(App.files, args); }
+          finally { initIds.push(args[0]); }
+        };
         saveConnect.click();
         await wait(() => overlay.hidden, 'target profile modal close');
         await wait(() => App.state.connections.some((item) => item.name === name), 'target profile saved');
         const profile = App.state.connections.find((item) => item.name === name);
         await wait(() => App.state.activeId === profile.id && App.state.sessions[profile.id] && App.state.sessions[profile.id].state === 'connected', 'target session connected');
+        await wait(() => initIds.includes(profile.id), 'target file tree init completed');
+        App.files.init = originalInit;
         await wait(() => document.querySelector('.tree-node[data-path="' + CSS.escape(firstMarker) + '"]'), 'first fixture tree');
         const sessionStatus = await window.api.session.status();
         const created = { profileId: profile.id, profilePort: profile.port, activeId: App.state.activeId,
@@ -3634,6 +4227,698 @@ async function main() {
       result.checks.execTabRoundTrip = false;
     }
 
+    // ---- ProxyJump: real two-hop chain through the WebView2 UI --------------
+    // Every hop is an independent SSH server with its own username, password,
+    // root and host key, so a chain that silently falls back to a direct dial
+    // cannot pass the wrong-password and host-key rejection stages.
+    const proxyJump = { startedAt: new Date().toISOString() };
+    newCoverage.proxyJump = proxyJump;
+    const jumpStamp = Date.now();
+    const jumpTarget = { host: fixture.endpoint.host, port: fixture.endpoint.port,
+      username: fixture.endpoint.username, password: fixture.endpoint.password };
+    const jumpHops = fixture.endpoint.jumps.map((hop) => ({ host: hop.host, port: hop.port,
+      username: hop.username, password: hop.password, root: hop.root }));
+    const jumpProfileName = `B2 jump chain ${jumpStamp}`;
+    const jumpRouteFor = (hops) => `${hops.map((hop) => `${hop.username}@${hop.host}:${hop.port}`).join(' → ')} → ${jumpTarget.host}:${jumpTarget.port}`;
+    const jumpSecretName = (id, hop, field = 'password') => jumpCredentialName(id, hop.host, hop.username, hop.port, field);
+    proxyJump.hops = jumpHops.map((hop) => ({ host: hop.host, port: hop.port, username: hop.username }));
+
+    // 1) New connection through the UI: two password hops, ordered outermost
+    // first, with a live route preview. The saved profile must reopen with the
+    // per-hop has_* flags and order intact while IPC and config.json carry no
+    // hop plaintext.
+    let jumpEditorOpen = null;
+    let jumpEditorSaved = null;
+    let jumpConfigProfile = null;
+    let jumpConfigText = '';
+    try {
+      jumpEditorOpen = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 15000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(jumpProfileName)};
+        const target = ${JSON.stringify(jumpTarget)};
+        const hops = ${JSON.stringify(jumpHops.map((hop) => ({ host: hop.host, port: hop.port,
+          username: hop.username, password: hop.password })))};
+        const overlay = document.getElementById('modal-overlay');
+        document.getElementById('btn-add-conn').click();
+        await wait(() => !overlay.hidden, 'jump form open');
+        const modal = document.getElementById('modal');
+        const setValue = (input, value) => {
+          input.value = value;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        const textInputs = [...modal.querySelectorAll('input[type="text"]')];
+        setValue(textInputs[0], name);
+        setValue(textInputs[1], target.host);
+        setValue(textInputs[2], target.username);
+        setValue(modal.querySelector('input[type="number"]'), String(target.port));
+        // Set the target password before the hop rows exist: after that the
+        // first password input in the DOM belongs to Jump host 1.
+        const targetPassword = modal.querySelector('input[type="password"]');
+        if (!targetPassword) throw new Error('target password input missing');
+        targetPassword.value = target.password;
+        const add = modal.querySelector('.jump-add');
+        add.click();
+        add.click();
+        const rows = [...modal.querySelectorAll('.jump-list .jump-row')];
+        if (rows.length !== 2) throw new Error('jump row count after add: ' + rows.length);
+        const rowState = rows.map((row, index) => {
+          const hop = hops[index];
+          setValue(row.querySelector('.jump-host'), hop.host);
+          setValue(row.querySelector('.jump-port'), String(hop.port));
+          setValue(row.querySelector('.jump-username'), hop.username);
+          row.querySelector('.jump-password').value = hop.password;
+          return { host: row.querySelector('.jump-host').value,
+            port: Number(row.querySelector('.jump-port').value),
+            username: row.querySelector('.jump-username').value,
+            passwordValueSet: row.querySelector('.jump-password').value === hop.password,
+            passwordType: row.querySelector('.jump-password').type,
+            passwordPlaceholder: row.querySelector('.jump-password').placeholder,
+            authChecked: row.querySelector('.jump-auth-password').classList.contains('checked'),
+            authLabelCount: row.querySelectorAll('.jump-auth').length };
+        });
+        const route = modal.querySelector('.jump-route').textContent;
+        const expectedRoute = t('conn.jump.route', { route: ${JSON.stringify(jumpRouteFor(jumpHops))} });
+        return { name, route, expectedRoute, rowState, addDisabled: add.disabled,
+          expectedPlaceholder: t('ph.password') };
+      })()`);
+      proxyJump.editorOpen = jumpEditorOpen;
+      const jumpEditorShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      const jumpEditorShotPath = path.join(evidenceDir, 'window-jump-editor.png');
+      fs.writeFileSync(jumpEditorShotPath, Buffer.from(jumpEditorShot.data, 'base64'));
+      proxyJump.editorScreenshot = jumpEditorShotPath;
+
+      jumpEditorSaved = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 20000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const name = ${JSON.stringify(jumpProfileName)};
+        const overlay = document.getElementById('modal-overlay');
+        let modal = document.getElementById('modal');
+        const save = [...modal.querySelectorAll('.modal-foot button')]
+          .find((button) => button.textContent.trim() === t('conn.save'));
+        if (!save) throw new Error('jump save button missing');
+        save.click();
+        await wait(() => overlay.hidden, 'jump form close');
+        await wait(() => App.state.connections.some((item) => item.name === name), 'jump profile listed');
+        const profile = App.state.connections.find((item) => item.name === name);
+        const ipcProfile = (await window.api.connections.list()).find((item) => item.id === profile.id);
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(profile.id) + '"]');
+        if (!row) throw new Error('jump sidebar row missing');
+        row.querySelector('.icon-btn:not(.danger)').click();
+        await wait(() => !overlay.hidden, 'jump edit form open');
+        modal = document.getElementById('modal');
+        const editRows = [...modal.querySelectorAll('.jump-list .jump-row')];
+        const reopened = editRows.map((editRow) => ({
+          title: editRow.querySelector('.jump-row-title').textContent,
+          host: editRow.querySelector('.jump-host').value,
+          port: Number(editRow.querySelector('.jump-port').value),
+          username: editRow.querySelector('.jump-username').value,
+          passwordValue: editRow.querySelector('.jump-password').value,
+          passwordPlaceholder: editRow.querySelector('.jump-password').placeholder,
+          hasClearPassword: !!editRow.querySelector('.jump-clear-password'),
+          authChecked: editRow.querySelector('.jump-auth-password').classList.contains('checked'),
+        }));
+        const reopenedRoute = modal.querySelector('.jump-route').textContent;
+        [...modal.querySelectorAll('.modal-foot button')]
+          .find((button) => button.textContent.trim() === t('cancel')).click();
+        await wait(() => overlay.hidden, 'jump edit form close');
+        return { profile, ipcProfile, reopened, reopenedRoute,
+          expectedSavedPlaceholder: t('ph.password.saved'),
+          expectedTitles: [t('conn.jump') + ' 1', t('conn.jump') + ' 2'] };
+      })()`);
+      proxyJump.editorSaved = jumpEditorSaved;
+      jumpProfileIds.push(jumpEditorSaved.profile.id);
+      proxyJump.profileId = jumpEditorSaved.profile.id;
+      proxyJump.hopSecrets = jumpHops.map((hop) => jumpSecretName(jumpEditorSaved.profile.id, hop));
+
+      const jumpConfigPath = findFile(dataRoot, 'config.json');
+      if (!jumpConfigPath) throw new Error('config.json is missing after the jump profile save');
+      jumpConfigText = fs.readFileSync(jumpConfigPath, 'utf8');
+      const jumpConfig = JSON.parse(jumpConfigText);
+      jumpConfigProfile = jumpConfig.connections.find((item) => item.id === jumpEditorSaved.profile.id) || null;
+      proxyJump.config = { path: jumpConfigPath, profile: jumpConfigProfile,
+        containsHop1Password: jumpConfigText.includes(jumpHops[0].password),
+        containsHop2Password: jumpConfigText.includes(jumpHops[1].password),
+        containsInlineKey: jumpConfigText.includes('BEGIN OPENSSH PRIVATE KEY') };
+    } catch (error) {
+      proxyJump.editorError = String(error && error.stack ? error.stack : error);
+    }
+    {
+      const first = jumpEditorOpen;
+      const saved = jumpEditorSaved;
+      const hopFlagClean = (hop) => !!hop && hop.hasPassword === true
+        && !Object.prototype.hasOwnProperty.call(hop, 'password')
+        && !Object.prototype.hasOwnProperty.call(hop, 'passphrase')
+        && !Object.prototype.hasOwnProperty.call(hop, 'privateKey');
+      result.checks.proxyJumpUiEditorRoundTrip = !!first && !!saved
+        && first.rowState.length === 2
+        && first.rowState.every((row, index) => row.host === jumpHops[index].host
+          && row.port === jumpHops[index].port && row.username === jumpHops[index].username
+          && row.passwordValueSet === true && row.passwordType === 'password'
+          && row.passwordPlaceholder === first.expectedPlaceholder
+          && row.authChecked === true && row.authLabelCount === 3)
+        && first.route === first.expectedRoute && first.addDisabled === false
+        && saved.reopened.length === 2
+        && saved.reopened.every((row, index) => row.host === jumpHops[index].host
+          && row.port === jumpHops[index].port && row.username === jumpHops[index].username
+          && row.passwordValue === '' && row.passwordPlaceholder === saved.expectedSavedPlaceholder
+          && row.hasClearPassword === true && row.authChecked === true
+          && row.title === saved.expectedTitles[index])
+        && saved.reopenedRoute === first.expectedRoute
+        && saved.profile.hasPassword === true
+        && saved.profile.jump.length === 2
+        && saved.profile.jump.every((hop, index) => hop.host === jumpHops[index].host
+          && hop.port === jumpHops[index].port && hop.hasPassword === true
+          && hop.has_password === true && hopFlagClean(hop))
+        && !!saved.ipcProfile && saved.ipcProfile.jump.length === 2
+        && saved.ipcProfile.jump.every((hop, index) => hop.host === jumpHops[index].host
+          && hop.port === jumpHops[index].port && hop.has_password === true && hopFlagClean(hop))
+        && !JSON.stringify(saved.ipcProfile).includes(jumpHops[0].password)
+        && !JSON.stringify(saved.ipcProfile).includes(jumpHops[1].password)
+        && !!jumpConfigProfile && jumpConfigProfile.jump.length === 2
+        && jumpConfigProfile.jump.every((hop, index) => hop.host === jumpHops[index].host
+          && hop.port === jumpHops[index].port && hop.username === jumpHops[index].username
+          && hop.hasPassword === true && hopFlagClean(hop))
+        && !jumpConfigText.includes(jumpHops[0].password)
+        && !jumpConfigText.includes(jumpHops[1].password)
+        && !jumpConfigText.includes('BEGIN OPENSSH PRIVATE KEY');
+    }
+
+    // 2) Connect the saved chain through its sidebar row: the session reports
+    // connected over two hops and SFTP lists the target's hello.txt.
+    try {
+      const jumpConnect = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 40000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(proxyJump.profileId || '')};
+        if (!id) throw new Error('jump profile id missing');
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(id) + '"]');
+        if (!row) throw new Error('jump connection row missing');
+        row.click();
+        await wait(() => {
+          const state = App.state.sessions[id] && App.state.sessions[id].state;
+          if (state === 'error') throw new Error('jump chain connect failed');
+          return App.state.activeId === id && state === 'connected';
+        }, 'jump chain connected');
+        await wait(() => !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'jump chain file tree');
+        const status = (await window.api.session.status()).find((item) => item.id === id) || null;
+        const entries = (await window.api.fs.list(id, '/')).entries.map((entry) => entry.path);
+        const profile = (await window.api.connections.list()).find((item) => item.id === id) || null;
+        return { id, activeId: App.state.activeId, uiState: App.state.sessions[id]?.state || null, status,
+          cwd: App.state.cwd, entries, profileJump: profile ? profile.jump : null };
+      })()`);
+      proxyJump.connect = jumpConnect;
+      result.checks.proxyJumpChainConnectAndSftp = jumpConnect.uiState === 'connected'
+        && jumpConnect.activeId === jumpConnect.id
+        && jumpConnect.status?.state === 'connected'
+        && jumpConnect.cwd === '/' && jumpConnect.entries.includes('/hello.txt')
+        && Array.isArray(jumpConnect.profileJump) && jumpConnect.profileJump.length === 2
+        && jumpConnect.profileJump.every((hop, index) => hop.host === jumpHops[index].host
+          && hop.port === jumpHops[index].port);
+    } catch (error) {
+      proxyJump.connectError = String(error && error.stack ? error.stack : error);
+      proxyJump.connectSession = await sessionBinding(cdp);
+      result.checks.proxyJumpChainConnectAndSftp = false;
+    }
+
+    // 3) The Command tab runs echo through the chain session. The panel always
+    // execs on the active session, so the stage pins App.state.activeId to the
+    // jump profile and records the id exec really used: a direct session left
+    // active by an earlier stage fails the binding instead of passing silently.
+    const jumpExecText = `jump-chain-exec-${jumpStamp}`;
+    try {
+      const jumpExec = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(proxyJump.profileId || '')};
+        if (!id) throw new Error('jump profile id missing');
+        let bound = false;
+        try {
+          await wait(() => App.state.activeId === id, 'jump session active before exec', 20000);
+          bound = true;
+        } catch { /* recorded as a mismatch below instead of hiding the evidence */ }
+        const sessionsBefore = await window.api.session.status();
+        const statusBefore = sessionsBefore.find((item) => item.id === id) || null;
+        const activeIdBefore = App.state.activeId;
+        if (!bound || !statusBefore || statusBefore.state !== 'connected') {
+          return { id, ran: false, activeIdBefore, statusBefore,
+            sessionsBefore: sessionsBefore.map((item) => ({ id: item.id, state: item.state })),
+            mismatch: { expectedActiveId: id, activeId: activeIdBefore, expectedState: 'connected',
+              actualState: statusBefore ? statusBefore.state : null } };
+        }
+        const command = 'echo ' + ${JSON.stringify(jumpExecText)};
+        document.querySelector('.tab[data-tab="exec"]').click();
+        await wait(() => !document.getElementById('view-exec').hidden && !App.exec._running, 'jump exec tab visible');
+        const input = document.getElementById('exec-command');
+        input.value = command;
+        document.getElementById('btn-exec-run').click();
+        await wait(() => !App.exec._running && App.exec._last && App.exec._last.command === command,
+          'jump exec finished');
+        const last = App.exec._last;
+        const status = (await window.api.session.status()).find((item) => item.id === id) || null;
+        const state = { id, ran: true, activeIdBefore, activeIdAfter: App.state.activeId,
+          lastConnectionId: last ? last.connectionId : null, statusBefore,
+          output: document.getElementById('exec-output').textContent,
+          statusText: document.getElementById('exec-status').textContent,
+          statusClass: document.getElementById('exec-status').className,
+          tabVisible: !document.getElementById('view-exec').hidden,
+          resultCode: last.result ? last.result.code : null,
+          resultTruncated: last.result ? last.result.truncated : null,
+          errorCode: last.error ? App.errCode(last.error) : null,
+          sessionState: status ? status.state : null,
+          expectedExit0: t('exec.exit', { code: 0 }) };
+        document.querySelector('.tab[data-tab="files"]').click();
+        return state;
+      })()`);
+      proxyJump.exec = jumpExec;
+      result.checks.proxyJumpExecThroughChain = jumpExec.ran === true
+        && jumpExec.activeIdBefore === jumpExec.id && jumpExec.activeIdAfter === jumpExec.id
+        && jumpExec.lastConnectionId === jumpExec.id && jumpExec.statusBefore?.state === 'connected'
+        && jumpExec.tabVisible === true
+        && jumpExec.output === `${jumpExecText}\n` && jumpExec.resultCode === 0
+        && jumpExec.errorCode === null && jumpExec.resultTruncated === false
+        && jumpExec.statusText === jumpExec.expectedExit0 && jumpExec.statusClass.includes('ok')
+        && jumpExec.sessionState === 'connected';
+    } catch (error) {
+      proxyJump.execError = String(error && error.stack ? error.stack : error);
+      proxyJump.execSession = await sessionBinding(cdp);
+      result.checks.proxyJumpExecThroughChain = false;
+    }
+
+    // 4) Chunked upload over the chain lands byte-identical in the target root.
+    const jumpUploadName = `jump-upload-${jumpStamp}.bin`;
+    const jumpUploadBytes = deterministicBytes(1536 * 1024 + 13, 41);
+    try {
+      jumpUploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'srs-accept-jump-upload-'));
+      jumpUploadFile = path.join(jumpUploadDir, jumpUploadName);
+      fs.writeFileSync(jumpUploadFile, jumpUploadBytes);
+      const jumpFilesRoot = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 20000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(proxyJump.profileId || '')};
+        if (!id) throw new Error('jump profile id missing');
+        // The file tree, cwd and the upload itself all follow the active
+        // session, so the stage refuses to arm the file input unless the jump
+        // chain is the active, connected session.
+        let bound = false;
+        try {
+          await wait(() => App.state.activeId === id, 'jump session active before upload', 20000);
+          bound = true;
+        } catch { /* recorded as a mismatch below instead of hiding the evidence */ }
+        const sessions = await window.api.session.status();
+        const status = sessions.find((item) => item.id === id) || null;
+        const activeId = App.state.activeId;
+        if (!bound || !status || status.state !== 'connected') {
+          return { id, bound: false, activeId, status,
+            sessions: sessions.map((item) => ({ id: item.id, state: item.state })),
+            mismatch: { expectedActiveId: id, activeId, expectedState: 'connected',
+              actualState: status ? status.state : null } };
+        }
+        document.querySelector('.tab[data-tab="files"]').click();
+        const pathInput = document.getElementById('path-input');
+        pathInput.value = '/';
+        pathInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'jump files root');
+        const entries = (await window.api.fs.list(id, '/')).entries.map((entry) => entry.path);
+        window.__srsJumpUpload = { toasts: [], original: App.toast };
+        App.toast = (message, options = {}) => {
+          window.__srsJumpUpload.toasts.push({ message: String(message), type: options.type || 'info' });
+          return window.__srsJumpUpload.original(message, options);
+        };
+        return { id, bound: true, activeId, status, cwd: App.state.cwd, entries };
+      })()`);
+      proxyJump.uploadSession = jumpFilesRoot;
+      if (!jumpFilesRoot.bound) {
+        throw new Error(`upload session mismatch: expected activeId=${jumpFilesRoot.id} `
+          + `got activeId=${jumpFilesRoot.activeId} (${JSON.stringify(jumpFilesRoot.mismatch || null)})`);
+      }
+      const jumpDocument = await cdp.send('DOM.getDocument', { depth: 1 });
+      const jumpInput = await cdp.send('DOM.querySelector', { nodeId: jumpDocument.root.nodeId, selector: '#upload-input' });
+      if (!jumpInput.nodeId) throw new Error('#upload-input was not found for the jump upload');
+      await cdp.send('DOM.setFileInputFiles', { files: [jumpUploadFile], nodeId: jumpInput.nodeId });
+      const jumpUpload = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 90000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(proxyJump.profileId || '')};
+        const name = ${JSON.stringify(jumpUploadName)};
+        try {
+          await wait(() => !!document.querySelector('.tree-node[data-path="/' + CSS.escape(name) + '"]'), 'jump upload tree entry');
+          await wait(() => !App.files._uploading, 'jump upload finished');
+        } finally {
+          const state = window.__srsJumpUpload;
+          App.toast = state.original;
+        }
+        const status = (await window.api.session.status()).find((item) => item.id === id) || null;
+        const listed = (await window.api.fs.list(id, '/')).entries.map((entry) => entry.path);
+        return { id, treePaths: [...document.querySelectorAll('#tree .tree-node')].map((node) => node.dataset.path),
+          hasEntry: !!document.querySelector('.tree-node[data-path="/' + CSS.escape(name) + '"]'),
+          listed, activeIdAfter: App.state.activeId,
+          toasts: window.__srsJumpUpload.toasts, sessionState: status ? status.state : null,
+          uploading: App.files._uploading };
+      })()`);
+      const jumpUploadDisk = path.join(fixture.endpoint.root, jumpUploadName);
+      const jumpDiskBytes = fs.existsSync(jumpUploadDisk) ? fs.readFileSync(jumpUploadDisk) : null;
+      proxyJump.upload = { name: jumpUploadName, localBytes: jumpUploadBytes.length,
+        localSha256: sha256Buffer(jumpUploadBytes),
+        remoteBytes: jumpDiskBytes ? jumpDiskBytes.length : null,
+        remoteSha256: jumpDiskBytes ? sha256Buffer(jumpDiskBytes) : null,
+        root: jumpFilesRoot, ui: jumpUpload };
+      result.checks.proxyJumpUploadReachesServer = !!jumpDiskBytes
+        && jumpDiskBytes.length === jumpUploadBytes.length
+        && sha256Buffer(jumpDiskBytes) === sha256Buffer(jumpUploadBytes)
+        && jumpFilesRoot.bound === true && jumpFilesRoot.activeId === jumpFilesRoot.id
+        && jumpFilesRoot.status?.state === 'connected' && jumpFilesRoot.entries.includes('/hello.txt')
+        && jumpUpload.id === jumpFilesRoot.id
+        && jumpUpload.activeIdAfter === jumpUpload.id && jumpUpload.sessionState === 'connected'
+        && jumpUpload.listed.includes(`/${jumpUploadName}`)
+        && jumpUpload.hasEntry === true && jumpUpload.uploading === false
+        && jumpUpload.toasts.some((toast) => toast.type === 'success');
+    } catch (error) {
+      proxyJump.uploadError = String(error && error.stack ? error.stack : error);
+      proxyJump.uploadSessionAfterError = await sessionBinding(cdp);
+      result.checks.proxyJumpUploadReachesServer = false;
+    }
+
+    // 5) A wrong hop password fails at Jump host 1: the sidebar shows the error
+    // state, the message names the hop, no session is registered or persisted,
+    // and deleting the profile removes the hop secret.
+    try {
+      const wrongName = `B2 jump wrong password ${jumpStamp}`;
+      const wrongHop = jumpHops[0];
+      // The save is a separate step so the harness learns the profile id even
+      // if the failure stage below breaks; cleanup can then still sweep the
+      // hop credential.
+      const wrongProfile = await cdp.evaluate(`(async () => {
+        const target = ${JSON.stringify(jumpTarget)};
+        const hop = ${JSON.stringify({ host: wrongHop.host, port: wrongHop.port, username: wrongHop.username })};
+        const profile = await window.api.connections.save({ name: ${JSON.stringify(wrongName)},
+          host: target.host, port: target.port, username: target.username, authType: 'password',
+          password: target.password, hostKeyPolicy: 'tofu',
+          jump: [{ host: hop.host, port: hop.port, username: hop.username, authType: 'password',
+            password: 'srs-wrong-jump-password' }] });
+        await App.connections.refresh();
+        const secretName = ${JSON.stringify(jumpSecretName('__ID__', wrongHop))}.replace('__ID__', profile.id);
+        const credentialBefore = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName });
+        return { id: profile.id, secretName, credentialBefore };
+      })()`);
+      jumpProfileIds.push(wrongProfile.id);
+      proxyJump.wrongProfile = wrongProfile;
+      const wrong = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 40000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(wrongProfile.id)};
+        const secretName = ${JSON.stringify(wrongProfile.secretName)};
+        const credentialBefore = ${JSON.stringify(wrongProfile.credentialBefore)};
+        const toasts = [];
+        const originalToast = App.toast;
+        App.toast = (message, options = {}) => {
+          toasts.push({ message: String(message), type: options.type || 'info', title: options.title || '' });
+          return originalToast(message, options);
+        };
+        try {
+          const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(id) + '"]');
+          if (!row) throw new Error('wrong-password connection row missing');
+          row.click();
+          await wait(() => App.state.sessions[id]?.state === 'error', 'wrong jump password error state');
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        } finally { App.toast = originalToast; }
+        const statusAfter = await window.api.session.status();
+        const uiState = App.state.sessions[id] ? App.state.sessions[id].state : null;
+        let directError = null;
+        try {
+          await window.api.session.connect(id);
+        } catch (error) {
+          directError = { code: App.errCode(error), message: App.errFrom(error).message };
+        }
+        await window.api.connections.delete(id);
+        await App.connections.refresh();
+        const credentialAfter = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: secretName });
+        const remaining = (await window.api.connections.list()).map((item) => item.id);
+        return { id, name: ${JSON.stringify(wrongName)}, secretName, credentialBefore, credentialAfter,
+          toasts, uiState, directError,
+          sessionAfter: statusAfter.find((item) => item.id === id) || null,
+          remaining };
+      })()`);
+      proxyJump.wrongPassword = wrong;
+      const wrongConfig = JSON.parse(fs.readFileSync(findFile(dataRoot, 'config.json'), 'utf8'));
+      proxyJump.wrongPassword.activeSessions = wrongConfig.settings.activeSessions || [];
+      result.checks.proxyJumpWrongPasswordRejected = wrong.toasts.some((toast) => toast.type === 'error'
+          && /Jump host 1/.test(toast.message) && toast.message.includes(`${wrongHop.host}:${wrongHop.port}`))
+        && wrong.directError?.code === 'authentication'
+        && /Jump host 1/.test(wrong.directError?.message || '')
+        && wrong.directError?.message.includes(`${wrongHop.host}:${wrongHop.port}`)
+        && wrong.sessionAfter?.state === 'disconnected' && !wrong.activeSessions.includes(wrong.id)
+        && wrong.credentialBefore === true && wrong.credentialAfter === false
+        && !wrong.remaining.includes(wrong.id);
+    } catch (error) {
+      proxyJump.wrongPasswordError = String(error && error.stack ? error.stack : error);
+      result.checks.proxyJumpWrongPasswordRejected = false;
+    }
+
+    // 6) An unsaved chain of five hops is rejected as validation before any
+    // socket is opened; the running sessions are untouched.
+    try {
+      const activeSessionsBefore = JSON.parse(fs.readFileSync(findFile(dataRoot, 'config.json'), 'utf8'))
+        .settings.activeSessions || [];
+      const tooMany = await cdp.evaluate(`(async () => {
+        const target = ${JSON.stringify(jumpTarget)};
+        const hops = Array.from({ length: 5 }, (_, index) => ({ host: 'hop' + (index + 1) + '.acceptance.invalid',
+          port: 22, username: 'jump', authType: 'password', password: 'srs-validation-password' }));
+        const before = await window.api.session.status();
+        let error = null;
+        try {
+          await window.__TAURI_INTERNALS__.invoke('session_connect', { request: { host: target.host,
+            port: target.port, username: target.username, authType: 'password', password: target.password,
+            hostKeyPolicy: 'accept', jump: hops } });
+        } catch (caught) {
+          error = { code: App.errCode(caught), message: App.errFrom(caught).message };
+        }
+        const after = await window.api.session.status();
+        return { hopCount: hops.length, error, before, after };
+      })()`);
+      const activeSessionsAfter = JSON.parse(fs.readFileSync(findFile(dataRoot, 'config.json'), 'utf8'))
+        .settings.activeSessions || [];
+      proxyJump.tooMany = { ...tooMany, activeSessionsBefore, activeSessionsAfter };
+      result.checks.proxyJumpTooManyHopsRejected = tooMany.hopCount === 5
+        && tooMany.error?.code === 'validation'
+        && /must not exceed 4 hops/.test(tooMany.error?.message || '')
+        && tooMany.after.length === tooMany.before.length
+        && tooMany.after.every((session) => tooMany.before.some((item) => item.id === session.id && item.state === session.state))
+        && activeSessionsAfter.length === activeSessionsBefore.length
+        && activeSessionsAfter.every((id) => activeSessionsBefore.includes(id));
+    } catch (error) {
+      proxyJump.tooManyError = String(error && error.stack ? error.stack : error);
+      result.checks.proxyJumpTooManyHopsRejected = false;
+    }
+
+    // 7) Each hop verifies its own host key. A tampered pin on the inner hop
+    // fails the chain at Jump host 2 before the target is contacted; deleting
+    // the tampered pin lets the same request connect again.
+    try {
+      const innerHop = jumpHops[1];
+      const hostKeyName = hostKeyTargetName(innerHop.host, innerHop.port);
+      const preseed = writeHostKeyTarget(hostKeyName, 'SHA256:deliberate-acceptance-tamper');
+      const listedBefore = hostKeyTargetListed(hostKeyName);
+      const tampered = await cdp.evaluate(`(async () => {
+        const target = ${JSON.stringify(jumpTarget)};
+        const jumps = ${JSON.stringify(jumpHops.map((hop) => ({ host: hop.host, port: hop.port,
+          username: hop.username, authType: 'password', password: hop.password })))};
+        const before = await window.api.session.status();
+        let error = null;
+        try {
+          await window.__TAURI_INTERNALS__.invoke('session_connect', { request: { host: target.host,
+            port: target.port, username: target.username, authType: 'password', password: target.password,
+            hostKeyPolicy: 'tofu', jump: jumps } });
+        } catch (caught) {
+          error = { code: App.errCode(caught), message: App.errFrom(caught).message };
+        }
+        const after = await window.api.session.status();
+        return { error, before, after };
+      })()`);
+      const removed = deleteCredentialTarget(hostKeyName);
+      const listedAfter = hostKeyTargetListed(hostKeyName);
+      const recovered = await cdp.evaluate(`(async () => {
+        const target = ${JSON.stringify(jumpTarget)};
+        const jumps = ${JSON.stringify(jumpHops.map((hop) => ({ host: hop.host, port: hop.port,
+          username: hop.username, authType: 'password', password: hop.password })))};
+        const id = await window.__TAURI_INTERNALS__.invoke('session_connect', { request: { host: target.host,
+          port: target.port, username: target.username, authType: 'password', password: target.password,
+          hostKeyPolicy: 'tofu', jump: jumps } });
+        const entries = (await window.api.fs.list(id, '/')).entries.map((entry) => entry.path);
+        const exec = await window.api.exec(id, 'echo recovered-jump-chain');
+        let disconnectError = null;
+        try {
+          await window.__TAURI_INTERNALS__.invoke('ssh_disconnect', { connectionId: id });
+        } catch (caught) { disconnectError = String(caught && caught.message != null ? caught.message : caught); }
+        return { id, entries, exec, disconnectError };
+      })()`);
+      proxyJump.hostKey = { innerHop: { host: innerHop.host, port: innerHop.port }, hostKeyName,
+        preseed, listedBefore, tampered, removed, listedAfter, recovered };
+      result.checks.proxyJumpHostKeyPerHopRejected = preseed.status === 0 && listedBefore.listed === true
+        && tampered.error?.code === 'host_key'
+        && /Jump host 2/.test(tampered.error?.message || '')
+        && tampered.error?.message.includes(`${innerHop.host}:${innerHop.port}`)
+        && /host key/i.test(tampered.error?.message || '')
+        && tampered.after.length === tampered.before.length
+        && removed.status === 0 && listedAfter.listed === false
+        && recovered.entries.includes('/hello.txt')
+        && recovered.exec?.code === 0 && recovered.exec?.stdout === 'recovered-jump-chain\n'
+        && recovered.disconnectError === null;
+    } catch (error) {
+      proxyJump.hostKeyError = String(error && error.stack ? error.stack : error);
+      result.checks.proxyJumpHostKeyPerHopRejected = false;
+    }
+
+    // 8) Removing every hop row and saving through "Save & connect" rebuilds
+    // the session as a direct dial, and the removed hops' stored passwords are
+    // deleted with the profile edit.
+    try {
+      const clearName = `B2 jump clear ${jumpStamp}`;
+      const clearProfile = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 40000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const target = ${JSON.stringify(jumpTarget)};
+        const hops = ${JSON.stringify(jumpHops.map((hop) => ({ host: hop.host, port: hop.port,
+          username: hop.username, authType: 'password', password: hop.password })))};
+        const profile = await window.api.connections.save({ name: ${JSON.stringify(clearName)},
+          host: target.host, port: target.port, username: target.username, authType: 'password',
+          password: target.password, hostKeyPolicy: 'tofu', jump: hops });
+        await App.connections.refresh();
+        const secretNames = ${JSON.stringify(jumpHops.map((hop) => jumpSecretName('__ID__', hop)))}.map((name) => name.replace('__ID__', profile.id));
+        const secretsBefore = {};
+        for (const name of secretNames) secretsBefore[name] = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name });
+        const row = document.querySelector('.conn-item[data-conn-id="' + CSS.escape(profile.id) + '"]');
+        if (!row) throw new Error('clear-hops connection row missing');
+        row.click();
+        await wait(() => App.state.sessions[profile.id]?.state === 'connected'
+          && App.state.activeId === profile.id, 'clear-hops chain connected and active');
+        await wait(() => !!document.querySelector('.tree-node[data-path="/hello.txt"]'), 'clear-hops chain tree');
+        const chainedState = App.state.sessions[profile.id].state;
+        row.querySelector('.icon-btn:not(.danger)').click();
+        await wait(() => !document.getElementById('modal-overlay').hidden, 'clear-hops edit modal');
+        const modal = document.getElementById('modal');
+        let remove = modal.querySelector('.jump-remove');
+        while (remove) {
+          remove.click();
+          remove = modal.querySelector('.jump-remove');
+        }
+        const rowsAfterRemove = modal.querySelectorAll('.jump-list .jump-row').length;
+        const routeAfterRemove = modal.querySelector('.jump-route').textContent;
+        const expectedDirectRoute = t('conn.jump.route', { route: target.host + ':' + target.port });
+        // Save & connect tears the chain session down and rebuilds it from the
+        // hop-less profile. Record every renderer transition so a fast direct
+        // reconnect cannot hide the teardown.
+        window.__srsClearHopsStates = [];
+        const originalSetState = App.connections.setState;
+        App.connections.setState = (sessionId, state) => {
+          if (sessionId === profile.id) window.__srsClearHopsStates.push(state);
+          return originalSetState.call(App.connections, sessionId, state);
+        };
+        try {
+          [...modal.querySelectorAll('.modal-foot button')]
+            .find((button) => button.textContent.trim() === t('conn.saveConnect')).click();
+          await wait(() => document.getElementById('modal-overlay').hidden, 'clear-hops modal close');
+          await wait(() => window.__srsClearHopsStates.includes('connecting'), 'clear-hops reconnect started');
+          await wait(() => App.state.sessions[profile.id]?.state === 'connected', 'clear-hops direct connected');
+        } finally { App.connections.setState = originalSetState; }
+        await wait(() => App.state.activeId === profile.id
+          && App.state.sessions[profile.id]?.state === 'connected', 'clear-hops direct active');
+        await wait(() => App.state.cwd === '/' && !!document.querySelector('.tree-node[data-path="/hello.txt"]'),
+          'clear-hops direct tree');
+        const savedProfile = (await window.api.connections.list()).find((item) => item.id === profile.id) || null;
+        const secretsAfter = {};
+        for (const name of secretNames) secretsAfter[name] = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name });
+        const status = (await window.api.session.status()).find((item) => item.id === profile.id) || null;
+        return { id: profile.id, activeId: App.state.activeId, chainedState, rowsAfterRemove, routeAfterRemove,
+          expectedDirectRoute,
+          savedJump: savedProfile ? savedProfile.jump : null, secretsBefore, secretsAfter,
+          stateHistory: window.__srsClearHopsStates,
+          sessionState: status ? status.state : null, cwd: App.state.cwd,
+          hasHello: !!document.querySelector('.tree-node[data-path="/hello.txt"]') };
+      })()`);
+      proxyJump.clearHops = clearProfile;
+      jumpProfileIds.push(clearProfile.id);
+      await cdp.evaluate(`(async () => {
+        await window.api.connections.delete(${JSON.stringify(clearProfile.id)});
+        await App.connections.refresh();
+        await App.connections.setActive(${JSON.stringify(proxyJump.profileId)}, { force: true });
+        return true;
+      })()`);
+      result.checks.proxyJumpClearHopsConnectsDirect = clearProfile.chainedState === 'connected'
+        && clearProfile.activeId === clearProfile.id
+        && clearProfile.rowsAfterRemove === 0
+        && clearProfile.routeAfterRemove === clearProfile.expectedDirectRoute
+        && Array.isArray(clearProfile.savedJump) && clearProfile.savedJump.length === 0
+        && Array.isArray(clearProfile.stateHistory) && clearProfile.stateHistory.includes('connecting')
+        && clearProfile.stateHistory[clearProfile.stateHistory.length - 1] === 'connected'
+        && Object.values(clearProfile.secretsBefore).every((value) => value === true)
+        && Object.values(clearProfile.secretsAfter).every((value) => value === false)
+        && clearProfile.sessionState === 'connected' && clearProfile.cwd === '/'
+        && clearProfile.hasHello === true;
+    } catch (error) {
+      proxyJump.clearHopsError = String(error && error.stack ? error.stack : error);
+      result.checks.proxyJumpClearHopsConnectsDirect = false;
+    }
+
+    // Snapshot the config before the restart so check 9 can prove hop secrets
+    // are absent on disk while the chain still restores from the credential
+    // store (the password never reaches config.json).
+    const jumpConfigBeforeRestart = JSON.parse(fs.readFileSync(findFile(dataRoot, 'config.json'), 'utf8'));
+    const jumpConfigTextBeforeRestart = fs.readFileSync(findFile(dataRoot, 'config.json'), 'utf8');
+    proxyJump.beforeRestart = { config: jumpConfigBeforeRestart.connections.find((item) => item.id === proxyJump.profileId) || null,
+      containsHop1Password: jumpConfigTextBeforeRestart.includes(jumpHops[0].password),
+      containsHop2Password: jumpConfigTextBeforeRestart.includes(jumpHops[1].password),
+      containsInlineKey: jumpConfigTextBeforeRestart.includes('BEGIN OPENSSH PRIVATE KEY'),
+      hopSecrets: proxyJump.hopSecrets };
+
     newCoverage.finishedAt = new Date().toISOString();
 
     const screenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
@@ -3670,6 +4955,9 @@ async function main() {
     const restored = await secondCdp.evaluate(`(async () => {
       const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
       const keyId = ${JSON.stringify(keyFormInteraction.profile.id)};
+      const jumpId = ${JSON.stringify(proxyJump.profileId || '')};
+      const jumpHopSecrets = ${JSON.stringify(proxyJump.hopSecrets || [])};
+      const expectedConnections = jumpId ? 3 : 2;
       const wait = async (predicate, label, timeout = 25000) => {
         const deadline = Date.now() + timeout;
         while (Date.now() < deadline) {
@@ -3678,19 +4966,41 @@ async function main() {
         }
         throw new Error('Timed out: ' + label);
       };
-      await wait(() => window.App && App.state.connections.length === 2, 'persisted connections load');
+      await wait(() => window.App && App.state.connections.length === expectedConnections, 'persisted connections load');
       await wait(async () => (await window.api.session.status()).some((session) => session.id === passwordId && session.state === 'connected'), 'session restart recovery');
+      let jumpRestore = null;
+      if (jumpId) {
+        // The restarted process must rebuild the hop chain from the stored
+        // credentials; the target and both hops come back as one session.
+        await wait(async () => (await window.api.session.status())
+          .some((session) => session.id === jumpId && session.state === 'connected'), 'jump session restart recovery', 45000);
+        const jumpEntries = (await window.api.fs.list(jumpId, '/')).entries.map((entry) => entry.path);
+        const jumpExec = await window.api.exec(jumpId, 'echo restored-jump-chain');
+        const jumpSecrets = {};
+        for (const name of jumpHopSecrets) {
+          jumpSecrets[name] = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name });
+        }
+        const jumpStatus = (await window.api.session.status()).find((session) => session.id === jumpId) || null;
+        jumpRestore = { id: jumpId, status: jumpStatus, entries: jumpEntries, exec: jumpExec, secrets: jumpSecrets };
+      }
       const theme = await window.api.settings.get('ui.theme');
       const lang = await window.api.settings.get('ui.lang');
       const recent = await window.api.settings.get('recentFiles', []);
-      // Persisted definitions are replayed asynchronously on the second
-      // launch, so a single list call can observe an empty array. Poll until
-      // the definition is restored instead of indexing forwards[0] blindly.
+      // restoreForwards is on (the default) and the earlier toggle stage left
+      // it on, so all three saved definitions must come back active on their
+      // own. Poll until each kind reports active instead of assuming replay is
+      // synchronous.
       let forwards = [];
-      await wait(async () => {
-        forwards = await window.api.forward.list(passwordId);
-        return forwards.length > 0;
-      }, 'persisted forward list');
+      let restoreWaitError = null;
+      try {
+        await wait(async () => {
+          forwards = await window.api.forward.list(passwordId);
+          return forwards.length === 3 && forwards.every((forward) => forward.status === 'active');
+        }, 'restored forwards active', 30000);
+      } catch (error) {
+        restoreWaitError = String(error && error.message ? error.message : error);
+      }
+      forwards = await window.api.forward.list(passwordId);
       const windowState = await window.api.window.state();
       const sessions = await window.api.session.status();
       const passwordSecretName = 'srs-tauri:connection:' + passwordId + ':password';
@@ -3699,14 +5009,149 @@ async function main() {
       const keySecretBefore = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: keySecretName });
       await App.connections.setActive(passwordId);
       document.querySelector('.tab[data-tab="ports"]').click();
-      // App.ports.refresh() is asynchronous, so the table row appears after
-      // the tab click returns. Poll until both the app state and the rendered
-      // row reflect the restored definition before asserting on it.
-      await wait(() => (App.state.forwards || []).some((forward) => forward.id === forwards[0].id)
-        && !!document.querySelector('#ports-body tr[data-fid="' + CSS.escape(forwards[0].id) + '"]'),
-      'persisted forward row before active-tunnel deletion');
-      const activeRow = document.querySelector('#ports-body tr[data-fid="' + CSS.escape(forwards[0].id) + '"]');
-      if (!activeRow) throw new Error('Persisted forward row missing before active-tunnel deletion');
+      await App.ports.refresh();
+      let rowsReady = false;
+      try {
+        await wait(() => ['local', 'remote', 'dynamic'].every((type) => (App.state.forwards || [])
+          .some((forward) => forward.type === type && forward.status === 'active')), 'restored forward rows');
+        rowsReady = true;
+      } catch { rowsReady = false; }
+      const activeForwardBeforeDelete = null;
+      const sessionStatusBeforeDelete = await window.api.session.status();
+      return { theme, lang, recent, forwards, windowState, sessions, passwordSecretBefore, keySecretBefore,
+        jumpRestore, restoreWaitError, rowsReady, activeForwardBeforeDelete, sessionStatusBeforeDelete };
+    })()`);
+    const restartedConfigPath = findFile(dataRoot, 'config.json');
+    const restartedConfig = JSON.parse(fs.readFileSync(restartedConfigPath, 'utf8'));
+    const restartedPasswordConfig = restartedConfig.connections.find((item) => item.id === connectionInteraction.connectionId);
+    const restartedKeyConfig = restartedConfig.connections.find((item) => item.id === keyFormInteraction.profile.id);
+    const restartedJumpConfig = proxyJump.profileId
+      ? restartedConfig.connections.find((item) => item.id === proxyJump.profileId) || null
+      : null;
+    const restartedConfigText = fs.readFileSync(restartedConfigPath, 'utf8');
+    result.restartRecovery = { theme: restored.theme, lang: restored.lang,
+      recent: restored.recent, windowState: restored.windowState, sessions: restored.sessions,
+      forwards: restored.forwards.map((forward) => ({ id: forward.id, type: forward.type, status: forward.status,
+        group: forward.group, bindPort: forward.bindPort, configuredBindPort: forward.configuredBindPort,
+        destHost: forward.destHost, destPort: forward.destPort })),
+      activeForwardBeforeDelete: restored.activeForwardBeforeDelete,
+      sessionStatusBeforeDelete: restored.sessionStatusBeforeDelete,
+      restoreWaitError: restored.restoreWaitError || null,
+      rowsReady: restored.rowsReady === true,
+      jumpRestore: restored.jumpRestore,
+      restartedConfig: { path: restartedConfigPath, connectionCount: restartedConfig.connections.length,
+        passwordHomeDir: restartedPasswordConfig?.homeDir || null,
+        passwordForwardCount: restartedPasswordConfig?.forwards?.length ?? null,
+        passwordForwardBindPorts: (restartedPasswordConfig?.forwards || []).map((forward) => forward.bindPort),
+        passwordRestoreForwards: restartedPasswordConfig?.restoreForwards ?? null,
+        keyAuthType: restartedKeyConfig?.authType || null,
+        jumpHosts: restartedJumpConfig ? restartedJumpConfig.jump.map((hop) => ({ host: hop.host, port: hop.port,
+          username: hop.username, hasPassword: hop.hasPassword })) : null } };
+    const expectedForwardIds = [forwardInteraction.forward.id, remoteForwardInteraction.view.id,
+      dynamicForwardInteraction.view?.id].filter(Boolean);
+    result.checks.configCompleteAfterSaveAndRestart = restartedConfig.connections.length === 3
+      && restartedPasswordConfig?.homeDir === configuredHomeDir
+      && restartedPasswordConfig?.forwards?.length === 3
+      && expectedForwardIds.every((id) => restartedPasswordConfig.forwards.some((forward) => forward.id === id))
+      && restartedKeyConfig?.authType === 'key'
+      && !!restartedJumpConfig && restartedJumpConfig.jump.length === 2;
+    // Persisted jump credentials: the hop passwords live only in the platform
+    // credential store. After the restart the chain is rebuilt from them, while
+    // config.json still contains neither a hop password nor private key.
+    {
+      const jumpRestore = restored.jumpRestore;
+      const hopSecretsPresent = jumpRestore && jumpHops.every((hop) =>
+        jumpRestore.secrets[jumpCredentialName(proxyJump.profileId, hop.host, hop.username, hop.port, 'password')] === true);
+      result.checks.proxyJumpSecretsNotPersistedInConfig = !!restartedJumpConfig
+        && restartedConfigText.length > 0
+        && !restartedConfigText.includes(jumpHops[0].password)
+        && !restartedConfigText.includes(jumpHops[1].password)
+        && !restartedConfigText.includes('BEGIN OPENSSH PRIVATE KEY')
+        && restartedJumpConfig.jump.length === 2
+        && restartedJumpConfig.jump.every((hop, index) => hop.host === jumpHops[index].host
+          && hop.port === jumpHops[index].port && hop.username === jumpHops[index].username
+          && hop.hasPassword === true
+          && !Object.prototype.hasOwnProperty.call(hop, 'password')
+          && !Object.prototype.hasOwnProperty.call(hop, 'passphrase')
+          && !Object.prototype.hasOwnProperty.call(hop, 'privateKey'))
+        && !!jumpRestore && jumpRestore.status?.state === 'connected'
+        && jumpRestore.entries.includes('/hello.txt')
+        && jumpRestore.exec?.code === 0 && jumpRestore.exec?.stdout === 'restored-jump-chain\n'
+        && hopSecretsPresent === true;
+    }
+    // All three definitions keep their configured 0 after the restart while
+    // the live rows report real ephemeral ports. A random port captured by a
+    // list->save round-trip would surface in config.json here.
+    const restoredForwardOf = (id) => restored.forwards.find((forward) => forward.id === id) || null;
+    const restoredLocal = restoredForwardOf(forwardInteraction.forward.id);
+    const restoredRemote = restoredForwardOf(remoteForwardInteraction.view.id);
+    const restoredDynamic = restoredForwardOf(dynamicForwardInteraction.view?.id || '');
+    const restoredKinds = ['local', 'remote', 'dynamic'];
+    result.restoredForwards = { local: restoredLocal, remote: restoredRemote, dynamic: restoredDynamic,
+      config: (restartedPasswordConfig?.forwards || []).map((forward) => ({ id: forward.id, type: forward.type,
+        bindPort: forward.bindPort, group: forward.group })) };
+    // Real traffic through every restored forward: the whole point of the
+    // restore path is that the listener, the route and the session all came
+    // back together after a full process restart.
+    result.restoreEcho = {
+      local: restoredLocal ? await echoThrough(restoredLocal.bindPort) : null,
+      remote: restoredRemote ? await echoThrough(restoredRemote.bindPort) : null,
+      socks: restoredDynamic
+        ? await socks5Echo(restoredDynamic.bindPort, '127.0.0.1', fixture.endpoint.echoPort) : null,
+    };
+    result.restoreTraffic = {
+      local: restoredLocal ? await forwardTrafficSample(secondCdp, connectionInteraction.connectionId,
+        restoredLocal.id) : null,
+      remote: restoredRemote ? await forwardTrafficSample(secondCdp, connectionInteraction.connectionId,
+        restoredRemote.id) : null,
+      dynamic: restoredDynamic ? await forwardTrafficSample(secondCdp, connectionInteraction.connectionId,
+        restoredDynamic.id) : null,
+    };
+    result.checks.restoreForwardsAfterRestart = !!restoredLocal && !!restoredRemote && !!restoredDynamic
+      && [restoredLocal, restoredRemote, restoredDynamic].every((forward, index) => forward.type === restoredKinds[index]
+        && forward.status === 'active' && forward.configuredBindPort === 0
+        && Number.isInteger(forward.bindPort) && forward.bindPort > 0)
+      && restoredLocal.group === 'b145-group' && restoredRemote.group === 'b145-remote-group'
+      && restoredDynamic.group === 'b145-dynamic-group'
+      && result.restoreEcho.local === 'poc\n' && result.restoreEcho.remote === 'poc\n'
+      && result.restoreEcho.socks?.replyCode === 0x00 && result.restoreEcho.socks?.echo === 'poc\n'
+      && [result.restoreTraffic.local, result.restoreTraffic.remote, result.restoreTraffic.dynamic]
+        .every((sample) => !!sample && sample.status === 'active' && sample.bytesUp >= 4 && sample.bytesDown >= 4);
+
+    // Restore switch off: clearing the per-profile switch and reconnecting must
+    // keep every saved definition stopped (no listener bound), and a manual
+    // start from the row must still work. The local row stays active for the
+    // deletion stage below, which is the definition whose port is held open.
+    const switchOffInteraction = await secondCdp.evaluate(`(async () => {
+      const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+      const echoPort = ${fixture.endpoint.echoPort};
+      const wait = async (predicate, label, timeout = 30000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      const checkbox = document.getElementById('chk-restore-forwards');
+      if (!checkbox.checked) throw new Error('restoreForwards should be on before the switch-off stage');
+      checkbox.checked = false;
+      checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+      await wait(() => {
+        const profile = App.state.connections.find((item) => item.id === passwordId);
+        return !!profile && profile.restoreForwards === false;
+      }, 'profile restoreForwards=false');
+      const before = await window.api.forward.list(passwordId);
+      for (const forward of before) {
+        // A definition that failed to restore is already stopped; tunnel_stop
+        // reports "not found" for it, which must not abort the stage.
+        try { await window.api.forward.stop(passwordId, forward.id); } catch { /* already stopped */ }
+      }
+      await App.ports.refresh();
+      const stopped = await window.api.forward.list(passwordId);
+      if (!stopped.every((forward) => forward.status === 'stopped')) {
+        throw new Error('Forward did not stop before reconnect: ' + JSON.stringify(stopped));
+      }
       window.__srsAcceptanceForwardToasts = [];
       const originalToast = App.toast;
       App.toast = (message, options = {}) => {
@@ -3714,46 +5159,104 @@ async function main() {
         return originalToast(message, options);
       };
       try {
-        activeRow.querySelector('.fwd-actions button').click();
-        await wait(async () => (await window.api.forward.list(passwordId))
-          .some((forward) => forward.id === forwards[0].id && forward.status === 'active'), 'active tunnel before deletion');
+        await window.api.session.reconnect(passwordId);
+        await wait(async () => (await window.api.session.status())
+          .some((session) => session.id === passwordId && session.state === 'connected'), 'reconnect after switch off');
+        // Give an (incorrectly) scheduled restore a chance to run before the
+        // stopped state is judged.
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        await App.ports.refresh();
+        // Stop must have released every listener: a reconnect cannot resurrect
+        // a definition while the switch is off.
+        const afterReconnect = await window.api.forward.list(passwordId);
+        await App.ports.refresh();
+        document.querySelector('.tab[data-tab="ports"]').click();
+        return { before: before.map((forward) => ({ id: forward.id, type: forward.type, status: forward.status,
+          bindPort: forward.bindPort, configuredBindPort: forward.configuredBindPort })),
+        stopped: stopped.map((forward) => ({ id: forward.id, type: forward.type, status: forward.status,
+          bindPort: forward.bindPort, configuredBindPort: forward.configuredBindPort })),
+        afterReconnect: afterReconnect.map((forward) => ({ id: forward.id, type: forward.type,
+          status: forward.status, bindPort: forward.bindPort, configuredBindPort: forward.configuredBindPort })),
+        sessionState: (await window.api.session.status()).find((session) => session.id === passwordId)?.state || null,
+        toasts: window.__srsAcceptanceForwardToasts.slice() };
       } finally { App.toast = originalToast; }
-      const activeForwardBeforeDelete = (await window.api.forward.list(passwordId))
-        .find((forward) => forward.id === forwards[0].id);
-      const sessionStatusBeforeDelete = await window.api.session.status();
-      return { theme, lang, recent, forwards, windowState, sessions, passwordSecretBefore, keySecretBefore,
-        activeForwardBeforeDelete, sessionStatusBeforeDelete };
     })()`);
-    const restartedConfigPath = findFile(dataRoot, 'config.json');
-    const restartedConfig = JSON.parse(fs.readFileSync(restartedConfigPath, 'utf8'));
-    const restartedPasswordConfig = restartedConfig.connections.find((item) => item.id === connectionInteraction.connectionId);
-    const restartedKeyConfig = restartedConfig.connections.find((item) => item.id === keyFormInteraction.profile.id);
-    result.restartRecovery = { theme: restored.theme, lang: restored.lang,
-      recent: restored.recent, windowState: restored.windowState, sessions: restored.sessions,
-      forwards: restored.forwards.map((forward) => ({ id: forward.id, status: forward.status, group: forward.group,
-        bindPort: forward.bindPort, configuredBindPort: forward.configuredBindPort })),
-      activeForwardBeforeDelete: restored.activeForwardBeforeDelete,
-      sessionStatusBeforeDelete: restored.sessionStatusBeforeDelete,
-      restartedConfig: { path: restartedConfigPath, connectionCount: restartedConfig.connections.length,
-        passwordHomeDir: restartedPasswordConfig?.homeDir || null,
-        passwordForwardCount: restartedPasswordConfig?.forwards?.length ?? null,
-        passwordForwardBindPort: restartedPasswordConfig?.forwards?.[0]?.bindPort ?? null,
-        keyAuthType: restartedKeyConfig?.authType || null } };
-    result.checks.configCompleteAfterSaveAndRestart = restartedConfig.connections.length === 2
-      && restartedPasswordConfig?.homeDir === configuredHomeDir
-      && restartedPasswordConfig?.forwards?.length === 1
-      && restartedPasswordConfig?.forwards?.[0]?.id === forwardInteraction.forward.id
-      && restartedKeyConfig?.authType === 'key';
+    const stoppedPorts = { local: restoredLocal?.bindPort || null, remote: restoredRemote?.bindPort || null,
+      dynamic: restoredDynamic?.bindPort || null };
+    const notRestored = { connected: null, error: null, blocked: 'forward was not restored' };
+    const stoppedProbe = {
+      local: stoppedPorts.local ? await probeClosed(stoppedPorts.local) : notRestored,
+      remote: stoppedPorts.remote ? await probeClosed(stoppedPorts.remote) : notRestored,
+      dynamic: stoppedPorts.dynamic ? await probeClosed(stoppedPorts.dynamic) : notRestored,
+    };
+    const manualStartInteraction = await secondCdp.evaluate(`(async () => {
+      const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
+      const wait = async (predicate, label, timeout = 20000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.querySelector('.tab[data-tab="ports"]').click();
+      const groupFilter = document.getElementById('fwd-group-filter');
+      if (groupFilter.value !== '__all__') {
+        groupFilter.value = '__all__';
+        groupFilter.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await App.ports.refresh();
+      const localId = ${JSON.stringify(forwardInteraction.forward.id)};
+      await wait(() => {
+        const row = document.querySelector('#ports-body tr[data-fid="' + CSS.escape(localId) + '"]');
+        // A stopped row offers Start (plain) then Remove (danger); an active
+        // row offers only Stop (danger).
+        return !!row && !row.querySelector('.fwd-actions button').classList.contains('danger');
+      }, 'local row start button');
+      const row = document.querySelector('#ports-body tr[data-fid="' + CSS.escape(localId) + '"]');
+      row.querySelector('.fwd-actions button').click();
+      await wait(async () => (await window.api.forward.list(passwordId))
+        .some((forward) => forward.id === localId && forward.status === 'active'), 'manual local start after switch off');
+      await App.ports.refresh();
+      const view = (await window.api.forward.list(passwordId)).find((forward) => forward.id === localId);
+      if (!view) throw new Error('Manual start produced no local view');
+      return { view, toasts: window.__srsAcceptanceForwardToasts || [] };
+    })()`);
+    result.restoreSwitchOff = { switchOff: switchOffInteraction, stoppedPorts, stoppedProbe,
+      manualStart: manualStartInteraction.view, manualToasts: manualStartInteraction.toasts };
+    result.manualStartEcho = await echoThrough(manualStartInteraction.view.bindPort);
+    result.checks.restoreForwardsSwitchOffKeepsStopped = !!restoredLocal && !!restoredRemote && !!restoredDynamic
+      && switchOffInteraction.sessionState === 'connected'
+      && switchOffInteraction.before.length === 3
+      && switchOffInteraction.before.every((forward) => forward.status === 'active')
+      && switchOffInteraction.stopped.length === 3
+      && switchOffInteraction.stopped.every((forward) => forward.status === 'stopped' && forward.configuredBindPort === 0)
+      && switchOffInteraction.afterReconnect.length === 3
+      && switchOffInteraction.afterReconnect.every((forward) => forward.status === 'stopped'
+        && forward.configuredBindPort === 0)
+      && [stoppedProbe.local, stoppedProbe.remote, stoppedProbe.dynamic]
+        .every((probe) => probe.connected === false && probe.error?.code === 'ECONNREFUSED')
+      && manualStartInteraction.view.type === 'local' && manualStartInteraction.view.status === 'active'
+      && manualStartInteraction.view.configuredBindPort === 0
+      && Number.isInteger(manualStartInteraction.view.bindPort) && manualStartInteraction.view.bindPort > 0
+      && result.manualStartEcho === 'poc\n';
+
     // The persisted definition must still be 0 after a restart; a random
     // listener port captured during the earlier list->save round-trip would
     // show up here (and in the config.json read above).
-    result.checks.autoPortConfiguredZeroAfterRestart = restartedPasswordConfig?.forwards?.length === 1
-      && restartedPasswordConfig.forwards[0].bindPort === 0
-      && restartedPasswordConfig.forwards[0].id === forwardInteraction.forward.id
-      && restored.forwards.length === 1 && restored.forwards[0].id === forwardInteraction.forward.id
-      && restored.forwards[0].status === 'stopped' && restored.forwards[0].bindPort === 0
-      && restored.forwards[0].configuredBindPort === 0;
+    result.checks.autoPortConfiguredZeroAfterRestart = restartedPasswordConfig?.forwards?.length === 3
+      && restartedPasswordConfig.forwards.every((forward) => forward.bindPort === 0)
+      && restored.forwards.length === 3
+      && restored.forwards.every((forward) => forward.configuredBindPort === 0
+        && Number.isInteger(forward.bindPort) && forward.bindPort > 0 && forward.status === 'active')
+      && !!restoredLocal && restoredLocal.type === 'local';
 
+    // The switch-off stage left the local definition running again; that is the
+    // live tunnel whose port the deletion stage holds open.
+    restored.activeForwardBeforeDelete = manualStartInteraction.view;
+    restored.sessionStatusBeforeDelete = await secondCdp.evaluate('window.api.session.status()');
+    result.restartRecovery.activeForwardBeforeDelete = restored.activeForwardBeforeDelete;
+    result.restartRecovery.sessionStatusBeforeDelete = restored.sessionStatusBeforeDelete;
     heldDeletionSocket = net.createConnection({ host: '127.0.0.1',
       port: restored.activeForwardBeforeDelete.bindPort });
     heldDeletionSocket.on('error', () => {});
@@ -3764,6 +5267,8 @@ async function main() {
     const deletionInteraction = await secondCdp.evaluate(`(async () => {
       const passwordId = ${JSON.stringify(connectionInteraction.connectionId)};
       const keyId = ${JSON.stringify(keyFormInteraction.profile.id)};
+      const jumpId = ${JSON.stringify(proxyJump.profileId || '')};
+      const jumpSecretNames = ${JSON.stringify(proxyJump.hopSecrets || [])};
       const wait = async (predicate, label, timeout = 20000) => {
         const deadline = Date.now() + timeout;
         while (Date.now() < deadline) {
@@ -3783,28 +5288,44 @@ async function main() {
       };
       await removeProfile(keyId);
       await removeProfile(passwordId);
+      const jumpSecretsBefore = {};
+      for (const name of jumpSecretNames) {
+        jumpSecretsBefore[name] = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name });
+      }
+      if (jumpId) await removeProfile(jumpId);
       const remaining = await window.api.connections.list();
       const passwordSecretName = 'srs-tauri:connection:' + passwordId + ':password';
       const keySecretName = 'srs-tauri:connection:' + keyId + ':privateKey';
       const passwordSecretAfter = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: passwordSecretName });
       const keySecretAfter = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name: keySecretName });
+      const jumpSecretsAfter = {};
+      for (const name of jumpSecretNames) {
+        jumpSecretsAfter[name] = await window.__TAURI_INTERNALS__.invoke('credential_exists', { name });
+      }
       const sessionStatusAfterDelete = await window.api.session.status();
-      return { remaining, passwordSecretAfter, keySecretAfter, sessionStatusAfterDelete };
+      return { remaining, passwordSecretAfter, keySecretAfter, jumpId, jumpSecretsBefore, jumpSecretsAfter,
+        sessionStatusAfterDelete };
     })()`);
     result.restartRecovery.remaining = deletionInteraction.remaining;
     result.restartRecovery.passwordSecretAfter = deletionInteraction.passwordSecretAfter;
     result.restartRecovery.keySecretAfter = deletionInteraction.keySecretAfter;
+    result.restartRecovery.jumpSecretBefore = deletionInteraction.jumpSecretsBefore;
+    result.restartRecovery.jumpSecretAfter = deletionInteraction.jumpSecretsAfter;
     result.restartRecovery.sessionStatusAfterDelete = deletionInteraction.sessionStatusAfterDelete;
     result.checks.settingsAndRecentPersist = restored.theme === 'daylight' && restored.lang === 'en'
       && restored.windowState.pinned === false
       && Array.isArray(restored.recent) && restored.recent.some((item) => (item.path || item) === '/ui.md');
     result.checks.sessionRestartRecovery = restored.sessions.some((session) => session.id === connectionInteraction.connectionId
       && session.state === 'connected');
-    result.checks.forwardDefinitionPersists = restored.forwards.length === 1
-      && restored.forwards[0].group === 'b145-group' && restored.forwards[0].status === 'stopped';
+    result.checks.forwardDefinitionPersists = restored.forwards.length === 3
+      && !!restoredLocal && restoredLocal.group === 'b145-group' && restoredLocal.status === 'active'
+      && !!restoredRemote && restoredRemote.group === 'b145-remote-group' && restoredRemote.status === 'active'
+      && !!restoredDynamic && restoredDynamic.group === 'b145-dynamic-group' && restoredDynamic.status === 'active';
     result.checks.deletionCleanup = deletionInteraction.remaining.length === 0
       && restored.passwordSecretBefore === true && restored.keySecretBefore === true
-      && deletionInteraction.passwordSecretAfter === false && deletionInteraction.keySecretAfter === false;
+      && deletionInteraction.passwordSecretAfter === false && deletionInteraction.keySecretAfter === false
+      && Object.values(deletionInteraction.jumpSecretsBefore).every((value) => value === true)
+      && Object.values(deletionInteraction.jumpSecretsAfter).every((value) => value === false);
     const deletedForwardId = restored.activeForwardBeforeDelete.id;
     const deletedPort = restored.activeForwardBeforeDelete.bindPort;
     const heldSocketClosed = await Promise.race([
@@ -3822,7 +5343,8 @@ async function main() {
       configAfterDelete: { connectionCount: configAfterDelete.connections.length,
         containsConnection: configAfterDelete.connections.some((item) => item.id === connectionInteraction.connectionId),
         containsForward: JSON.stringify(configAfterDelete).includes(deletedForwardId) },
-      credentialsAfterDelete: { password: deletionInteraction.passwordSecretAfter, privateKey: deletionInteraction.keySecretAfter },
+      credentialsAfterDelete: { password: deletionInteraction.passwordSecretAfter, privateKey: deletionInteraction.keySecretAfter,
+        jumpHops: deletionInteraction.jumpSecretsAfter },
       remainingProfiles: deletionInteraction.remaining };
     result.checks.activeTunnelDeletedFromSessionStatus = restored.activeForwardBeforeDelete.status === 'active'
       && restored.sessionStatusBeforeDelete.some((session) => session.id === connectionInteraction.connectionId
@@ -3835,6 +5357,7 @@ async function main() {
       && !result.activeTunnelDeletion.configAfterDelete.containsConnection
       && !result.activeTunnelDeletion.configAfterDelete.containsForward
       && deletionInteraction.passwordSecretAfter === false && deletionInteraction.keySecretAfter === false
+      && Object.values(deletionInteraction.jumpSecretsAfter).every((value) => value === false)
       && deletionInteraction.remaining.length === 0;
     const secondProcess = processInfo(child.pid);
     result.secondProcess = secondProcess;
@@ -3929,12 +5452,27 @@ async function main() {
         `srs-tauri-internal:hostkey:v1:${fixture.endpoint.host}:${fixture.endpoint.port}`];
       if (secondFixture) targets.push(`srs-tauri-internal:hostkey:v1:${secondFixture.endpoint.host}:${secondFixture.endpoint.port}`);
       if (thirdFixture) targets.push(`srs-tauri-internal:hostkey:v1:${thirdFixture.endpoint.host}:${thirdFixture.endpoint.port}`);
+      // Each hop owns a host key pin at its own host:port; no jump pin may
+      // outlive this run (the tamper stage in particular writes one).
+      const fixtureJumps = (fixture.endpoint && fixture.endpoint.jumps) || [];
+      for (const hop of fixtureJumps) targets.push(hostKeyTargetName(hop.host, hop.port));
       for (const profile of [result.connectionInteraction?.profile, result.keyFormInteraction?.profile]) {
         if (!profile || !profile.id) continue;
         for (const field of ['password', 'passphrase', 'privateKey']) targets.push(`srs-tauri:connection:${profile.id}:${field}`);
       }
       for (const id of result.newCoverage?.profileIds || []) {
         for (const field of ['password', 'passphrase', 'privateKey']) targets.push(`srs-tauri:connection:${id}:${field}`);
+      }
+      // Jump credentials are namespaced by hop identity; every profile created
+      // by the ProxyJump stages gets the same sweep so a failed stage cannot
+      // leave a hop secret behind.
+      for (const id of jumpProfileIds) {
+        for (const field of ['password', 'passphrase', 'privateKey']) targets.push(`srs-tauri:connection:${id}:${field}`);
+        for (const hop of fixtureJumps) {
+          for (const field of ['password', 'passphrase', 'privateKey']) {
+            targets.push(jumpCredentialName(id, hop.host, hop.username, hop.port, field));
+          }
+        }
       }
       if (result.rsaLogin) {
         const rsaIds = new Set();
@@ -3947,14 +5485,29 @@ async function main() {
       result.credentialCleanup = [...new Set(targets)].map(deleteCredentialTarget);
       try { fixture.child.kill(); } catch { /* best effort */ }
       try { fs.rmSync(fixture.endpoint.root, { recursive: true, force: true }); } catch { /* best effort */ }
+      // Jump roots live beside the target root, not under it.
+      const jumpRootCleanup = [];
+      for (const hop of fixtureJumps) {
+        try { fs.rmSync(hop.root, { recursive: true, force: true }); } catch { /* best effort */ }
+        jumpRootCleanup.push({ root: hop.root, removed: !fs.existsSync(hop.root) });
+      }
+      result.jumpRootCleanup = jumpRootCleanup;
     }
     if (secondFixture) {
       try { secondFixture.child.kill(); } catch { /* best effort */ }
       try { fs.rmSync(secondFixture.endpoint.root, { recursive: true, force: true }); } catch { /* best effort */ }
+      // A second/third fixture also starts two hop servers; their roots sit
+      // beside the target root, so each run must remove them as well.
+      for (const hop of secondFixture.endpoint.jumps || []) {
+        try { fs.rmSync(hop.root, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
     }
     if (thirdFixture) {
       try { thirdFixture.child.kill(); } catch { /* best effort */ }
       try { fs.rmSync(thirdFixture.endpoint.root, { recursive: true, force: true }); } catch { /* best effort */ }
+      for (const hop of thirdFixture.endpoint.jumps || []) {
+        try { fs.rmSync(hop.root, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
     }
     if (tempKeyDir) {
       try { fs.rmSync(tempKeyDir, { recursive: true, force: true }); } catch { /* best effort */ }
@@ -3962,6 +5515,10 @@ async function main() {
     if (tempUploadDir) {
       try { fs.rmSync(tempUploadDir, { recursive: true, force: true }); } catch { /* best effort */ }
       result.uploadSourceCleanup = { dir: tempUploadDir, removed: !fs.existsSync(tempUploadDir) };
+    }
+    if (jumpUploadDir) {
+      try { fs.rmSync(jumpUploadDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      result.jumpUploadSourceCleanup = { dir: jumpUploadDir, removed: !fs.existsSync(jumpUploadDir) };
     }
     // The downloaded bytes are hashed into summary.json, so the temporary local
     // copies can go without losing evidence.
@@ -3999,7 +5556,15 @@ async function main() {
       'liveForwardTraffic',
       'miniWindowRoundTrip',
       'privateKeyFormPersistsReference',
-      'proxyJumpExplicitlyDeferred',
+      'proxyJumpUiEditorRoundTrip',
+      'proxyJumpChainConnectAndSftp',
+      'proxyJumpExecThroughChain',
+      'proxyJumpUploadReachesServer',
+      'proxyJumpWrongPasswordRejected',
+      'proxyJumpTooManyHopsRejected',
+      'proxyJumpHostKeyPerHopRejected',
+      'proxyJumpClearHopsConnectsDirect',
+      'proxyJumpSecretsNotPersistedInConfig',
       'autoStartRegistryEnabled',
       'autoStartRegistryDisabled',
       'secretsNotPersistedInConfig',
@@ -4021,7 +5586,13 @@ async function main() {
       'saveNoFailureToastOrCdpEvaluateErrors',
       'saveEditorMetadataUpdated',
       'saveServerContentCorrect',
-      'autoStartForwardsDisabledAcrossLanguagesWithB3Hint',
+      'restoreForwardsToggleEnabled',
+      'remoteForwardUiAndEcho',
+      'dynamicSocksUiProxy',
+      'remoteForwardStopReleasesPort',
+      'forwardExposureWarnings',
+      'restoreForwardsAfterRestart',
+      'restoreForwardsSwitchOffKeepsStopped',
       'persistentForwardTrafficBeforeClose',
       'configCompleteAfterSaveAndRestart',
       'sftpRealpathStatContractRoundTrip',

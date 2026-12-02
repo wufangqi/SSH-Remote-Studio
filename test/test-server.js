@@ -82,6 +82,25 @@ class TestSshServer {
     // duplicate-bind policy and close cleanup match a real sshd.
     this._remoteBindings = new Map();
     this._clientRemoteBindings = new Map();
+    // Real listeners behind the tcpip-forward global requests. Keyed like
+    // _remoteBindings (`${bindAddr}:${actualPort}`) so both views stay in sync.
+    this._remoteListeners = new Map();
+    // A client that never handles 'tcp connection' would otherwise keep the
+    // inbound socket open forever; drop it after this long.
+    this._remoteChannelTimeoutMs = 5000;
+    // A closed listener is released asynchronously. Two fixture instances in one
+    // process (A -> B host switch) can hand the same port over, so a bind that
+    // races the previous close is retried briefly before it is reported as a
+    // real "port in use" failure.
+    this._remoteListenAttempts = 5;
+    this._remoteListenRetryMs = 50;
+    // Destinations whose direct-tcpip channel must be refused at open time.
+    // A real sshd connects before confirming the channel, so an unreachable
+    // destination arrives at the client as CHANNEL_OPEN_FAILURE. The fixture
+    // accepts first, so smoke enables this explicit deny set to exercise the
+    // client's refusal path deterministically. Empty by default: existing
+    // tests keep the historical accept-then-connect behaviour.
+    this._directTcpipDenyPorts = new Set();
     const host = generateHostKeyPair();
     const user = utils.generateKeyPairSync('ed25519');
     // A second, RSA user key exercises the RSA signature-hash path
@@ -180,35 +199,17 @@ class TestSshServer {
           });
           client.on('request', (accept, reject, name, data) => {
             if (name === 'tcpip-forward') {
-              const key = `${data.bindAddr}:${data.bindPort}`;
-              let owners = this._remoteBindings.get(key);
-              if (!owners) {
-                owners = new Set();
-                this._remoteBindings.set(key, owners);
-              }
-              if (this.remoteBindPolicy === 'reject' && owners.has(client)) return reject();
-              let owned = this._clientRemoteBindings.get(client);
-              if (!owned) {
-                owned = new Set();
-                this._clientRemoteBindings.set(client, owned);
-              }
-              owners.add(client);
-              owned.add(key);
-              accept(data.bindPort);
+              this._handleTcpipForward(client, data || {}, accept, reject);
             } else if (name === 'cancel-tcpip-forward') {
-              const key = `${data.bindAddr}:${data.bindPort}`;
-              const owners = this._remoteBindings.get(key);
-              if (owners) {
-                owners.delete(client);
-                if (!owners.size) this._remoteBindings.delete(key);
-              }
-              const owned = this._clientRemoteBindings.get(client);
-              if (owned) owned.delete(key);
-              accept();
+              this._handleCancelTcpipForward(client, data || {}, accept);
             } else if (accept) accept();
             else if (reject) reject();
           });
           client.on('tcpip', (accept, reject, info) => {
+            if (this._directTcpipDenyPorts.has(info.destPort)) {
+              try { reject(); } catch {}
+              return;
+            }
             const stream = accept();
             const socket = net.connect(info.destPort, info.destIP, () => {
               socket.pipe(stream).pipe(socket);
@@ -222,16 +223,11 @@ class TestSshServer {
         client.on('close', () => {
           if (this._client === client) this._client = null;
           const owned = this._clientRemoteBindings.get(client);
-          if (owned) {
-            for (const key of owned) {
-              const owners = this._remoteBindings.get(key);
-              if (owners) {
-                owners.delete(client);
-                if (!owners.size) this._remoteBindings.delete(key);
-              }
-            }
-            this._clientRemoteBindings.delete(client);
-          }
+          const keys = owned ? [...owned] : [];
+          // Closing the transport releases its listeners exactly like sshd:
+          // a forward never outlives the connection that requested it.
+          for (const key of keys) this._removeOwner(client, key);
+          this._clientRemoteBindings.delete(client);
         });
       });
       this.server.on('error', reject);
@@ -249,6 +245,284 @@ class TestSshServer {
         });
       });
     });
+  }
+
+  // --------------------------------------------------------------- remote -R
+  // A real sshd binds the requested address/port and, when a peer connects,
+  // asks the SSH client to open a forwarded-tcpip channel that carries the
+  // socket. The fixture does the same so -R coverage can use a real TCP
+  // connection instead of simulateRemote(). Requests are served on loopback
+  // only: a wildcard bind is mapped to 127.0.0.1 so a test never exposes the
+  // host's interfaces.
+  _listenAddress(bindAddr) {
+    const addr = typeof bindAddr === 'string' ? bindAddr.trim() : '';
+    if (!addr || addr === '*' || addr === '0.0.0.0' || addr === '::' || addr === '[::]') return '127.0.0.1';
+    if (addr === 'localhost') return '127.0.0.1';
+    return addr;
+  }
+
+  // Duplicate-bind behaviour, switchable at runtime by smoke control channels.
+  // 'allow' keeps the historical leniency (a repeated bind shares one
+  // listener); 'reject' refuses a bind for an address:port that is already
+  // bound, like a real sshd.
+  setRemoteBindPolicy(policy) {
+    if (policy !== 'allow' && policy !== 'reject') {
+      throw new Error(`remoteBindPolicy must be "allow" or "reject", got ${JSON.stringify(policy)}`);
+    }
+    this.remoteBindPolicy = policy;
+    return this.remoteBindPolicy;
+  }
+
+  // Runtime switch for the direct-tcpip deny set (dynamic SOCKS refusal
+  // coverage). Only a port that is denied here is refused; everything else
+  // keeps the historical accept-then-connect behaviour.
+  setDirectTcpipDeny(port, denied = true) {
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new Error(`direct-tcpip deny port must be 0..65535, got ${port}`);
+    }
+    if (denied) this._directTcpipDenyPorts.add(port);
+    else this._directTcpipDenyPorts.delete(port);
+    return [...this._directTcpipDenyPorts];
+  }
+
+  // Snapshot of live remote forwards for smoke/acceptance control channels.
+  remoteState() {
+    const bindings = [];
+    for (const [key, owners] of this._remoteBindings) {
+      const binding = this._remoteListeners.get(key);
+      const separator = key.lastIndexOf(':');
+      bindings.push({
+        key,
+        bindAddr: binding ? binding.bindAddr : key.slice(0, separator),
+        port: binding ? binding.port : Number(key.slice(separator + 1)),
+        requestedPort: binding ? binding.requestedPort : null,
+        listening: Boolean(binding && binding.server && binding.server.listening),
+        owners: owners.size,
+        connections: binding ? binding.sockets.size : 0,
+      });
+    }
+    return bindings;
+  }
+
+  _handleTcpipForward(client, data, accept, reject) {
+    const bindAddr = typeof data.bindAddr === 'string' ? data.bindAddr : '';
+    const requestedPort = Number.isInteger(data.bindPort) ? data.bindPort : 0;
+    if (requestedPort !== 0) {
+      const key = `${bindAddr}:${requestedPort}`;
+      const existing = this._remoteListeners.get(key);
+      if (existing) {
+        // Port already bound by this fixture. A strict server fails the second
+        // request; 'allow' shares the existing listener and port.
+        if (this.remoteBindPolicy === 'reject') {
+          if (reject) reject();
+          return;
+        }
+        this._addOwner(client, key, existing);
+        if (accept) accept();
+        return;
+      }
+    }
+    this._listenRemote(client, bindAddr, requestedPort, accept, reject);
+  }
+
+  _listenRemote(client, bindAddr, requestedPort, accept, reject) {
+    const binding = {
+      bindAddr,
+      listenAddr: this._listenAddress(bindAddr),
+      requestedPort,
+      port: 0,
+      owners: new Set(),
+      sockets: new Set(),
+      streams: new Set(),
+      server: null,
+      settled: false,
+    };
+    const attempt = (remaining) => {
+      if (binding.settled) return;
+      const server = net.createServer((socket) => this._acceptRemoteConnection(binding, socket));
+      const onError = (error) => {
+        binding.server = null;
+        try { server.close(); } catch {}
+        // A closing listener releases its port asynchronously. Two fixture
+        // instances in one process (host A -> host B switch) legitimately hand
+        // the same port over, so retry briefly before reporting a real
+        // "address in use" failure.
+        if (error && error.code === 'EADDRINUSE' && remaining > 1) {
+          setTimeout(() => attempt(remaining - 1), this._remoteListenRetryMs);
+          return;
+        }
+        if (binding.settled) return;
+        binding.settled = true;
+        if (reject) reject();
+      };
+      server.once('error', onError);
+      server.listen(requestedPort, binding.listenAddr, () => {
+        server.removeListener('error', onError);
+        if (binding.settled || !this._clients.has(client)) {
+          // The connection vanished while the listener was starting up; a
+          // forward must never outlive the client that requested it.
+          binding.settled = true;
+          try { server.close(); } catch {}
+          if (reject) reject();
+          return;
+        }
+        server.on('error', () => {});
+        binding.server = server;
+        binding.port = server.address().port;
+        binding.settled = true;
+        const key = `${bindAddr}:${binding.port}`;
+        this._remoteListeners.set(key, binding);
+        this._addOwner(client, key, binding);
+        // accept(port) is how a bindPort=0 request learns its port; ssh2 only
+        // sends the payload for that case.
+        if (!accept) return;
+        if (requestedPort === 0) accept(binding.port);
+        else accept();
+      });
+    };
+    attempt(this._remoteListenAttempts);
+  }
+
+  _addOwner(client, key, binding) {
+    let owners = this._remoteBindings.get(key);
+    if (!owners) {
+      owners = new Set();
+      this._remoteBindings.set(key, owners);
+    }
+    owners.add(client);
+    binding.owners.add(client);
+    let owned = this._clientRemoteBindings.get(client);
+    if (!owned) {
+      owned = new Set();
+      this._clientRemoteBindings.set(client, owned);
+    }
+    owned.add(key);
+  }
+
+  // Returns a promise when this removal closed the listener, so a cancel reply
+  // can wait for the port to be released.
+  _removeOwner(client, key) {
+    let closing = null;
+    const owners = this._remoteBindings.get(key);
+    if (owners) {
+      owners.delete(client);
+      if (!owners.size) {
+        this._remoteBindings.delete(key);
+        const binding = this._remoteListeners.get(key);
+        if (binding) {
+          this._remoteListeners.delete(key);
+          closing = this._closeBinding(binding);
+        }
+      }
+    }
+    const binding = this._remoteListeners.get(key);
+    if (binding) binding.owners.delete(client);
+    const owned = this._clientRemoteBindings.get(client);
+    if (owned) owned.delete(key);
+    return closing;
+  }
+
+  _handleCancelTcpipForward(client, data, accept) {
+    const bindAddr = typeof data.bindAddr === 'string' ? data.bindAddr : '';
+    const port = Number.isInteger(data.bindPort) ? data.bindPort : 0;
+    const key = `${bindAddr}:${port}`;
+    const done = () => { if (accept) accept(); };
+    const owners = this._remoteBindings.get(key);
+    if (!owners || !owners.has(client)) {
+      // Unknown or foreign binding: acknowledge without disturbing other clients.
+      return done();
+    }
+    const closing = this._removeOwner(client, key);
+    // Acknowledge only after the listener is closed so a following
+    // tcpip-forward for the same port cannot observe EADDRINUSE.
+    if (closing) closing.then(done, done);
+    else done();
+  }
+
+  _closeBinding(binding) {
+    return new Promise((resolve) => {
+      for (const socket of binding.sockets) { try { socket.destroy(); } catch {} }
+      binding.sockets.clear();
+      for (const stream of binding.streams) { try { stream.destroy(); } catch {} }
+      binding.streams.clear();
+      const server = binding.server;
+      binding.server = null;
+      if (!server) return resolve();
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      // A stuck close must never block an SSH reply or process exit.
+      const timer = setTimeout(finish, 500);
+      if (typeof timer.unref === 'function') timer.unref();
+      try { server.close(finish); } catch { finish(); }
+    });
+  }
+
+  // A peer reached the bound port: make the owning client open the
+  // forwarded-tcpip channel and splice the two transports together.
+  _acceptRemoteConnection(binding, socket) {
+    socket.on('error', () => {});
+    binding.sockets.add(socket);
+    socket.once('close', () => binding.sockets.delete(socket));
+    // The newest still-connected owner wins: a shared listener ('allow'
+    // duplicate) may keep a closed connection in its owner set.
+    const live = [...binding.owners].filter((candidate) => this._clients.has(candidate));
+    const owner = live.length ? live[live.length - 1] : [...binding.owners].pop();
+    if (!owner) {
+      try { socket.destroy(); } catch {}
+      return;
+    }
+    // The client only accepts a forwarded-tcpip channel whose bound address and
+    // port match the forwardIn() it registered, so echo the *requested* address
+    // and the port actually bound.
+    let opened = false;
+    const timer = setTimeout(() => {
+      if (opened) return;
+      try { socket.destroy(); } catch {}
+    }, this._remoteChannelTimeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    const remoteAddr = socket.remoteAddress || '127.0.0.1';
+    const remotePort = socket.remotePort || 0;
+    try {
+      owner.forwardOut(binding.bindAddr, binding.port, remoteAddr, remotePort, (error, stream) => {
+        opened = true;
+        clearTimeout(timer);
+        if (error) {
+          try { socket.destroy(); } catch {}
+          return;
+        }
+        if (socket.destroyed) {
+          try { stream.destroy(); } catch {}
+          return;
+        }
+        this._pipeRemoteConnection(binding, socket, stream);
+      });
+    } catch {
+      clearTimeout(timer);
+      try { socket.destroy(); } catch {}
+    }
+  }
+
+  _pipeRemoteConnection(binding, socket, stream) {
+    binding.streams.add(stream);
+    const forget = () => binding.streams.delete(stream);
+    socket.once('close', () => {
+      forget();
+      if (!stream.destroyed) { try { stream.destroy(); } catch {} }
+    });
+    stream.once('close', () => {
+      forget();
+      if (!socket.destroyed) { try { socket.destroy(); } catch {} }
+    });
+    stream.on('error', () => {
+      forget();
+      if (!socket.destroyed) { try { socket.destroy(); } catch {} }
+    });
+    socket.pipe(stream).pipe(socket);
   }
 
   // Deterministic command set for exec coverage: echo/pwd/exit/stderr/sleep,
@@ -540,14 +814,24 @@ class TestSshServer {
   }
 
   stop() {
+    const closers = [];
+    for (const [key, binding] of [...this._remoteListeners]) {
+      this._remoteListeners.delete(key);
+      closers.push(this._closeBinding(binding));
+    }
+    // Every remote bind belongs to a connection that is about to end.
+    this._remoteBindings.clear();
+    this._clientRemoteBindings.clear();
     return new Promise((resolve) => {
       const finish = () => { clearTimeout(timer); resolve(); };
       const timer = setTimeout(finish, 2000);
-      for (const c of this._clients) { try { c.end(); } catch {} }
-      if (this._client) { try { this._client.end(); } catch {} }
-      if (this.server) {
-        try { this.server.close(finish); } catch { finish(); }
-      } else finish();
+      Promise.all(closers).then(() => {
+        for (const c of this._clients) { try { c.end(); } catch {} }
+        if (this._client) { try { this._client.end(); } catch {} }
+        if (this.server) {
+          try { this.server.close(finish); } catch { finish(); }
+        } else finish();
+      });
     });
   }
 }

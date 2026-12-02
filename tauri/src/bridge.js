@@ -1,9 +1,9 @@
 'use strict';
-// Tauri compatibility layer for the shared Electron renderer. Only
-// capabilities implemented by the backend are exposed; pending B3 forwarding
-// fails explicitly. Uploads read the picked <input type=file> Files in the
-// renderer and stream 1 MiB chunks; downloads land in the backend download
-// directory instead of a save dialog.
+// Tauri compatibility layer for the shared Electron renderer. Local (-L),
+// remote (-R) and dynamic SOCKS (-D) forwards, exec and SFTP are served by the
+// backend. Uploads read the picked <input type=file> Files in the renderer and
+// stream 1 MiB chunks; downloads land in the backend download directory instead
+// of a save dialog.
 (() => {
   const invoke = (command, args = {}) => window.__TAURI_INTERNALS__.invoke(command, args);
   const fail = (message) => { throw new Error(JSON.stringify({ __srs: 1, code: 'unsupported', message })); };
@@ -35,13 +35,30 @@
   // The backend serializes ConnectionProfile as camelCase, but the shared
   // renderer's connection editor reads snake_case credential flags to show the
   // "saved" placeholders and the clear-credential rows. Normalize here and keep
-  // every other field untouched.
+  // every other field untouched. Jump hops carry the same flags per hop.
+  const normalizeHop = (hop) => ({
+    ...hop,
+    has_password: !!hop.hasPassword,
+    has_private_key: !!hop.hasPrivateKey,
+    has_passphrase: !!hop.hasPassphrase,
+  });
   const normalizeProfile = (profile) => ({
     ...profile,
     has_password: !!profile.hasPassword,
     has_private_key: !!profile.hasPrivateKey,
     has_passphrase: !!profile.hasPassphrase,
+    jump: Array.isArray(profile.jump) ? profile.jump.map(normalizeHop) : [],
   });
+  // A null secret field is the renderer's "remove the stored credential"
+  // sentinel; the backend expects the matching clear_* flag instead. Hops use
+  // the same convention and keep camelCase metadata as-is.
+  const normalizeHopInput = (hop) => {
+    const normalized = { ...hop };
+    if (normalized.password === null) { normalized.clearPassword = true; delete normalized.password; }
+    if (normalized.passphrase === null) { normalized.clearPassphrase = true; delete normalized.passphrase; }
+    if (normalized.privateKey === null) { normalized.clearPrivateKey = true; delete normalized.privateKey; }
+    return normalized;
+  };
   // invoke() rejects with the serialized AppError ({ code, message }); the
   // envelope form is tolerated in case a wrapper stringifies it.
   const errorCode = (error) => {
@@ -79,10 +96,9 @@
   }
 
   async function listForwards(id) {
-    const forwards = await invoke('forwards_list', { id });
-    return forwards.map((forward) => forward.status === 'unsupported'
-      ? { ...forward, error: 'This forward requires the B3 migration batch' }
-      : forward);
+    // Every forward kind is implemented: the backend owns the local/remote/
+    // dynamic flow and reports status, counters and the last error per row.
+    return invoke('forwards_list', { id });
   }
 
   // A running auto-port forward reports the real listener port in bindPort and
@@ -143,22 +159,20 @@
     }
   }
 
+  // Start one saved definition. forward_start is the single entry point for
+  // local (-L), remote (-R) and dynamic (-D): it validates against the saved
+  // definition (so an auto-port row keeps its configured 0) and returns the
+  // live view.
   async function startForward(id, forward) {
-    if (forward.type !== 'local' || !['127.0.0.1', 'localhost', '::1'].includes(forward.bindHost)) {
-      fail('Remote, dynamic and non-loopback forwards are not available until B3 is complete');
-    }
-    // tunnel_start validates the runtime parameters against the saved
-    // definition, which stores 0 for an auto-port forward. A listed row reports
-    // the live port in bindPort, so always prefer the configured value.
-    const localPort = Number.isInteger(forward.configuredBindPort) ? forward.configuredBindPort : forward.bindPort;
-    return invoke('tunnel_start', {
-      connectionId: id,
-      localPort,
-      remoteHost: forward.destHost,
-      remotePort: forward.destPort,
-      forwardId: forward.id,
-    });
+    return invoke('forward_start', { connectionId: id, forwardId: forward.id });
   }
+
+  // Normalize a failed batch item to the same { code, message } envelope the
+  // commands reject with, so the renderer can localize every entry uniformly.
+  const failure = (id, error) => ({
+    id,
+    error: { code: errorCode(error) || 'internal', message: error && error.message ? error.message : String(error) },
+  });
 
   const api = {
     connections: {
@@ -168,6 +182,7 @@
         if (normalized.password === null) { normalized.clearPassword = true; delete normalized.password; }
         if (normalized.passphrase === null) { normalized.clearPassphrase = true; delete normalized.passphrase; }
         if (normalized.privateKey === null) { normalized.clearPrivateKey = true; delete normalized.privateKey; }
+        if (Array.isArray(normalized.jump)) normalized.jump = normalized.jump.map(normalizeHopInput);
         return invoke('connection_save', { input: normalized });
       },
       delete: (id) => invoke('connection_delete', { id }),
@@ -257,21 +272,27 @@
     exec: (id, command, opts = {}) => invoke('exec', { connectionId: id, command, timeoutMs: opts.timeoutMs, maxBytes: opts.maxBytes }),
     forward: {
       list: listForwards,
+      // Start one saved definition by id. The backend owns the per-kind flow:
+      // local/remote/dynamic all go through forward_start, which is idempotent
+      // for an already active row.
+      start: (id, fid) => invoke('forward_start', { connectionId: id, forwardId: fid }),
       add: async (id, definition) => {
         const forwards = await listForwards(id);
         const withId = { ...definition, id: definition.id || `fwd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` };
         await saveForwards(id, [...forwards, withId]);
-        await startForward(id, withId);
-        return (await listForwards(id)).find((forward) => forward.id === withId.id);
+        try {
+          return await startForward(id, withId);
+        } catch (error) {
+          // The definition is saved before the start so forward_start can
+          // validate the persisted value. A failed start must not leave that
+          // half-created row behind: roll it back (best effort) and keep the
+          // original start error, which the form/row localizes.
+          try { await saveForwards(id, forwards); } catch { /* keep the original error */ }
+          throw error;
+        }
       },
       stop: (id, fid) => invoke('tunnel_stop', { tunnelId: fid }),
-      restart: async (id, fid) => {
-        const forwards = await listForwards(id);
-        const forward = forwards.find((candidate) => candidate.id === fid);
-        if (!forward) throw new Error('Forward not found');
-        await startForward(id, forward);
-        return (await listForwards(id)).find((candidate) => candidate.id === fid);
-      },
+      restart: (id, fid) => startForward(id, { id: fid }),
       remove: async (id, fid) => {
         try { await invoke('tunnel_stop', { tunnelId: fid }); } catch { /* already stopped */ }
         const forwards = await listForwards(id);
@@ -294,7 +315,7 @@
             if (input.action === 'start') await startForward(id, forward);
             else await invoke('tunnel_stop', { tunnelId: forward.id });
             succeeded++;
-          } catch (error) { failed.push({ id: forward.id, error: error.message }); }
+          } catch (error) { failed.push(failure(forward.id, error)); }
         }
         forwards = await listForwards(id);
         return { forwards, succeeded, failed };

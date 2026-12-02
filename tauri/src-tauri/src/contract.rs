@@ -170,6 +170,7 @@ mod tests {
                 "connection_set_restore_forwards",
                 "forwards_list",
                 "forwards_save",
+                "forward_start",
                 "settings_get",
                 "settings_set",
                 "ssh_config_preview",

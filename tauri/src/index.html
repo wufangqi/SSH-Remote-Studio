@@ -102,13 +102,13 @@
           <div class="welcome-logo"><svg class="ic"><use href="#i-logo"/></svg></div>
           <h1>SSH Remote Studio</h1>
           <p class="welcome-tagline" data-i18n="app.tagline">SSH 隧道工作台</p>
-          <p class="welcome-sub" data-i18n="welcome.sub">图形化管理本地 -L 转发、远程命令与文件：连接可保存、流量可观测，B2 的 exec 与完整 SFTP 已开放；远程 -R、动态 SOCKS -D 将在 B3 开放，ProxyJump 跳板机仍延期。</p>
+          <p class="welcome-sub" data-i18n="welcome.sub">图形化管理本地 -L、远程 -R 与动态 SOCKS -D 转发、远程命令与文件：连接可保存、流量可观测，exec 与完整 SFTP 已开放；支持跳板机链（最多4跳），转发可在重连后自动恢复。</p>
           <div class="welcome-cards">
             <div class="wcard">
               <span class="wcard-ic ports"><svg class="ic"><use href="#i-plug"/></svg></span>
               <div class="wcard-text">
                 <h3 data-i18n="welcome.ports.title">SSH 隧道</h3>
-                <p data-i18n="welcome.ports.desc">本地 -L 转发定义随连接保存，实时状态、连接数与流量一目了然。远程 -R 与动态 SOCKS -D 将在 B3 开放。</p>
+                <p data-i18n="welcome.ports.desc">本地 -L / 远程 -R / 动态 SOCKS -D 转发定义随连接保存，实时状态、连接数与流量一目了然；重连后可自动恢复。</p>
               </div>
             </div>
             <div class="wcard">
@@ -211,18 +211,18 @@
         <section id="view-ports" class="view" hidden>
           <div id="ports-toolbar">
             <button id="btn-add-forward" class="primary"><svg class="ic"><use href="#i-plus"/></svg><span data-i18n="ports.add">＋ 转发端口</span></button>
-            <span class="muted ports-hint" data-i18n="ports.hint">转发端口以在本地访问正在运行的服务</span>
+            <span class="muted ports-hint" data-i18n="ports.hint">以本地、远程或动态 SOCKS 方式转发端口</span>
             <select id="fwd-group-filter" class="group-filter" data-i18n-aria="ports.group.filter" aria-label="筛选分组"></select>
             <button id="btn-fwd-start-selected" class="ghost small" data-i18n="ports.batch.start">启动所选</button>
             <button id="btn-fwd-stop-selected" class="ghost small" data-i18n="ports.batch.stop">停止所选</button>
             <button id="btn-fwd-start-group" class="ghost small" data-i18n="ports.group.start" hidden>启动分组</button>
             <button id="btn-fwd-stop-group" class="ghost small" data-i18n="ports.group.stop" hidden>停止分组</button>
             <label class="switch" data-i18n-title="ports.restore.title">
-              <input type="checkbox" id="chk-restore-forwards" checked disabled />
+              <input type="checkbox" id="chk-restore-forwards" checked />
               <span class="switch-track"><span class="switch-thumb"></span></span>
               <span class="switch-label" data-i18n="ports.restore">自动启动转发</span>
             </label>
-            <span class="muted ports-hint" data-i18n="ports.restore.hint">B3 开放前保持禁用；已保存定义仍会保留并显示。</span>
+            <span class="muted ports-hint" data-i18n="ports.restore.hint">连接成功后自动恢复已保存的本地、远程与动态转发。</span>
             <span class="spacer"></span>
             <button id="btn-refresh-ports" class="icon-btn" data-i18n-title="files.refresh"><svg class="ic"><use href="#i-refresh"/></svg></button>
           </div>

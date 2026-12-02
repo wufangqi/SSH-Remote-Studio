@@ -16,7 +16,9 @@ pub use hostkeys::{
     smoke_overwrite as smoke_overwrite_hostkey,
 };
 #[cfg(feature = "smoke-bin")]
-pub use model::{ConnectionInput, ForwardDefinition};
+pub use model::{
+    ConnectionInput, ForwardDefinition, ForwardView, JumpConnect, JumpHost, JumpHostInput,
+};
 
 /// Smoke-only: attach a temporary configuration store so flows that persist
 /// connection/forward definitions (save conflict, auto bind port) can run
@@ -32,6 +34,23 @@ pub fn smoke_configure_store(
         .lock()
         .map_err(|_| "Store lock poisoned".to_string())? = Some(store);
     Ok(())
+}
+
+/// Smoke-only: read the connect request the restart path would build for a
+/// saved profile, so Persisted ProxyJump credentials can be asserted without
+/// reconnecting (and without exporting the store).
+#[cfg(feature = "smoke-bin")]
+pub fn smoke_connect_request(
+    state: &commands::AppState,
+    id: &str,
+) -> Result<ConnectRequest, String> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "Store lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "Configuration store is not initialized".to_string())?;
+    store.connect_request(id)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -77,6 +96,7 @@ pub fn run() {
             api::connection_set_restore_forwards,
             api::forwards_list,
             api::forwards_save,
+            api::forward_start,
             api::settings_get,
             api::settings_set,
             api::ssh_config_preview,

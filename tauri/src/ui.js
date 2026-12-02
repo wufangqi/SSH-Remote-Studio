@@ -104,6 +104,12 @@ App.errCode = (e) => App.errFrom(e).code;
 // envelope doubles as interpolation params (size, maxBytes, ...).
 App.errMsg = (e) => {
   const { code, message, ...params } = App.errFrom(e);
+  // A fixed-port remote-forward timeout has its own explanation: the generic
+  // ETIMEDOUT text would hide that the session is still usable.
+  if (code === 'ETIMEDOUT' && /远端转发请求超时|session stays connected/i.test(message || '')
+    && hasText('err.forwardTimeout')) {
+    return t('err.forwardTimeout');
+  }
   if (code && hasText('err.' + code)) return t('err.' + code, params);
   return message || '';
 };
@@ -112,6 +118,13 @@ App.errMsg = (e) => {
 // localized text so an English UI never shows core-language strings.
 App.fwdErr = (f) => {
   if (!f) return '';
+  // Only a remote forward times out on its bind request; an ephemeral bind
+  // disconnects the session instead, so it keeps the generic timeout text.
+  if (f.type === 'remote' && f.errorCode === 'ETIMEDOUT'
+    && Number(f.configuredBindPort || f.bindPort) > 0
+    && hasText('err.forwardTimeout')) {
+    return t('err.forwardTimeout');
+  }
   if (f.errorCode && hasText('err.' + f.errorCode)) return t('err.' + f.errorCode);
   return f.error || '';
 };

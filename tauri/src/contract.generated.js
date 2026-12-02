@@ -96,6 +96,12 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
+      "name": "forward_start",
+      "domain": "forward",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
       "name": "settings_get",
       "domain": "settings",
       "status": "implemented",
