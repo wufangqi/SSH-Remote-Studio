@@ -1229,7 +1229,11 @@ async fn smoke(
     // deliberately oversized value against the same per-store directory.
     #[cfg(not(windows))]
     {
-        let overflow_name = format!("{unique}:overflow");
+        let overflow_name = format!(
+            "srs-tauri:smoke-overflow:{}:{}",
+            std::process::id(),
+            endpoint.port
+        );
         let overflow_marker = "SRS-UNIX-OVERFLOW-MARKER-1234567890";
         let overflow_value = format!(
             "{overflow_marker}\n{}\n",

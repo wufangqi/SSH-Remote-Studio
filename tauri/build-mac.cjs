@@ -44,6 +44,8 @@ run(
     'build',
     '--runner',
     cargo,
+    '--config',
+    'tauri.macos.conf.json',
     '--bundles',
     'app,dmg',
     // CI has no Apple certificate, so packages are deliberately unsigned.

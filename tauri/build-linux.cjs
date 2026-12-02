@@ -36,7 +36,7 @@ const cli = require.resolve('@tauri-apps/cli/tauri.js', {
 const cargo = process.env.CARGO || 'cargo';
 run(
   process.execPath,
-  [cli, 'build', '--runner', cargo, '--bundles', 'appimage,deb,rpm', '--ci'],
+  [cli, 'build', '--runner', cargo, '--config', 'tauri.linux.conf.json', '--bundles', 'appimage,deb,rpm', '--ci'],
   { cwd: path.join(root, 'src-tauri'), env: process.env },
 );
 
