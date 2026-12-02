@@ -955,7 +955,12 @@ async fn smoke(
         missing_list.starts_with(commands::NOT_FOUND_ERROR_CODE),
         "listing a missing directory must report ENOENT: {missing_list}"
     );
-    for invalid in ["../escape.bin", "nested/escape.bin", "CON.txt", "trailing."] {
+    let invalid_names: &[&str] = if cfg!(windows) {
+        &["../escape.bin", "nested/escape.bin", "CON.txt", "trailing."]
+    } else {
+        &["../escape.bin", "nested/escape.bin"]
+    };
+    for invalid in invalid_names {
         let error = commands::sftp_download(
             state,
             id.clone(),
