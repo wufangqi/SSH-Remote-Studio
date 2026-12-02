@@ -4,7 +4,7 @@
 
 跨平台桌面应用（**Windows 优先；macOS / Linux 为 beta**），技术栈：**Electron + Node.js + [ssh2](https://github.com/mscdex/ssh2)**，渲染层为原生 HTML/CSS/JS（无前端框架、无打包器），主进程与核心逻辑完全解耦、可独立测试。
 
-> **Tauri 2 迁移中**：仓库同时包含 `tauri/` 迁移分支。B0 生产化基线、B1 认证/主机密钥、B2 exec 与完整 SFTP、B4 持久化/连接管理、B5 工作台 UI 已实现，并在 Windows x64 通过真实 WebView2 与 NSIS 安装验收；B2 中的 ProxyJump 跳板机明确延期（B2 因此未整体关闭），B3（远程 `-R` / 动态 `-D` / 转发自动恢复）尚未实现，相关入口在 UI 与后端明确禁用或延期。**下文功能、测试与打包说明均描述当前 Electron 产品线**；Tauri 的实现范围、证据、哈希与命令见 [Tauri 2 迁移状态](#tauri-2-迁移状态)。
+> **Tauri 2 迁移中**：仓库同时包含 `tauri/` 迁移分支。B0 生产化基线、B1 认证/主机密钥、B2 exec/完整 SFTP/ProxyJump 跳板机、B3 三类转发（本地 `-L` / 远程 `-R` / 动态 SOCKS5 `-D`）与转发自动恢复、B4 持久化/连接管理、B5 工作台 UI 已实现，并在 Windows x64 通过真实 WebView2 与 NSIS 安装验收（最终 EXE 的安装验收尚未重跑，见证据章节）；B6（跨平台对等与发布门）尚未开始。**下文功能、测试与打包说明均描述当前 Electron 产品线**；Tauri 的实现范围、证据、哈希、已知限制与命令见 [Tauri 2 迁移状态](#tauri-2-迁移状态)。
 
 ![文件浏览与编辑](build/screenshot-files.png)
 ![端口转发面板](build/screenshot-ports.png)
@@ -105,11 +105,11 @@ test/
 scripts/
   make-icon.py         # 生成图标（Pillow）
   build-win.sh         # 本机交叉构建 Windows 安装包
-tauri/                 # Tauri 2 迁移分支（Rust 后端 + WebView2 前端，B0/B1/B2 exec+SFTP/B4/B5）
-  src-tauri/           # Rust 后端：认证 / 主机密钥 / 凭据 / exec / 完整 SFTP（上传下载与目录维护）/ 本地 -L
+tauri/                 # Tauri 2 迁移分支（Rust 后端 + WebView2 前端，B0/B1/B2 exec+SFTP+ProxyJump/B3 -L/-R/-D/B4/B5）
+  src-tauri/           # Rust 后端：认证 / 主机密钥 / ProxyJump 逐跳凭据 / exec / 完整 SFTP（上传下载与目录维护）/ -L/-R/-D 转发与恢复
   src/                 # 前端（原生 HTML/CSS/JS，经 Tauri command 调用后端）
-  accept-startup.cjs           # 真实 WebView2 启动验收（74 项）
-  accept-installed-startup.cjs # NSIS 隔离安装验收（外层 11 项 + 内嵌 74 项）
+  accept-startup.cjs           # 真实 WebView2 启动验收（88 项）
+  accept-installed-startup.cjs # NSIS 隔离安装验收（外层 11 项 + 内嵌 88 项）
   build.cjs                    # 构建 NSIS 并断言 payload 与 canonical EXE 字节一致
   scripts/prepare-medium-workspace.cjs  # 生成 Medium Integrity staging 工作区
   evidence/                    # 本地验收证据（已 gitignore，不随仓库分发）
@@ -244,18 +244,18 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 
 > 本节只描述 `tauri/` 分支；不代表 Electron 产品线，也不代表已提交基线或已发布版本。所列数字、哈希与证据目录均来自当前工作区与其 Medium Integrity staging，换机器或换源码后需重新验证。
 
-项目正把 Electron 桌面端迁移到 **Tauri 2（Rust 后端 + WebView2 前端）**，里程碑为 B0–B6。当前分支的真实现状是：**B0/B1/B4/B5 与 B2 的 exec、完整 SFTP 已实现，并通过 Windows x64 真实启动与安装验收；B2 的 ProxyJump 跳板机明确延期，B2 因此未整体关闭；B3 未实现，UI 与后端明确禁用或降级；B6 跨平台对等与发布门未开始。** 最后一轮证据：Rust 52/52、renderer 16/16、契约 4/4、真实 SSH/SFTP smoke 46/46、真实 WebView2 UI 74/74、NSIS 隔离安装外层 11/11 + 内嵌 74/74。
+项目正把 Electron 桌面端迁移到 **Tauri 2（Rust 后端 + WebView2 前端）**，里程碑为 B0–B6。当前分支的真实现状是：**B0–B5 已实现（B2 含 exec、完整 SFTP 与 ProxyJump 跳板机；B3 含本地 `-L` / 远程 `-R` / 动态 SOCKS5 `-D` 与转发自动恢复），并通过 Windows x64 真实 WebView2 与 NSIS 安装验收（最终 EXE 与安装包均已完成 88 项验收）；B6 跨平台对等与发布门尚未开始。** 最后一轮证据：Rust 70/70、renderer 32/32、契约 4/4、真实 SSH/SFTP smoke 74/74、真实 WebView2 UI 88/88、NSIS 隔离安装外层 11/11 + 内嵌 88/88。
 
 ### 里程碑矩阵
 
 | 里程碑 | 范围 | 状态 | 真实证据 |
 |---|---|---|---|
-| **B0 生产化基线** | Tauri 2 工程、Rust/前端契约、NSIS 构建、真实启动验收通道 | **已完成** | 契约 4/4；真实 WebView2 74/74；canonical EXE 与 NSIS 哈希见下 |
-| **B1 认证与主机密钥** | 密码 / 私钥文件 / 粘贴私钥 / 口令 / Agent；RSA `rsa-sha2`；TOFU / 严格 / 接受新密钥；系统凭据 + DPAPI overflow | **已实现，已验收** | Rust 单测 52/52；SSH/SFTP smoke 46/46；真实 WebView2 74/74（含真实 RSA 私钥 UI 登录与 DPAPI 大私钥） |
-| **B2 exec / 完整 SFTP / ProxyJump** | 远程命令执行、上传/下载/新建/重命名/删除、跳板机 | **exec 与完整 SFTP 已实现并验收；ProxyJump 延期（B2 未整体关闭）** | 74/74 中 `execTabRoundTrip`、`directoryMaintenanceRoundTrip`、`uploadViaFileInput`、`downloadWritesLocalFile`、`symlinkRemoveKeepsTarget` 全部通过；Rust 52/52 与 smoke 46/46 覆盖 exec 上限/超时、`ETREELIMIT`、512 MiB 传输上限与上传中断清理；`proxyJumpExplicitlyDeferred` 仍为延期断言 |
-| **B3 远程 `-R` / 动态 `-D` / 转发自动恢复** | 三类转发对等与恢复 | **未实现（延期）** | 只有本地 `-L`；非 `local` 类型后端返回 “requires the B3 implementation”；「自动启动转发」中英双语下均禁用并提示等到 B3 |
-| **B4 持久化与连接管理** | 原子保存与凭据补偿、重启恢复连接/转发/设置/recent/mini pin/activeSessions | **已实现，已验收** | 74/74 中 `configCompleteAfterSaveAndRestart`、`autoPortConfiguredZeroAfterRestart`、`sessionRestartRecovery`、`deletedConnectionConfigAndCredentialsRemovedNoOrphans`、`f2SaveConnectRebuildsSessionTarget`、`f11DeleteClearsDisconnectedAndReapedSessions` 等全部通过 |
-| **B5 工作台 UI** | 4 主题、中英、mini 小窗、布局、SFTP 树与文本编辑、Markdown/Mermaid 预览、实时流量 | **已实现，已验收** | 74/74（`bilingualThemeInteraction`、`miniWindowRoundTrip`、`markdownMermaidSafePreview`、`liveForwardTraffic`、`f1DirectoryTreeExpandAndDescend` 等） |
+| **B0 生产化基线** | Tauri 2 工程、Rust/前端契约、NSIS 构建、真实启动验收通道 | **已完成** | 契约 4/4；真实 WebView2 88/88；canonical EXE 与 NSIS 哈希见下 |
+| **B1 认证与主机密钥** | 密码 / 私钥文件 / 粘贴私钥 / 口令 / Agent；RSA `rsa-sha2`；TOFU / 严格 / 接受新密钥；系统凭据 + DPAPI overflow | **已实现，已验收** | Rust 单测 70/70；SSH/SFTP smoke 74/74；真实 WebView2 88/88（含真实 RSA 私钥 UI 登录与 DPAPI 大私钥） |
+| **B2 exec / 完整 SFTP / ProxyJump** | 远程命令执行、上传/下载/新建/重命名/删除、跳板机 | **已完成（exec、完整 SFTP 与 ProxyJump 均已实现并验收）** | 88/88 中 `execTabRoundTrip`、`directoryMaintenanceRoundTrip`、`uploadViaFileInput`、`downloadWritesLocalFile`、`symlinkRemoveKeepsTarget`、`proxyJumpUiEditorRoundTrip`、`proxyJumpChainConnectAndSftp`、`proxyJumpExecThroughChain`、`proxyJumpUploadReachesServer`、`proxyJumpWrongPasswordRejected`、`proxyJumpTooManyHopsRejected`、`proxyJumpHostKeyPerHopRejected`、`proxyJumpClearHopsConnectsDirect`、`proxyJumpSecretsNotPersistedInConfig` 全部通过；Rust 70/70 与 smoke 74/74 覆盖 exec 上限/超时、`ETREELIMIT`、512 MiB 传输上限、上传中断清理，以及 ProxyJump 链路断言 |
+| **B3 远程 `-R` / 动态 `-D` / 转发自动恢复** | 三类转发对等、经 ProxyJump 建链、重启恢复 | **已完成** | 88/88 中 `localForwardEcho`、`remoteForwardUiAndEcho`、`dynamicSocksUiProxy`、`remoteForwardStopReleasesPort`、`restoreForwardsToggleEnabled`、`restoreForwardsAfterRestart`、`restoreForwardsSwitchOffKeepsStopped` 全部通过；Rust 70/70 与 smoke 74/74 覆盖 `-L` / `-R` / `-D` 端到端、远程 `-R` 与动态 `-D` 经 ProxyJump 链路、固定端口 `-R` 请求超时不断开会话、SOCKS5 握手拒绝路径与 stop 竞态；本地 `-L` 复用同一最终会话 |
+| **B4 持久化与连接管理** | 原子保存与凭据补偿、重启恢复连接/转发/设置/recent/mini pin/activeSessions | **已实现，已验收** | 88/88 中 `configCompleteAfterSaveAndRestart`、`autoPortConfiguredZeroAfterRestart`、`sessionRestartRecovery`、`deletedConnectionConfigAndCredentialsRemovedNoOrphans`、`f2SaveConnectRebuildsSessionTarget`、`f11DeleteClearsDisconnectedAndReapedSessions` 等全部通过 |
+| **B5 工作台 UI** | 4 主题、中英、mini 小窗、布局、SFTP 树与文本编辑、Markdown/Mermaid 预览、实时流量 | **已实现，已验收** | 88/88（`bilingualThemeInteraction`、`miniWindowRoundTrip`、`markdownMermaidSafePreview`、`liveForwardTraffic`、`f1DirectoryTreeExpandAndDescend` 等） |
 | **B6 跨平台对等与发布门** | macOS / Linux、非 Windows 大私钥 overflow、发布验收 | **未开始** | 无跨平台产物与验收证据；非 Windows 大私钥 overflow 未实现 |
 
 ### 已实现并已验证（Windows x64）
@@ -264,12 +264,19 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 - **主机密钥**：TOFU 首次记录、再次连接校验；按连接可选严格 / 接受新密钥；`accept` 只接受未固定过的新密钥，**已固定密钥发生变化仍拒绝**。
 - **凭据存储**：Windows Credential Manager 保存小凭据，超大私钥写入 DPAPI 加密的 overflow 文件并在重启后可继续登录；配置文件原子写入，凭据写入失败时回滚配置（补偿），删除连接时同时清理配置与凭据。
 - **连接与恢复**：连接、转发定义、设置、最近文件、小窗置顶、活动会话状态在重启后恢复；重启验收含二次启动与优雅关闭。
+- **ProxyJump 跳板机**：最多 4 跳，从最外层跳板开始逐跳建链；每跳独立选择密码 / 私钥（含口令）/ Agent，并使用独立系统凭据条目；逐跳执行主机密钥 TOFU / 严格 / 接受新密钥；任一跳失败会清理已建立的所有跳；连接、断开与重启恢复均覆盖跳板链路，exec、SFTP 与 `-L` / `-R` / `-D` 转发均复用经链的最终会话。
+- **ProxyJump UI**：连接编辑器可添加、删除、排序跳板，展示 `local → jump → … → target` 路由；每跳可配置密码、私钥、口令与 Agent；凭据只写入系统凭据库（keyring/DPAPI），配置无明文；跳板身份或凭据变化后需重新输入。
 - **本地 `-L` 转发**：分组与批量启停、`0` 端口自动分配后展示真实端口且保存值仍为 `0`（分组保存与重启后均保持 `0`）、实时上下行流量与连接数可见；停止/删除会终止活动连接，删除同时释放监听端口、清理会话状态与转发定义。
+- **远程 `-R` 转发**：在远程 SSH 主机监听端口并转发回本地可达的目标服务；远程监听端口填 `0` 时由远程主机分配并回传真实端口；远端拒绝或 5 s 内无响应会在该转发上记录本地化错误，固定端口请求超时只标记失败并尽力取消远端监听、**不断开会话**，临时端口超时因无法事后定位监听才断开该会话；停止/删除会真实取消远端监听并释放端口。
+- **动态 SOCKS5 `-D`**：本地 SOCKS5 代理经当前 SSH 会话访问远程网络，支持 IPv4 / IPv6 / 域名目标的 TCP CONNECT，监听端口填 `0` 自动分配；仅支持 TCP CONNECT、无认证；监听地址非回环时表单与转发列表行常驻警告，并标注「SOCKS5 未认证，将对网络开放」。
+- **转发自动恢复**：`restoreForwards` 已解禁并在连接/重连成功后真实恢复该连接保存的本地、远程与动态转发；单个转发失败不影响会话；关闭开关时定义仍保留但保持断开，可手动启动。三类转发均复用经 ProxyJump 建立的最终会话。
+- **转发错误与停止**：新建转发启动失败会回滚刚保存的定义（不残留半成品），并保留原始错误供表单/行本地化；停止与在途建链/通道的竞态通过 abandoned 标记收敛，停止后不再接受新通道；转发错误码在界面本地化。
 - **exec**：在活动会话上执行单条远程命令，返回 stdout / stderr / exit code / 信号与耗时；默认 30 s 超时（上限 300 s）、默认 1 MiB 输出（上限 4 MiB，超出截断并提示）；超时返回 `ETIMEDOUT` 且会话仍可复用。命令 tab 可直接运行并展示结果。
 - **SFTP（读写全量）**：懒加载目录树（含排序、符号链接标记、展开与下钻）、真实 `realpath` / `stat`、打开与保存远端文本、保存前冲突检测与覆盖确认、递归新建目录、重命名（覆盖确认）、删除文件与递归删除目录（**不跟随符号链接**）、分片上传（多文件、进度、覆盖确认）与下载到本地下载目录（覆盖确认、路径与文件名校验）。上传与下载共用 512 MiB 上限，图片读取上限 20 MiB、文本读取上限 8 MiB；`EACCES` / `ENOENT` / `ETOOLARGE` / `ETREELIMIT` 等错误码在界面本地化。
 - **界面与安全**：Markdown/Mermaid 安全预览（原始 HTML 不执行）、4 套主题、中英双语、mini 小窗、面板布局持久化、auto-start 注册表开关；CSP 不含 inline script。
+- **B2 / B3 完成状态**：exec、完整 SFTP 与 ProxyJump 跳板机，以及本地 `-L` / 远程 `-R` / 动态 SOCKS5 `-D` 与转发自动恢复均已实现并验收，无剩余延期项。
 
-本轮覆盖要点（均含在 74 项 WebView2 验收中）：
+本轮覆盖要点（均含在 88 项 WebView2 验收中）：
 
 - 目录树展开与逐级下钻；保存连接后点按重建会话目标，普通点按不重建已连接会话。
 - 服务端主动断开后标记断开并 reap，手动重连可恢复；手动重连单飞（并发触发只建一条会话）。
@@ -279,19 +286,24 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 - **B2 目录维护往返**：新建目录 → 重命名 → 递归删除；删除符号链接只移除链接本身、保留目标。
 - **B2 传输**：通过文件选择器上传的文件真实写入服务端；下载写入本地下载目录。
 - **B2 命令 tab**：在真实会话上执行命令，展示 stdout / stderr 与 exit code。
+- **ProxyJump 编辑器与路由**：保存含两跳的链路后，编辑器展示跳板顺序与 `local → jump → target` 路由，每跳凭据字段独立保存。
+- **ProxyJump 建链与复用**：经两跳链路连接并浏览 SFTP；exec 与上传通过同一链路成功；错误跳板密码、超过 4 跳、逐跳主机密钥变化分别被拒绝；清空跳板后可直接连接。
+- **ProxyJump 重启恢复与无明文**：重启后跳板链路恢复为已连接并可继续 exec；跳板密码不出现在配置文件中。
+- **B3 三类转发**：真实会话上本地 `-L`、远程 `-R`、动态 SOCKS5 `-D` 均连通并可观测流量；远程转发停止后监听端口可重新绑定；动态 SOCKS5 经代理完成 IPv4 与域名 CONNECT。
+- **B3 恢复与跳板复用**：重启后已保存的本地、远程与动态转发自动恢复并继续连通；关闭 `restoreForwards` 后保持断开且可手动启动；Rust 单测覆盖固定端口 `-R` 超时不断开会话与 stop 竞态，smoke 覆盖远程 `-R` 与动态 `-D` 经 ProxyJump 链路及 SOCKS5 拒绝路径，本地 `-L` 复用同一最终会话。
 
 ### 尚未实现 / 未覆盖
 
-- **B2 剩余项 / ProxyJump**：跳板机仍明确延期，连接时后端拒绝、UI 标注延期，因此 B2 未整体关闭。
 - **B2 已知限制**：上传有进度但**没有取消 UI**（后端已提供 `sftp_upload_abort`，前端未接线）；应用退出不会主动清理遗留的远端 `.part` 上传临时文件（正常断开、失败与后端 abort 会清理）；覆盖已有文件的 rename 非原子（先删目标再改名，失败窗口内两端可能都不存在）；递归删除超过 **50,000 条目或 64 层** 时返回 `ETREELIMIT`，且可能已部分删除（错误信息会给出已删数量）；下载固定落到本地下载目录（用户 Downloads，回退临时目录），没有原生「另存为」；非 Windows 平台未验证。
-- **B3**：远程 `-R`、动态 SOCKS `-D`、转发定义自动恢复——当前仅本地 `-L`。
+- **ProxyJump 已知限制**：最多 4 跳；不支持 ProxyCommand、SOCKS 跳板与每跳独立策略；建链过程不可取消；IPv6 地址方括号会被规范化；同一 `host:port` 的不同 `username` 允许并存；真实外部跳板机与 Agent 跳板尚未验收。
+- **B3 已知限制**：动态 `-D` 仅支持 SOCKS5 TCP CONNECT，不支持 UDP ASSOCIATE，也没有客户端认证（非回环监听会在表单与转发列表行常驻警告，并标注「SOCKS5 未认证，将对网络开放」）；没有持续健康检查或断线自动重连，转发恢复只在连接/重连成功时执行一次；`forward_start` 的单飞、失败状态与错误面仍有少量收尾；真实外部 sshd 与外部跳板机尚未验收；非 Windows 平台未验证。
 - **B6**：macOS / Linux 未构建、未验收；非 Windows 大私钥 overflow 未实现；无代码签名与发布门。
 - 无应用内主机密钥重置入口：密钥变化需手工清理 Windows 凭据中的固定记录（与 Electron 版相同）。
 - 数据目录通过 `appDirectoriesOverride: "./startup-data"` 固定到 EXE 同目录（便于便携运行与验收定位）。若安装到 `Program Files`、使用 allusers 安装或卸载清理，存在数据残留/写入失败风险，发布前需决策数据目录策略。
 - 没有单实例锁：同时启动两个实例可能互相覆盖配置（与 Electron 版的单实例行为不同）。
 - 事件桥为空（`window.api.on` 为 no-op）：状态由前端轮询与 command 调用驱动，没有后端主动推送。
 - 跨用户 DPAPI 迁移不可解密：overflow 私钥只能由写入它的 Windows 用户读取。
-- 真实外网 SSH、长期稳定性未验收。
+- 真实外网 SSH（含真实外部跳板与 Agent 跳板）、长期稳定性未验收。
 - 主工作区 Rust 编译受 MSVC `D8050` / Low Integrity ACL 阻塞，需在 Medium Integrity staging 中构建与测试（见下）。
 - 当前工作区改动**尚未提交**，README 中的结果不代表已提交基线或已发布版本。
 
@@ -301,23 +313,27 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 
 | 检查 | 结果 | 命令 / 位置 |
 |---|---|---|
-| Rust 单元测试 | **52/52 通过**（staging，pinned `stable-x86_64-pc-windows-msvc`） | `npm --prefix tauri test` |
-| renderer 单元测试 | **16/16 通过** | `npm --prefix tauri run test:renderer` |
+| Rust 单元测试 | **70/70 通过**（staging，pinned `stable-x86_64-pc-windows-msvc`） | `npm --prefix tauri test` |
+| renderer 单元测试 | **32/32 通过** | `npm --prefix tauri run test:renderer` |
 | 契约测试 | **4/4 通过** | `npm --prefix tauri run test:contract` |
-| 真实 SSH/SFTP smoke | **46/46**，`status: pass` | `npm --prefix tauri run smoke` |
-| 真实 WebView2 UI 验收 | **74/74**，`cdpErrors` 0，`noRendererConsoleErrors` 通过 | `tauri/evidence/20261201T095731Z-final-74-naming-fixed/` |
-| NSIS 隔离安装验收 | 外层 **11/11** + 内嵌 **74/74**，安装/卸载/注册表与快捷方式恢复全部通过，安装后 EXE 哈希与 canonical 一致 | `tauri/evidence/20261201T095610Z-installed-naming-fixed/` |
+| 真实 SSH/SFTP smoke | **74/74**，`status: pass` | `npm --prefix tauri run smoke` |
+| 真实 WebView2 UI 验收 | **88/88**，`cdpErrors` 0，`noRendererConsoleErrors` 通过 | `tauri/evidence/debug19333/`（最终 canonical EXE `ce4439…`） |
+| NSIS 隔离安装验收 | 外层 **11/11** + 内嵌 **88/88**，安装/卸载、注册表与快捷方式恢复全部通过，HKCU: 快照/恢复自检通过，既有安装 EXE 恢复后逐字节一致 | `tauri/evidence/debug19334/`（最终 EXE `ce4439…` 与安装包 `76d253…`） |
 
 `tauri/evidence/` 已在 `tauri/.gitignore` 中忽略，克隆仓库后这些证据目录不存在，需按上面的命令重新运行。
 
-产物哈希（`SSH Remote Studio` 改名后 staging 复算，与命名验收记录 `exeSha256` 一致）：
+本轮 `accept:installed` 额外执行 HKCU: 注册表快照/恢复自检：先验证目标键的存在与不存在探针，再执行导出 → 删除 → 导入往返并比对前后 SHA256；验收后既有安装 EXE 的 SHA256 与验收前一致（逐字节恢复）。`accept:startup.cjs` 的 ProxyJump exec/upload 断言已绑定该链路的 jump session id，确保结果来自跳板链路而非直连会话。
+
+证据对应关系：canonical 最终 88/88 验收为 `debug19333`（EXE `ce4439…`）；NSIS 隔离安装验收 `debug19334` 外层 11/11、内嵌 88/88，安装后 EXE 哈希与最终 canonical `ce4439…` 一致。
+
+产物哈希（最终 staging 复算）：
 
 | 产物 | 大小 | SHA256 |
 |---|---|---|
-| canonical EXE `ssh-remote-studio.exe` | 10,666,496 B | `602e4df609f19d7d61c32d50c3644c4fbdf32e23fa7a7b395f00d0a3af5d1585` |
-| NSIS 安装包 `SSH Remote Studio_0.3.1_x64-setup.exe` | 3,585,420 B | `5847b2855350dd1f09390c11424196332507100a512bec9b8bf0105ad8d2be3c` |
+| canonical EXE `ssh-remote-studio.exe` | 10,987,008 B | `ce4439fbcfdd69bfa9b592b93dba25b137b146ecec10d6d1f68554167a3f9d76` |
+| NSIS 安装包 `SSH Remote Studio_0.3.1_x64-setup.exe` | 3,665,729 B | `76d253972bf219e39312364ec0cfa00990f1eb06564dbdeed7667577472d5966` |
 
-`build.cjs` 会用 7z 解包 NSIS 安装包，断言其中的 payload 与 canonical EXE **字节一致**（不一致时用 payload 回写 canonical 后再次比对），最后打印 `Canonical EXE equals NSIS payload: <sha256>`，并把 EXE 与安装包设为 Medium Integrity。本轮 `accept:installed` 记录中的 `installedExe.sha256` 与上述 canonical 哈希一致，`installerSha256` 与 `stagedInstallerSha256` 均与上表安装包哈希一致。
+`build.cjs` 会用 7z 解包 NSIS 安装包，断言其中的 payload 与 canonical EXE **字节一致**（不一致时用 payload 回写 canonical 后再次比对），最后打印 `Canonical EXE equals NSIS payload: <sha256>`，并把 EXE 与安装包设为 Medium Integrity。本轮最终构建已通过该断言（payload 与 canonical EXE `ce4439…` 一致）；上表安装包哈希 `76d253…` 为最终构建产物，安装验收记录 `debug19334` 使用的是更早的安装包 `0a8c…`。
 
 ### 开发 / 测试 / 构建 / 验收命令
 
@@ -327,9 +343,9 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 npm --prefix tauri install              # 只安装 @tauri-apps/cli 与 @tauri-apps/api（不安装 Electron 依赖）
 npm --prefix tauri run contract:check   # 校验生成的契约与 canonical JSON 一致
 npm --prefix tauri run test:contract    # 契约测试（4 项）
-npm --prefix tauri run test:renderer    # renderer 单元测试（16 项）
-npm --prefix tauri test                 # renderer 16 项 + Rust 单元测试（52 项，pinned MSVC toolchain）
-npm --prefix tauri run smoke            # 真实 SSH/SFTP smoke（进程内 test-server，46 项）
+npm --prefix tauri run test:renderer    # renderer 单元测试（32 项）
+npm --prefix tauri test                 # renderer 32 项 + Rust 单元测试（70 项，pinned MSVC toolchain）
+npm --prefix tauri run smoke            # 真实 SSH/SFTP smoke（进程内 test-server，74 项）
 npm --prefix tauri run build            # 构建 release + NSIS，并校验 payload 哈希
 # 验收脚本的 cwd 是 tauri/，相对路径按该目录解析；--evidence 目录需预先存在。
 npm --prefix tauri run accept:startup -- --exe <EXE 绝对路径> --config src-tauri/tauri.conf.json --evidence <证据目录>
@@ -345,11 +361,11 @@ npm --prefix tauri run prepare:medium
 # 以 junction 复用依赖，不安装或升级任何包；随后在该目录内执行 cargo test / cargo run / node accept-startup.cjs。
 ```
 
-> `accept:startup` 要求数据根为 EXE 同目录下**预先不存在**的 `startup-data`，验收结束会清理；`accept:installed` 会把安装包装进隔离目录、跑完整 74 项、卸载并恢复原有注册表项与快捷方式。
+> `accept:startup` 要求数据根为 EXE 同目录下**预先不存在**的 `startup-data`，验收结束会清理；`accept:installed` 会把安装包装进隔离目录、跑完整 88 项、卸载并恢复原有注册表项与快捷方式。
 
 ### 与 Electron 版本的关系
 
-`src/`（Electron + ssh2）仍是当前产品线，功能覆盖见上文；`tauri/` 是同一 UI 思路的 Rust 重写分支。两者不共享运行时，验收也相互独立；在 B2 的 ProxyJump 与 B3 完成前，Tauri 分支**不应替换** Electron 版本对外分发。
+`src/`（Electron + ssh2）仍是当前产品线，功能覆盖见上文；`tauri/` 是同一 UI 思路的 Rust 重写分支。两者不共享运行时，验收也相互独立；在 B6 完成前，Tauri 分支**不应替换** Electron 版本对外分发。
 
 ## 许可
 

@@ -26,6 +26,10 @@ struct StoreData {
 
 pub struct Store {
     path: PathBuf,
+    /// Directory of this store's DPAPI-encrypted overflow secrets. Kept
+    /// per-store (instead of relying on the process-wide overflow directory) so
+    /// two stores never read or delete each other's blobs.
+    secret_dir: PathBuf,
     data: Mutex<StoreData>,
     mutation: Mutex<()>,
 }
@@ -37,8 +41,11 @@ impl Store {
             .map_err(|error| format!("Could not create data directory: {error}"))?;
         // Secrets that do not fit the platform credential store (an RSA-2048
         // OpenSSH private key, for example) are kept DPAPI-encrypted beside the
-        // configuration, never inside config.json.
-        credential_store::configure_overflow(dir.join("secrets"));
+        // configuration, never inside config.json. The global directory is still
+        // configured for one-off `credential_name` secrets; everything this store
+        // owns is addressed through `secret_dir`.
+        let secret_dir = dir.join("secrets");
+        credential_store::configure_overflow(&secret_dir);
         let path = dir.join("config.json");
         let mut data = StoreData::default();
         if path.exists() {
@@ -61,9 +68,18 @@ impl Store {
         }
         Ok(Self {
             path,
+            secret_dir,
             data: Mutex::new(data),
             mutation: Mutex::new(()),
         })
+    }
+
+    fn secret_dir(&self) -> &Path {
+        &self.secret_dir
+    }
+
+    fn read_secret(&self, id: &str, field: &str) -> Result<Option<String>, String> {
+        read_named_secret(self.secret_dir(), &secret_name(id, field))
     }
 
     fn lock_data(&self) -> Result<std::sync::MutexGuard<'_, StoreData>, String> {
@@ -219,7 +235,10 @@ impl Store {
         // access lock while calling the credential helpers below.
         let snapshots = match changes
             .iter()
-            .map(|change| read_named_secret(&change.name).map(|value| (change.name.clone(), value)))
+            .map(|change| {
+                read_named_secret(self.secret_dir(), &change.name)
+                    .map(|value| (change.name.clone(), value))
+            })
             .collect::<Result<Vec<_>, _>>()
         {
             Ok(snapshots) => snapshots,
@@ -238,13 +257,18 @@ impl Store {
                 if fail_injected_credential_write() {
                     return Err("injected credential write failure".to_string());
                 }
-                save_named_secret(&change.name, change.clear, change.value.as_deref())
-                    .map_err(|error| format!("{}: {error}", change.label))?;
+                save_named_secret(
+                    self.secret_dir(),
+                    &change.name,
+                    change.clear,
+                    change.value.as_deref(),
+                )
+                .map_err(|error| format!("{}: {error}", change.label))?;
             }
             Ok::<(), String>(())
         };
         if let Err(error) = apply() {
-            let rollback = restore_secrets(&snapshots);
+            let rollback = restore_secrets(self.secret_dir(), &snapshots);
             return Err(self.compensate_credential_failure(
                 &committed_before,
                 previous.as_ref(),
@@ -256,7 +280,7 @@ impl Store {
         // Best-effort: hops removed from the profile no longer own their stored
         // credentials, but failing the whole save here would leave the user
         // unable to edit the visible configuration.
-        cleanup_removed_jump_secrets(&id, previous.as_ref(), &profile);
+        cleanup_removed_jump_secrets(self.secret_dir(), &id, previous.as_ref(), &profile);
         Ok(profile)
     }
 
@@ -362,7 +386,9 @@ impl Store {
         }
         let snapshots = names
             .iter()
-            .map(|name| read_named_secret(name).map(|value| (name.clone(), value)))
+            .map(|name| {
+                read_named_secret(self.secret_dir(), name).map(|value| (name.clone(), value))
+            })
             .collect::<Result<Vec<_>, String>>()?;
         let before = data.connections.len();
         data.connections.retain(|connection| connection.id != id);
@@ -378,8 +404,11 @@ impl Store {
         // credentials. If deletion then fails, restore them and return an
         // identifiable partial-delete error rather than silently succeeding.
         self.commit(&data)?;
-        if let Err(error) = names.iter().try_for_each(|name| delete_named_secret(name)) {
-            let rollback = restore_secrets(&snapshots);
+        if let Err(error) = names
+            .iter()
+            .try_for_each(|name| delete_named_secret(self.secret_dir(), name))
+        {
+            let rollback = restore_secrets(self.secret_dir(), &snapshots);
             return Err(match rollback {
                 Ok(()) => format!(
                     "Connection configuration was deleted, but credential deletion failed and was rolled back: {error}"
@@ -425,9 +454,9 @@ impl Store {
 
     pub fn connect_request(&self, id: &str) -> Result<ConnectRequest, String> {
         let profile = self.get_profile(id)?;
-        let password = read_secret(id, "password")?.unwrap_or_default();
-        let private_key = read_secret(id, "privateKey")?.unwrap_or_default();
-        let passphrase = read_secret(id, "passphrase")?.unwrap_or_default();
+        let password = self.read_secret(id, "password")?.unwrap_or_default();
+        let private_key = self.read_secret(id, "privateKey")?.unwrap_or_default();
+        let passphrase = self.read_secret(id, "passphrase")?.unwrap_or_default();
         let mut jump = Vec::with_capacity(profile.jump.len());
         for (index, hop) in profile.jump.iter().enumerate() {
             let identity = jump_identity(&hop.host, &hop.username, hop.port);
@@ -437,14 +466,15 @@ impl Store {
                     "passphrase" => "passphrase",
                     _ => "private key",
                 };
-                read_named_secret(&jump_secret_name(id, &identity, field)).map_err(|error| {
-                    format!(
-                        "Could not read the {label} of Jump host {} ({}:{}): {error}",
-                        index + 1,
-                        hop.host,
-                        hop.port
-                    )
-                })
+                read_named_secret(self.secret_dir(), &jump_secret_name(id, &identity, field))
+                    .map_err(|error| {
+                        format!(
+                            "Could not read the {label} of Jump host {} ({}:{}): {error}",
+                            index + 1,
+                            hop.host,
+                            hop.port
+                        )
+                    })
             };
             jump.push(JumpConnect {
                 password: read_hop_secret("password")?.unwrap_or_default(),
@@ -630,6 +660,7 @@ fn set_jump_flags_from_previous(hop: &mut JumpHost, previous: &ConnectionProfile
 /// the configuration no longer references them, and a failing cleanup must not
 /// fail a save that already committed.
 fn cleanup_removed_jump_secrets(
+    secret_dir: &Path,
     connection_id: &str,
     previous: Option<&ConnectionProfile>,
     profile: &ConnectionProfile,
@@ -649,7 +680,10 @@ fn cleanup_removed_jump_secrets(
             continue;
         }
         for field in SECRET_FIELDS {
-            let _ = delete_named_secret(&jump_secret_name(connection_id, &identity, field));
+            let _ = delete_named_secret(
+                secret_dir,
+                &jump_secret_name(connection_id, &identity, field),
+            );
         }
     }
 }
@@ -700,12 +734,15 @@ fn fail_credential_write_after(writes: usize) {
     FAIL_CREDENTIAL_WRITE_AFTER.with(|state| state.set(Some(writes)));
 }
 
-fn restore_secrets(snapshots: &[(String, Option<String>)]) -> Result<(), String> {
+fn restore_secrets(
+    secret_dir: &Path,
+    snapshots: &[(String, Option<String>)],
+) -> Result<(), String> {
     let mut failures = Vec::new();
     for (name, snapshot) in snapshots {
         let result = match snapshot {
-            Some(value) => save_named_secret(name, false, Some(value)),
-            None => save_named_secret(name, true, None),
+            Some(value) => save_named_secret(secret_dir, name, false, Some(value)),
+            None => save_named_secret(secret_dir, name, true, None),
         };
         if let Err(error) = result {
             failures.push(format!("{name}: {error}"));
@@ -802,8 +839,16 @@ fn jump_identity(host: &str, username: &str, port: u16) -> String {
     identity
 }
 
-fn save_named_secret(name: &str, clear: bool, value: Option<&str>) -> Result<(), String> {
-    let secret = credential_store::user_secret(name)?;
+/// Secret helpers resolve the overflow directory from the calling store, so a
+/// second store (tests, a second profile directory) never reads or deletes a
+/// blob owned by another one.
+fn save_named_secret(
+    secret_dir: &Path,
+    name: &str,
+    clear: bool,
+    value: Option<&str>,
+) -> Result<(), String> {
+    let secret = credential_store::user_secret_in(secret_dir, name)?;
     if clear || value == Some("") {
         credential_store::delete(&secret)
     } else if let Some(value) = value {
@@ -813,21 +858,17 @@ fn save_named_secret(name: &str, clear: bool, value: Option<&str>) -> Result<(),
     }
 }
 
-fn read_named_secret(name: &str) -> Result<Option<String>, String> {
-    credential_store::get_optional(&credential_store::user_secret(name)?)
+fn read_named_secret(secret_dir: &Path, name: &str) -> Result<Option<String>, String> {
+    credential_store::get_optional(&credential_store::user_secret_in(secret_dir, name)?)
 }
 
-fn delete_named_secret(name: &str) -> Result<(), String> {
-    credential_store::delete(&credential_store::user_secret(name)?)
-}
-
-fn read_secret(id: &str, field: &str) -> Result<Option<String>, String> {
-    read_named_secret(&secret_name(id, field))
+fn delete_named_secret(secret_dir: &Path, name: &str) -> Result<(), String> {
+    credential_store::delete(&credential_store::user_secret_in(secret_dir, name)?)
 }
 
 #[cfg(test)]
-fn secret_exists(id: &str, field: &str) -> Result<bool, String> {
-    Ok(read_secret(id, field)?.is_some())
+fn secret_exists(secret_dir: &Path, id: &str, field: &str) -> Result<bool, String> {
+    Ok(read_named_secret(secret_dir, &secret_name(id, field))?.is_some())
 }
 
 fn validate_profile_input(
@@ -859,22 +900,42 @@ fn validate_profile_input(
 
 const MAX_JUMP_HOSTS: usize = 4;
 
-/// ProxyJump structure validation. Each hop is checked on its own and against
-/// the connection target and its neighbour, so an unusable chain is rejected
-/// before any credential is written. `previous` supplies the stored
-/// `has_private_key` flag for key hops that rely on a retained credential.
-fn validate_jump_hosts(
-    input: &ConnectionInput,
-    previous: Option<&ConnectionProfile>,
+/// One ProxyJump hop reduced to the fields the chain checks need. `key_len`
+/// bounds inline key material, `has_key_material` says whether a key path or
+/// content is present, and `retained_key` says whether a key saved by an
+/// earlier profile may satisfy a key hop (save path only).
+struct JumpChainHop<'a> {
+    host: &'a str,
+    port: u16,
+    username: &'a str,
+    auth_type: &'a str,
+    key_len: usize,
+    has_key_material: bool,
+    retained_key: bool,
+}
+
+/// Validate a ProxyJump chain against its target: hop count, per-hop fields,
+/// key material, self-loops and adjacent duplicates. Both the save path and
+/// the connect path use this so a chain that was never persisted is rejected
+/// with the same rules.
+///
+/// Adjacent duplicates compare the hop credential identity (canonical host,
+/// port, lower-case username): two users on the same jump host are distinct
+/// hops, while repeating the same login is useless. The target self-loop stays
+/// host/port only, because the target's username does not make a hop safe.
+fn validate_jump_chain(
+    target_host: &str,
+    target_port: u16,
+    hops: &[JumpChainHop<'_>],
 ) -> Result<(), String> {
-    if input.jump.len() > MAX_JUMP_HOSTS {
+    if hops.len() > MAX_JUMP_HOSTS {
         return Err(format!(
-            "At most {MAX_JUMP_HOSTS} ProxyJump hops are supported"
+            "ProxyJump chain must not exceed {MAX_JUMP_HOSTS} hops"
         ));
     }
-    let target_host = canonical_host(&input.host);
-    let mut previous_key: Option<(String, u16)> = None;
-    for (index, hop) in input.jump.iter().enumerate() {
+    let target_host = canonical_host(target_host);
+    let mut previous_identity: Option<(String, u16, String)> = None;
+    for (index, hop) in hops.iter().enumerate() {
         let number = index + 1;
         if hop.host.trim().is_empty() || hop.username.trim().is_empty() {
             return Err(format!(
@@ -886,53 +947,98 @@ fn validate_jump_hosts(
                 "Jump host {number}: port must be between 1 and 65535"
             ));
         }
-        if !matches!(hop.auth_type.as_str(), "password" | "key" | "agent") {
+        if !matches!(hop.auth_type, "password" | "key" | "agent") {
             return Err(format!(
                 "Jump host {number}: authentication type must be password, key, or agent"
             ));
         }
-        if hop
-            .private_key
-            .as_deref()
-            .is_some_and(|key| key.len() > 1024 * 1024)
-        {
+        if hop.key_len > 1024 * 1024 {
             return Err(format!(
                 "Jump host {number}: private key content exceeds the 1 MiB limit"
             ));
         }
-        if hop.auth_type == "key"
-            && hop.private_key_path.trim().is_empty()
-            && hop.private_key.as_deref().unwrap_or("").is_empty()
-            && !hop.clear_private_key
-            && !previous
-                .map(|profile| {
-                    let identity = jump_identity(&hop.host, &hop.username, hop.port);
-                    profile
-                        .jump
-                        .iter()
-                        .filter(|value| {
-                            jump_identity(&value.host, &value.username, value.port) == identity
-                        })
-                        .any(|value| value.has_private_key)
-                })
-                .unwrap_or(false)
-        {
+        if hop.auth_type == "key" && !hop.has_key_material && !hop.retained_key {
             return Err(format!(
                 "Jump host {number}: private key path or key content is required"
             ));
         }
-        let key = (canonical_host(&hop.host), normalized_port(hop.port));
-        if key.0 == target_host && key.1 == input.port {
+        let key = (canonical_host(hop.host), normalized_port(hop.port));
+        if key.0 == target_host && key.1 == target_port {
             return Err(format!(
                 "Jump host {number}: hop must not point at the connection target"
             ));
         }
-        if previous_key.as_ref() == Some(&key) {
+        let identity = (key.0, key.1, hop.username.trim().to_lowercase());
+        if previous_identity.as_ref() == Some(&identity) {
             return Err(format!("Jump host {number}: duplicate of the previous hop"));
         }
-        previous_key = Some(key);
+        previous_identity = Some(identity);
     }
     Ok(())
+}
+
+/// ProxyJump structure validation for a persisted profile. `previous` supplies
+/// the stored `has_private_key` flag for key hops that rely on a retained
+/// credential.
+fn validate_jump_hosts(
+    input: &ConnectionInput,
+    previous: Option<&ConnectionProfile>,
+) -> Result<(), String> {
+    let hops = input
+        .jump
+        .iter()
+        .map(|hop| JumpChainHop {
+            host: &hop.host,
+            port: hop.port,
+            username: &hop.username,
+            auth_type: &hop.auth_type,
+            key_len: hop.private_key.as_ref().map_or(0, String::len),
+            has_key_material: hop
+                .private_key
+                .as_deref()
+                .is_some_and(|key| !key.is_empty())
+                || !hop.private_key_path.trim().is_empty(),
+            retained_key: !hop.clear_private_key
+                && previous
+                    .map(|profile| {
+                        let identity = jump_identity(&hop.host, &hop.username, hop.port);
+                        profile
+                            .jump
+                            .iter()
+                            .filter(|value| {
+                                jump_identity(&value.host, &value.username, value.port) == identity
+                            })
+                            .any(|value| value.has_private_key)
+                    })
+                    .unwrap_or(false),
+        })
+        .collect::<Vec<_>>();
+    validate_jump_chain(&input.host, input.port, &hops)
+}
+
+/// Validate the hop chain of a connect request. A request may be built without
+/// saving a profile first, so the connect path cannot rely on the save-time
+/// checks alone. Hop credentials are already resolved by `connect_request`;
+/// `has_private_key` therefore cannot stand in for missing key material.
+pub(crate) fn validate_jump_connect_chain(
+    target_host: &str,
+    target_port: u16,
+    jumps: &[JumpConnect],
+) -> Result<(), String> {
+    let hops = jumps
+        .iter()
+        .map(|jump| JumpChainHop {
+            host: &jump.hop.host,
+            port: jump.hop.port,
+            username: &jump.hop.username,
+            auth_type: &jump.hop.auth_type,
+            key_len: jump.private_key.len(),
+            has_key_material: !jump.private_key.is_empty()
+                || !jump.hop.private_key_path.trim().is_empty(),
+            retained_key: false,
+        })
+        .collect::<Vec<_>>();
+    validate_jump_chain(target_host, target_port, &hops)
 }
 
 fn validate_forwards(forwards: &[ForwardDefinition]) -> Result<(), String> {
@@ -940,7 +1046,10 @@ fn validate_forwards(forwards: &[ForwardDefinition]) -> Result<(), String> {
         if !matches!(forward.kind.as_str(), "local" | "remote" | "dynamic") {
             return Err("Forward type must be local, remote, or dynamic".into());
         }
-        if forward.bind_host.trim().is_empty() {
+        // A dynamic (-D) definition may leave the listen host empty, which the
+        // backend resolves to the loopback default; local/remote binds always
+        // need an explicit address.
+        if forward.kind != "dynamic" && forward.bind_host.trim().is_empty() {
             return Err("Forward bind host must not be empty".into());
         }
         if forward.kind != "dynamic" {
@@ -1023,6 +1132,52 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_forwards_save_without_a_destination_but_local_and_remote_do_not() {
+        let dir = test_dir("forward-dest");
+        let store = Store::new(&dir).expect("store must initialize");
+        let id = "conn-forward-dest";
+        store.save_connection(input(id, "Forwards")).unwrap();
+
+        // The renderer submits -D rows without `destHost`/`destPort`.
+        let dynamic: Vec<ForwardDefinition> = serde_json::from_value(serde_json::json!([{
+            "id": "fwd-dynamic",
+            "type": "dynamic",
+            "bindHost": "127.0.0.1",
+            "bindPort": 1080,
+            "group": ""
+        }]))
+        .expect("dynamic forward payload must deserialize");
+        let saved = store
+            .save_forwards(id, dynamic)
+            .expect("a dynamic forward needs no destination");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].kind, "dynamic");
+        assert_eq!(store.get_profile(id).unwrap().forwards, saved);
+
+        // local/remote still carry a real destination and keep requiring it.
+        for kind in ["local", "remote"] {
+            let missing: Vec<ForwardDefinition> = serde_json::from_value(serde_json::json!([{
+                "id": format!("fwd-{kind}"),
+                "type": kind,
+                "bindHost": "127.0.0.1",
+                "bindPort": 8080,
+                "group": ""
+            }]))
+            .expect("missing destination must deserialize so validation can reject it");
+            assert!(missing[0].dest_host.is_empty() && missing[0].dest_port == 0);
+            let error = store
+                .save_forwards(id, missing)
+                .expect_err("a local/remote forward without a destination must be rejected");
+            assert!(
+                error.contains("Forward destination host and port are required"),
+                "unexpected error for {kind}: {error}"
+            );
+        }
+        assert_eq!(store.get_profile(id).unwrap().forwards, saved);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn commit_failure_preserves_old_file_and_memory() {
         let dir = test_dir("atomic");
         let store = Store::new(&dir).unwrap();
@@ -1075,8 +1230,8 @@ mod tests {
         assert!(store.list_connections().unwrap().is_empty());
         let json: Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
         assert_eq!(json["connections"].as_array().unwrap().len(), 0);
-        assert!(!secret_exists(&id, "password").unwrap());
-        assert!(!secret_exists(&id, "privateKey").unwrap());
+        assert!(!secret_exists(store.secret_dir(), &id, "password").unwrap());
+        assert!(!secret_exists(store.secret_dir(), &id, "privateKey").unwrap());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1097,7 +1252,7 @@ mod tests {
         let profile = store.get_profile(&id).unwrap();
         assert!(!profile.has_password);
         assert_eq!(profile.auth_type, "agent");
-        assert!(!secret_exists(&id, "password").unwrap());
+        assert!(!secret_exists(store.secret_dir(), &id, "password").unwrap());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1134,7 +1289,7 @@ mod tests {
             store.connect_request(&id).unwrap().password,
             "srs-original-secret"
         );
-        assert!(!secret_exists(&id, "privateKey").unwrap());
+        assert!(!secret_exists(store.secret_dir(), &id, "privateKey").unwrap());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1175,7 +1330,7 @@ mod tests {
         );
         store.set_active_sessions(vec![id.clone()]).unwrap();
         assert!(store.delete_connection(&id).unwrap());
-        assert!(!secret_exists(&id, "password").unwrap());
+        assert!(!secret_exists(store.secret_dir(), &id, "password").unwrap());
         assert!(store.active_sessions().is_empty());
         let _ = fs::remove_dir_all(dir);
     }
@@ -1194,7 +1349,7 @@ mod tests {
             store.connect_request(&id).unwrap().password,
             "srs-clear-secret"
         );
-        assert!(secret_exists(&id, "password").unwrap());
+        assert!(secret_exists(store.secret_dir(), &id, "password").unwrap());
 
         // The renderer's clear checkbox sends `password: null`, which bridge.js
         // turns into `clearPassword`; the profile must stop advertising the
@@ -1204,7 +1359,7 @@ mod tests {
         cleared.clear_password = true;
         let profile = store.save_connection(cleared).expect("clear must save");
         assert!(!profile.has_password);
-        assert!(!secret_exists(&id, "password").unwrap());
+        assert!(!secret_exists(store.secret_dir(), &id, "password").unwrap());
         assert!(store.connect_request(&id).unwrap().password.is_empty());
         let persisted = Store::new(&dir)
             .unwrap()
@@ -1223,12 +1378,15 @@ mod tests {
         }
     }
 
-    fn jump_secret(id: &str, hop: &JumpHost, field: &str) -> Option<String> {
-        read_named_secret(&jump_secret_name(
-            id,
-            &jump_identity(&hop.host, &hop.username, hop.port),
-            field,
-        ))
+    fn jump_secret(secret_dir: &Path, id: &str, hop: &JumpHost, field: &str) -> Option<String> {
+        read_named_secret(
+            secret_dir,
+            &jump_secret_name(
+                id,
+                &jump_identity(&hop.host, &hop.username, hop.port),
+                field,
+            ),
+        )
         .expect("hop secret must be readable")
     }
 
@@ -1289,7 +1447,7 @@ mod tests {
         for hop in &saved.jump {
             for field in SECRET_FIELDS {
                 assert_eq!(
-                    jump_secret(&id, hop, field),
+                    jump_secret(store.secret_dir(), &id, hop, field),
                     None,
                     "{field} survived delete"
                 );
@@ -1348,7 +1506,10 @@ mod tests {
             !profile.jump[1].has_password,
             "a renamed hop is a new identity"
         );
-        assert_eq!(jump_secret(&id, &old_hop, "password"), None);
+        assert_eq!(
+            jump_secret(store.secret_dir(), &id, &old_hop, "password"),
+            None
+        );
         assert!(store.connect_request(&id).unwrap().jump[1]
             .password
             .is_empty());
@@ -1360,7 +1521,10 @@ mod tests {
         cleared.jump = vec![cleared_hop, hop("bastion.example.com", 22, "ops")];
         let profile = store.save_connection(cleared).expect("clear must save");
         assert!(!profile.jump[0].has_password);
-        assert_eq!(jump_secret(&id, &profile.jump[0], "password"), None);
+        assert_eq!(
+            jump_secret(store.secret_dir(), &id, &profile.jump[0], "password"),
+            None
+        );
 
         let mut empty = input(&id, "Jump lifecycle");
         let mut empty_hop = hop("bastion.example.com", 22, "ops");
@@ -1379,7 +1543,10 @@ mod tests {
             .save_connection(without_hops)
             .expect("hop removal must save");
         assert!(profile.jump.is_empty());
-        assert_eq!(jump_secret(&id, &removed_hop, "password"), None);
+        assert_eq!(
+            jump_secret(store.secret_dir(), &id, &removed_hop, "password"),
+            None
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1413,7 +1580,10 @@ mod tests {
             .private_key
             .starts_with("-----BEGIN"));
         store.delete_connection(&id).expect("delete must succeed");
-        assert_eq!(jump_secret(&id, &profile.jump[0], "privateKey"), None);
+        assert_eq!(
+            jump_secret(store.secret_dir(), &id, &profile.jump[0], "privateKey"),
+            None
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1425,7 +1595,7 @@ mod tests {
             .collect();
         assert!(validate_profile_input(&candidate, None)
             .unwrap_err()
-            .contains("At most 4"));
+            .contains("must not exceed"));
 
         let mut candidate = input("validation-jump", "Validation jump");
         candidate.jump = vec![hop("EXAMPLE.com", 22, "jump")];
@@ -1446,6 +1616,33 @@ mod tests {
         let error = validate_profile_input(&candidate, None).unwrap_err();
         assert!(error.contains("Jump host 2"), "{error}");
         assert!(error.contains("duplicate"), "{error}");
+
+        // Adjacent hops on the same host/port are distinct identities when the
+        // login user differs (host names are canonicalized, users lower-cased).
+        let mut candidate = input("validation-jump", "Validation jump");
+        candidate.jump = vec![
+            hop("bastion.example.com", 22, "alice"),
+            hop("BASTION.example.com", 22, "bob"),
+        ];
+        assert!(validate_profile_input(&candidate, None).is_ok());
+
+        let mut candidate = input("validation-jump", "Validation jump");
+        candidate.jump = vec![
+            hop("bastion.example.com", 22, "alice"),
+            hop("bastion.example.com", 22, "ALICE"),
+        ];
+        let error = validate_profile_input(&candidate, None).unwrap_err();
+        assert!(error.contains("Jump host 2"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
+
+        // The target self-loop ignores the username: a hop may not point at the
+        // target endpoint even under a different login user.
+        let mut candidate = input("validation-jump", "Validation jump");
+        candidate.host = "target.example.com".into();
+        candidate.jump = vec![hop("target.example.com", 22, "other-user")];
+        let error = validate_profile_input(&candidate, None).unwrap_err();
+        assert!(error.contains("Jump host 1"), "{error}");
+        assert!(error.contains("target"), "{error}");
 
         let mut candidate = input("validation-jump", "Validation jump");
         candidate.jump = vec![hop("", 22, "jump")];

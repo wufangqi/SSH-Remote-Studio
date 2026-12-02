@@ -18,6 +18,7 @@
     { "name": "connection_set_restore_forwards", "domain": "connection", "status": "implemented", "sensitiveInputs": [] },
     { "name": "forwards_list", "domain": "forward", "status": "implemented", "sensitiveInputs": [] },
     { "name": "forwards_save", "domain": "forward", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "forward_start", "domain": "forward", "status": "implemented", "sensitiveInputs": [] },
     { "name": "settings_get", "domain": "settings", "status": "implemented", "sensitiveInputs": [] },
     { "name": "settings_set", "domain": "settings", "status": "implemented", "sensitiveInputs": [] },
     { "name": "ssh_config_preview", "domain": "connection", "status": "implemented", "sensitiveInputs": [] },

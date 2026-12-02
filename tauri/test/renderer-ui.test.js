@@ -18,6 +18,26 @@ const read = (name) => fs.readFileSync(path.join(SRC, name), 'utf8');
 // Objects created inside the vm realm have their own prototypes.
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
+const hasClass = (node, className) => String((node && node.className) || '').split(/\s+/).includes(className);
+const findByClass = (nodes, className) => nodes.filter((node) => hasClass(node, className));
+// Descendants in document order, so a jump row's host/port/credential inputs
+// can be addressed without depending on the order they were created in.
+const within = (root, className) => {
+  const found = [];
+  const walk = (node) => {
+    for (const child of node.children || []) {
+      if (!child || typeof child !== 'object') continue;
+      if (hasClass(child, className)) found.push(child);
+      walk(child);
+    }
+  };
+  walk(root);
+  return found;
+};
+const submit = async (renderer, index = 1) => {
+  await renderer.modal().buttons[index].onClick(() => {});
+};
+
 const TITLED_BUTTONS = [
   ['btn-new-dir', 'files.newDir.title'],
   ['btn-upload', 'files.upload.title'],
@@ -61,10 +81,21 @@ function createNode(id = '') {
     append(...nodes) {
       for (const child of nodes) {
         if (child === null || child === undefined) continue;
+        // Mirror DOM insertion: re-appending an attached node moves it instead
+        // of duplicating it, and remove() detaches it from its parent.
+        if (typeof child === 'object' && child.parent) {
+          child.parent.children = child.parent.children.filter((other) => other !== child);
+        }
         this.children.push(child);
+        if (typeof child === 'object') child.parent = this;
         if (typeof child === 'string') this.textContent += child;
         else if (child.textContent) this.textContent += child.textContent;
       }
+    },
+    remove() {
+      if (!this.parent) return;
+      this.parent.children = this.parent.children.filter((child) => child !== this);
+      this.parent = null;
     },
     setAttribute() {},
   };
@@ -128,6 +159,7 @@ function createRenderer() {
     toast() {},
     errMsg: (error) => String((error && error.message) || error || ''),
     errCode: (error) => (error && error.code) || null,
+    fwdErr: (forward) => (forward && forward.error) || '',
     setStatus() {},
     setStatusRight() {},
     confirm: async () => true,
@@ -215,6 +247,35 @@ function createRenderer() {
       return vm.runInContext('t(__key, __params)', context);
     },
   };
+}
+
+// Localization helpers live in ui.js, which rebuilds window.App. This context
+// only runs i18n + ui so App.errMsg/App.fwdErr can be checked without the rest
+// of the renderer booting.
+function createUiContext() {
+  const documentStub = {
+    documentElement: { dataset: {}, lang: '' },
+    body: { classList: { toggle() {}, add() {}, remove() {} } },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ style: {}, dataset: {}, setAttribute() {}, append() {}, addEventListener() {} }),
+    createElementNS: () => ({ setAttribute() {}, append() {} }),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    localStorage: { getItem: () => null, setItem() {} },
+    document: documentStub,
+  };
+  sandbox.window = sandbox;
+  const context = vm.createContext(sandbox);
+  vm.runInContext(read('i18n.js'), context, { filename: 'i18n.js' });
+  vm.runInContext(read('ui.js'), context, { filename: 'ui.js' });
+  return context;
 }
 
 test('file toolbar operations stay enabled and show the localized base title', async () => {
@@ -854,4 +915,860 @@ test('bridge download resolves the download directory and sends only the file na
   }]);
   assert.equal(renamed.localPath, 'D:\\dl\\saved.bin');
   assert.equal(renamed.dir, 'D:\\dl');
+});
+
+test('jump editor renders imported hops outermost-first with a route preview', async () => {
+  const r = createRenderer();
+  const saves = [];
+  r.api.connections.save = async (input) => { saves.push(plain(input)); return { ...input, id: 'conn-1' }; };
+
+  r.App.connections.openForm({
+    id: 'conn-1', name: 'chain', host: 'target.example', port: 22, username: 'me',
+    authType: 'agent', hostKeyPolicy: 'tofu',
+    jump: [
+      {
+        host: 'bastion1', port: 2222, username: 'jump1', authType: 'key',
+        privateKeyPath: '/home/jump1/.ssh/id_ed25519',
+        has_password: false, has_passphrase: true, has_private_key: false,
+      },
+      {
+        host: 'bastion2', port: 22, username: 'jump2', authType: 'password',
+        privateKeyPath: '', has_password: true, has_passphrase: false, has_private_key: false,
+      },
+    ],
+  });
+  const list = findByClass(r.created, 'jump-list').pop();
+  const rows = within(list, 'jump-row');
+  assert.equal(rows.length, 2, 'one row per imported hop');
+  assert.equal(within(rows[0], 'jump-host')[0].value, 'bastion1');
+  assert.equal(within(rows[0], 'jump-port')[0].value, '2222');
+  assert.equal(within(rows[0], 'jump-username')[0].value, 'jump1');
+  assert.equal(within(rows[0], 'jump-keypath')[0].value, '/home/jump1/.ssh/id_ed25519');
+  assert.equal(within(rows[0], 'jump-passphrase')[0].placeholder, r.text('ph.passphrase.saved'));
+  assert.equal(within(rows[1], 'jump-password')[0].placeholder, r.text('ph.password.saved'));
+  assert.equal(within(rows[0], 'jump-auth-key')[0].classList.contains('checked'), true);
+  assert.equal(within(rows[1], 'jump-auth-password')[0].classList.contains('checked'), true);
+  // Stored inline key / passphrase rows are offered for explicit clearing.
+  assert.equal(within(rows[0], 'jump-clear-passphrase').length, 1);
+  assert.equal(within(rows[0], 'jump-clear-key').length, 0);
+  assert.equal(within(rows[1], 'jump-clear-password').length, 1);
+
+  const route = findByClass(r.created, 'jump-route').pop();
+  assert.equal(route.textContent, r.text('conn.jump.route', {
+    route: 'jump1@bastion1:2222 → jump2@bastion2:22 → target.example:22',
+  }));
+  // The preview follows live edits to the target endpoint. The target host is
+  // created before any hop row, so the first matching input is the target.
+  const targetHost = r.created.find((element) => element.placeholder === r.text('ph.host'));
+  targetHost.value = 'other.example';
+  targetHost.listeners.input[0]();
+  assert.match(findByClass(r.created, 'jump-route').pop().textContent, /other\.example:22$/);
+
+  const add = findByClass(r.created, 'jump-add').pop();
+  assert.equal(add.disabled, false, 'two hops leave room for two more');
+
+  // Untouched hops must keep their stored secrets: no password/passphrase/
+  // privateKey key at all, only the identity and key path.
+  await submit(r);
+  assert.equal(saves.length, 1);
+  assert.deepEqual(saves[0].jump, [
+    { host: 'bastion1', port: 2222, username: 'jump1', authType: 'key', privateKeyPath: '/home/jump1/.ssh/id_ed25519' },
+    { host: 'bastion2', port: 22, username: 'jump2', authType: 'password', privateKeyPath: '' },
+  ]);
+});
+
+test('jump editor adds, reorders and removes hops outermost-first', async () => {
+  const r = createRenderer();
+  const saves = [];
+  r.api.connections.save = async (input) => { saves.push(plain(input)); return { ...input, id: 'conn-new' }; };
+
+  r.App.connections.openForm(null);
+  r.findByPlaceholder('ph.host').value = 'target.example';
+  r.findByPlaceholder('ph.username').value = 'me';
+  const add = findByClass(r.created, 'jump-add').pop();
+  const list = findByClass(r.created, 'jump-list').pop();
+  const rows = () => within(list, 'jump-row');
+  const fillHop = (row, host, user, password) => {
+    within(row, 'jump-host')[0].value = host;
+    within(row, 'jump-username')[0].value = user;
+    within(row, 'jump-password')[0].value = password;
+  };
+
+  add.listeners.click[0]();
+  fillHop(rows()[0], 'bastion1', 'j1', 'p1');
+  add.listeners.click[0]();
+  fillHop(rows()[1], 'bastion2', 'j2', 'p2');
+  add.listeners.click[0]();
+  fillHop(rows()[2], 'bastion3', 'j3', 'p3');
+  assert.deepEqual(rows().map((row) => within(row, 'jump-host')[0].value), ['bastion1', 'bastion2', 'bastion3']);
+
+  // Moving a row rewrites the connection order, not only its position.
+  within(rows()[2], 'jump-up')[0].listeners.click[0]();
+  assert.deepEqual(rows().map((row) => within(row, 'jump-host')[0].value), ['bastion1', 'bastion3', 'bastion2']);
+  within(rows()[1], 'jump-up')[0].listeners.click[0]();
+  assert.deepEqual(rows().map((row) => within(row, 'jump-host')[0].value), ['bastion3', 'bastion1', 'bastion2']);
+
+  // Removing the middle hop detaches only that row.
+  within(rows()[1], 'jump-remove')[0].listeners.click[0]();
+  assert.deepEqual(rows().map((row) => within(row, 'jump-host')[0].value), ['bastion3', 'bastion2']);
+
+  await submit(r);
+  assert.equal(saves.length, 1);
+  assert.deepEqual(saves[0].jump.map((hop) => hop.host), ['bastion3', 'bastion2']);
+  assert.deepEqual(saves[0].jump[0], {
+    host: 'bastion3', port: 22, username: 'j3', authType: 'password', privateKeyPath: '', password: 'p3',
+  });
+});
+
+test('jump gather keeps stored secrets, clears with null and replaces strings', async () => {
+  const r = createRenderer();
+  const saves = [];
+  r.api.connections.save = async (input) => { saves.push(plain(input)); return { ...input, id: 'conn-1' }; };
+  const base = {
+    id: 'conn-1', host: 't.example', port: 22, username: 'me', authType: 'agent', hostKeyPolicy: 'tofu',
+    jump: [{
+      host: 'h1', port: 22, username: 'u1', authType: 'key', privateKeyPath: '/k1',
+      has_password: true, has_passphrase: true, has_private_key: true,
+    }],
+  };
+
+  r.App.connections.openForm(base);
+  let row = within(findByClass(r.created, 'jump-list').pop(), 'jump-row')[0];
+  await submit(r);
+  let hop = saves[0].jump[0];
+  assert.equal(Object.prototype.hasOwnProperty.call(hop, 'password'), false, 'undefined keeps the stored password');
+  assert.equal(Object.prototype.hasOwnProperty.call(hop, 'passphrase'), false, 'undefined keeps the stored passphrase');
+  assert.equal(Object.prototype.hasOwnProperty.call(hop, 'privateKey'), false, 'undefined keeps the stored inline key');
+  assert.equal(hop.privateKeyPath, '/k1');
+
+  // Explicit clear checkboxes emit null (the bridge turns it into clear*).
+  for (const className of ['jump-clear-password', 'jump-clear-passphrase', 'jump-clear-key']) {
+    const checkbox = within(row, className)[0];
+    checkbox.checked = true;
+    checkbox.listeners.change[0]();
+  }
+  await submit(r);
+  hop = saves[1].jump[0];
+  assert.equal(hop.password, null);
+  assert.equal(hop.passphrase, null);
+  assert.equal(hop.privateKey, null);
+
+  // A typed secret replaces the stored one.
+  r.App.connections.openForm({ ...base, jump: [{ ...base.jump[0], has_private_key: false }] });
+  row = within(findByClass(r.created, 'jump-list').pop(), 'jump-row')[0];
+  within(row, 'jump-passphrase')[0].value = 'new-secret';
+  await submit(r);
+  assert.equal(saves[2].jump[0].passphrase, 'new-secret');
+  assert.equal(Object.prototype.hasOwnProperty.call(saves[2].jump[0], 'password'), false);
+
+  r.App.connections.openForm({
+    ...base,
+    authType: 'password',
+    jump: [{ ...base.jump[0], authType: 'password', privateKeyPath: '' }],
+  });
+  row = within(findByClass(r.created, 'jump-list').pop(), 'jump-row')[0];
+  within(row, 'jump-password')[0].value = 'new-pass';
+  await submit(r);
+  assert.equal(saves[3].jump[0].password, 'new-pass');
+  assert.equal(Object.prototype.hasOwnProperty.call(saves[3].jump[0], 'passphrase'), false);
+});
+
+test('jump identity edits clear saved placeholders and require re-entry', async () => {
+  const r = createRenderer();
+  const saves = [];
+  r.api.connections.save = async (input) => { saves.push(plain(input)); return { ...input, id: 'conn-1' }; };
+  const base = {
+    id: 'conn-1', host: 'target.example', port: 22, username: 'me', authType: 'agent', hostKeyPolicy: 'tofu',
+    jump: [{
+      host: 'bastion', port: 22, username: 'jump', authType: 'password', privateKeyPath: '',
+      has_password: true, has_passphrase: false, has_private_key: false,
+    }],
+  };
+  const errorText = () => findByClass(r.created, 'conn-form-error').pop().textContent;
+  for (const [className, nextValue] of [['jump-host', 'bastion2'], ['jump-port', '2222'], ['jump-username', 'ops']]) {
+    r.App.connections.openForm(base);
+    const row = within(findByClass(r.created, 'jump-list').pop(), 'jump-row')[0];
+    const password = within(row, 'jump-password')[0];
+    assert.equal(password.placeholder, r.text('ph.password.saved'), `${className} starts with the saved marker`);
+    const field = within(row, className)[0];
+    field.value = nextValue;
+    // Validation compares the current value even before the input event fires.
+    await submit(r);
+    assert.equal(errorText(), r.text('conn.jump.error.password'), `${className} cannot save blank`);
+    assert.equal(saves.length, 0);
+    field.listeners.input[0]();
+    assert.equal(password.placeholder, r.text('ph.password'), `${className} drops the saved placeholder`);
+    assert.equal(within(row, 'jump-clear-password')[0].parent.hidden, true, 'the clear row belongs to the old identity');
+    password.value = `fresh-${className}`;
+    await submit(r);
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].jump[0].password, `fresh-${className}`);
+    saves.length = 0;
+  }
+});
+
+test('jump identity edits stop an inline key from satisfying validation', async () => {
+  const r = createRenderer();
+  const saves = [];
+  r.api.connections.save = async (input) => { saves.push(plain(input)); return { ...input, id: 'conn-1' }; };
+  const errorText = () => findByClass(r.created, 'conn-form-error').pop().textContent;
+  r.App.connections.openForm({
+    id: 'conn-1', host: 'target.example', port: 22, username: 'me', authType: 'agent', hostKeyPolicy: 'tofu',
+    jump: [{
+      host: 'bastion', port: 22, username: 'jump', authType: 'key', privateKeyPath: '',
+      has_password: false, has_passphrase: false, has_private_key: true,
+    }],
+  });
+  const row = within(findByClass(r.created, 'jump-list').pop(), 'jump-row')[0];
+  const hopHost = within(row, 'jump-host')[0];
+  hopHost.value = 'bastion2';
+  await submit(r);
+  assert.equal(errorText(), r.text('conn.jump.error.key'), 'the old identity key no longer counts');
+  assert.equal(saves.length, 0);
+  hopHost.listeners.input[0]();
+  assert.equal(within(row, 'jump-clear-key')[0].parent.hidden, true);
+  within(row, 'jump-keypath')[0].value = '/new/bastion2_key';
+  await submit(r);
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].jump[0].privateKeyPath, '/new/bastion2_key');
+  assert.equal(Object.prototype.hasOwnProperty.call(saves[0].jump[0], 'privateKey'), false);
+});
+
+test('jump validation rejects loops, bad credentials and oversized chains without saving', async () => {
+  const r = createRenderer();
+  const saves = [];
+  r.api.connections.save = async (input) => { saves.push(plain(input)); return { ...input, id: 'conn-new' }; };
+  const errorText = () => findByClass(r.created, 'conn-form-error').pop().textContent;
+
+  r.App.connections.openForm(null);
+  const targetHost = r.findByPlaceholder('ph.host');
+  const targetUser = r.findByPlaceholder('ph.username');
+  const targetPort = r.created.find((element) => element.type === 'number');
+  targetHost.value = 'target.example';
+  targetUser.value = 'me';
+  const add = findByClass(r.created, 'jump-add').pop();
+  const list = findByClass(r.created, 'jump-list').pop();
+  let rows = within(list, 'jump-row');
+
+  add.listeners.click[0]();
+  rows = within(list, 'jump-row');
+  assert.equal(rows.length, 1);
+
+  // A hop identical to the target is a loop.
+  within(rows[0], 'jump-host')[0].value = 'target.example';
+  within(rows[0], 'jump-username')[0].value = 'u1';
+  within(rows[0], 'jump-password')[0].value = 'p1';
+  await submit(r);
+  assert.equal(errorText(), r.text('conn.jump.loop'));
+  assert.equal(within(rows[0], 'jump-error')[0].textContent, r.text('conn.jump.loop'), 'the row shows its own error');
+  assert.equal(saves.length, 0, 'nothing is saved while the chain is invalid');
+
+  // Adjacent hops on the same host/port but different login users are distinct.
+  within(rows[0], 'jump-host')[0].value = 'bastion1';
+  add.listeners.click[0]();
+  rows = within(list, 'jump-row');
+  assert.equal(rows.length, 2);
+  within(rows[1], 'jump-host')[0].value = 'bastion1';
+  within(rows[1], 'jump-username')[0].value = 'u2';
+  within(rows[1], 'jump-password')[0].value = 'p2';
+  await submit(r);
+  assert.equal(saves.length, 1, 'another user on the same hop host is allowed');
+
+  // Repeating the login identity (username compared case-insensitively) is a loop.
+  within(rows[1], 'jump-username')[0].value = 'U1';
+  await submit(r);
+  assert.equal(errorText(), r.text('conn.jump.loop'));
+
+  // Port range, then the credential rule of the selected method.
+  within(rows[1], 'jump-host')[0].value = 'bastion2';
+  within(rows[1], 'jump-port')[0].value = '70000';
+  await submit(r);
+  assert.equal(errorText(), r.text('conn.jump.error.port'));
+
+  within(rows[1], 'jump-port')[0].value = '22';
+  within(rows[1], 'jump-password')[0].value = '';
+  await submit(r);
+  assert.equal(errorText(), r.text('conn.jump.error.password'));
+
+  within(rows[1], 'jump-auth-key')[0].listeners.click[0]();
+  await submit(r);
+  assert.equal(errorText(), r.text('conn.jump.error.key'));
+
+  // The target port uses the same range.
+  targetPort.value = '70000';
+  await submit(r);
+  assert.equal(errorText(), r.text('err.port'));
+  assert.equal(saves.length, 1, 'the target port is checked before saving');
+  targetPort.value = '22';
+
+  // Four hops is the cap: adding is disabled and every save stays rejected.
+  for (let index = 0; index < 2; index += 1) {
+    add.listeners.click[0]();
+    rows = within(list, 'jump-row');
+    const row = rows[rows.length - 1];
+    within(row, 'jump-host')[0].value = `bastion-extra-${index}`;
+    within(row, 'jump-username')[0].value = 'u';
+    within(row, 'jump-password')[0].value = 'p';
+  }
+  rows = within(list, 'jump-row');
+  assert.equal(rows.length, 4);
+  assert.equal(add.disabled, true);
+  add.listeners.click[0]();
+  assert.equal(within(list, 'jump-row').length, 4);
+  assert.equal(errorText(), r.text('conn.jump.max'));
+  // Four hops are still a valid chain once each hop has its credentials.
+  within(rows[1], 'jump-auth-password')[0].listeners.click[0]();
+  within(rows[1], 'jump-password')[0].value = 'p2';
+  await submit(r);
+  assert.equal(saves.length, 2);
+  assert.equal(saves[1].jump.length, 4);
+
+  // An imported profile above the cap still renders every hop so one can be
+  // removed, but it cannot be saved until it fits.
+  r.App.connections.openForm({
+    id: 'conn-many', host: 'target.example', port: 22, username: 'me', authType: 'agent', hostKeyPolicy: 'tofu',
+    jump: Array.from({ length: 5 }, (_, index) => ({
+      host: `bastion-${index}`, port: 22, username: 'u', authType: 'key', privateKeyPath: `/k${index}`,
+      has_password: false, has_passphrase: false, has_private_key: false,
+    })),
+  });
+  const bigList = findByClass(r.created, 'jump-list').pop();
+  assert.equal(within(bigList, 'jump-row').length, 5);
+  assert.equal(findByClass(r.created, 'jump-add').pop().disabled, true);
+  await submit(r);
+  assert.equal(errorText(), r.text('conn.jump.max'));
+  assert.equal(saves.length, 2, 'the oversized chain is never saved');
+});
+
+test('bridge normalizes jump credential flags and clear sentinels', async () => {
+  const calls = [];
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (command, args) => {
+          calls.push([command, plain(args)]);
+          if (command === 'connections_list') {
+            return [{
+              id: 'conn-1', host: 't.example', port: 22, username: 'me', authType: 'agent',
+              hasPassword: false, hasPassphrase: false, hasPrivateKey: false,
+              jump: [{
+                host: 'bastion', port: 2222, username: 'jump', authType: 'key', privateKeyPath: '/k', agent: '',
+                hasPassword: true, hasPassphrase: false, hasPrivateKey: true,
+              }],
+            }];
+          }
+          if (command === 'connection_save') return { ...args.input, id: 'conn-1' };
+          return {};
+        },
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const api = context.window.api;
+
+  // Profile hops expose snake_case flags to the shared editor and keep the
+  // remaining fields (including the camelCase originals) untouched.
+  const [profile] = await api.connections.list();
+  assert.deepEqual(plain(profile.jump[0]), {
+    host: 'bastion',
+    port: 2222,
+    username: 'jump',
+    authType: 'key',
+    privateKeyPath: '/k',
+    agent: '',
+    hasPassword: true,
+    hasPassphrase: false,
+    hasPrivateKey: true,
+    has_password: true,
+    has_passphrase: false,
+    has_private_key: true,
+  });
+  assert.equal(profile.has_password, false);
+
+  await api.connections.save({
+    id: 'conn-1', host: 't.example', port: 22, username: 'me', authType: 'password',
+    password: null,
+    jump: [
+      { host: 'h1', port: 22, username: 'u1', authType: 'password', privateKeyPath: '', password: null },
+      { host: 'h2', port: 22, username: 'u2', authType: 'key', privateKeyPath: '/k2', passphrase: null, privateKey: null },
+      { host: 'h3', port: 22, username: 'u3', authType: 'password', privateKeyPath: '', password: 'p3' },
+    ],
+  });
+  const input = calls.find(([command]) => command === 'connection_save')[1].input;
+  assert.equal(input.homeDir, '');
+  assert.equal(input.clearPassword, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(input, 'password'), false);
+  assert.deepEqual(plain(input.jump[0]), {
+    host: 'h1', port: 22, username: 'u1', authType: 'password', privateKeyPath: '', clearPassword: true,
+  });
+  assert.deepEqual(plain(input.jump[1]), {
+    host: 'h2', port: 22, username: 'u2', authType: 'key', privateKeyPath: '/k2',
+    clearPassphrase: true, clearPrivateKey: true,
+  });
+  assert.deepEqual(plain(input.jump[2]), {
+    host: 'h3', port: 22, username: 'u3', authType: 'password', privateKeyPath: '', password: 'p3',
+  });
+});
+
+test('forward form submits local, remote and dynamic definitions', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('ports.js'), r.context);
+  const added = [];
+  r.api.forward.add = async (id, definition) => {
+    added.push([id, plain(definition)]);
+    return { id: 'fwd-new', status: 'active', label: 'new', ...plain(definition) };
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.ports.openForm();
+
+  const radioRow = findByClass(r.created, 'radio-row').pop();
+  const labels = radioRow.children;
+  assert.deepEqual(labels.map((label) => label.textContent), [
+    r.text('fwd.local'), r.text('fwd.remote'), r.text('fwd.dynamic'),
+  ]);
+  // B3 is complete: every type is selectable, carries its own hint and never
+  // shows the retired pending marker.
+  for (const label of labels) {
+    assert.equal(label.classList.contains('unavailable'), false);
+    assert.doesNotMatch(label.title, /B3|pending/);
+  }
+  assert.ok(labels[0].classList.contains('checked'));
+
+  const numbers = r.created.filter((element) => element.type === 'number');
+  const bindPort = numbers[0];
+  const destPort = numbers[1];
+  const destRow = destPort.parent.parent;
+  assert.equal(bindPort.value, '8080');
+  assert.equal(destRow.hidden, false);
+
+  // Switching to dynamic hides the target row and picks the SOCKS port.
+  labels[2].listeners.click[0]();
+  assert.equal(labels[2].classList.contains('checked'), true);
+  assert.equal(labels[0].classList.contains('checked'), false);
+  assert.equal(labels[0].title, r.text('fwd.local.hint'));
+  assert.equal(bindPort.value, '1080');
+  assert.equal(destRow.hidden, true);
+
+  await submit(r);
+  assert.deepEqual(added[0], ['conn-1', {
+    type: 'dynamic', bindHost: '127.0.0.1', bindPort: 1080, group: '',
+  }]);
+
+  // Switching to remote restores the destination fields and submits them.
+  labels[1].listeners.click[0]();
+  assert.equal(destRow.hidden, false);
+  assert.equal(bindPort.value, '8080');
+  bindPort.value = '9000';
+  destPort.value = '5432';
+  await submit(r);
+  assert.deepEqual(added[1], ['conn-1', {
+    type: 'remote', bindHost: '127.0.0.1', bindPort: 9000, group: '',
+    destHost: '127.0.0.1', destPort: 5432,
+  }]);
+
+  // Out-of-range ports are rejected before the backend sees them.
+  bindPort.value = '70000';
+  await submit(r);
+  assert.equal(findByClass(r.created, 'form-error').pop().textContent, r.text('err.bindPort'));
+  assert.equal(added.length, 2);
+  bindPort.value = '9000';
+  destPort.value = '0';
+  await submit(r);
+  assert.equal(findByClass(r.created, 'form-error').pop().textContent, r.text('err.destPort'));
+  assert.equal(added.length, 2);
+
+  labels[0].listeners.click[0]();
+  assert.equal(destRow.hidden, false);
+  assert.equal(bindPort.value, '9000', 'a local/remote switch keeps the typed port');
+  destPort.value = '80';
+  await submit(r);
+  assert.deepEqual(added[2], ['conn-1', {
+    type: 'local', bindHost: '127.0.0.1', bindPort: 9000, group: '',
+    destHost: '127.0.0.1', destPort: 80,
+  }]);
+});
+
+test('exposed forward rows keep a warning badge while loopback rows do not', () => {
+  const r = createRenderer();
+  // updateLive uses descendant lookups the shim does not model.
+  r.node('view-ports').hidden = true;
+  r.context.fmtBytes = (value) => String(value);
+  vm.runInContext(read('ports.js'), r.context);
+  r.App.state.activeId = 'conn-1';
+  r.App.state.forwards = [
+    { id: 'fwd-dyn-exposed', type: 'dynamic', status: 'stopped', bindHost: '0.0.0.0', bindPort: 1080, exposed: true, group: '' },
+    { id: 'fwd-dyn-loop', type: 'dynamic', status: 'stopped', bindHost: '127.0.0.1', bindPort: 1081, exposed: false, group: '' },
+    { id: 'fwd-remote-exposed', type: 'remote', status: 'stopped', bindHost: '0.0.0.0', bindPort: 9000, destHost: '127.0.0.1', destPort: 80, exposed: true, group: '' },
+    { id: 'fwd-local-loop', type: 'local', status: 'stopped', bindHost: 'localhost', bindPort: 8080, destHost: '127.0.0.1', destPort: 80, exposed: false, group: '' },
+  ];
+  r.App.ports.render();
+
+  const rows = r.node('ports-body').children.filter((node) => node.tagName === 'TR');
+  assert.equal(rows.length, 4);
+  const badges = rows.map((row) => within(row, 'fwd-exposed'));
+  // 127.0.0.1/localhost rows never warn; both non-loopback rows do.
+  assert.equal(badges[1].length, 0);
+  assert.equal(badges[3].length, 0);
+  assert.equal(badges[0].length, 1);
+  assert.equal(badges[2].length, 1);
+  assert.equal(badges[0][0].title, r.text('fwd.exposed.dynamic'));
+  assert.equal(badges[2][0].title, r.text('fwd.exposed.network'));
+  assert.match(badges[0][0].title, /SOCKS5/);
+
+  // The badge is rebuilt on a language switch, so its tooltip follows the UI.
+  r.context.setLang('en');
+  // The shim's innerHTML setter does not clear children like a real DOM.
+  r.node('ports-body').children.length = 0;
+  r.App.ports.render();
+  const english = r.node('ports-body').children
+    .filter((node) => node.tagName === 'TR')
+    .map((row) => within(row, 'fwd-exposed'));
+  assert.equal(english[1].length, 0);
+  assert.equal(english[3].length, 0);
+  assert.equal(english[0][0].title, r.text('fwd.exposed.dynamic'));
+  assert.match(english[0][0].title, /unauthenticated/);
+  assert.equal(english[2][0].title, r.text('fwd.exposed.network'));
+});
+
+test('exposed warning copy exists symmetrically in zh and en', () => {
+  const c = createUiContext();
+  const keys = ['fwd.exposed.dynamic', 'fwd.exposed.network'];
+
+  c.setLang('zh');
+  const zh = keys.map((key) => {
+    assert.equal(c.hasText(key), true, key);
+    const text = c.t(key);
+    assert.notEqual(text, key);
+    assert.ok(text.length > 0, key);
+    return text;
+  });
+  assert.equal(zh[0], 'SOCKS5 未认证，将对网络开放');
+  assert.equal(zh[1], '监听地址将对局域网/远端网络开放');
+
+  c.setLang('en');
+  const en = keys.map((key) => {
+    assert.equal(c.hasText(key), true, key);
+    const text = c.t(key);
+    assert.notEqual(text, key);
+    assert.ok(text.length > 0, key);
+    return text;
+  });
+  assert.match(en[0], /SOCKS5.*unauthenticated/i);
+  assert.match(en[1], /Listen address.*network/i);
+  for (let index = 0; index < keys.length; index += 1) {
+    assert.notEqual(zh[index], en[index], keys[index]);
+  }
+});
+
+test('restore switch persists per connection and disables without one', async () => {
+  const r = createRenderer();
+  const { App } = r;
+  const box = r.node('chk-restore-forwards');
+  const calls = [];
+  const toasts = [];
+  App.toast = (message, options) => toasts.push({ message, ...(options || {}) });
+  r.api.connections.setRestoreForwards = async (id, enabled) => {
+    calls.push([id, enabled]);
+    return true;
+  };
+  App.state.connections = [
+    { id: 'conn-1', restoreForwards: true },
+    { id: 'conn-2', restoreForwards: false },
+  ];
+
+  App.state.activeId = 'conn-1';
+  App.syncRestoreForwards();
+  assert.equal(box.disabled, false);
+  assert.equal(box.checked, true);
+
+  box.checked = false;
+  await box.listeners.change[0]();
+  assert.deepEqual(calls, [['conn-1', false]]);
+  assert.equal(App.state.connections[0].restoreForwards, false);
+  assert.equal(box.checked, false);
+  assert.equal(box.disabled, false);
+  assert.equal(toasts.at(-1).message, r.text('toast.restoreOff'));
+
+  // Another profile mirrors its own saved value.
+  App.state.activeId = 'conn-2';
+  App.syncRestoreForwards();
+  assert.equal(box.checked, false);
+  box.checked = true;
+  await box.listeners.change[0]();
+  assert.deepEqual(calls[1], ['conn-2', true]);
+  assert.equal(App.state.connections[1].restoreForwards, true);
+  assert.equal(toasts.at(-1).message, r.text('toast.restoreOn'));
+
+  // A rejected write keeps the stored value.
+  r.api.connections.setRestoreForwards = async () => { throw new Error('save failed'); };
+  App.syncRestoreForwards();
+  box.checked = false;
+  await box.listeners.change[0]();
+  assert.equal(box.checked, true, 'the checkbox falls back to the saved value');
+  assert.equal(App.state.connections[1].restoreForwards, true);
+
+  // No active connection: the switch is disabled and writes nothing.
+  App.state.activeId = null;
+  App.syncRestoreForwards();
+  assert.equal(box.disabled, true);
+  const before = calls.length;
+  await box.listeners.change[0]();
+  assert.equal(calls.length, before);
+});
+
+test('bridge starts every forward kind through forward_start', async () => {
+  const calls = [];
+  let rows = [
+    { id: 'fwd-local', type: 'local', status: 'stopped', bindHost: '127.0.0.1', bindPort: 8080, destHost: '127.0.0.1', destPort: 80 },
+    { id: 'fwd-remote', type: 'remote', status: 'stopped', bindHost: '127.0.0.1', bindPort: 9000, destHost: '127.0.0.1', destPort: 80 },
+    { id: 'fwd-dynamic', type: 'dynamic', status: 'stopped', bindHost: '127.0.0.1', bindPort: 1080, destHost: '', destPort: 0 },
+    { id: 'fwd-fail', type: 'remote', status: 'stopped', bindHost: '127.0.0.1', bindPort: 9100, destHost: '127.0.0.1', destPort: 80 },
+  ];
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (command, args) => {
+          calls.push([command, plain(args)]);
+          if (command === 'forwards_list') return rows.map((row) => ({ ...row }));
+          if (command === 'forwards_save') {
+            rows = args.forwards.map((row) => ({ ...row }));
+            return rows;
+          }
+          if (command === 'forward_start') {
+            if (args.forwardId === 'fwd-fail') throw { code: 'forward', message: 'refused' };
+            return { id: args.forwardId, status: 'active', label: 'started' };
+          }
+          if (command === 'tunnel_stop') return {};
+          return {};
+        },
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const forward = context.window.api.forward;
+
+  const listed = await forward.list('conn-1');
+  assert.deepEqual(listed.map((row) => row.status), ['stopped', 'stopped', 'stopped', 'stopped']);
+  assert.equal(listed.some((row) => 'error' in row), false, 'no B3 degradation is injected');
+
+  for (const id of ['fwd-local', 'fwd-remote', 'fwd-dynamic']) {
+    const started = await forward.start('conn-1', id);
+    assert.equal(started.status, 'active');
+  }
+  assert.deepEqual(
+    calls.filter(([command]) => command === 'forward_start').map(([, args]) => args.forwardId),
+    ['fwd-local', 'fwd-remote', 'fwd-dynamic'],
+  );
+  assert.equal(calls.some(([command]) => command === 'tunnel_start'), false);
+
+  // add persists the definition, then returns the forward_start view.
+  const added = await forward.add('conn-1', { type: 'dynamic', bindHost: '127.0.0.1', bindPort: 0, group: '' });
+  const saved = calls.filter(([command]) => command === 'forwards_save').pop()[1];
+  assert.equal(saved.forwards.length, 5);
+  assert.equal(added.id, saved.forwards[4].id);
+  assert.equal(added.status, 'active');
+  assert.equal(calls.at(-1)[0], 'forward_start');
+
+  // restart starts the saved definition by id.
+  const restarted = await forward.restart('conn-1', 'fwd-remote');
+  assert.deepEqual(calls.at(-1), ['forward_start', { connectionId: 'conn-1', forwardId: 'fwd-remote' }]);
+  assert.equal(restarted.status, 'active');
+
+  // Batch failures use the same { code, message } shape as command errors.
+  const batch = await forward.batch('conn-1', { action: 'start', ids: ['fwd-local', 'fwd-fail'] });
+  assert.equal(batch.succeeded, 1);
+  assert.deepEqual(plain(batch.failed), [
+    { id: 'fwd-fail', error: { code: 'forward', message: 'refused' } },
+  ]);
+  assert.equal(batch.forwards.length, 5, 'the refreshed list is returned after the loop');
+});
+
+test('bridge rolls a saved forward back out when its start fails', async () => {
+  const calls = [];
+  let rows = [
+    { id: 'fwd-a', type: 'local', status: 'stopped', bindHost: '127.0.0.1', bindPort: 8080, destHost: '127.0.0.1', destPort: 80 },
+    { id: 'fwd-b', type: 'remote', status: 'stopped', bindHost: '127.0.0.1', bindPort: 9000, destHost: '127.0.0.1', destPort: 80 },
+  ];
+  let rollbackFailOnSave = -1;
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (command, args) => {
+          calls.push([command, plain(args)]);
+          if (command === 'forwards_list') return rows.map((row) => ({ ...row }));
+          if (command === 'forwards_save') {
+            const saveIndex = calls.filter(([name]) => name === 'forwards_save').length;
+            // Target a specific save so the failure lands on the rollback.
+            if (rollbackFailOnSave === saveIndex) throw { code: 'internal', message: 'save failed' };
+            rows = args.forwards.map((row) => ({ ...row }));
+            return rows;
+          }
+          if (command === 'forward_start') throw { code: 'forward', message: 'refused' };
+          return {};
+        },
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const forward = context.window.api.forward;
+
+  await assert.rejects(
+    () => forward.add('conn-1', {
+      type: 'remote', bindHost: '127.0.0.1', bindPort: 9100, destHost: '127.0.0.1', destPort: 80, group: '',
+    }),
+    (error) => error.code === 'forward' && error.message === 'refused',
+    'the original start error must survive the rollback',
+  );
+  const saves = calls.filter(([name]) => name === 'forwards_save');
+  assert.equal(saves.length, 2, 'the failed add must be rolled back');
+  assert.equal(saves[0][1].forwards.length, 3);
+  assert.equal(saves[1][1].forwards.length, 2);
+  assert.deepEqual(plain(saves[1][1].forwards.map((row) => row.id)), ['fwd-a', 'fwd-b']);
+  assert.equal(calls.at(-1)[0], 'forwards_save');
+  // The stored list is the pre-add list: the failed row is gone, not duplicated.
+  assert.deepEqual(plain(rows.map((row) => row.id)), ['fwd-a', 'fwd-b']);
+  assert.equal(new Set(rows.map((row) => row.id)).size, rows.length);
+
+  // A rollback that itself fails is best effort: the start error still wins.
+  // First add used saves 1 (append) and 2 (rollback); the next rollback is 4.
+  rollbackFailOnSave = 4;
+  await assert.rejects(
+    () => forward.add('conn-1', {
+      type: 'local', bindHost: '127.0.0.1', bindPort: 8080, destHost: '127.0.0.1', destPort: 80, group: '',
+    }),
+    (error) => error.code === 'forward' && error.message === 'refused',
+  );
+});
+
+test('forward form refreshes and stays retryable when a new forward fails to start', async () => {
+  const r = createRenderer();
+  const rows = [{
+    id: 'fwd-existing', type: 'local', status: 'stopped',
+    bindHost: '127.0.0.1', bindPort: 8080, destHost: '127.0.0.1', destPort: 80,
+  }];
+  let fail = true;
+  const added = [];
+  r.api.forward.list = async () => rows.map((row) => ({ ...row }));
+  r.api.forward.add = async (id, definition) => {
+    added.push(plain(definition));
+    if (fail) throw { code: 'forward', message: 'refused' };
+    return { id: 'fwd-new', status: 'active', label: 'new', ...plain(definition) };
+  };
+  // ports.js render uses these ui helpers that the shim does not define.
+  r.context.fmtBytes = (value) => String(value);
+  r.context.fmtTime = () => '';
+  r.context.CSS = { escape: (value) => String(value) };
+  r.App.monitor.rates = {};
+  // The shim treats every #selector as an element id; a descendant selector
+  // (the per-row traffic lookup) must miss like a real DOM with no rows.
+  const documentStub = r.context.document;
+  const queryById = documentStub.querySelector.bind(documentStub);
+  documentStub.querySelector = (selector) => (String(selector).includes(' ') ? null : queryById(selector));
+  vm.runInContext(read('ports.js'), r.context);
+  r.App.state.activeId = 'conn-1';
+  r.App.state.forwards = rows.slice();
+  r.App.ports.openForm();
+  await submit(r);
+
+  assert.equal(added.length, 1);
+  assert.equal(findByClass(r.created, 'form-error').pop().textContent, 'refused');
+  // The failed add was rolled back and the list refreshed: no duplicate row.
+  assert.deepEqual(plain(r.App.state.forwards.map((row) => row.id)), ['fwd-existing']);
+  assert.equal(new Set(r.App.state.forwards.map((row) => row.id)).size, r.App.state.forwards.length);
+
+  // The form stays open, so the same values can be submitted again.
+  fail = false;
+  await submit(r);
+  assert.equal(added.length, 2);
+  assert.deepEqual(added[1], added[0]);
+});
+
+test('forward errors localize their codes and fall back to the raw message', async () => {
+  const c = createUiContext();
+  const { App } = c;
+
+  // zh default: the refusal explains port/serving causes instead of showing
+  // the backend's English text.
+  assert.equal(App.errMsg({ code: 'forward', message: 'Remote forward was refused' }), c.t('err.forward'));
+  assert.match(App.errMsg({ code: 'forward', message: 'x' }), /端口可能已被占用/);
+  assert.equal(App.errMsg({ code: 'EINVAL', message: 'bad listen port' }), c.t('err.EINVAL'));
+  assert.notEqual(c.t('err.EINVAL'), 'err.EINVAL');
+  assert.notEqual(c.t('err.forward'), 'err.forward');
+  // A fixed-port timeout names the operation; a generic ETIMEDOUT stays generic.
+  const fixedTimeout = '远端转发请求超时：the server did not answer the remote forward request within 5 seconds; the session stays connected';
+  assert.equal(App.errMsg({ code: 'ETIMEDOUT', message: fixedTimeout }), c.t('err.forwardTimeout'));
+  assert.equal(
+    App.errMsg({ code: 'ETIMEDOUT', message: 'command timed out after 30000 ms' }),
+    c.t('err.ETIMEDOUT'),
+  );
+  // Unknown codes and code-less failures keep the original message.
+  assert.equal(App.errMsg({ code: 'EUNKNOWN', message: 'raw detail' }), 'raw detail');
+  assert.equal(App.errMsg({ code: null, message: 'plain failure' }), 'plain failure');
+
+  // Rows use the same mapping; an ephemeral remote timeout keeps ETIMEDOUT
+  // because that path disconnects the session.
+  assert.equal(
+    App.fwdErr({ type: 'remote', errorCode: 'ETIMEDOUT', error: fixedTimeout, configuredBindPort: 9000 }),
+    c.t('err.forwardTimeout'),
+  );
+  assert.equal(
+    App.fwdErr({ type: 'remote', errorCode: 'ETIMEDOUT', error: 'old timeout', configuredBindPort: 0, bindPort: 0 }),
+    c.t('err.ETIMEDOUT'),
+  );
+  assert.equal(App.fwdErr({ type: 'remote', errorCode: 'forward', error: 'refused' }), c.t('err.forward'));
+  assert.equal(App.fwdErr({ type: 'local', errorCode: 'EUNKNOWN', error: 'raw row' }), 'raw row');
+  assert.equal(App.fwdErr(null), '');
+
+  // English copy exists for both forward codes.
+  c.setLang('en');
+  assert.match(App.errMsg({ code: 'forward', message: 'x' }), /disabled forwarding/);
+  assert.match(App.errMsg({ code: 'EINVAL', message: 'x' }), /Invalid argument/);
+  assert.match(App.fwdErr({ type: 'remote', errorCode: 'forward', error: 'x' }), /disabled forwarding/);
+  assert.match(c.t('err.forwardTimeout'), /stays connected/);
+});
+
+test('the sidebar shows the whole jump chain and welcome states chain support', async () => {
+  const r = createRenderer();
+  const { App } = r;
+  App.state.connections = [{
+    id: 'conn-1', name: '', host: 'target.example', port: 22, username: 'me',
+    jump: [
+      { host: 'bastion1', port: 22, username: 'j1' },
+      { host: 'bastion2', port: 2222, username: 'j2' },
+    ],
+  }];
+  App.state.sessions = {};
+  App.connections.render();
+  const subs = findByClass(r.created, 'conn-sub');
+  assert.equal(
+    subs[subs.length - 1].textContent,
+    `me@target.example:22 · ${r.text('conn.via', { host: 'bastion1 → bastion2' })}`,
+    'every hop, not only the last one, is listed',
+  );
+
+  // ProxyJump is no longer deferred: the copy states chain support instead.
+  assert.doesNotMatch(r.text('welcome.sub'), /ProxyJump|延期|deferred/i);
+  assert.match(r.text('welcome.sub'), /跳板机链（最多4跳）/);
+  assert.match(r.text('sshconfig.hint', { path: '~/.ssh/config' }), /凭据/);
+
+  await App.setLang('en');
+  assert.doesNotMatch(r.text('welcome.sub'), /deferred|ProxyJump/i);
+  assert.match(r.text('welcome.sub'), /jump-host chains/i);
+  assert.match(r.text('conn.jump.route', { route: 'a → b' }), /a → b$/);
+  assert.equal(r.text('conn.via', { host: 'bastion1 → bastion2' }), 'via bastion1 → bastion2');
 });

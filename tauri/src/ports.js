@@ -79,11 +79,20 @@ App.ports = {
         class: 'icon-btn copy-btn', title: t('ports.copy'),
         onclick: () => this.copyAddr(`${f.bindHost}:${f.bindPort}`),
       }, icon('copy'));
+      // Persisted (including imported or auto-restored) definitions can point at
+      // a network interface. Keep the warning on the row so it stays visible
+      // while the forward is stopped, not only when it starts.
+      const exposedBadge = f.exposed
+        ? el('span', {
+          class: 'fwd-exposed', role: 'img', tabindex: '0',
+          'aria-label': this.exposedText(f), title: this.exposedText(f),
+        }, icon('alert'))
+        : null;
       const tr = el('tr', { 'data-fid': f.id },
         el('td', { class: 'fwd-check-col' }, check),
         el('td', {}, el('span', { class: 'fwd-type ' + f.type }, typeLabel[f.type] || f.type)),
         el('td', {}, el('span', { class: 'fwd-label', title: App.fwdErr(f) || f.label }, f.label)),
-        el('td', {}, el('span', { class: 'fwd-addr-wrap' }, el('span', { class: 'fwd-addr' }, `${f.bindHost}:${f.bindPort}`), copyBtn)),
+        el('td', {}, el('span', { class: 'fwd-addr-wrap' }, el('span', { class: 'fwd-addr' }, `${f.bindHost}:${f.bindPort}`), copyBtn, exposedBadge)),
         el('td', {}, el('span', { class: 'status-pill ' + f.status, title: App.fwdErr(f) }, el('span', { class: 'sd' }), el('span', { class: 'fwd-status-text' }, statusText(f))),
           el('div', { class: 'fwd-health' }, this.healthText(f))),
         el('td', { class: 'mono' }, String(f.connections || 0)),
@@ -126,8 +135,11 @@ App.ports = {
     $('#btn-fwd-stop-selected').disabled = selected === 0;
   },
 
+  exposedText(f) {
+    return t(f.type === 'dynamic' ? 'fwd.exposed.dynamic' : 'fwd.exposed.network');
+  },
+
   statusText(f) {
-    if (f.status === 'unsupported') return t('pending.b3');
     if (f.status === 'active') return t('fwd.status.active');
     if (f.status === 'starting') return t('fwd.status.starting');
     if (f.status === 'error') {
@@ -308,18 +320,22 @@ App.ports = {
     const radioRow = el('div', { class: 'radio-row' });
     const radios = {};
     const selectType = (tp) => {
-      if (tp !== 'local') return;
+      const wasDynamic = curType === 'dynamic';
       curType = tp;
       hint.textContent = types[tp].hint;
       const isDyn = tp === 'dynamic';
+      // A SOCKS5 listener has no single destination: hide the target row and
+      // only require the bind address/port. Only crossing the dynamic boundary
+      // swaps the default port; a local<->remote switch keeps what was typed.
       destRow.hidden = isDyn;
-      bindPort.value = isDyn ? '1080' : '8080';
+      if (isDyn && !wasDynamic && bindPort.value === '8080') bindPort.value = '1080';
+      else if (!isDyn && (wasDynamic || !bindPort.value)) bindPort.value = '8080';
       applyFieldCopy();
       for (const k of Object.keys(radios)) {
         radios[k].classList.toggle('checked', k === tp);
-        radios[k].classList.toggle('unavailable', k !== 'local');
-        radios[k].setAttribute('aria-disabled', k === 'local' ? 'false' : 'true');
-        radios[k].title = k === 'local' ? types[k].hint : t('pending.b3');
+        radios[k].classList.remove('unavailable');
+        radios[k].setAttribute('aria-disabled', 'false');
+        radios[k].title = types[k].hint;
       }
       updateBindWarn();
     };
@@ -355,9 +371,15 @@ App.ports = {
       if (curType !== 'dynamic') {
         def.destHost = destHost.value.trim() || '127.0.0.1';
         def.destPort = Number(destPort.value);
-        if (!def.destPort) { errLine.textContent = t('err.destPort'); return; }
+        if (!Number.isInteger(def.destPort) || def.destPort < 1 || def.destPort > 65535) {
+          errLine.textContent = t('err.destPort');
+          return;
+        }
       }
-      if (Number.isNaN(def.bindPort)) { errLine.textContent = t('err.bindPort'); return; }
+      if (!Number.isInteger(def.bindPort) || def.bindPort < 0 || def.bindPort > 65535) {
+        errLine.textContent = t('err.bindPort');
+        return;
+      }
       try {
         const fwd = await window.api.forward.add(App.state.activeId, def);
         await this.refresh();
@@ -368,6 +390,10 @@ App.ports = {
           App.toast(t('toast.fwdStarted', { label: fwd.label }), { type: 'success' });
         }
       } catch (e) {
+        // The bridge rolls the half-created definition back before rethrowing.
+        // Refresh so the table matches the store (no duplicate row), and keep
+        // the form open so the same values can be retried.
+        await this.refresh(App.state.activeId);
         errLine.textContent = App.errMsg(e);
       }
     };

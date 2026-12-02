@@ -794,6 +794,14 @@ body.mini #md-lightbox { display: none; }
 .fwd-label { font-family: var(--mono); font-size: 12px; }
 .fwd-addr-wrap { display: inline-flex; align-items: center; gap: 5px; }
 .fwd-addr { font-family: var(--mono); font-size: 12px; color: var(--fg-muted); }
+.fwd-exposed {
+  display: inline-flex; align-items: center; padding: 1px 4px; border-radius: 20px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn); cursor: help;
+}
+.fwd-exposed .ic { width: 12px; height: 12px; }
+.fwd-exposed:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .copy-btn { width: 22px; height: 22px; opacity: 0; transition: opacity .12s; }
 .copy-btn .ic { width: 13px; height: 13px; }
 tr:hover .copy-btn { opacity: 1; }
@@ -940,6 +948,28 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .input-with-btn { display: flex; gap: 6px; }
 .input-with-btn input { flex: 1; }
 .form-error { color: var(--danger); font-size: 12px; margin-top: 8px; min-height: 16px; }
+
+/* ---------- Jump chain editor ---------- */
+.jump-section .field-hint { margin-bottom: 6px; }
+.jump-list { display: flex; flex-direction: column; gap: 9px; margin: 6px 0 2px; }
+.jump-row {
+  border: 1px solid var(--border); background: var(--bg);
+  border-radius: 9px; padding: 9px 11px 0;
+}
+.jump-row-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
+.jump-row-title { font-size: 11.5px; font-weight: 700; color: var(--fg-muted); }
+.jump-row-actions { display: flex; gap: 3px; }
+.jump-row-actions .icon-btn { width: 24px; height: 24px; font-size: 13px; }
+.jump-row .field { margin-bottom: 9px; }
+.jump-row .radio-row { margin-bottom: 9px; }
+.jump-row .check-row {
+  display: flex; align-items: center; gap: 6px; margin: 3px 0 6px;
+  color: var(--fg-muted); font-size: 11.5px; font-weight: 400; cursor: pointer;
+}
+.jump-row .check-row input { width: auto; margin: 0; padding: 0; accent-color: var(--accent); }
+.jump-row .form-error { min-height: 0; margin: 0 0 6px; }
+.jump-actions { margin-top: 8px; }
+.jump-route { font-family: var(--mono); word-break: break-word; }
 
 /* ---------- Toasts ---------- */
 #toasts { position: fixed; bottom: 38px; right: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 200; }

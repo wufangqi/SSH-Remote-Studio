@@ -36,7 +36,7 @@ App.connections = {
           el('div', { class: 'conn-sub' },
             `${c.username}@${c.host}:${c.port}`,
             Array.isArray(c.jump) && c.jump.length
-              ? ` · ${t('conn.via', { host: c.jump[c.jump.length - 1].host })}`
+              ? ` · ${t('conn.via', { host: c.jump.map((hop) => hop.host).join(' → ') })}`
               : '')),
         nFwd > 0 ? el('span', { class: 'conn-fwd-chip', title: t('mini.forwards') }, `${nFwd} ⇄`) : null,
         el('div', { class: 'conn-actions' },
@@ -155,6 +155,7 @@ App.connections = {
         App.state.forwards = [];
         $('#workspace').hidden = true;
         $('#welcome').hidden = false;
+        if (App.syncRestoreForwards) App.syncRestoreForwards();
       }
       App.setStatus(t('status.disconnected'));
     } catch (e) {
@@ -174,6 +175,7 @@ App.connections = {
         App.state.activeId = null;
         $('#workspace').hidden = true;
         $('#welcome').hidden = false;
+        if (App.syncRestoreForwards) App.syncRestoreForwards();
       }
       await this.refresh();
       App.toast(t('toast.connDeleted'), { type: 'success' });
@@ -277,17 +279,221 @@ App.connections = {
     const homeDir = el('input', { type: 'text', value: c.homeDir || '', placeholder: t('ph.homeDir') });
     const name = el('input', { type: 'text', value: c.name || '', placeholder: t('ph.name') });
 
-    // Jump hosts imported from ~/.ssh/config are shown read-only here; auth
-    // comes from the config (key path or agent). Clearing is explicit.
+    // Jump chain editor. Rows are ordered outermost-first (row 1 connects
+    // first), each hop owns its own credentials and a hop matches its stored
+    // secrets by identity on the backend, so blank fields keep them and the
+    // per-field clear checkboxes are the only way to drop one.
+    const MAX_JUMPS = 4;
     const jumps = Array.isArray(c.jump) ? c.jump : [];
-    const clearJumpChk = el('input', { type: 'checkbox' });
-    const jumpSection = jumps.length
-      ? el('div', { class: 'field' },
-        el('label', {}, t('conn.jump')),
-        el('div', { class: 'field-hint' },
-          jumps.map((h) => `${h.username}@${h.host}:${h.port}`).join(' → ')),
-        el('label', { class: 'check-row' }, clearJumpChk, el('span', {}, t('conn.jump.clear'))))
-      : null;
+    const jumpRows = [];
+    const jumpList = el('div', { class: 'jump-list' });
+    const jumpRoute = el('div', { class: 'field-hint jump-route' });
+    const addJumpBtn = el('button', {
+      type: 'button', class: 'ghost jump-add', onclick: () => addJump(),
+    }, t('conn.jump.add'));
+
+    const jumpSection = el('div', { class: 'field jump-section' },
+      el('label', {}, t('conn.jump')),
+      el('div', { class: 'field-hint' }, t('conn.jump.order')),
+      jumpList,
+      el('div', { class: 'jump-actions' }, addJumpBtn),
+      jumpRoute);
+    host.addEventListener('input', updateJumpRoute);
+    port.addEventListener('input', updateJumpRoute);
+
+    // Hop credentials are stored against (host, port, username) on the backend.
+    // Editing any of them creates a new identity whose old secret is removed on
+    // save, so the row must stop advertising the saved credential and ask for it
+    // again instead of succeeding with a blank field.
+    const jumpHostKey = (value) => {
+      const trimmed = String(value == null ? '' : value).trim();
+      const unbracketed = trimmed.startsWith('[') && trimmed.endsWith(']')
+        ? trimmed.slice(1, -1)
+        : trimmed;
+      return unbracketed.toLowerCase();
+    };
+    const jumpIdentity = (hostValue, portValue, usernameValue) =>
+      `${jumpHostKey(hostValue)}\u0000${Number(portValue) || 22}\u0000${String(usernameValue == null ? '' : usernameValue).trim().toLowerCase()}`;
+    const rowIdentity = (row) => jumpIdentity(row.host.value, row.port.value, row.username.value);
+    const savedRowIdentity = (row) => jumpIdentity(row.initial.host, row.initial.port, row.initial.username);
+
+    function forgetSavedJumpSecrets(row) {
+      if (row.identityChanged || rowIdentity(row) === savedRowIdentity(row)) return;
+      row.identityChanged = true;
+      row.hasSavedPassword = false;
+      row.hasSavedPassphrase = false;
+      row.hasSavedPrivateKey = false;
+      row.password.placeholder = t('ph.password');
+      row.passphrase.placeholder = t('ph.passphrase');
+      for (const [checkbox, field, clearRow] of [
+        [row.clearPwd, row.password, row.clearPwdRow],
+        [row.clearPass, row.passphrase, row.clearPassRow],
+        [row.clearKey, row.keyPath, row.clearKeyRow],
+      ]) {
+        checkbox.checked = false;
+        field.disabled = false;
+        if (clearRow) clearRow.hidden = true;
+      }
+    }
+
+    function updateJumpRoute() {
+      const parts = jumpRows.map((row) => {
+        const hopHost = row.host.value.trim() || '…';
+        const hopPort = String(row.port.value).trim() || '22';
+        const hopUser = row.username.value.trim();
+        return `${hopUser ? `${hopUser}@` : ''}${hopHost}:${hopPort}`;
+      });
+      parts.push(`${host.value.trim() || '…'}:${String(port.value).trim() || '22'}`);
+      jumpRoute.textContent = t('conn.jump.route', { route: parts.join(' → ') });
+    }
+
+    function updateJumpActions() {
+      addJumpBtn.disabled = jumpRows.length >= MAX_JUMPS;
+      jumpRows.forEach((row, index) => {
+        row.title.textContent = `${t('conn.jump')} ${index + 1}`;
+        row.up.disabled = index === 0;
+        row.down.disabled = index === jumpRows.length - 1;
+      });
+    }
+
+    function placeJumpRows() {
+      // append() moves an already-attached node, so replaying the array in
+      // order is the reorder operation in the real DOM.
+      for (const row of jumpRows) jumpList.append(row.root);
+    }
+
+    function moveJump(row, delta) {
+      const index = jumpRows.indexOf(row);
+      const next = index + delta;
+      if (index < 0 || next < 0 || next >= jumpRows.length) return;
+      [jumpRows[index], jumpRows[next]] = [jumpRows[next], jumpRows[index]];
+      placeJumpRows();
+      updateJumpActions();
+      updateJumpRoute();
+    }
+
+    function removeJump(row) {
+      const index = jumpRows.indexOf(row);
+      if (index < 0) return;
+      jumpRows.splice(index, 1);
+      if (typeof row.root.remove === 'function') row.root.remove();
+      updateJumpActions();
+      updateJumpRoute();
+    }
+
+    function selectJumpAuth(row, type) {
+      row.authType = type;
+      for (const k of Object.keys(row.sections)) {
+        row.sections[k].hidden = k !== type;
+        row.radios[k].classList.toggle('checked', k === type);
+      }
+    }
+
+    function addJump(initial = null) {
+      // Imported chains above the cap still render (so a hop can be removed),
+      // but the add button never grows one past four.
+      if (!initial && jumpRows.length >= MAX_JUMPS) { errLine.textContent = t('conn.jump.max'); return; }
+      const hop = initial || {};
+      const row = { initial: hop, authType: ['password', 'key', 'agent'].includes(hop.authType) ? hop.authType : 'password' };
+      row.identityChanged = false;
+      row.hasSavedPassword = !!hop.has_password;
+      row.hasSavedPassphrase = !!hop.has_passphrase;
+      row.hasSavedPrivateKey = !!hop.has_private_key;
+      row.host = el('input', { type: 'text', class: 'jump-host', value: hop.host || '', placeholder: t('ph.host') });
+      row.port = el('input', { type: 'number', class: 'jump-port', value: String(hop.port || 22), min: '1', max: '65535' });
+      row.username = el('input', { type: 'text', class: 'jump-username', value: hop.username || '', placeholder: t('ph.username') });
+      row.password = el('input', {
+        type: 'password', class: 'jump-password', value: '',
+        placeholder: hop.has_password ? t('ph.password.saved') : t('ph.password'),
+      });
+      row.keyPath = el('input', { type: 'text', class: 'jump-keypath', value: hop.privateKeyPath || '', placeholder: t('ph.keyPath') });
+      row.passphrase = el('input', {
+        type: 'password', class: 'jump-passphrase', value: '',
+        placeholder: hop.has_passphrase ? t('ph.passphrase.saved') : t('ph.passphrase'),
+      });
+      row.clearPwd = el('input', { type: 'checkbox', class: 'jump-clear-password' });
+      row.clearPass = el('input', { type: 'checkbox', class: 'jump-clear-passphrase' });
+      row.clearKey = el('input', { type: 'checkbox', class: 'jump-clear-key' });
+      row.clearPwd.addEventListener('change', () => {
+        row.password.disabled = row.clearPwd.checked;
+        if (row.clearPwd.checked) row.password.value = '';
+      });
+      row.clearPass.addEventListener('change', () => {
+        row.passphrase.disabled = row.clearPass.checked;
+        if (row.clearPass.checked) row.passphrase.value = '';
+      });
+      row.clearKey.addEventListener('change', () => {
+        row.keyPath.disabled = row.clearKey.checked;
+      });
+      row.error = el('div', { class: 'form-error jump-error' });
+      row.setError = (message) => { row.error.textContent = message || ''; };
+
+      const title = el('span', { class: 'jump-row-title' });
+      row.title = title;
+      row.up = el('button', {
+        type: 'button', class: 'icon-btn jump-up', title: t('conn.jump.up'), onclick: () => moveJump(row, -1),
+      }, '↑');
+      row.down = el('button', {
+        type: 'button', class: 'icon-btn jump-down', title: t('conn.jump.down'), onclick: () => moveJump(row, 1),
+      }, '↓');
+      const removeBtn = el('button', {
+        type: 'button', class: 'icon-btn danger jump-remove', title: t('conn.jump.remove'), onclick: () => removeJump(row),
+      }, icon('trash'));
+      const head = el('div', { class: 'jump-row-head' },
+        title,
+        el('div', { class: 'jump-row-actions' }, row.up, row.down, removeBtn));
+
+      row.clearPwdRow = hop.has_password
+        ? el('label', { class: 'check-row' }, row.clearPwd, el('span', {}, t('conn.clearPassword')))
+        : null;
+      row.clearPassRow = hop.has_passphrase
+        ? el('label', { class: 'check-row' }, row.clearPass, el('span', {}, t('conn.clearPassphrase')))
+        : null;
+      row.clearKeyRow = hop.has_private_key
+        ? el('label', { class: 'check-row' }, row.clearKey, el('span', {}, t('conn.clearPrivateKey')))
+        : null;
+      const passwordSection = el('div', { class: 'field' },
+        el('label', {}, t('conn.jump.password')),
+        row.password,
+        row.clearPwdRow);
+      const keySection = el('div', {},
+        el('div', { class: 'field' }, el('label', {}, t('conn.jump.keyPath')), row.keyPath),
+        el('div', { class: 'field' },
+          el('label', {}, t('conn.jump.passphrase')),
+          row.passphrase,
+          row.clearPassRow),
+        row.clearKeyRow);
+      const agentSection = el('div', { class: 'field-hint', style: 'margin-bottom:9px' }, t('agent.hint'));
+      row.sections = { password: passwordSection, key: keySection, agent: agentSection };
+      row.radios = {};
+      const radioRow = el('div', { class: 'radio-row' });
+      const authLabels = { password: t('auth.password'), key: t('auth.key'), agent: t('conn.jump.agent') };
+      for (const k of ['password', 'key', 'agent']) {
+        const label = el('label', { class: `jump-auth jump-auth-${k}` }, authLabels[k]);
+        label.addEventListener('click', () => selectJumpAuth(row, k));
+        row.radios[k] = label;
+        radioRow.append(label);
+      }
+
+      const body = el('div', {},
+        el('div', { class: 'field-row' },
+          el('div', { class: 'field', style: 'flex:2' }, el('label', {}, t('conn.jump.host')), row.host),
+          el('div', { class: 'field' }, el('label', {}, t('conn.jump.port')), row.port)),
+        el('div', { class: 'field' }, el('label', {}, t('conn.jump.username')), row.username),
+        el('div', { class: 'field' }, el('label', {}, t('conn.jump.auth')), radioRow),
+        passwordSection, keySection, agentSection,
+        row.error);
+      row.root = el('div', { class: 'jump-row' }, head, body);
+
+      row.host.addEventListener('input', () => { forgetSavedJumpSecrets(row); updateJumpRoute(); });
+      row.port.addEventListener('input', () => { forgetSavedJumpSecrets(row); updateJumpRoute(); });
+      row.username.addEventListener('input', () => { forgetSavedJumpSecrets(row); updateJumpRoute(); });
+      selectJumpAuth(row, row.authType);
+      jumpRows.push(row);
+      jumpList.append(row.root);
+      updateJumpActions();
+      updateJumpRoute();
+    }
 
     const authType = c.authType || 'password';
     const password = el('input', { type: 'password', value: '', placeholder: c.has_password ? t('ph.password.saved') : t('ph.password') });
@@ -372,7 +578,13 @@ App.connections = {
       radioRow.append(lbl);
     }
 
-    const errLine = el('div', { class: 'form-error' });
+    const errLine = el('div', { class: 'form-error conn-form-error' });
+    // Imported hops become editable rows; a profile above the cap still opens
+    // (so the user can delete one) but every save is rejected until it fits.
+    jumps.forEach((hop) => addJump(hop));
+    updateJumpActions();
+    if (jumps.length > MAX_JUMPS) errLine.textContent = t('conn.jump.max');
+
     const body = el('div', {},
       el('div', { class: 'field' }, el('label', {}, t('conn.name')), name),
       el('div', { class: 'field-row' },
@@ -389,6 +601,28 @@ App.connections = {
       errLine);
     selectAuth(authType);
 
+    const gatherJump = (row) => {
+      const hop = {
+        host: row.host.value.trim(),
+        port: Number(row.port.value) || 22,
+        username: row.username.value.trim(),
+        authType: row.authType,
+        privateKeyPath: row.keyPath.value.trim(),
+      };
+      // Undefined keeps the stored credential, null (bridge: clear*) removes
+      // it and a string replaces it.
+      if (row.authType === 'password') {
+        if (row.clearPwd.checked) hop.password = null;
+        else if (row.password.value) hop.password = row.password.value;
+      } else if (row.clearPwd.checked) hop.password = null;
+      if (row.authType === 'key') {
+        if (row.clearPass.checked) hop.passphrase = null;
+        else if (row.passphrase.value) hop.passphrase = row.passphrase.value;
+      } else if (row.clearPass.checked) hop.passphrase = null;
+      if (row.clearKey.checked) hop.privateKey = null;
+      return hop;
+    };
+
     const gather = () => {
       const type = Object.keys(radios).find((k) => radios[k].classList.contains('checked')) || 'password';
       const conn = {
@@ -397,7 +631,7 @@ App.connections = {
         homeDir: homeDir.value.trim() || null,
         hostKeyPolicy: hostKeyPolicy.value,
       };
-      if (jumps.length && !clearJumpChk.checked) conn.jump = jumps;
+      if (jumpRows.length) conn.jump = jumpRows.map(gatherJump);
       if (type === 'password') {
         if (clearPwdChk.checked) conn.password = null;
         else if (password.value) conn.password = password.value;
@@ -417,10 +651,58 @@ App.connections = {
       return conn;
     };
 
+    const validateJumpRows = () => {
+      if (jumpRows.length > MAX_JUMPS) return t('conn.jump.max');
+      const targetHost = jumpHostKey(host.value);
+      const targetPort = Number(port.value);
+      for (let i = 0; i < jumpRows.length; i += 1) {
+        const row = jumpRows[i];
+        const previous = i > 0 ? jumpRows[i - 1] : null;
+        const hopHost = row.host.value.trim();
+        const hopPort = Number(row.port.value);
+        // A saved credential belongs to the row's original (host, port, user).
+        // Compare current values, not just the imported flags, so a row edited
+        // without firing an input event still cannot save with a blank secret.
+        // Once an edit did change the identity, re-entry stays required even if
+        // the user types the original values back.
+        const identityKept = !row.identityChanged
+          && jumpIdentity(hopHost, hopPort, row.username.value)
+            === jumpIdentity(row.initial.host, row.initial.port, row.initial.username);
+        const keepsPassword = identityKept && row.initial.has_password && !row.clearPwd.checked;
+        const keepsKey = identityKept && row.initial.has_private_key && !row.clearKey.checked;
+        row.setError('');
+        if (!hopHost) row.setError(t('conn.jump.error.host'));
+        else if (!row.username.value.trim()) row.setError(t('conn.jump.error.username'));
+        else if (!Number.isInteger(hopPort) || hopPort < 1 || hopPort > 65535) row.setError(t('conn.jump.error.port'));
+        else if (row.authType === 'password' && !row.password.value && !keepsPassword) row.setError(t('conn.jump.error.password'));
+        else if (row.authType === 'key' && !row.keyPath.value.trim() && !keepsKey) row.setError(t('conn.jump.error.key'));
+        if (!row.error.textContent) {
+          const sameTarget = jumpHostKey(hopHost) === targetHost && hopPort === targetPort;
+          // Adjacent duplicates are repeated logins, not merely repeated
+          // endpoints: the same host/port under another user is a valid hop.
+          const samePrevious = previous
+            && jumpHostKey(hopHost) === jumpHostKey(previous.host.value)
+            && hopPort === Number(previous.port.value)
+            && row.username.value.trim().toLowerCase() === previous.username.value.trim().toLowerCase();
+          if (sameTarget || samePrevious) row.setError(t('conn.jump.loop'));
+        }
+        if (row.error.textContent) return row.error.textContent;
+      }
+      return null;
+    };
+
     const save = async (close, thenConnect) => {
+      errLine.textContent = '';
+      const targetPort = Number(port.value);
+      if (!host.value.trim()) { errLine.textContent = t('err.host'); return; }
+      if (!username.value.trim()) { errLine.textContent = t('err.username'); return; }
+      if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+        errLine.textContent = t('err.port');
+        return;
+      }
+      const jumpProblem = validateJumpRows();
+      if (jumpProblem) { errLine.textContent = jumpProblem; return; }
       const conn = gather();
-      if (!conn.host) { errLine.textContent = t('err.host'); return; }
-      if (!conn.username) { errLine.textContent = t('err.username'); return; }
       try {
         const saved = await window.api.connections.save(conn);
         await App.connections.refresh();
@@ -435,7 +717,7 @@ App.connections = {
     App.modal({
       title: isEdit ? t('conn.edit') : t('conn.new'),
       body,
-      width: 480,
+      width: 560,
       buttons: [
         { label: t('cancel'), class: 'ghost', onClick: (close) => close() },
         { label: t('conn.save'), class: 'ghost', onClick: (close) => save(close, false) },

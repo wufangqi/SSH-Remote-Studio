@@ -1,12 +1,16 @@
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use serde::Deserialize;
 use srs_tauri::commands::{self, AppState};
 use srs_tauri::secrets;
-use srs_tauri::{smoke_configure_store, ConnectRequest, ConnectionInput, ForwardDefinition};
+use srs_tauri::{
+    smoke_configure_store, smoke_connect_request, ConnectRequest, ConnectionInput,
+    ForwardDefinition, JumpConnect, JumpHost, JumpHostInput,
+};
 use srs_tauri::{smoke_delete_hostkey, smoke_hostkey_exists, smoke_overwrite_hostkey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -16,12 +20,28 @@ struct Endpoint {
     host: String,
     port: u16,
     username: String,
+    password: String,
     #[serde(rename = "echoPort")]
     echo_port: u16,
     #[serde(rename = "userPrivateKey")]
     user_private_key: String,
     #[serde(rename = "rsaUserPrivateKey", default)]
     rsa_user_private_key: String,
+    /// ProxyJump hops, outermost first. Each hop is an independent SSH server
+    /// with its own credentials and host key.
+    #[serde(default)]
+    jumps: Vec<JumpEndpoint>,
+    root: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JumpEndpoint {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    #[serde(rename = "userPrivateKey")]
+    user_private_key: String,
     root: String,
 }
 
@@ -33,8 +53,23 @@ impl Drop for ServerProcess {
     }
 }
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Debug builds keep the whole suite in one flat async state machine, and
+    // Windows starts the process with a 1 MiB main-thread stack. The suite is
+    // large enough to overflow it, so poll it on a thread with a known stack
+    // instead of relaxing any assertion.
+    std::thread::Builder::new()
+        .name("smoke-suite".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| run().map_err(|error| error.to_string()))?
+        .join()
+        .map_err(|_| "smoke suite thread panicked")?
+        .map_err(|message| -> Box<dyn std::error::Error> { message.into() })?;
+    Ok(())
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let wrapper = manifest.join("../smoke-server.js");
     let mut child = ServerProcess(
@@ -53,7 +88,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let unique = format!("srs-tauri:smoke:{}:{}", std::process::id(), endpoint.port);
     let _ = secrets::delete(&unique);
     let _ = smoke_delete_hostkey(&endpoint.host, endpoint.port);
-    let state = AppState::default();
+    for jump in &endpoint.jumps {
+        let _ = smoke_delete_hostkey(&jump.host, jump.port);
+    }
+    let state = Arc::new(AppState::default());
     let store_dir = std::env::temp_dir().join(format!(
         "srs-tauri-smoke-store-{}-{}",
         std::process::id(),
@@ -76,8 +114,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = secrets::delete(&unique);
     let _ = smoke_delete_hostkey(&endpoint.host, endpoint.port);
+    for jump in &endpoint.jumps {
+        let _ = smoke_delete_hostkey(&jump.host, jump.port);
+    }
     drop(child);
     let _ = std::fs::remove_dir_all(&endpoint.root);
+    for jump in &endpoint.jumps {
+        let _ = std::fs::remove_dir_all(&jump.root);
+    }
     let _ = std::fs::remove_dir_all(&store_dir);
     let evidence = serde_json::json!({
         "status": if result.is_ok() { "pass" } else { "fail" },
@@ -127,7 +171,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "tunnel_stop_terminates_active_connection",
             "disconnect_terminates_active_connection",
             "disconnect_start_race_no_orphans",
-            "closed_session_reaped_and_reconnectable"
+            "closed_session_reaped_and_reconnectable",
+            "remote_forward_auto_port_echo",
+            "remote_forward_stop_releases_port",
+            "remote_forward_fixed_port",
+            "remote_forward_reject_policy_error",
+            "remote_forward_proxyjump_chain",
+            "remote_forward_disconnect_cleanup",
+            "dynamic_socks_ipv4_and_domain_echo",
+            "dynamic_socks_missing_no_auth_method",
+            "dynamic_socks_rejects_unsupported_command",
+            "dynamic_socks_rejects_unsupported_address_type",
+            "dynamic_socks_target_refused",
+            "dynamic_socks_traffic_payload_only",
+            "dynamic_socks_auto_port_and_idempotent_start",
+            "dynamic_socks_stop_releases_port",
+            "dynamic_socks_proxyjump_chain",
+            "dynamic_socks_disconnect_cleanup",
+            "forward_restore_on_reconnect",
+            "forward_restore_disabled",
+            "jump_one_hop_sftp_exec",
+            "jump_two_hop_chain",
+            "jump_key_auth",
+            "jump_wrong_password_names_hop",
+            "jump_host_key_per_hop",
+            "jump_failure_no_session",
+            "jump_disconnect_teardown",
+            "jump_credentials_persisted_no_plaintext",
+            "jump_validation_limits",
+            "jump_clear_password"
         ]
     });
     println!("{}", serde_json::to_string_pretty(&evidence)?);
@@ -136,7 +208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn smoke(
-    state: &AppState,
+    state: &Arc<AppState>,
     endpoint: &Endpoint,
     credential_name: &str,
     store_dir: &std::path::Path,
@@ -1080,6 +1152,22 @@ async fn smoke(
         .any(|entry| entry.name == "hello.txt"));
     commands::ssh_disconnect(state, rsa_id).await?;
 
+    // ---- ProxyJump: a real multi-hop chain against independent SSH servers ----
+    // Kept on the heap: this suite is large enough that an inline nested
+    // future exhausts the debug-build stack of the whole smoke harness.
+    Box::pin(smoke_jumps(state, endpoint, store_dir)).await?;
+
+    // ---- Remote (-R): real server-bound listeners ----
+    // The async block keeps the concrete future inside the boxed state machine;
+    // a bare Box::pin would first materialize it on this large stack frame.
+    Box::pin(async { smoke_remote_forwards(state, endpoint, control).await }).await?;
+
+    // ---- Dynamic (-D): a local SOCKS5 listener that dials through the session ----
+    Box::pin(async { smoke_dynamic_forwards(state, endpoint, control).await }).await?;
+
+    // ---- Restore: saved local/remote/dynamic forwards come back on reconnect ----
+    Box::pin(async { smoke_forward_restore(state, endpoint).await }).await?;
+
     // B1: an RSA-2048 OpenSSH key is ~1800 characters (~3600 UTF-16 bytes) and
     // cannot fit the 2560-byte Windows credential blob. It must survive the
     // normal save path through the DPAPI-encrypted overflow store, stay out of
@@ -1416,6 +1504,1315 @@ async fn smoke(
 
     commands::credential_delete(credential_name)?;
     assert!(!commands::credential_exists(credential_name)?);
+    Ok(())
+}
+
+fn jump_host(jump: &JumpEndpoint, auth_type: &str) -> JumpHost {
+    JumpHost {
+        host: jump.host.clone(),
+        port: jump.port,
+        username: jump.username.clone(),
+        auth_type: auth_type.into(),
+        private_key_path: String::new(),
+        agent: String::new(),
+        has_password: auth_type == "password",
+        has_passphrase: false,
+        has_private_key: auth_type == "key",
+    }
+}
+
+fn password_hop(jump: &JumpEndpoint) -> JumpConnect {
+    JumpConnect {
+        hop: jump_host(jump, "password"),
+        password: jump.password.clone(),
+        passphrase: String::new(),
+        private_key: String::new(),
+    }
+}
+
+fn wrong_password_hop(jump: &JumpEndpoint) -> JumpConnect {
+    JumpConnect {
+        password: "srs-wrong-jump-password".into(),
+        ..password_hop(jump)
+    }
+}
+
+fn key_hop(jump: &JumpEndpoint) -> JumpConnect {
+    JumpConnect {
+        hop: jump_host(jump, "key"),
+        password: String::new(),
+        passphrase: String::new(),
+        private_key: jump.user_private_key.clone(),
+    }
+}
+
+fn named_hop(host: &str, port: u16) -> JumpConnect {
+    JumpConnect {
+        hop: JumpHost {
+            host: host.into(),
+            port,
+            username: "jump".into(),
+            auth_type: "password".into(),
+            private_key_path: String::new(),
+            agent: String::new(),
+            has_password: true,
+            has_passphrase: false,
+            has_private_key: false,
+        },
+        password: "srs-validation-password".into(),
+        passphrase: String::new(),
+        private_key: String::new(),
+    }
+}
+
+fn jump_request(endpoint: &Endpoint, jumps: Vec<JumpConnect>, policy: &str) -> ConnectRequest {
+    ConnectRequest {
+        host: endpoint.host.clone(),
+        port: endpoint.port,
+        username: endpoint.username.clone(),
+        auth_type: "password".into(),
+        password: endpoint.password.clone(),
+        jump: jumps,
+        host_key_policy: policy.into(),
+        ..Default::default()
+    }
+}
+
+fn jump_input(jump: &JumpEndpoint, password: Option<&str>) -> JumpHostInput {
+    JumpHostInput {
+        host: jump.host.clone(),
+        port: jump.port,
+        username: jump.username.clone(),
+        auth_type: "password".into(),
+        private_key_path: String::new(),
+        agent: String::new(),
+        password: password.map(str::to_string),
+        passphrase: None,
+        private_key: None,
+        clear_password: false,
+        clear_passphrase: false,
+        clear_private_key: false,
+    }
+}
+
+fn clear_jump_input(jump: &JumpEndpoint) -> JumpHostInput {
+    JumpHostInput {
+        clear_password: true,
+        ..jump_input(jump, None)
+    }
+}
+
+fn jump_profile(endpoint: &Endpoint, name: &str, jump: JumpHostInput) -> ConnectionInput {
+    ConnectionInput {
+        id: String::new(),
+        name: name.into(),
+        host: endpoint.host.clone(),
+        port: endpoint.port,
+        username: endpoint.username.clone(),
+        auth_type: "password".into(),
+        private_key_path: String::new(),
+        agent: String::new(),
+        host_key_policy: "accept".into(),
+        home_dir: String::new(),
+        jump: vec![jump],
+        restore_forwards: None,
+        forwards: None,
+        password: Some(endpoint.password.clone()),
+        passphrase: None,
+        private_key: None,
+        clear_password: false,
+        clear_passphrase: false,
+        clear_private_key: false,
+    }
+}
+
+/// SFTP and exec must both ride the final handle, which travels the chain.
+async fn assert_chain_reaches_target(
+    state: &AppState,
+    id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let entries = commands::sftp_list(state, id.to_string(), "/".into()).await?;
+    assert!(
+        entries.iter().any(|entry| entry.name == "hello.txt"),
+        "SFTP must list the target through the chain"
+    );
+    let echoed = commands::exec(state, id.to_string(), "echo jump-exec".into(), None, None).await?;
+    assert_eq!(echoed.stdout, "jump-exec\n");
+    assert_eq!(echoed.code, Some(0));
+    // The target session runs over the hop's direct-tcpip ChannelStream. A
+    // payload larger than one SSH channel window (2 MiB) proves the nested
+    // stream keeps flowing after the window is replenished instead of stalling
+    // or truncating mid-chain.
+    let bulk = commands::exec(
+        state,
+        id.to_string(),
+        "yes 3145728".into(),
+        None,
+        Some(4 * 1024 * 1024),
+    )
+    .await?;
+    assert_eq!(bulk.code, Some(0));
+    assert!(
+        !bulk.truncated,
+        "a 3 MiB exec payload must arrive complete through the chain"
+    );
+    assert_eq!(bulk.stdout.len(), 3 * 1024 * 1024);
+    Ok(())
+}
+
+/// ProxyJump coverage against independent SSH servers: one and two hops,
+/// per-hop key authentication and host keys, failure isolation, persistence
+/// without plaintext, teardown/reconnect and structural validation.
+async fn smoke_jumps(
+    state: &AppState,
+    endpoint: &Endpoint,
+    store_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        endpoint.jumps.len(),
+        2,
+        "the fixture must expose two independent jump hosts"
+    );
+    let jump_one = &endpoint.jumps[0];
+    let jump_two = &endpoint.jumps[1];
+
+    // A single hop carries SFTP and exec. The hop pins its own host key while
+    // the target keeps its own.
+    let one_hop = commands::session_connect(
+        state,
+        jump_request(endpoint, vec![password_hop(jump_one)], "tofu"),
+    )
+    .await?;
+    assert_chain_reaches_target(state, &one_hop).await?;
+    assert!(
+        smoke_hostkey_exists(&jump_one.host, jump_one.port)?,
+        "a jump host must pin its own host key"
+    );
+    assert!(smoke_hostkey_exists(&endpoint.host, endpoint.port)?);
+    commands::ssh_disconnect(state, one_hop.clone()).await?;
+    assert!(!state.connections.lock().await.contains_key(&one_hop));
+
+    // Two hops, outermost first. An inner credential failure is reported as
+    // Jump host 2 (which is only reachable through hop 1), an outer one as
+    // Jump host 1 without ever contacting hop 2.
+    let two_hop = commands::session_connect(
+        state,
+        jump_request(
+            endpoint,
+            vec![password_hop(jump_one), password_hop(jump_two)],
+            "tofu",
+        ),
+    )
+    .await?;
+    assert_chain_reaches_target(state, &two_hop).await?;
+    assert!(
+        smoke_hostkey_exists(&jump_two.host, jump_two.port)?,
+        "the inner hop must pin its own host key too"
+    );
+    let inner_wrong = commands::session_connect(
+        state,
+        jump_request(
+            endpoint,
+            vec![password_hop(jump_one), wrong_password_hop(jump_two)],
+            "tofu",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(inner_wrong.contains("Jump host 2"), "{inner_wrong}");
+    assert!(
+        inner_wrong.contains(&format!("{}:{}", jump_two.host, jump_two.port)),
+        "{inner_wrong}"
+    );
+    let outer_wrong = commands::session_connect(
+        state,
+        jump_request(
+            endpoint,
+            vec![wrong_password_hop(jump_one), password_hop(jump_two)],
+            "tofu",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(outer_wrong.contains("Jump host 1"), "{outer_wrong}");
+    assert!(
+        !outer_wrong.contains("Jump host 2"),
+        "the chain must stop at the first rejected hop: {outer_wrong}"
+    );
+    commands::ssh_disconnect(state, two_hop).await?;
+
+    // A hop authenticates with its own key, not the target's credentials.
+    let key_hop_id = commands::session_connect(
+        state,
+        jump_request(endpoint, vec![key_hop(jump_one)], "tofu"),
+    )
+    .await?;
+    assert_chain_reaches_target(state, &key_hop_id).await?;
+    commands::ssh_disconnect(state, key_hop_id).await?;
+
+    // A wrong hop password is an authentication failure that names the hop.
+    let wrong_password = commands::session_connect(
+        state,
+        jump_request(endpoint, vec![wrong_password_hop(jump_one)], "tofu"),
+    )
+    .await
+    .unwrap_err();
+    assert!(wrong_password.contains("Jump host 1"), "{wrong_password}");
+    assert!(
+        wrong_password.contains(&format!("{}:{}", jump_one.host, jump_one.port)),
+        "{wrong_password}"
+    );
+    assert!(
+        wrong_password.to_lowercase().contains("authentication"),
+        "a rejected hop credential must be an authentication error: {wrong_password}"
+    );
+
+    // Each hop verifies its own host key. Tampering with the hop pin fails the
+    // chain before the target is contacted, so no target key gets written.
+    smoke_delete_hostkey(&endpoint.host, endpoint.port)?;
+    smoke_overwrite_hostkey(&jump_one.host, jump_one.port, "SHA256:deliberately-changed")?;
+    let tampered = commands::session_connect(
+        state,
+        jump_request(endpoint, vec![password_hop(jump_one)], "tofu"),
+    )
+    .await
+    .unwrap_err();
+    assert!(tampered.contains("Jump host 1"), "{tampered}");
+    assert!(tampered.to_lowercase().contains("host key"), "{tampered}");
+    assert!(
+        !smoke_hostkey_exists(&endpoint.host, endpoint.port)?,
+        "a rejected hop must not pin the target"
+    );
+    smoke_delete_hostkey(&jump_one.host, jump_one.port)?;
+
+    // A failed chain must leave neither a registry entry nor an active session.
+    let failing = commands::connection_save(
+        state,
+        jump_profile(
+            endpoint,
+            "Smoke jump failure",
+            jump_input(jump_one, Some("srs-wrong-jump-password")),
+        ),
+    )?;
+    let failure = commands::session_connect(
+        state,
+        ConnectRequest {
+            connection_id: failing.id.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(failure.contains("Jump host 1"), "{failure}");
+    assert!(!state.connections.lock().await.contains_key(&failing.id));
+    assert!(
+        !active_sessions(store_dir)?
+            .iter()
+            .any(|id| id == &failing.id),
+        "a failed chain must not be recorded as active"
+    );
+    assert!(commands::connection_delete(state, failing.id.clone()).await?);
+
+    // Persisted hop credentials: the password lives in the credential store,
+    // never in config.json, and the restart request reads it back.
+    let saved = commands::connection_save(
+        state,
+        jump_profile(
+            endpoint,
+            "Smoke persisted jump",
+            jump_input(jump_one, Some(&jump_one.password)),
+        ),
+    )?;
+    assert!(saved.jump[0].has_password);
+    let config_text = std::fs::read_to_string(store_dir.join("config.json"))?;
+    assert!(
+        !config_text.contains(&jump_one.password),
+        "a jump password leaked into config.json"
+    );
+    let request = smoke_connect_request(state, &saved.id)?;
+    assert_eq!(request.jump.len(), 1);
+    assert_eq!(request.jump[0].password, jump_one.password);
+    assert_eq!(request.password, endpoint.password);
+    let persisted = commands::session_connect(state, request).await?;
+    assert_eq!(persisted, saved.id);
+    assert_chain_reaches_target(state, &persisted).await?;
+    assert_eq!(session_state(state, &persisted).await?, "connected");
+    assert!(active_sessions(store_dir)?
+        .iter()
+        .any(|id| id == &persisted));
+
+    // Disconnect closes the whole chain: no registry entry, not active, and the
+    // same profile connects again with its stored hop credential.
+    commands::ssh_disconnect(state, persisted.clone()).await?;
+    assert_eq!(session_state(state, &persisted).await?, "disconnected");
+    assert!(!state.connections.lock().await.contains_key(&persisted));
+    assert!(
+        !active_sessions(store_dir)?
+            .iter()
+            .any(|id| id == &persisted),
+        "a disconnected chain must leave activeSessions"
+    );
+    let reconnected = commands::session_connect(
+        state,
+        ConnectRequest {
+            connection_id: saved.id.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(reconnected, persisted);
+    assert_eq!(
+        state
+            .connections
+            .lock()
+            .await
+            .get(&reconnected)
+            .map(|connection| connection.jumps.len()),
+        Some(1),
+        "a reconnected session must own its hop"
+    );
+    assert_chain_reaches_target(state, &reconnected).await?;
+
+    // Restart recovery rebuilds the chain from the stored request.
+    let restored = Arc::new(AppState::default());
+    smoke_configure_store(&restored, store_dir)?;
+    commands::restore_sessions(restored.clone()).await;
+    assert!(
+        restored.connections.lock().await.contains_key(&saved.id),
+        "restart recovery must rebuild the ProxyJump chain"
+    );
+    assert_chain_reaches_target(&restored, &saved.id).await?;
+    commands::ssh_disconnect(&restored, saved.id.clone()).await?;
+    commands::ssh_disconnect(state, reconnected).await?;
+    assert!(commands::connection_delete(state, saved.id.clone()).await?);
+
+    // Structural validation runs before any socket is opened.
+    let too_many = (1..=5)
+        .map(|index| named_hop(&format!("hop{index}.example.com"), 22))
+        .collect::<Vec<_>>();
+    let error = commands::session_connect(state, jump_request(endpoint, too_many, "accept"))
+        .await
+        .unwrap_err();
+    assert!(error.contains("must not exceed"), "{error}");
+    let self_loop = commands::session_connect(
+        state,
+        jump_request(
+            endpoint,
+            vec![named_hop(&endpoint.host, endpoint.port)],
+            "accept",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        self_loop.contains("Jump host 1") && self_loop.contains("target"),
+        "{self_loop}"
+    );
+    let mut empty = named_hop("", 22);
+    empty.hop.username = String::new();
+    let empty_error =
+        commands::session_connect(state, jump_request(endpoint, vec![empty], "accept"))
+            .await
+            .unwrap_err();
+    assert!(
+        empty_error.contains("Jump host 1") && empty_error.contains("must not be empty"),
+        "{empty_error}"
+    );
+    let port_error = commands::session_connect(
+        state,
+        jump_request(
+            endpoint,
+            vec![named_hop("bastion.example.com", 0)],
+            "accept",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        port_error.contains("Jump host 1") && port_error.contains("must be between"),
+        "{port_error}"
+    );
+
+    // Clearing the stored hop password makes the next connect fail at hop 1
+    // instead of silently reusing the removed credential.
+    let clear_saved = commands::connection_save(
+        state,
+        jump_profile(
+            endpoint,
+            "Smoke cleared jump",
+            jump_input(jump_one, Some(&jump_one.password)),
+        ),
+    )?;
+    let mut update = jump_profile(endpoint, "Smoke cleared jump", clear_jump_input(jump_one));
+    update.id = clear_saved.id.clone();
+    update.password = None;
+    let cleared = commands::connection_save(state, update)?;
+    assert!(!cleared.jump[0].has_password);
+    let cleared_error = commands::session_connect(
+        state,
+        ConnectRequest {
+            connection_id: cleared.id.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(cleared_error.contains("Jump host 1"), "{cleared_error}");
+    assert!(
+        cleared_error.to_lowercase().contains("authentication"),
+        "{cleared_error}"
+    );
+    assert!(!state.connections.lock().await.contains_key(&cleared.id));
+    assert!(commands::connection_delete(state, cleared.id.clone()).await?);
+    Ok(())
+}
+
+fn remote_profile(
+    endpoint: &Endpoint,
+    name: &str,
+    forwards: Vec<ForwardDefinition>,
+) -> ConnectionInput {
+    ConnectionInput {
+        id: String::new(),
+        name: name.into(),
+        host: endpoint.host.clone(),
+        port: endpoint.port,
+        username: endpoint.username.clone(),
+        auth_type: "password".into(),
+        private_key_path: String::new(),
+        agent: String::new(),
+        host_key_policy: "accept".into(),
+        home_dir: String::new(),
+        jump: Vec::new(),
+        restore_forwards: None,
+        forwards: Some(forwards),
+        password: Some(endpoint.password.clone()),
+        passphrase: None,
+        private_key: None,
+        clear_password: false,
+        clear_passphrase: false,
+        clear_private_key: false,
+    }
+}
+
+async fn forward_view(
+    state: &AppState,
+    connection_id: &str,
+    forward_id: &str,
+) -> Result<srs_tauri::ForwardView, String> {
+    commands::forwards_list(state, connection_id.to_string())
+        .await?
+        .into_iter()
+        .find(|view| view.definition.id == forward_id)
+        .ok_or_else(|| format!("forward {forward_id} is missing from forwards_list"))
+}
+
+/// Poll one forward until `ready` holds. Byte counters and the connection count
+/// are updated by the forwarding tasks, so they are asserted after a bounded
+/// wait instead of racing the first scheduled poll.
+async fn wait_forward_view<F>(
+    state: &AppState,
+    connection_id: &str,
+    forward_id: &str,
+    ready: F,
+) -> Result<srs_tauri::ForwardView, String>
+where
+    F: Fn(&srs_tauri::ForwardView) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = forward_view(state, connection_id, forward_id).await?;
+        if ready(&view) {
+            return Ok(view);
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!(
+                "forward {forward_id} never reached the expected state: {view:?}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_port_released(port: u16) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => {
+                drop(listener);
+                return Ok(());
+            }
+            Err(error) => {
+                if tokio::time::Instant::now() > deadline {
+                    return Err(format!("port {port} was never released: {error}").into());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+/// Connect to a server-bound (-R) listener and expect a byte-exact echo. The
+/// fixture's echo service replies with what it received, so this proves the
+/// whole path: listener -> forwarded-tcpip -> handler -> destination.
+async fn remote_echo(port: u16, payload: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await??;
+    stream.write_all(payload).await?;
+    let mut echoed = vec![0; payload.len()];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed)).await??;
+    Ok(echoed)
+}
+
+fn free_loopback_port() -> Result<u16, Box<dyn std::error::Error>> {
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+    Ok(port)
+}
+
+/// Remote (-R) coverage against a real fixture listener: an ephemeral port, a
+/// fixed port, the strict duplicate-bind policy, a ProxyJump chain and the
+/// disconnect cleanup path. Every listener is a real TCP socket on loopback, so
+/// a refused channel or a leaked bind fails the run instead of passing silently.
+async fn smoke_remote_forwards(
+    state: &AppState,
+    endpoint: &Endpoint,
+    control: &mut ChildStdin,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixed_port = free_loopback_port()?;
+    let auto = ForwardDefinition {
+        id: "fwd-remote-auto".into(),
+        kind: "remote".into(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        dest_host: endpoint.host.clone(),
+        dest_port: endpoint.echo_port,
+        group: "smoke".into(),
+    };
+    let fixed = ForwardDefinition {
+        id: "fwd-remote-fixed".into(),
+        kind: "remote".into(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: fixed_port,
+        dest_host: endpoint.host.clone(),
+        dest_port: endpoint.echo_port,
+        group: "smoke".into(),
+    };
+    // A second definition aimed at the same address:port. The strict policy of
+    // the fixture refuses the duplicate bind exactly like a real sshd.
+    let duplicate = ForwardDefinition {
+        id: "fwd-remote-duplicate".into(),
+        ..fixed.clone()
+    };
+    let profile = commands::connection_save(
+        state,
+        remote_profile(
+            endpoint,
+            "Smoke remote forwards",
+            vec![auto.clone(), fixed.clone(), duplicate.clone()],
+        ),
+    )?;
+    let id = commands::session_connect(
+        state,
+        ConnectRequest {
+            connection_id: profile.id.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    // Ephemeral bind: the server assigns the port, the view reports it while the
+    // persisted value stays 0, and a second start is idempotent.
+    let started = commands::forward_start(state, id.clone(), auto.id.clone()).await?;
+    assert_eq!(started.status, "active");
+    assert_eq!(started.configured_bind_port, 0);
+    assert_eq!(started.max_attempts, 5);
+    assert!(started.error.is_none() && started.error_code.is_none());
+    let auto_port = started.definition.bind_port;
+    assert_ne!(auto_port, 0, "a bindPort=0 forward must report its port");
+    let repeated = commands::forward_start(state, id.clone(), auto.id.clone()).await?;
+    assert_eq!(
+        repeated.definition.bind_port, auto_port,
+        "a repeated start must reuse the live bind instead of asking for another port"
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", auto_port)).await?;
+    stream.write_all(b"remote-auto\n").await?;
+    let mut echoed = vec![0; 12];
+    stream.read_exact(&mut echoed).await?;
+    assert_eq!(&echoed, b"remote-auto\n");
+    let live = wait_forward_view(state, &id, &auto.id, |view| {
+        view.connections >= 1 && view.bytes_up >= 12 && view.bytes_down >= 12
+    })
+    .await?;
+    assert_eq!(live.definition.bind_port, auto_port);
+    assert_eq!(live.configured_bind_port, 0);
+    drop(stream);
+
+    // Stop releases the server-side listener, so the exact port becomes
+    // bindable again and the row falls back to its configured (persisted) port.
+    commands::tunnel_stop(state, auto.id.clone()).await?;
+    let stopped = forward_view(state, &id, &auto.id).await?;
+    assert_eq!(stopped.status, "stopped");
+    assert_eq!(stopped.definition.bind_port, 0);
+    assert_eq!(stopped.connections, 0);
+    wait_port_released(auto_port).await?;
+
+    // A fixed port binds as requested and carries traffic.
+    let view = commands::forward_start(state, id.clone(), fixed.id.clone()).await?;
+    assert_eq!(view.definition.bind_port, fixed_port);
+    assert_eq!(view.configured_bind_port, fixed_port);
+    assert_eq!(
+        remote_echo(fixed_port, b"remote-fixed").await?,
+        b"remote-fixed"
+    );
+
+    // Strict duplicate-bind policy: the second definition is refused with the
+    // `forward` code, the row stays stopped and explains itself, and the
+    // original forward keeps serving.
+    write_control(control, "remotepolicy reject");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let rejection = loop {
+        match commands::forward_start(state, id.clone(), duplicate.id.clone()).await {
+            Ok(view) => {
+                // The control line had not been applied yet (or the bind was
+                // shared): release the extra bind and try again briefly.
+                assert_eq!(view.status, "active");
+                commands::tunnel_stop(state, duplicate.id.clone()).await?;
+                if tokio::time::Instant::now() > deadline {
+                    return Err("the fixture never applied the reject policy".into());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        rejection.contains("refused"),
+        "a refused remote bind must explain itself: {rejection}"
+    );
+    let failed = forward_view(state, &id, &duplicate.id).await?;
+    assert_eq!(failed.status, "stopped");
+    assert_eq!(failed.error_code.as_deref(), Some("forward"));
+    assert!(failed.error.is_some(), "the failure must stay observable");
+    assert_eq!(
+        remote_echo(fixed_port, b"still-served").await?,
+        b"still-served",
+        "a refused duplicate must not disturb the live forward"
+    );
+
+    // Restore the lenient policy, release the original bind, then prove the
+    // failed row recovers: the identical definition now binds and echoes.
+    write_control(control, "remotepolicy allow");
+    commands::tunnel_stop(state, fixed.id.clone()).await?;
+    wait_port_released(fixed_port).await?;
+    let recovered = commands::forward_start(state, id.clone(), duplicate.id.clone()).await?;
+    assert_eq!(recovered.status, "active");
+    assert!(
+        recovered.error.is_none() && recovered.error_code.is_none(),
+        "a successful start must clear the remembered failure"
+    );
+    assert_eq!(remote_echo(fixed_port, b"recovered").await?, b"recovered");
+    commands::tunnel_stop(state, duplicate.id.clone()).await?;
+    wait_port_released(fixed_port).await?;
+
+    // The same contract rides a ProxyJump chain: the bind is negotiated on the
+    // target session, which itself runs over the hop's channel.
+    let jump_one = endpoint
+        .jumps
+        .first()
+        .ok_or("the fixture must expose a jump host")?;
+    let chain_definition = ForwardDefinition {
+        id: "fwd-remote-chain".into(),
+        kind: "remote".into(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        dest_host: endpoint.host.clone(),
+        dest_port: endpoint.echo_port,
+        group: "smoke".into(),
+    };
+    let mut chain_input = jump_profile(
+        endpoint,
+        "Smoke remote through jump",
+        jump_input(jump_one, Some(&jump_one.password)),
+    );
+    chain_input.forwards = Some(vec![chain_definition.clone()]);
+    let chain_profile = commands::connection_save(state, chain_input)?;
+    let chain_id = commands::session_connect(
+        state,
+        ConnectRequest {
+            connection_id: chain_profile.id.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let chained =
+        commands::forward_start(state, chain_id.clone(), chain_definition.id.clone()).await?;
+    assert_eq!(chained.status, "active");
+    assert_ne!(chained.definition.bind_port, 0);
+    assert_eq!(
+        remote_echo(chained.definition.bind_port, b"remote-chain").await?,
+        b"remote-chain",
+        "a remote forward through ProxyJump must reach the target's destination"
+    );
+    commands::tunnel_stop(state, chain_definition.id.clone()).await?;
+    commands::ssh_disconnect(state, chain_id).await?;
+    assert!(commands::connection_delete(state, chain_profile.id.clone()).await?);
+
+    // Disconnect is a cleanup path of its own: the server-side listener is
+    // released, the registry forgets the forward and no router route survives.
+    let view = commands::forward_start(state, id.clone(), auto.id.clone()).await?;
+    let leaked_port = view.definition.bind_port;
+    commands::ssh_disconnect(state, id.clone()).await?;
+    assert!(
+        state.remote_forwards.lock().await.is_empty(),
+        "a disconnect must drop every remote forward of the connection"
+    );
+    wait_port_released(leaked_port).await?;
+    assert!(commands::connection_delete(state, profile.id.clone()).await?);
+    Ok(())
+}
+
+/// Address carried by a SOCKS5 CONNECT request. The domain variant exercises
+/// the length-prefixed ATYP=3 encoding instead of a literal IPv4 address.
+enum SocksTarget<'a> {
+    Ipv4([u8; 4]),
+    Domain(&'a str),
+}
+
+async fn socks5_greet(
+    stream: &mut TcpStream,
+    methods: &[u8],
+) -> Result<[u8; 2], Box<dyn std::error::Error>> {
+    let mut frame = vec![5u8, methods.len() as u8];
+    frame.extend_from_slice(methods);
+    stream.write_all(&frame).await?;
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).await?;
+    Ok(reply)
+}
+
+/// Send a CONNECT request. For an unknown ATYP only the four-byte header is
+/// sent (the server answers 0x08 and closes without reading an address).
+async fn socks5_request(
+    stream: &mut TcpStream,
+    command: u8,
+    address_type: u8,
+    address: &[u8],
+    port: u16,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut frame = vec![5u8, command, 0, address_type];
+    if matches!(address_type, 0x01 | 0x03 | 0x04) {
+        if address_type == 0x03 {
+            frame.push(u8::try_from(address.len())?);
+        }
+        frame.extend_from_slice(address);
+        frame.extend_from_slice(&port.to_be_bytes());
+    }
+    stream.write_all(&frame).await?;
+    Ok(())
+}
+
+/// Read the fixed 10-byte CONNECT reply this backend emits (ATYP=IPv4).
+async fn socks5_reply(stream: &mut TcpStream) -> Result<[u8; 10], Box<dyn std::error::Error>> {
+    let mut reply = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut reply)).await??;
+    Ok(reply)
+}
+
+/// Full SOCKS5 round trip through the local proxy: greet with "no auth", ask
+/// for the fixture echo service, then require a byte-exact echo.
+async fn socks5_echo(
+    proxy_port: u16,
+    target: SocksTarget<'_>,
+    target_port: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        TcpStream::connect(("127.0.0.1", proxy_port)),
+    )
+    .await??;
+    assert_eq!(socks5_greet(&mut stream, &[0x00]).await?, [5, 0]);
+    match target {
+        SocksTarget::Ipv4(address) => {
+            socks5_request(&mut stream, 0x01, 0x01, &address, target_port).await?
+        }
+        SocksTarget::Domain(name) => {
+            socks5_request(&mut stream, 0x01, 0x03, name.as_bytes(), target_port).await?
+        }
+    }
+    let reply = socks5_reply(&mut stream).await?;
+    assert_eq!(reply[0], 5, "unexpected SOCKS version in the CONNECT reply");
+    assert_eq!(
+        reply[1], 0x00,
+        "SOCKS5 CONNECT was refused for {target_port}"
+    );
+    stream.write_all(payload).await?;
+    let mut echoed = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed)).await??;
+    Ok(echoed)
+}
+
+async fn dynamic_counters(state: &AppState, tunnel_id: &str) -> (u64, u64) {
+    let tunnels = state.tunnels.lock().await;
+    let tunnel = tunnels
+        .get(tunnel_id)
+        .expect("dynamic tunnel must stay registered");
+    (
+        tunnel
+            .stats
+            .bytes_up
+            .load(std::sync::atomic::Ordering::Acquire),
+        tunnel
+            .stats
+            .bytes_down
+            .load(std::sync::atomic::Ordering::Acquire),
+    )
+}
+
+/// Dynamic (-D) coverage against the real fixture: IPv4 and domain CONNECTs,
+/// protocol refusals, an open-time channel refusal, payload-only accounting,
+/// the ephemeral bind/stop lifecycle, a ProxyJump chain and disconnect cleanup.
+async fn smoke_dynamic_forwards(
+    state: &AppState,
+    endpoint: &Endpoint,
+    control: &mut ChildStdin,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let auto = ForwardDefinition {
+        id: "fwd-dynamic-auto".into(),
+        kind: "dynamic".into(),
+        // Empty means the loopback default; the listed view must not rewrite it.
+        bind_host: String::new(),
+        bind_port: 0,
+        dest_host: String::new(),
+        dest_port: 0,
+        group: "smoke".into(),
+    };
+    let fixed_port = free_loopback_port()?;
+    let fixed = ForwardDefinition {
+        id: "fwd-dynamic-fixed".into(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: fixed_port,
+        ..auto.clone()
+    };
+    let profile = commands::connection_save(
+        state,
+        remote_profile(
+            endpoint,
+            "Smoke dynamic forwards",
+            vec![auto.clone(), fixed.clone()],
+        ),
+    )?;
+    let id = commands::session_connect(
+        state,
+        ConnectRequest {
+            connection_id: profile.id.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    // Ephemeral bind: the real port is reported, the persisted host/port stay
+    // untouched, and a repeated start is idempotent.
+    let started = commands::forward_start(state, id.clone(), auto.id.clone()).await?;
+    assert_eq!(started.status, "active");
+    assert_eq!(started.configured_bind_port, 0);
+    assert_eq!(
+        started.definition.bind_host, "",
+        "the default loopback host must not be persisted by listing"
+    );
+    let proxy_port = started.definition.bind_port;
+    assert_ne!(
+        proxy_port, 0,
+        "a bindPort=0 SOCKS listener must report its port"
+    );
+    assert!(started.label.starts_with("SOCKS5 "), "{}", started.label);
+    assert!(
+        started.label.ends_with(&format!(":{proxy_port}")),
+        "{}",
+        started.label
+    );
+    assert!(
+        started.label.contains("127.0.0.1"),
+        "the default host must be rendered: {}",
+        started.label
+    );
+    let repeated = commands::forward_start(state, id.clone(), auto.id.clone()).await?;
+    assert_eq!(
+        repeated.definition.bind_port, proxy_port,
+        "a repeated start must reuse the live SOCKS listener"
+    );
+
+    let ipv4_payload = b"dynamic-ipv4".to_vec();
+    assert_bytes_eq(
+        &socks5_echo(
+            proxy_port,
+            SocksTarget::Ipv4([127, 0, 0, 1]),
+            endpoint.echo_port,
+            &ipv4_payload,
+        )
+        .await?,
+        &ipv4_payload,
+        "SOCKS5 IPv4 CONNECT echo",
+    );
+    let domain_payload = b"dynamic-domain".to_vec();
+    assert_bytes_eq(
+        &socks5_echo(
+            proxy_port,
+            SocksTarget::Domain("127.0.0.1"),
+            endpoint.echo_port,
+            &domain_payload,
+        )
+        .await?,
+        &domain_payload,
+        "SOCKS5 domain (ATYP=3) CONNECT echo",
+    );
+
+    // Only post-handshake payload is counted: no greeting/request/reply bytes.
+    let payload_total = (ipv4_payload.len() + domain_payload.len()) as u64;
+    let view = wait_forward_view(state, &id, &auto.id, |view| {
+        view.bytes_up == payload_total && view.bytes_down == payload_total
+    })
+    .await?;
+    assert_eq!(view.status, "active");
+    assert_eq!(view.definition.bind_port, proxy_port);
+    assert_eq!(view.configured_bind_port, 0);
+
+    // No 0x00 method offered: 05 FF, close, and no traffic.
+    let mut no_method = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+    assert_eq!(socks5_greet(&mut no_method, &[0x02]).await?, [5, 0xFF]);
+    assert_stream_terminates(&mut no_method).await;
+
+    // CMD other than CONNECT: 0x07 and close.
+    let mut wrong_command = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+    assert_eq!(socks5_greet(&mut wrong_command, &[0x00]).await?, [5, 0]);
+    socks5_request(
+        &mut wrong_command,
+        0x02,
+        0x01,
+        &[127, 0, 0, 1],
+        endpoint.echo_port,
+    )
+    .await?;
+    assert_eq!(socks5_reply(&mut wrong_command).await?[1], 0x07);
+    assert_stream_terminates(&mut wrong_command).await;
+
+    // Unsupported ATYP: 0x08 and close.
+    let mut wrong_type = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+    assert_eq!(socks5_greet(&mut wrong_type, &[0x00]).await?, [5, 0]);
+    socks5_request(&mut wrong_type, 0x01, 0x05, &[], 0).await?;
+    assert_eq!(socks5_reply(&mut wrong_type).await?[1], 0x08);
+    assert_stream_terminates(&mut wrong_type).await;
+
+    // A refused direct-tcpip channel becomes 0x05. The fixture denies the port
+    // at open time (a real sshd refuses when the destination is unreachable);
+    // the control line is applied asynchronously, so retry briefly.
+    let refused_port = free_loopback_port()?;
+    write_control(control, &format!("directdeny {refused_port}"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        assert_eq!(socks5_greet(&mut stream, &[0x00]).await?, [5, 0]);
+        socks5_request(&mut stream, 0x01, 0x01, &[127, 0, 0, 1], refused_port).await?;
+        let reply = socks5_reply(&mut stream).await?;
+        if reply[1] == 0x05 {
+            assert_stream_terminates(&mut stream).await;
+            break;
+        }
+        // The deny policy had not been applied yet: the fixture accepted the
+        // channel and only then failed to connect.
+        assert_eq!(reply[1], 0x00);
+        drop(stream);
+        if tokio::time::Instant::now() > deadline {
+            return Err("the fixture never applied the direct-tcpip deny policy".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    write_control(control, &format!("directdeny {refused_port} allow"));
+
+    // Handshake-only exchanges and a refused target must not move the counters.
+    assert_eq!(
+        dynamic_counters(state, &auto.id).await,
+        (payload_total, payload_total),
+        "handshake bytes and refused CONNECTs must not count as traffic"
+    );
+
+    // A fixed port binds as requested, proxies traffic, then stop releases it.
+    let fixed_view = commands::forward_start(state, id.clone(), fixed.id.clone()).await?;
+    assert_eq!(fixed_view.status, "active");
+    assert_eq!(fixed_view.definition.bind_port, fixed_port);
+    assert_eq!(fixed_view.configured_bind_port, fixed_port);
+    let fixed_payload = b"fixed-socks".to_vec();
+    assert_bytes_eq(
+        &socks5_echo(
+            fixed_port,
+            SocksTarget::Ipv4([127, 0, 0, 1]),
+            endpoint.echo_port,
+            &fixed_payload,
+        )
+        .await?,
+        &fixed_payload,
+        "fixed-port SOCKS5 echo",
+    );
+    commands::tunnel_stop(state, fixed.id.clone()).await?;
+    let stopped = forward_view(state, &id, &fixed.id).await?;
+    assert_eq!(stopped.status, "stopped");
+    assert_eq!(stopped.definition.bind_port, fixed_port);
+    assert_eq!(stopped.connections, 0);
+    wait_port_released(fixed_port).await?;
+
+    // The same contract rides a ProxyJump chain: the CONNECT is dialled from the
+    // target session, which itself runs over the hop's channel.
+    let jump_one = endpoint
+        .jumps
+        .first()
+        .ok_or("the fixture must expose a jump host")?;
+    let chain_definition = ForwardDefinition {
+        id: "fwd-dynamic-chain".into(),
+        kind: "dynamic".into(),
+        bind_host: String::new(),
+        bind_port: 0,
+        dest_host: String::new(),
+        dest_port: 0,
+        group: "smoke".into(),
+    };
+    let mut chain_input = jump_profile(
+        endpoint,
+        "Smoke dynamic through jump",
+        jump_input(jump_one, Some(&jump_one.password)),
+    );
+    chain_input.forwards = Some(vec![chain_definition.clone()]);
+    let chain_profile = commands::connection_save(state, chain_input)?;
+    let chain_id = commands::session_connect(
+        state,
+        ConnectRequest {
+            connection_id: chain_profile.id.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let chained =
+        commands::forward_start(state, chain_id.clone(), chain_definition.id.clone()).await?;
+    assert_eq!(chained.status, "active");
+    assert_ne!(chained.definition.bind_port, 0);
+    let chain_payload = b"dynamic-chain".to_vec();
+    assert_bytes_eq(
+        &socks5_echo(
+            chained.definition.bind_port,
+            SocksTarget::Ipv4([127, 0, 0, 1]),
+            endpoint.echo_port,
+            &chain_payload,
+        )
+        .await?,
+        &chain_payload,
+        "SOCKS5 through ProxyJump must reach the target's destination",
+    );
+    commands::tunnel_stop(state, chain_definition.id.clone()).await?;
+    commands::ssh_disconnect(state, chain_id).await?;
+    assert!(commands::connection_delete(state, chain_profile.id.clone()).await?);
+
+    // Disconnect is a cleanup path of its own: the listener is released and the
+    // registry forgets every dynamic tunnel of the connection.
+    let restarted = commands::forward_start(state, id.clone(), auto.id.clone()).await?;
+    let leaked_port = restarted.definition.bind_port;
+    commands::ssh_disconnect(state, id.clone()).await?;
+    assert!(
+        state.tunnels.lock().await.is_empty(),
+        "a disconnect must drop every dynamic tunnel of the connection"
+    );
+    wait_port_released(leaked_port).await?;
+    assert!(commands::connection_delete(state, profile.id.clone()).await?);
+    Ok(())
+}
+
+/// Three loopback ports reserved at once, so a test can hand out distinct ports
+/// without a released probe being handed out again.
+fn free_loopback_ports(count: usize) -> Result<Vec<u16>, Box<dyn std::error::Error>> {
+    let probes = (0..count)
+        .map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ports = probes
+        .iter()
+        .map(|probe| probe.local_addr().map(|address| address.port()))
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(probes);
+    Ok(ports)
+}
+
+/// Poll the saved views until every named forward reports `expected`. Restore
+/// runs in the background, so the assertion waits instead of racing it.
+async fn wait_forward_status(
+    state: &AppState,
+    connection_id: &str,
+    forward_ids: &[&str],
+    expected: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let views = commands::forwards_list(state, connection_id.to_owned()).await?;
+        let all = forward_ids.iter().all(|forward_id| {
+            views
+                .iter()
+                .any(|view| view.definition.id == *forward_id && view.status == expected)
+        });
+        if all {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!("forward restore never reached {expected}: {views:?}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Restore contract against a real fixture: a saved profile with one forward of
+/// each kind comes back after a disconnect/reconnect, the same profile with
+/// `restoreForwards = false` stays stopped, and both paths leave no listener
+/// behind. The traffic checks prove the restored forwards are usable, not just
+/// listed as active.
+async fn smoke_forward_restore(
+    state: &Arc<AppState>,
+    endpoint: &Endpoint,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ports = free_loopback_ports(3)?;
+    let local = ForwardDefinition {
+        id: "fwd-restore-local".into(),
+        kind: "local".into(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: ports[0],
+        dest_host: endpoint.host.clone(),
+        dest_port: endpoint.echo_port,
+        group: "restore".into(),
+    };
+    let dynamic = ForwardDefinition {
+        id: "fwd-restore-dynamic".into(),
+        kind: "dynamic".into(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: ports[1],
+        dest_host: String::new(),
+        dest_port: 0,
+        group: "restore".into(),
+    };
+    let remote = ForwardDefinition {
+        id: "fwd-restore-remote".into(),
+        kind: "remote".into(),
+        bind_host: "127.0.0.1".into(),
+        bind_port: ports[2],
+        dest_host: endpoint.host.clone(),
+        dest_port: endpoint.echo_port,
+        group: "restore".into(),
+    };
+    let profile = commands::connection_save(
+        state,
+        remote_profile(
+            endpoint,
+            "Smoke forward restore",
+            vec![local.clone(), dynamic.clone(), remote.clone()],
+        ),
+    )?;
+    assert!(
+        profile.restore_forwards,
+        "new profiles default to restoring their forwards"
+    );
+    let ids = [local.id.as_str(), dynamic.id.as_str(), remote.id.as_str()];
+
+    // A connect restores every saved forward without the caller asking again.
+    let id = commands::session_connect_restore(
+        Arc::clone(state),
+        ConnectRequest {
+            connection_id: profile.id.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    wait_forward_status(state, &id, &ids, "active").await?;
+
+    // Disconnect/reconnect is the restart path: listeners are released with the
+    // session and the restore run rebuilds all three.
+    commands::ssh_disconnect(state, id.clone()).await?;
+    assert!(
+        state.tunnels.lock().await.is_empty(),
+        "a disconnect must drop the restored local and dynamic listeners"
+    );
+    assert!(
+        state.remote_forwards.lock().await.is_empty(),
+        "a disconnect must drop the restored remote listener"
+    );
+    for port in ports.iter() {
+        wait_port_released(*port).await?;
+    }
+    let reconnected = commands::session_connect_restore(
+        Arc::clone(state),
+        ConnectRequest {
+            connection_id: profile.id.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(reconnected, id);
+    wait_forward_status(state, &reconnected, &ids, "active").await?;
+
+    // Each restored forward carries real traffic through the fixture.
+    assert_eq!(
+        remote_echo(ports[0], b"restore-local").await?,
+        b"restore-local",
+        "the restored local forward must reach the destination"
+    );
+    let socks_payload = b"restore-dynamic".to_vec();
+    assert_bytes_eq(
+        &socks5_echo(
+            ports[1],
+            SocksTarget::Ipv4([127, 0, 0, 1]),
+            endpoint.echo_port,
+            &socks_payload,
+        )
+        .await?,
+        &socks_payload,
+        "the restored dynamic SOCKS5 forward must reach the destination",
+    );
+    assert_eq!(
+        remote_echo(ports[2], b"restore-remote").await?,
+        b"restore-remote",
+        "the restored remote listener must reach the destination"
+    );
+
+    // Turning the switch off makes the same profile reconnect without starting
+    // anything, and no listener may linger on the three ports.
+    assert!(commands::connection_set_restore_forwards(
+        state,
+        profile.id.clone(),
+        false
+    )?);
+    commands::ssh_disconnect(state, id.clone()).await?;
+    let disabled = commands::session_connect_restore(
+        Arc::clone(state),
+        ConnectRequest {
+            connection_id: profile.id.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    // Give a (wrong) background restore the same window a correct one needs.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_forward_status(state, &disabled, &ids, "stopped").await?;
+    assert!(
+        state.tunnels.lock().await.is_empty(),
+        "restoreForwards=false must not start local or dynamic listeners"
+    );
+    assert!(
+        state.remote_forwards.lock().await.is_empty(),
+        "restoreForwards=false must not bind the remote listener"
+    );
+    for port in ports.iter() {
+        wait_port_released(*port).await?;
+    }
+
+    commands::ssh_disconnect(state, disabled).await?;
+    assert!(commands::connection_delete(state, profile.id.clone()).await?);
     Ok(())
 }
 

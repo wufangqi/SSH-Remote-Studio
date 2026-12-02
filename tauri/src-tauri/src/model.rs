@@ -8,11 +8,21 @@ pub struct ForwardDefinition {
     pub kind: String,
     pub bind_host: String,
     pub bind_port: u16,
+    /// Dynamic (-D) definitions carry no destination, so the renderer omits
+    /// both fields. They default to empty/0 and stay mandatory for local and
+    /// remote kinds, which `store::validate_forwards` enforces.
+    #[serde(default)]
     pub dest_host: String,
+    #[serde(default)]
     pub dest_port: u16,
     #[serde(default)]
     pub group: String,
 }
+
+/// How often a forward may be retried before it is reported as failed. The
+/// renderer never retries on its own; this is the budget the backend reports so
+/// a row can show "attempt N of max" once automatic recovery lands.
+pub const FORWARD_MAX_ATTEMPTS: u32 = 5;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,9 +35,21 @@ pub struct ForwardView {
     pub configured_bind_port: u16,
     pub label: String,
     pub status: String,
+    /// True when the persisted bind host leaves this machine (not empty, not
+    /// 127.0.0.0/8, `localhost` or `::1`). Imported or restored dynamic/remote
+    /// forwards can therefore open a listener on a local or remote network, and
+    /// the row warns about it before the forward is ever started.
+    pub exposed: bool,
     pub connections: u64,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    /// Last start failure, kept in memory only. `None` while the row is active
+    /// or was never started.
+    pub error: Option<String>,
+    /// Contract error code of `error` (for example `forward` or `ETIMEDOUT`).
+    pub error_code: Option<String>,
+    pub attempts: u32,
+    pub max_attempts: u32,
 }
 
 /// A persisted ProxyJump hop as returned to the renderer. Credential material
@@ -314,4 +336,90 @@ pub struct SshConfigPreview {
     pub exists: bool,
     pub warnings: Vec<String>,
     pub hosts: Vec<SshConfigHost>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jump_host_input_defaults_match_the_connection_defaults() {
+        let hop = JumpHostInput::default();
+        assert_eq!(hop.port, 22);
+        assert_eq!(hop.auth_type, "password");
+        assert!(hop.password.is_none());
+        assert!(!hop.clear_password && !hop.clear_passphrase && !hop.clear_private_key);
+    }
+
+    #[test]
+    fn jump_connect_flattens_the_persisted_hop_fields() {
+        let request: ConnectRequest = serde_json::from_value(serde_json::json!({
+            "host": "target.example.com",
+            "username": "deploy",
+            "jump": [{
+                "host": "bastion.example.com",
+                "port": 2222,
+                "username": "jump",
+                "authType": "password",
+                "hasPassword": true,
+                "password": "srs-hop"
+            }]
+        }))
+        .expect("connect request must deserialize");
+        assert_eq!(request.port, 22);
+        assert_eq!(request.jump.len(), 1);
+        let hop = &request.jump[0];
+        assert_eq!(hop.hop.host, "bastion.example.com");
+        assert_eq!(hop.hop.port, 2222);
+        assert_eq!(hop.hop.auth_type, "password");
+        assert!(hop.hop.has_password);
+        assert_eq!(hop.password, "srs-hop");
+        assert!(hop.passphrase.is_empty());
+
+        // Persisted hops travel to the renderer without secret fields.
+        let value = serde_json::to_value(&hop.hop).expect("hop must serialize");
+        assert_eq!(value["hasPassword"], true);
+        assert!(value.get("password").is_none());
+    }
+
+    #[test]
+    fn dynamic_forward_deserializes_without_destination_fields() {
+        // The renderer submits -D definitions with no `destHost`/`destPort`
+        // because SOCKS has no fixed destination; the model must accept that.
+        let forward: ForwardDefinition = serde_json::from_value(serde_json::json!({
+            "id": "fwd-dynamic",
+            "type": "dynamic",
+            "bindHost": "127.0.0.1",
+            "bindPort": 0,
+            "group": "socks"
+        }))
+        .expect("dynamic forward must not require a destination");
+        assert_eq!(forward.kind, "dynamic");
+        assert_eq!(forward.dest_host, "");
+        assert_eq!(forward.dest_port, 0);
+        assert_eq!(forward.group, "socks");
+
+        // Round-tripping through config.json still writes both fields so the
+        // saved object keeps the documented shape.
+        let value = serde_json::to_value(&forward).expect("forward must serialize");
+        assert_eq!(value["destHost"], "");
+        assert_eq!(value["destPort"], 0);
+    }
+
+    #[test]
+    fn local_forward_still_requires_an_explicit_destination_in_the_payload() {
+        // `#[serde(default)]` only relaxes deserialization; a missing
+        // destination reaches `store::validate_forwards` as empty/0 and is
+        // rejected there for local and remote kinds.
+        let forward: ForwardDefinition = serde_json::from_value(serde_json::json!({
+            "id": "fwd-local",
+            "type": "local",
+            "bindHost": "127.0.0.1",
+            "bindPort": 8080,
+            "group": ""
+        }))
+        .expect("missing destination must not fail at the serde layer");
+        assert!(forward.dest_host.is_empty());
+        assert_eq!(forward.dest_port, 0);
+    }
 }
