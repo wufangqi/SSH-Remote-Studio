@@ -1,26 +1,45 @@
+#[cfg(windows)]
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock};
 
+#[cfg(target_os = "macos")]
+use apple_native_keyring_store::keychain::Store;
+#[cfg(target_os = "linux")]
+use dbus_secret_service_keyring_store::Store;
 use keyring_core::{CredentialStore, Entry, Error as KeyringError};
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
 use windows_native_keyring_store::Store;
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const USER_SERVICE: &str = "srs-tauri-user";
 const HOSTKEY_SERVICE: &str = "srs-tauri-internal-hostkey";
+// The 32-byte overflow master key is stored as 64 lowercase hex characters so
+// every native store (including KDE Wallet, which only accepts UTF-8) can hold
+// it. It is a fixed identity shared by every process of this app.
+#[cfg(unix)]
+const MASTER_SERVICE: &str = "srs-tauri-master";
+#[cfg(unix)]
+const MASTER_USER: &str = "overflow-v1";
 
 // Windows generic credentials cap the blob at CRED_MAX_CREDENTIAL_BLOB_SIZE
 // (5 * 512 bytes) and the Windows backend measures the UTF-16 encoding of a
 // password. An unencrypted RSA-2048 OpenSSH private key is ~1800 characters,
-// i.e. ~3600 UTF-16 bytes, so it can never fit and is kept in the encrypted
-// overflow file instead. Other platforms keep the previous behaviour until the
-// cross-platform parity work (B6) revisits their native stores.
+// i.e. ~3600 UTF-16 bytes, so it can never fit and is kept in the DPAPI-
+// protected overflow file instead.
 #[cfg(windows)]
 const PLATFORM_SECRET_LIMIT: usize = 2560;
+// macOS Keychain and the Linux Secret Service accept larger values, but very
+// large values are still kept out of the platform store. Unix overflow files
+// are AES-256-GCM protected with a per-user master key held by the platform
+// keyring.
 #[cfg(not(windows))]
-const PLATFORM_SECRET_LIMIT: usize = usize::MAX;
+const PLATFORM_SECRET_LIMIT: usize = 2048;
 
 static STORE: OnceLock<Arc<CredentialStore>> = OnceLock::new();
 // The Windows backend documents that operations on the same credential from
@@ -45,10 +64,58 @@ fn store() -> Result<Arc<CredentialStore>, String> {
     if let Some(store) = STORE.get() {
         return Ok(store.clone());
     }
+    // Tests and the Linux smoke run need a store that exists without a live
+    // desktop keyring. The switch is compiled into test/smoke builds only, so
+    // a production binary can never silently fall back to mock storage.
+    #[cfg(any(test, feature = "smoke-bin"))]
+    if mock_keyring_requested() {
+        let store: Arc<CredentialStore> = keyring_core::mock::Store::new()
+            .map_err(|error| format!("Mock credential store unavailable: {error}"))?;
+        let _ = STORE.set(store.clone());
+        return Ok(store);
+    }
+    #[cfg(windows)]
     let store: Arc<CredentialStore> =
         Store::new().map_err(|error| format!("Credential Manager unavailable: {error}"))?;
+    #[cfg(target_os = "macos")]
+    let store: Arc<CredentialStore> =
+        Store::new().map_err(|error| format!("macOS Keychain unavailable: {error}"))?;
+    #[cfg(target_os = "linux")]
+    let store: Arc<CredentialStore> =
+        Store::new().map_err(|error| format!("Secret Service unavailable: {error}"))?;
     let _ = STORE.set(store.clone());
     Ok(store)
+}
+
+#[cfg(any(test, feature = "smoke-bin"))]
+fn mock_keyring_requested() -> bool {
+    #[cfg(test)]
+    if std::env::var_os("SRS_TAURI_TEST_MOCK_KEYRING").is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    #[cfg(feature = "smoke-bin")]
+    if std::env::var_os("SRS_SMOKE_MOCK_KEYRING").is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    false
+}
+
+/// Windows opens every credential through the `target` modifier, which is what
+/// keeps two services with the same name apart. The macOS Keychain and the
+/// Linux Secret Service identify an item by service and user directly, so the
+/// name becomes the user and no target (a Secret Service collection) is
+/// requested.
+#[cfg(windows)]
+fn entry(service: &str, user: &str, target: &str) -> Result<Entry, String> {
+    let modifiers = HashMap::from([("target", target)]);
+    Entry::new_in_store_with_modifiers(&store()?, service, user, &modifiers)
+        .map_err(|error| format!("Could not open credential: {error}"))
+}
+
+#[cfg(not(windows))]
+fn entry(service: &str, _user: &str, name: &str) -> Result<Entry, String> {
+    Entry::new_in_store(&store()?, service, name)
+        .map_err(|error| format!("Could not open credential: {error}"))
 }
 
 fn access_lock() -> MutexGuard<'static, ()> {
@@ -65,12 +132,6 @@ pub(crate) fn configure_overflow(dir: impl AsRef<Path>) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *configured = Some(dir.as_ref().to_path_buf());
-}
-
-fn entry(service: &str, user: &str, target: &str) -> Result<Entry, String> {
-    let modifiers = HashMap::from([("target", target)]);
-    Entry::new_in_store_with_modifiers(&store()?, service, user, &modifiers)
-        .map_err(|error| format!("Could not open credential: {error}"))
 }
 
 fn secret(service: &str, user: &str, name: &str) -> Result<Secret, String> {
@@ -92,13 +153,21 @@ pub(crate) fn hostkey_secret(name: &str) -> Result<Secret, String> {
 }
 
 /// Whether a value fits the platform credential blob after encoding. Windows
-/// stores passwords as UTF-16, so the limit applies to the encoded length.
+/// stores passwords as UTF-16, so the limit applies to the encoded length;
+/// the macOS Keychain and the Linux Secret Service have no comparable cap, so
+/// the 2048-byte threshold is measured in UTF-8 bytes.
+#[cfg(windows)]
 fn fits_platform_limit(value: &str) -> bool {
     value
         .encode_utf16()
         .count()
         .saturating_mul(2)
         .le(&PLATFORM_SECRET_LIMIT)
+}
+
+#[cfg(not(windows))]
+fn fits_platform_limit(value: &str) -> bool {
+    value.len() <= PLATFORM_SECRET_LIMIT
 }
 
 fn keyring_optional(secret: &Secret) -> Result<Option<String>, String> {
@@ -144,7 +213,7 @@ fn overflow_read(secret: &Secret) -> Result<Option<String>, String> {
             ))
         }
     };
-    let plain = protect::unprotect(&cipher)?;
+    let plain = protect::unprotect(secret.key.as_bytes(), &cipher)?;
     String::from_utf8(plain)
         .map(Some)
         .map_err(|error| format!("Encrypted secret is not valid UTF-8: {error}"))
@@ -153,6 +222,13 @@ fn overflow_read(secret: &Secret) -> Result<Option<String>, String> {
 fn overflow_write(secret: &Secret, value: &str) -> Result<(), String> {
     let path = overflow_path(secret)
         .ok_or_else(|| "The encrypted secret store is not configured".to_string())?;
+    // Encrypt before touching the disk: the plaintext never reaches the file
+    // system, not even in a temporary file.
+    let cipher = protect::protect(secret.key.as_bytes(), value.as_bytes())?;
+    overflow_write_cipher(&path, &cipher)
+}
+
+fn overflow_write_cipher(path: &Path, cipher: &[u8]) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| "The encrypted secret store path has no directory".to_string())?;
@@ -162,23 +238,38 @@ fn overflow_write(secret: &Secret, value: &str) -> Result<(), String> {
             dir.display()
         )
     })?;
-    // Encrypt before touching the disk: the plaintext never reaches the file
-    // system, not even in a temporary file.
-    let cipher = protect::protect(value.as_bytes())?;
-    let tmp = overflow_tmp_path(&path);
+    // The directory holds only ciphertext, but it must never be world- or
+    // group-readable: an attacker with the keyring master key would otherwise
+    // get every overflow blob for free.
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
+        format!(
+            "Could not restrict encrypted secret directory {}: {error}",
+            dir.display()
+        )
+    })?;
+    let tmp = overflow_tmp_path(path);
     let written = (|| -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|error| {
-                format!(
-                    "Could not write encrypted secret {}: {error}",
-                    tmp.display()
-                )
-            })?;
-        file.write_all(&cipher)
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // Create owner-only from the first byte, then make the mode explicit so
+        // a pre-existing temporary file cannot keep broader permissions.
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&tmp).map_err(|error| {
+            format!(
+                "Could not write encrypted secret {}: {error}",
+                tmp.display()
+            )
+        })?;
+        #[cfg(unix)]
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|error| {
+            format!(
+                "Could not restrict encrypted secret {}: {error}",
+                tmp.display()
+            )
+        })?;
+        file.write_all(cipher)
             .and_then(|_| file.sync_all())
             .map_err(|error| {
                 format!(
@@ -189,7 +280,7 @@ fn overflow_write(secret: &Secret, value: &str) -> Result<(), String> {
         drop(file);
         // Replace atomically so a crash leaves either the old secret or the new
         // one, never a truncated blob.
-        fs::rename(&tmp, &path).map_err(|error| {
+        fs::rename(&tmp, path).map_err(|error| {
             format!(
                 "Could not commit encrypted secret {}: {error}",
                 path.display()
@@ -369,7 +460,7 @@ mod protect {
         format!("DPAPI {action} failed: {}", IoError::last_os_error())
     }
 
-    pub(super) fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    pub(super) fn protect(_aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
         let input = blob(plain);
         let entropy = blob(ENTROPY);
         let mut output = DataBlob {
@@ -403,7 +494,7 @@ mod protect {
         Ok(cipher)
     }
 
-    pub(super) fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+    pub(super) fn unprotect(_aad: &[u8], cipher: &[u8]) -> Result<Vec<u8>, String> {
         let input = blob(cipher);
         let entropy = blob(ENTROPY);
         let mut output = DataBlob {
@@ -435,23 +526,205 @@ mod protect {
     }
 }
 
-/// Non-Windows platforms keep the keyring-only behaviour: a value that does not
-/// fit the native store fails explicitly instead of being written unprotected.
-#[cfg(not(windows))]
+/// The macOS Keychain and the Linux Secret Service hold a 32-byte master key
+/// (stored as 64 hex characters) and overflow files are AES-256-GCM sealed with
+/// it. The AAD binds every blob to its credential identity, so a copied blob
+/// cannot be replayed under another service/name. There is deliberately no
+/// plaintext or DPAPI-style fallback: a missing or unreadable master key is an
+/// error, never a reason to store the secret in the clear.
+#[cfg(unix)]
 mod protect {
-    const UNSUPPORTED: &str =
-        "Secrets that exceed the platform credential limit require the Windows DPAPI store; large secrets are not supported on this platform yet";
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+    use ring::rand::{SecureRandom, SystemRandom};
 
-    pub(super) fn protect(_plain: &[u8]) -> Result<Vec<u8>, String> {
-        Err(UNSUPPORTED.into())
+    use super::{Entry, KeyringError, MASTER_SERVICE, MASTER_USER};
+
+    const MAGIC: &[u8; 4] = b"SRS1";
+    const MASTER_KEY_LEN: usize = 32;
+    const TAG_LEN: usize = 16;
+
+    fn master_key() -> Result<[u8; MASTER_KEY_LEN], String> {
+        let entry = Entry::new_in_store(&super::store()?, MASTER_SERVICE, MASTER_USER)
+            .map_err(|error| format!("Could not open the overflow master key: {error}"))?;
+        match entry.get_password() {
+            Ok(encoded) => decode_master(&encoded),
+            Err(KeyringError::NoEntry) => create_master(&entry),
+            Err(error) => Err(format!(
+                "Could not read the overflow master key from the platform keyring: {error}"
+            )),
+        }
     }
 
-    pub(super) fn unprotect(_cipher: &[u8]) -> Result<Vec<u8>, String> {
-        Err(UNSUPPORTED.into())
+    fn create_master(entry: &Entry) -> Result<[u8; MASTER_KEY_LEN], String> {
+        let mut key = [0u8; MASTER_KEY_LEN];
+        SystemRandom::new()
+            .fill(&mut key)
+            .map_err(|_| "Could not generate the overflow master key".to_string())?;
+        let encoded = encode_master(&key);
+        entry
+            .set_password(&encoded)
+            .map_err(|error| format!("Could not save the overflow master key: {error}"))?;
+        // Read back immediately: a store that silently truncated or transformed
+        // the value must fail now, not after the first overflow file is written
+        // with a key nobody can recover.
+        let readback = entry
+            .get_password()
+            .map_err(|error| format!("Could not verify the overflow master key: {error}"))?;
+        if readback != encoded {
+            return Err(
+                "The overflow master key did not read back identically from the platform keyring; refusing to encrypt secrets"
+                    .into(),
+            );
+        }
+        Ok(key)
+    }
+
+    fn encode_master(key: &[u8; MASTER_KEY_LEN]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut encoded = String::with_capacity(MASTER_KEY_LEN * 2);
+        for byte in key {
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        encoded
+    }
+
+    fn decode_master(value: &str) -> Result<[u8; MASTER_KEY_LEN], String> {
+        let value = value.trim();
+        if value.len() != MASTER_KEY_LEN * 2 {
+            return Err(format!(
+                "The overflow master key in the platform keyring is corrupt (expected {} hex characters, found {}); encrypted secrets cannot be read",
+                MASTER_KEY_LEN * 2,
+                value.len()
+            ));
+        }
+        let mut key = [0u8; MASTER_KEY_LEN];
+        for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+            let high = hex_value(pair[0]).ok_or_else(|| corrupt_master())?;
+            let low = hex_value(pair[1]).ok_or_else(|| corrupt_master())?;
+            key[index] = (high << 4) | low;
+        }
+        Ok(key)
+    }
+
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn corrupt_master() -> String {
+        "The overflow master key in the platform keyring is corrupt; encrypted secrets cannot be read".into()
+    }
+
+    pub(super) fn protect(aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
+        encrypt(&master_key()?, aad, plain)
+    }
+
+    pub(super) fn unprotect(aad: &[u8], cipher: &[u8]) -> Result<Vec<u8>, String> {
+        decrypt(&master_key()?, aad, cipher)
+    }
+
+    fn encrypt(master: &[u8; MASTER_KEY_LEN], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
+        let key = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, master)
+                .map_err(|_| "Could not initialize the overflow cipher".to_string())?,
+        );
+        let mut nonce = [0u8; NONCE_LEN];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| "Could not generate an overflow nonce".to_string())?;
+        let mut sealed = plain.to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad),
+            &mut sealed,
+        )
+        .map_err(|_| "Could not encrypt the overflow secret".to_string())?;
+        let mut blob = Vec::with_capacity(MAGIC.len() + NONCE_LEN + sealed.len());
+        blob.extend_from_slice(MAGIC);
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&sealed);
+        Ok(blob)
+    }
+
+    fn decrypt(master: &[u8; MASTER_KEY_LEN], aad: &[u8], blob: &[u8]) -> Result<Vec<u8>, String> {
+        let header = MAGIC.len() + NONCE_LEN;
+        if blob.len() < header + TAG_LEN {
+            return Err(
+                "The encrypted secret file is truncated or not an SRS1 overflow blob".into(),
+            );
+        }
+        if &blob[..MAGIC.len()] != MAGIC {
+            return Err(
+                "The encrypted secret file has an unsupported format; refusing to read it".into(),
+            );
+        }
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&blob[MAGIC.len()..header]);
+        let key = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, master)
+                .map_err(|_| "Could not initialize the overflow cipher".to_string())?,
+        );
+        let mut sealed = blob[header..].to_vec();
+        let plain = key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad),
+                &mut sealed,
+            )
+            .map_err(|_| {
+                "Could not decrypt the overflow secret: the master key is missing, the file was tampered with, or it belongs to a different credential"
+                    .to_string()
+            })?;
+        Ok(plain.to_vec())
+    }
+
+    #[cfg(test)]
+    pub(super) fn encrypt_for_test(
+        master: &[u8; MASTER_KEY_LEN],
+        aad: &[u8],
+        plain: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        encrypt(master, aad, plain)
+    }
+
+    #[cfg(test)]
+    pub(super) fn decrypt_for_test(
+        master: &[u8; MASTER_KEY_LEN],
+        aad: &[u8],
+        blob: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        decrypt(master, aad, blob)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn master_key_hex_round_trips_and_rejects_corruption() {
+            let key = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]
+                .into_iter()
+                .cycle()
+                .take(MASTER_KEY_LEN)
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("32-byte key");
+            let encoded = encode_master(&key);
+            assert_eq!(encoded.len(), MASTER_KEY_LEN * 2);
+            assert_eq!(decode_master(&encoded).unwrap(), key);
+            assert!(decode_master(&encoded[..encoded.len() - 1]).is_err());
+            assert!(decode_master(&format!("{encoded}zz")).is_err());
+            assert!(decode_master(&"z".repeat(MASTER_KEY_LEN * 2)).is_err());
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -593,5 +866,121 @@ mod tests {
         delete(&secret).unwrap();
         assert!(overflow_files(&dir).is_empty());
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Unix covers the platform store with AEAD and file-permission tests that
+/// inject the master key directly, so `cargo test` never needs a live macOS
+/// Keychain or Linux Secret Service just to prove the overflow format.
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const MASTER: [u8; 32] = [0x42; 32];
+
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "srs-credential-unix-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("test directory must be creatable");
+        dir
+    }
+
+    #[test]
+    fn unix_threshold_is_2048_utf8_bytes() {
+        assert_eq!(PLATFORM_SECRET_LIMIT, 2048);
+        assert!(fits_platform_limit(&"a".repeat(2048)));
+        assert!(!fits_platform_limit(&"a".repeat(2049)));
+        let multibyte = "\u{4f60}".repeat(683); // 2049 UTF-8 bytes
+        assert!(!fits_platform_limit(&multibyte));
+    }
+
+    #[test]
+    fn aead_round_trip_binds_the_credential_identity() {
+        let aad = b"srs-tauri-user\x1fsrs-tauri:connection:test:password";
+        let plain = large_private_key("aead-marker");
+        let blob = protect::encrypt_for_test(&MASTER, aad, plain.as_bytes()).unwrap();
+        assert_eq!(&blob[..4], b"SRS1");
+        assert!(blob.len() > 4 + 12);
+        assert_eq!(
+            protect::decrypt_for_test(&MASTER, aad, &blob).unwrap(),
+            plain.as_bytes()
+        );
+
+        let other_aad = b"srs-tauri-user\x1fsrs-tauri:connection:other:password";
+        assert!(protect::decrypt_for_test(&MASTER, other_aad, &blob).is_err());
+        let other_key = [0x43; 32];
+        assert!(protect::decrypt_for_test(&other_key, aad, &blob).is_err());
+
+        let mut tampered = blob.clone();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        assert!(protect::decrypt_for_test(&MASTER, aad, &tampered).is_err());
+
+        assert!(protect::decrypt_for_test(&MASTER, aad, b"SRS1short").is_err());
+        let mut foreign = blob.clone();
+        foreign[..4].copy_from_slice(b"SRS2");
+        assert!(protect::decrypt_for_test(&MASTER, aad, &foreign).is_err());
+    }
+
+    #[test]
+    fn overflow_file_is_owner_only_and_never_plaintext() {
+        let dir = test_dir("permissions");
+        let path = dir.join("secret");
+        let aad = b"srs-tauri-user\x1fsrs-tauri:connection:permissions:privateKey";
+        let plain = large_private_key("owner-only-marker-1234567890");
+        let blob = protect::encrypt_for_test(&MASTER, aad, plain.as_bytes()).unwrap();
+
+        overflow_write_cipher(&path, &blob).expect("cipher text must be written");
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "secret directory must be owner-only"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "secret file must be owner-only"
+        );
+        assert!(
+            !overflow_tmp_path(&path).exists(),
+            "temporary file left behind"
+        );
+
+        let stored = fs::read(&path).unwrap();
+        assert_eq!(&stored[..4], b"SRS1");
+        let stored_text = String::from_utf8_lossy(&stored);
+        assert!(!stored_text.contains("owner-only-marker-1234567890"));
+        assert!(!stored_text.contains("BEGIN OPENSSH PRIVATE KEY"));
+        assert_eq!(
+            protect::decrypt_for_test(&MASTER, aad, &stored).unwrap(),
+            plain.as_bytes()
+        );
+
+        // Rewriting an existing blob must not inherit broader permissions.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        overflow_write_cipher(&path, &blob).expect("cipher text must be replaced");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn large_private_key(marker: &str) -> String {
+        let mut key = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        key.push_str(marker);
+        key.push('\n');
+        while key.len() < 2500 {
+            key.push_str("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n");
+        }
+        key.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+        key
     }
 }

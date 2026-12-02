@@ -31,9 +31,23 @@ tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "
 russh = { version = "=0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }
 russh-sftp = "=4.0.0"
 keyring-core = "=1.1.0"
-windows-native-keyring-store = "=1.1.0"
 base64 = "0.22"
 sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "=1.1.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service-keyring-store = { version = "=1.1.0", features = ["crypto-rust"] }
+
+# Unix overflow secrets use AES-256-GCM through ring. On Windows the same
+# version already arrives transitively through russh, but the Unix code paths
+# that call it directly are compiled out there.
+[target.'cfg(unix)'.dependencies]
+ring = "0.17"
 
 [profile.release]
 opt-level = "s"

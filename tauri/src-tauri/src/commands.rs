@@ -2523,6 +2523,10 @@ fn validate_download_file_name(name: &str) -> Result<(), String> {
     if name.len() > 255 {
         return Err(invalid_download_name("the name is too long"));
     }
+    // Windows silently strips these suffixes and can resolve a different file
+    // than the user asked for. Unix has no such rule, so this check is
+    // deliberately Windows-only.
+    #[cfg(windows)]
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(invalid_download_name(
             "the name must not end with a dot or a space",
@@ -2539,24 +2543,28 @@ fn validate_download_file_name(name: &str) -> Result<(), String> {
                 "the name must not contain control characters",
             ));
         }
+        #[cfg(windows)]
         if matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
             return Err(invalid_download_name(
                 "the name contains a character Windows forbids",
             ));
         }
     }
-    const RESERVED_NAMES: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    if RESERVED_NAMES.contains(&stem.as_str()) {
-        return Err(invalid_download_name("the name is a reserved device name"));
+    #[cfg(windows)]
+    {
+        const RESERVED_NAMES: [&str; 22] = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ];
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or(name)
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        if RESERVED_NAMES.contains(&stem.as_str()) {
+            return Err(invalid_download_name("the name is a reserved device name"));
+        }
     }
     Ok(())
 }
@@ -2567,6 +2575,12 @@ fn validate_download_file_name(name: &str) -> Result<(), String> {
 fn default_download_dir() -> (PathBuf, &'static str) {
     if let Some(value) = std::env::var_os("SRS_DOWNLOAD_DIR").filter(|value| !value.is_empty()) {
         return (PathBuf::from(value), "env");
+    }
+    // Linux desktops publish the localized download directory through
+    // XDG_DOWNLOAD_DIR; ~/Downloads is only the fallback.
+    #[cfg(target_os = "linux")]
+    if let Some(value) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|value| !value.is_empty()) {
+        return (PathBuf::from(value), "xdg");
     }
     if let Some(home) = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -4320,6 +4334,18 @@ mod tests {
             "../escape.txt",
             "nested/file.txt",
             "nested\\file.txt",
+            "line\nbreak",
+        ] {
+            let error = validate_download_file_name(invalid).unwrap_err();
+            assert!(
+                error.starts_with("validation: "),
+                "{invalid:?} must be rejected: {error}"
+            );
+        }
+        // Reserved device names, Windows-forbidden characters and trailing
+        // dots/spaces only invert the meaning of a path on Windows.
+        #[cfg(windows)]
+        for invalid in [
             "CON",
             "con.txt",
             "LPT1.tar.gz",
@@ -4328,12 +4354,18 @@ mod tests {
             "bad:name",
             "quote\"name",
             "star*",
-            "line\nbreak",
         ] {
             let error = validate_download_file_name(invalid).unwrap_err();
             assert!(
                 error.starts_with("validation: "),
                 "{invalid:?} must be rejected: {error}"
+            );
+        }
+        #[cfg(not(windows))]
+        for valid in ["CON", "trailing.", "bad:name", "quote\"name", "star*"] {
+            assert!(
+                validate_download_file_name(valid).is_ok(),
+                "{valid:?} is valid outside Windows"
             );
         }
         assert!(validate_download_file_name(&"a".repeat(256)).is_err());

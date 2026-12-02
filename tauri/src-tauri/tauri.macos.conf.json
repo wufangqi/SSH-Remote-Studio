@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "appDirectoriesOverride": {
+      "config": "$CONFIG/com.sshremotestudio.tauri",
+      "data": "$DATA/com.sshremotestudio.tauri",
+      "localData": "$LOCALDATA/com.sshremotestudio.tauri",
+      "cache": "$CACHE/com.sshremotestudio.tauri"
+    }
+  },
+  "bundle": {
+    "targets": ["app", "dmg"],
+    "icon": [
+      "icons-cross/32x32.png",
+      "icons-cross/128x128.png",
+      "icons-cross/128x128@2x.png",
+      "icons-cross/icon.icns",
+      "icons-cross/icon.ico"
+    ]
+  }
+}

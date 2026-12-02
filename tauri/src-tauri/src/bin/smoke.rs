@@ -1207,16 +1207,52 @@ async fn smoke(
     );
     assert!(!config_text.contains(&endpoint.rsa_user_private_key));
     let secret_dir = store_dir.join("secrets");
+    let secret_files_after_save = count_secret_files(&secret_dir);
+    #[cfg(windows)]
     assert_eq!(
-        count_secret_files(&secret_dir),
-        1,
+        secret_files_after_save, 1,
         "the oversized key must be stored in exactly one encrypted overflow file"
+    );
+    #[cfg(not(windows))]
+    assert!(
+        secret_files_after_save <= 1,
+        "a secret must never be duplicated across both stores"
     );
     for entry in std::fs::read_dir(&secret_dir)? {
         let stored = std::fs::read(entry?.path())?;
         let stored = String::from_utf8_lossy(&stored);
         assert!(!stored.contains("PRIVATE KEY"));
         assert!(!stored.contains(&endpoint.rsa_user_private_key));
+    }
+    // On Unix the 2048-byte threshold can leave the ~1800-character RSA key in
+    // the platform keyring, so exercise the AES-256-GCM overflow path with a
+    // deliberately oversized value against the same per-store directory.
+    #[cfg(not(windows))]
+    {
+        let overflow_name = format!("{unique}:overflow");
+        let overflow_marker = "SRS-UNIX-OVERFLOW-MARKER-1234567890";
+        let overflow_value = format!(
+            "{overflow_marker}\n{}\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nplaceholder\n".repeat(80)
+        );
+        secrets::set(&overflow_name, &overflow_value)?;
+        assert_eq!(
+            count_secret_files(&secret_dir),
+            secret_files_after_save + 1,
+            "an oversized value must be written to exactly one encrypted overflow file"
+        );
+        assert_eq!(secrets::get(&overflow_name)?, overflow_value);
+        for entry in std::fs::read_dir(&secret_dir)? {
+            let stored = std::fs::read(entry?.path())?;
+            let stored_text = String::from_utf8_lossy(&stored);
+            assert!(!stored_text.contains(overflow_marker));
+            assert!(!stored_text.contains("BEGIN OPENSSH PRIVATE KEY"));
+            if stored.len() > 4 {
+                assert_eq!(&stored[..4], b"SRS1", "Unix overflow blobs must use SRS1");
+            }
+        }
+        secrets::delete(&overflow_name)?;
+        assert_eq!(count_secret_files(&secret_dir), secret_files_after_save);
     }
     let stored_id = commands::session_connect(
         state,
