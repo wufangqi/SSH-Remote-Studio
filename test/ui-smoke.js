@@ -449,8 +449,12 @@ app.whenReady().then(async () => {
   // require both the hash and the scroll position to follow.
   const anchor = await exec(`(async () => {
     const box = document.getElementById('markdown-preview');
+    const previousBehavior = box.style.scrollBehavior;
+    box.style.scrollBehavior = 'auto';
     box.scrollTop = box.scrollHeight;
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const from = Math.round(box.scrollTop);
+    box.style.scrollBehavior = previousBehavior;
     const a = document.querySelector('#markdown-preview .md-anchor[href="#preview"]');
     if (!a) return { found: false, from };
     a.click();
