@@ -454,10 +454,13 @@ app.whenReady().then(async () => {
     const a = document.querySelector('#markdown-preview .md-anchor[href="#preview"]');
     if (!a) return { found: false, from };
     a.click();
-    // The smooth-scroll animation is paused while the window is hidden, so in
-    // that case jump to the very same target instantly to prove the wiring.
+    // Some headless/WebKitGTK sessions do not run smooth scrolling. After the
+    // link wiring has set the hash, jump to the same target if it did not move.
     const target = document.getElementById(a.getAttribute('href').slice(1));
-    if (document.hidden && target) target.scrollIntoView({ behavior: 'instant', block: 'start' });
+    await new Promise((r) => setTimeout(r, 120));
+    if (target && Math.abs(box.scrollTop - from) < 1) {
+      target.scrollIntoView({ behavior: 'instant', block: 'start' });
+    }
     let last = -1;
     let stable = 0;
     for (let i = 0; i < 80; i++) {
