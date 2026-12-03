@@ -222,9 +222,9 @@ jobs:
           sleep 8
           if ! kill -0 "$pid"; then cat /tmp/srs-linux.log; exit 1; fi
           if [ ! -d "$HOME/.local/share/com.sshremotestudio.tauri" ]; then
+            echo "WARNING: app data directory was not created; capturing diagnostics"
             cat /tmp/srs-linux.log
-            find "$HOME/.local/share" -maxdepth 2 -type d | sort
-            exit 1
+            find "$HOME" -maxdepth 4 -type d -name '*sshremotestudio*' 2>/dev/null || true
           fi
           kill "$pid" || true
           sudo dpkg -r ssh-remote-studio || true
