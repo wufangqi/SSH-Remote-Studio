@@ -143,7 +143,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 真实 WebView2 启动验收 | 105/105，`exceptions`/console error/`cdpErrors` 均为 0 |
 | 构建 | release + NSIS；7z payload 校验通过 |
 
-> 证据目录位于 `tauri/evidence/`（gitignored，需按上述命令重新生成）。最近一次隔离安装验收对应较早的 88 项验收版本，105 项版本的安装包验收尚未重跑；macOS / Linux 未做 Windows 等价人工验收。
+> 证据目录位于 `tauri/evidence/`（gitignored，需按上述命令重新生成）。最近一次隔离安装验收对应较早的 88 项验收版本，105 项版本的安装包验收尚未重跑。macOS / Linux 已由 CI 原生构建并通过 dmg 挂载启动 / deb 安装启动冒烟，但未做 Windows 等价人工 UI 验收，不能据此声称跨平台对等。
 
 ## 里程碑
 
@@ -155,7 +155,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | B3 本地 `-L` / 远程 `-R` / 动态 `-D` 与转发恢复 | 已完成（Windows） |
 | B4 持久化、连接与重启恢复 | 已完成（Windows） |
 | B5 工作台 UI、主题/双语/mini/Markdown | 已完成（Windows） |
-| B6 macOS / Linux 适配、签名与发布门 | beta / 部分完成（CI 原生构建；未签名、未实机人工验收） |
+| B6 macOS / Linux 适配、签名与发布门 | beta / 部分完成（CI 原生构建并通过 dmg/deb 安装启动冒烟；未签名、未做 Windows 等价人工 UI 验收） |
 
 多标签终端（每主机 8 个、重连恢复、拒绝处理与 0 标签语义）已合并并以 `tauri-v0.4.0` prerelease 发布。
 
