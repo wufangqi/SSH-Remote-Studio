@@ -302,7 +302,7 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 - **构建与图标**：`icons-cross/` 提供跨平台图标（含 `.icns` / `.ico`）；`build:win`（NSIS）、`build:mac`（`app` + `dmg`，`--no-sign`，另打 `.app.zip`）、`build:linux`（AppImage / deb / rpm）；新增 `tauri/package-lock.json` 固定 CLI 依赖。
 - **CI**：`.github/workflows/tauri.yml` 在 Windows / macOS / Ubuntu 上执行契约检查、renderer 测试、Rust 测试（Linux 使用 mock keyring）与 Linux smoke；`tauri-v*` tag 时构建三平台未签名产物并创建 prerelease。
 - **平台差异收敛**：Windows 专用文件名规则仅在 Windows 生效；Unix 单测断言目录/文件权限，smoke 额外断言 overflow 为 `SRS1` 密文、无重复副本。
-- **边界**：以上只有 Windows 侧执行过真实运行与安装验收；macOS / Linux 尚未在实机执行构建、启动或安装，CI 尚未实际运行，不能据此声称跨平台通过。
+- **边界**：以上只有 Windows 侧完成真实 WebView2 人工验收；macOS / Linux 已由 CI 原生构建并通过 dmg 挂载启动 / deb 安装启动冒烟，未做 Windows 等价人工 UI 验收，不能据此声称跨平台对等。
 
 ### 尚未实现 / 未覆盖
 
