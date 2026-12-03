@@ -6,14 +6,10 @@ on:
     tags: ['tauri-v*']
     paths:
       - 'tauri/**'
-      - 'test/test-server.js'
-      - 'test/fixtures/**'
       - '.github/workflows/tauri.yml'
   pull_request:
     paths:
       - 'tauri/**'
-      - 'test/test-server.js'
-      - 'test/fixtures/**'
       - '.github/workflows/tauri.yml'
   workflow_dispatch:
 
@@ -28,9 +24,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
-    env:
-      # The root test fixture only needs the ssh2 dependency.
-      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
       - uses: actions/checkout@v4
 
@@ -52,9 +45,6 @@ jobs:
             patchelf \
             libdbus-1-dev \
             pkg-config
-
-      - name: Root dependencies (SSH smoke fixture)
-        run: npm ci --ignore-scripts
 
       - name: Tauri CLI dependencies
         working-directory: tauri
@@ -106,7 +96,7 @@ jobs:
               --verify-tag \
               --title "SSH Remote Studio Tauri $tag" \
               --prerelease \
-              --notes "Unsigned beta builds of the Tauri 2 rewrite. Windows is verified on this repository; macOS and Linux artifacts are built on their native runners but have not completed the 88-item Windows WebView2 acceptance suite."
+              --notes "Unsigned beta builds of the Tauri 2 rewrite. Windows is verified on this repository; macOS and Linux artifacts are built on their native runners but have not completed the 105-item Windows WebView2 acceptance suite."
 
   package:
     name: package (${{ matrix.os }}, unsigned beta)
@@ -125,7 +115,6 @@ jobs:
           - os: ubuntu-latest
             script: build:linux
     env:
-      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
       - uses: actions/checkout@v4
@@ -151,9 +140,6 @@ jobs:
             rpm \
             xvfb \
             libfuse2
-
-      - name: Root dependencies
-        run: npm ci --ignore-scripts
 
       - name: Tauri CLI dependencies
         working-directory: tauri

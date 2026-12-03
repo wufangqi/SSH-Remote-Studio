@@ -1,12 +1,12 @@
 'use strict';
 // Isolated fixture launcher. The SSH/SFTP implementation remains the existing
-// root test/test-server.js; this wrapper only reports its ephemeral endpoints.
+// tauri/test/test-server.js; this wrapper only reports its ephemeral endpoints.
 // A ProxyJump chain needs several independent SSH endpoints, so the fixture
 // starts the target plus two hops, each with its own username, password and
 // root (and therefore its own host/user keys).
 const fs = require('node:fs');
 const path = require('node:path');
-const { TestSshServer, startEchoServer } = require('../test/test-server');
+const { TestSshServer, startEchoServer } = require('./test/test-server');
 
 (async () => {
   const dataRoot = path.join(__dirname, 'src-tauri', 'target', 'smoke-data');

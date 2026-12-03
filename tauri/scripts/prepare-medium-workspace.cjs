@@ -5,7 +5,6 @@ const os = require('node:os');
 const path = require('node:path');
 
 const sourceRoot = path.resolve(__dirname, '..');
-const repoRoot = path.resolve(sourceRoot, '..');
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'srs-tauri-medium-'));
 const stagedTauri = path.join(workspace, 'tauri');
 const excluded = new Set(['node_modules', 'target', 'logs', 'evidence', 'dist']);
@@ -30,26 +29,20 @@ function linkDirectory(target, destination) {
   }
 }
 
+// The Tauri app is self-contained: fixtures live in tauri/test and every npm
+// dependency comes from tauri/node_modules. No root package.json or root
+// dependency tree is copied into the staging workspace.
 copyDirectory(sourceRoot, stagedTauri);
-fs.mkdirSync(path.join(workspace, 'test'), { recursive: true });
-fs.copyFileSync(path.join(repoRoot, 'test', 'test-server.js'), path.join(workspace, 'test', 'test-server.js'));
-fs.copyFileSync(path.join(repoRoot, 'package.json'), path.join(workspace, 'package.json'));
 
-const rootNodeModules = path.join(repoRoot, 'node_modules');
-const tauriNodeModules = fs.existsSync(path.join(sourceRoot, 'node_modules'))
-  ? path.join(sourceRoot, 'node_modules')
-  : path.join(repoRoot, 'release-size-audit', 'tauri-poc', 'node_modules');
-linkDirectory(rootNodeModules, path.join(workspace, 'node_modules'));
+const tauriNodeModules = path.join(sourceRoot, 'node_modules');
 linkDirectory(tauriNodeModules, path.join(stagedTauri, 'node_modules'));
 
 const metadata = {
   createdAt: new Date().toISOString(),
   workspace,
   sourceRoot,
-  repoRoot,
-  rootNodeModules,
   tauriNodeModules,
-  purpose: 'Clean Medium Integrity staging workspace; no dependencies are installed or upgraded.',
+  purpose: 'Clean Medium Integrity staging workspace for the Tauri app only; no dependencies are installed or upgraded.',
 };
 fs.writeFileSync(path.join(workspace, 'workspace.json'), `${JSON.stringify(metadata, null, 2)}\n`);
 process.stdout.write(`${workspace}\n`);

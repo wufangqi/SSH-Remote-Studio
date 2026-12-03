@@ -7,7 +7,6 @@ const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 
 const root = __dirname;
-const repoRoot = path.resolve(root, '..');
 
 // Windows keeps its Medium Integrity / NSIS verification pipeline. Other
 // platforms use their native Tauri bundles (dmg on macOS, AppImage/deb/rpm on
@@ -63,7 +62,7 @@ ensureMediumIntegrity(releaseDir, true);
 
 const cargo = path.join(process.env.USERPROFILE, '.rustup', 'toolchains', toolchain, 'bin', 'cargo.exe');
 const cli = require.resolve('@tauri-apps/cli/tauri.js', {
-  paths: [root, path.join(repoRoot, 'release-size-audit', 'tauri-poc')],
+  paths: [root],
 });
 fs.rmSync(path.join(releaseDir, 'smoke.exe'), { force: true });
 const result = spawnSync(process.execPath, [cli, 'build', '--target', target, '--runner', cargo, '--bundles', 'nsis', '--ci'], {
@@ -76,7 +75,7 @@ if (result.status !== 0) process.exit(result.status === null ? 1 : result.status
 
 const canonical = path.join(releaseDir, `${binaryName}.exe`);
 const installer = path.join(releaseDir, 'bundle', 'nsis', `${config.productName}_${config.version}_x64-setup.exe`);
-const sevenZip = path.join(repoRoot, 'node_modules', 'electron-winstaller', 'vendor', '7z-x64.exe');
+const sevenZip = path.join(root, 'scripts', 'vendor', '7z-x64.exe');
 if (!fs.existsSync(canonical)) throw new Error(`Canonical EXE not found: ${canonical}`);
 if (!fs.existsSync(installer)) throw new Error(`NSIS installer not found: ${installer}`);
 if (!fs.existsSync(sevenZip)) throw new Error(`NSIS payload verification requires 7z: ${sevenZip}`);

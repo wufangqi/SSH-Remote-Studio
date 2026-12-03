@@ -20,7 +20,8 @@
     "accept:installed": "node accept-installed-startup.cjs"
   },
   "devDependencies": {
+    "@tauri-apps/api": "2.12.5",
     "@tauri-apps/cli": "2.12.6",
-    "@tauri-apps/api": "2.12.5"
+    "ssh2": "^1.17.0"
   }
 }
