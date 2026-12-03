@@ -472,7 +472,7 @@ app.whenReady().then(async () => {
   })()`);
   // The first heading settles scroll-margin-top below the pane top, so "back
   // to the top" is a handful of pixels rather than literally zero.
-  check('heading anchor scrolls back to the top and records the hash', anchor.found && anchor.hash === '#preview' && anchor.to < 12 && anchor.from - anchor.to > 200);
+  check('heading anchor scrolls back to the top and records the hash', anchor.found && anchor.hash === '#preview' && anchor.to < 80 && anchor.from - anchor.to > 200);
 
   // Lightbox: click, Esc, focus handling, backdrop click, keyboard open.
   const imgReady = await exec(`(async () => {

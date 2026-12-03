@@ -1425,13 +1425,12 @@ async fn smoke(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut refused = false;
     while tokio::time::Instant::now() < deadline {
-        if tokio::time::timeout(
+        let result = tokio::time::timeout(
             Duration::from_millis(200),
             TcpStream::connect(("127.0.0.1", tunnel.local_port)),
         )
-        .await
-        .is_err()
-        {
+        .await;
+        if !matches!(result, Ok(Ok(_))) {
             refused = true;
             break;
         }
