@@ -242,9 +242,9 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 
 ## Tauri 2 迁移状态
 
-> 本节只描述 `tauri/` 分支；不代表 Electron 产品线，也不代表已提交基线或已发布版本。所列数字、哈希与证据目录均来自当前工作区与其 Medium Integrity staging，换机器或换源码后需重新验证。
+> 本节只描述 `tauri/` 分支；不代表 Electron 产品线。所列数字、哈希与证据目录来自本机 Medium Integrity staging 与 CI，换机器或换源码后需重新验证。最新 Tauri 产物：[`tauri-v0.4.0` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.4.0)。
 
-项目正把 Electron 桌面端迁移到 **Tauri 2（Rust 后端 + WebView2 前端）**，里程碑为 B0–B6。当前分支的真实现状是：**B0–B5 已实现（B2 含 exec、完整 SFTP 与 ProxyJump 跳板机；B3 含本地 `-L` / 远程 `-R` / 动态 SOCKS5 `-D` 与转发自动恢复），并通过 Windows x64 真实 WebView2 与 NSIS 安装验收（最终 EXE 与安装包均已完成 88 项验收）；B6 跨平台骨架已实现，但 macOS / Linux 未做构建、启动与安装验收，CI 未实跑，无签名/公证，因此 B6 只能标为 beta / 部分完成。** 最后一轮 Windows 对等验收证据：Rust 71/71、renderer 32/32、契约 4/4、真实 SSH/SFTP smoke 74/74、真实 WebView2 UI 88/88、NSIS 隔离安装外层 11/11 + 内嵌 88/88。
+项目正把 Electron 桌面端迁移到 **Tauri 2（Rust 后端 + WebView2 前端）**，里程碑为 B0–B6。当前分支的真实现状是：**B0–B5 已实现（B2 含 exec、完整 SFTP 与 ProxyJump 跳板机；B3 含本地 `-L` / 远程 `-R` / 动态 SOCKS5 `-D` 与转发自动恢复），并通过 Windows x64 真实 WebView2 与 NSIS 安装验收（最终 EXE 与安装包均已完成 88 项验收）；B6 跨平台骨架已实现，macOS / Linux 产物已由 CI 原生构建并通过安装启动冒烟，但未做 Windows 等价人工验收，且无签名/公证，因此 B6 仍标为 beta / 部分完成。** 最后一轮 Windows 对等验收证据：Rust 71/71、renderer 32/32、契约 4/4、真实 SSH/SFTP smoke 74/74、真实 WebView2 UI 88/88、NSIS 隔离安装外层 11/11 + 内嵌 88/88。
 
 ### 里程碑矩阵
 
@@ -256,7 +256,7 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 | **B3 远程 `-R` / 动态 `-D` / 转发自动恢复** | 三类转发对等、经 ProxyJump 建链、重启恢复 | **已完成（Windows）** | 88/88 中 `localForwardEcho`、`remoteForwardUiAndEcho`、`dynamicSocksUiProxy`、`remoteForwardStopReleasesPort`、`restoreForwardsToggleEnabled`、`restoreForwardsAfterRestart`、`restoreForwardsSwitchOffKeepsStopped` 全部通过；Rust 71/71 与 smoke 74/74 覆盖 `-L` / `-R` / `-D` 端到端、远程 `-R` 与动态 `-D` 经 ProxyJump 链路、固定端口 `-R` 请求超时不断开会话、SOCKS5 握手拒绝路径与 stop 竞态；本地 `-L` 复用同一最终会话 |
 | **B4 持久化与连接管理** | 原子保存与凭据补偿、重启恢复连接/转发/设置/recent/mini pin/activeSessions | **已实现，已验收（Windows）** | 88/88 中 `configCompleteAfterSaveAndRestart`、`autoPortConfiguredZeroAfterRestart`、`sessionRestartRecovery`、`deletedConnectionConfigAndCredentialsRemovedNoOrphans`、`f2SaveConnectRebuildsSessionTarget`、`f11DeleteClearsDisconnectedAndReapedSessions` 等全部通过 |
 | **B5 工作台 UI** | 4 主题、中英、mini 小窗、布局、SFTP 树与文本编辑、Markdown/Mermaid 预览、实时流量 | **已实现，已验收（Windows）** | 88/88（`bilingualThemeInteraction`、`miniWindowRoundTrip`、`markdownMermaidSafePreview`、`liveForwardTraffic`、`f1DirectoryTreeExpandAndDescend` 等） |
-| **B6 跨平台对等与发布门** | macOS / Linux 平台适配、非 Windows 大私钥 overflow、签名与发布验收 | **beta / 部分完成** | 已实现：平台 keyring（Windows Credential Manager + DPAPI、macOS Keychain、Linux Secret Service）、非 Windows AES-256-GCM overflow、macOS LaunchAgent / Linux XDG 自启动、Unix `0700/0600`、非 Windows 标准数据目录、`icons-cross`、`build:win/mac/linux`、Tauri CI 与 `tauri/package-lock.json`。**未完成**：无 macOS / Linux 实机构建、启动、安装验收，CI 未实跑，Keychain / Secret Service 未真实手工验证，未签名/未公证，未打 tag 与发布演练 |
+| **B6 跨平台对等与发布门** | macOS / Linux 平台适配、非 Windows 大私钥 overflow、签名与发布验收 | **beta / 部分完成** | 已实现：平台 keyring（Windows Credential Manager + DPAPI、macOS Keychain、Linux Secret Service）、非 Windows AES-256-GCM overflow、macOS LaunchAgent / Linux XDG 自启动、Unix `0700/0600`、非 Windows 标准数据目录、`icons-cross`、`build:win/mac/linux`、Tauri CI 与 `tauri/package-lock.json`。**未完成**：macOS / Linux 仅由 CI 原生构建并通过安装启动冒烟，未做 Windows 等价人工 UI 验收；Keychain / Secret Service 未真实手工验证；未签名/未公证。`tauri-v0.4.0` 已发布为未签名 prerelease |
 
 ### 已实现并已验证（Windows x64）
 
@@ -309,7 +309,7 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 - **B2 已知限制**：上传有进度但**没有取消 UI**（后端已提供 `sftp_upload_abort`，前端未接线）；应用退出不会主动清理遗留的远端 `.part` 上传临时文件（正常断开、失败与后端 abort 会清理）；覆盖已有文件的 rename 非原子（先删目标再改名，失败窗口内两端可能都不存在）；递归删除超过 **50,000 条目或 64 层** 时返回 `ETREELIMIT`，且可能已部分删除（错误信息会给出已删数量）；下载固定落到本地下载目录（用户 Downloads，回退临时目录），没有原生「另存为」；非 Windows 平台未做实机验收。
 - **ProxyJump 已知限制**：最多 4 跳；不支持 ProxyCommand、SOCKS 跳板与每跳独立策略；建链过程不可取消；IPv6 地址方括号会被规范化；同一 `host:port` 的不同 `username` 允许并存；真实外部跳板机与 Agent 跳板尚未验收。
 - **B3 已知限制**：动态 `-D` 仅支持 SOCKS5 TCP CONNECT，不支持 UDP ASSOCIATE，也没有客户端认证（非回环监听会在表单与转发列表行常驻警告，并标注「SOCKS5 未认证，将对网络开放」）；没有持续健康检查或断线自动重连，转发恢复只在连接/重连成功时执行一次；`forward_start` 的单飞、失败状态与错误面仍有少量收尾；真实外部 sshd 与外部跳板机尚未验收；非 Windows 平台未做实机验收。
-- **B6 未完成项**：macOS / Linux 没有实机构建、启动与安装验收（dmg / AppImage / deb 均未安装验证）；macOS Keychain 与 Linux Secret Service 没有真实手工验证（CI 的 Linux 测试使用 mock keyring，且 CI 尚未实跑）；自启动只覆盖生成/清理逻辑，未验证注销后重新登录的真实拉起；无签名证书，macOS / Windows 产物均为 beta / unsigned；未做签名与公证；未打 `tauri-v0.4.0` tag（当前产品版本仍为 `0.3.1`），也未做发布演练。
+- **B6 未完成项**：macOS / Linux 产物由 CI 原生构建，打包任务内的 dmg 挂载启动、deb 安装启动通过，但未做 Windows 等价人工 UI 验收；macOS Keychain 与 Linux Secret Service 没有真实手工验证（CI 的 Linux 测试使用 mock keyring）；自启动只覆盖生成/清理逻辑，未验证注销后重新登录的真实拉起；无签名证书，macOS / Windows 产物均为 beta / unsigned；未做签名与公证。`tauri-v0.4.0` 已发布为未签名 prerelease；Electron 线仍为 `0.3.1`。
 - 无应用内主机密钥重置入口：密钥变化需手工清理 Windows 凭据中的固定记录（与 Electron 版相同）。
 - 数据目录在 Windows 通过 `appDirectoriesOverride: "./startup-data"` 固定到 EXE 同目录（便于便携运行与验收定位），非 Windows 使用标准数据目录。Windows 若安装到 `Program Files`、使用 allusers 安装或卸载清理，仍存在数据残留/写入失败风险，发布前需决策数据目录策略。
 - 没有单实例锁：同时启动两个实例可能互相覆盖配置（与 Electron 版的单实例行为不同）。
@@ -317,10 +317,10 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 - 跨用户 DPAPI 迁移不可解密：Windows overflow 私钥只能由写入它的 Windows 用户读取。
 - macOS 未签名产物受 Gatekeeper 限制，首次启动需用户手动放行；发布前需要签名与公证。
 - Linux 在无桌面会话 / headless 环境中 Secret Service 可能不可用或不稳定；平台 keyring 缺失时凭据读写直接报错，不回退明文。
-- Tauri CI 工作流尚未实际运行，配置本身不代表已验证。
+- Tauri CI 工作流已在 PR #9 / #10 与 `tauri-v0.4.0` tag 实跑：三平台 verify 通过，三平台未签名打包与安装启动冒烟通过。
 - 真实外网 SSH（含真实外部跳板与 Agent 跳板）、长期稳定性未验收。
 - 主工作区 Rust 编译受 MSVC `D8050` / Low Integrity ACL 阻塞，需在 Medium Integrity staging 中构建与测试（见下）。
-- 当前工作区改动**尚未提交**，README 中的结果不代表已提交基线或已发布版本。
+- 多标签终端改动已合并到 `main` 并以 `tauri-v0.4.0` prerelease 发布；README 中的验收数字来自本机 staging 与 CI，换机器需重跑。
 
 ### 本轮可复现证据
 
@@ -381,7 +381,7 @@ npm --prefix tauri run prepare:medium
 
 > `accept:startup` 与 `accept:installed` 面向 Windows x64：要求数据根为 EXE 同目录下**预先不存在**的 `startup-data`，验收结束会清理；`accept:installed` 会把安装包装进隔离目录、跑完整 88 项、卸载并恢复原有注册表项与快捷方式。macOS / Linux 目前没有对应的安装验收脚本或实机记录。
 >
-> `.github/workflows/tauri.yml` 定义了 Windows / macOS / Ubuntu 的验证与 `tauri-v*` tag 的三平台未签名打包，但该工作流尚未实际运行。
+> `.github/workflows/tauri.yml` 在 Windows / macOS / Ubuntu 执行验证，并在 `tauri-v*` tag 构建三平台未签名产物、创建 prerelease；该工作流已在 `tauri-v0.4.0` 实跑。
 
 ### 与 Electron 版本的关系
 
