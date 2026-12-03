@@ -6,7 +6,6 @@ const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 
 const root = __dirname;
-const repoRoot = path.resolve(root, '..');
 const config = JSON.parse(
   fs.readFileSync(path.join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'),
 );
@@ -34,7 +33,7 @@ function filesIn(dir, suffix) {
 run(process.execPath, [path.join(root, 'scripts', 'sync-contract.cjs'), '--check']);
 
 const cli = require.resolve('@tauri-apps/cli/tauri.js', {
-  paths: [root, path.join(repoRoot, 'release-size-audit', 'tauri-poc')],
+  paths: [root],
 });
 const cargo = process.env.CARGO || 'cargo';
 run(
