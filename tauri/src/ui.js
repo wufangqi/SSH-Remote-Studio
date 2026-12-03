@@ -26,6 +26,11 @@ window.App = {
     legacyRestoreForwards: true,
     forwards: [],
     appInfo: null,
+    // M0 follow-terminal: persisted preference plus the manual-navigation
+    // suspension that keeps a user-chosen directory from being yanked back.
+    followTerminal: false,
+    followSuspended: false,
+    followSuspendedPath: null,
   },
   ui: {
     theme: document.documentElement.dataset.theme || 'midnight', mini: false, pinned: true,

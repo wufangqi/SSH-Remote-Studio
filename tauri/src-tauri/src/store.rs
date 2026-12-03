@@ -1112,6 +1112,11 @@ fn validate_setting_key(key: &str) -> Result<(), String> {
         "restoreForwards",
         "autoStart",
         "miniPinned",
+        // Follow-terminal state (M0) and the per-document Markdown mode map
+        // reserved for the deferred M3 work. Both stay narrow booleans/maps;
+        // no other preference keys are opened here.
+        "followTerminal",
+        "mdModeByPath",
     ];
     if ALLOWED.contains(&key) {
         Ok(())
@@ -1181,9 +1186,40 @@ mod tests {
             "layout",
             "recentFiles",
             "activeSessions",
+            "followTerminal",
+            "mdModeByPath",
         ] {
             assert!(validate_setting_key(key).is_ok());
         }
+    }
+
+    #[test]
+    fn follow_terminal_setting_round_trips_and_stays_whitelisted() {
+        let dir = test_dir("follow-terminal-setting");
+        let store = Store::new(&dir).expect("store must initialize");
+        store
+            .set_setting("followTerminal", Value::Bool(true))
+            .expect("followTerminal must be allowed");
+        assert_eq!(
+            store
+                .get_setting("followTerminal", Value::Bool(false))
+                .unwrap(),
+            Value::Bool(true)
+        );
+        store
+            .set_setting("mdModeByPath", serde_json::json!({ "/a.md": "preview" }))
+            .expect("mdModeByPath must be allowed");
+        assert_eq!(
+            store
+                .get_setting("mdModeByPath", Value::Null)
+                .unwrap()
+                .as_object()
+                .map(|map| map.len()),
+            Some(1)
+        );
+        // The new keys must not widen the whitelist to credential fields.
+        assert!(store.set_setting("password", Value::Bool(true)).is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

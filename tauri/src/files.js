@@ -6,6 +6,14 @@ App.files = {
   _recentLoaded: false,
   _revealToken: 0,
   RECENT_LIMIT: 40,
+  // M0: persisted in the store under the followTerminal key. Manual tree or
+  // path-box navigation suspends syncing; only a different OSC 7 path,
+  // re-enabling follow, or connection initialization resumes it. Switching to
+  // the terminal tab deliberately does not resume.
+  followTerminal: false,
+  _followLoaded: false,
+  _cwdToken: 0,
+  _followEpoch: 0,
   join(dir, name) { return dir.endsWith('/') ? dir + name : dir + '/' + name; },
   dirname(p) { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); },
   basename(p) { return p.slice(p.lastIndexOf('/') + 1); },
@@ -259,6 +267,7 @@ App.files = {
 
   async init(id) {
     await this.ensureRecent();
+    this.resumeFollow();
     App.state.openFile = null;
     App.state.selected = null;
     this.closeEditor();
@@ -267,39 +276,235 @@ App.files = {
     await this.loadRoot();
   },
 
-  async navigate(path) {
+  // ---------- follow terminal (M0) ----------
+  async loadFollowTerminal() {
+    if (this._followLoaded) return this.followTerminal;
+    let value = false;
+    try { value = (await window.api.settings.get('followTerminal', false)) === true; } catch { value = false; }
+    this._followLoaded = true;
+    this.followTerminal = value;
+    App.state.followTerminal = value;
+    this.renderFollowUI();
+    return value;
+  },
+
+  async setFollowTerminal(enabled) {
+    const next = !!enabled;
+    this.followTerminal = next;
+    this._followLoaded = true;
+    App.state.followTerminal = next;
+    if (next) this.resumeFollow();
+    else {
+      // Cancel background follow syncing only; a manual navigation that is
+      // already in flight must still be allowed to land.
+      this._followEpoch += 1;
+      App.state.followSuspended = false;
+      App.state.followSuspendedPath = null;
+    }
+    this.renderFollowUI();
+    if (App.terminal) App.terminal.onFollowChanged(next);
+    try {
+      await window.api.settings.set('followTerminal', next);
+    } catch (e) {
+      App.toast(App.errMsg(e), { type: 'error', title: t('follow.saveFailed') });
+    }
+    return next;
+  },
+
+  renderFollowUI() {
+    const box = $('#chk-follow-terminal');
+    if (box) box.checked = this.followTerminal;
+    if (App.terminal) App.terminal.renderFollow();
+  },
+
+  suspendFollow(path, { advance = true } = {}) {
+    // Manual navigation invalidates any in-flight background cwd load.
+    if (advance) this._cwdToken += 1;
+    App.state.followSuspended = true;
+    App.state.followSuspendedPath = path ? this.normalizeRemote(path) : null;
+  },
+
+  resumeFollow() {
+    App.state.followSuspended = false;
+    App.state.followSuspendedPath = null;
+  },
+
+  // Called by terminal.js for every OSC 7 update on the active pane. A manual
+  // directory survives its own OSC 7 echo; any different PWD resumes following.
+  followCwd(cwd) {
+    if (!this.followTerminal || !cwd) return false;
+    const path = this.normalizeRemote(cwd);
+    if (!path) return false;
+    if (App.state.followSuspended) {
+      if (App.state.followSuspendedPath === path) return false;
+      this.resumeFollow();
+    }
+    if (this.normalizeRemote(App.state.cwd || '/') === path) return false;
+    this.setCwd(path, { follow: true, stat: true }).catch(() => {});
+    return true;
+  },
+
+  // Applied when the user opens the files tab: only move the tree when the
+  // followed PWD actually differs, so tab switching is not a reload loop.
+  applyFollowCwd() {
+    if (!this.followTerminal || App.state.followSuspended) return;
+    const pane = App.terminal && App.terminal.activePane ? App.terminal.activePane() : null;
+    const target = pane && pane.remoteCwd;
+    if (!target) return;
+    if (this.normalizeRemote(App.state.cwd || '/') === target) return;
+    this.setCwd(target, { follow: true, stat: true }).catch(() => {});
+  },
+
+  // Background sync target. Manual callers (link clicks, tree navigation) pass
+  // follow=false so the shell cannot immediately pull the panel elsewhere.
+  // connId pins every fs/UI write to the connection that initiated the call;
+  // a tab switch to another host aborts instead of cross-writing.
+  async setCwd(path, { follow = false, reveal = false, stat = false, connId = null } = {}) {
+    const id = connId || App.state.activeId;
+    const abs = this.normalizeRemote(path);
+    if (!id || !abs || App.state.activeId !== id) return false;
+    const token = ++this._cwdToken;
+    const followEpoch = this._followEpoch;
+    const followStale = () => follow && followEpoch !== this._followEpoch;
+    if (!follow) this.suspendFollow(abs, { advance: false });
+    if (stat) {
+      let st = null;
+      try { st = await window.api.fs.stat(id, abs); }
+      catch { st = null; }
+      // A newer navigation, a connection switch, or follow being disabled wins.
+      if (token !== this._cwdToken || App.state.activeId !== id || followStale()) return false;
+      if (!st || st.type !== 'dir') {
+        App.toast(t('files.cwdMissing', { path: abs }), { type: 'warn', title: t('files.listFailed') });
+        return false;
+      }
+    }
+    const loaded = await this.loadRoot(id, abs, token, followStale);
+    if (!loaded || token !== this._cwdToken || App.state.activeId !== id || followStale()) return false;
+    App.state.cwd = abs;
+    const input = $('#path-input');
+    if (input) input.value = abs;
+    if (reveal) await this.revealInTree(abs);
+    return true;
+  },
+
+  focusCwd() {
+    const input = $('#path-input');
+    if (input && typeof input.focus === 'function') input.focus();
+  },
+
+  // Resolve one remote path and open it in the existing editor/preview. The
+  // optional stat lets the terminal reuse its 5s cache; scrollToLine is used by
+  // the deferred M4 search but stays dormant here. connId guards every await.
+  async openFileByPath(path, { mode = null, scrollToLine = 0, stat = null, connId = null } = {}) {
+    const id = connId || App.state.activeId;
+    const raw = String(path || '').trim();
+    if (!id || !raw || App.state.activeId !== id) return false;
+    let home = null;
+    if (raw === '~' || raw.startsWith('~/')) {
+      try { home = await this.homePath(id); } catch { home = null; }
+      if (App.state.activeId !== id) return false;
+    }
+    const abs = RemotePath.resolve(raw, { cwd: App.state.cwd || '/', home });
+    if (!abs) return false;
+    let info = stat;
+    if (!info) {
+      try { info = await window.api.fs.stat(id, abs); }
+      catch { return false; }
+      if (App.state.activeId !== id) return false;
+    }
+    if (info.type === 'dir') {
+      const ok = await this.setCwd(abs, { connId: id });
+      if (ok && App.state.activeId === id) this.focusCwd();
+      return ok;
+    }
+    if (!this.isUnder(App.state.cwd || '/', abs)) {
+      const ok = await this.setCwd(this.dirname(abs), { connId: id });
+      if (!ok || App.state.activeId !== id) return false;
+    }
+    await this.openFile({ path: abs, name: this.basename(abs), type: 'file' });
+    if (App.state.activeId !== id) return false;
+    const opened = App.state.openFile;
+    if (!opened || opened.path !== abs) return false;
+    if (mode === 'edit' && opened.markdown) this.setMdMode('edit');
+    else if (mode === 'preview' && opened.markdown) this.setMdMode('preview');
+    if (scrollToLine > 0 && opened.mdMode !== 'preview') this.scrollEditorToLine(scrollToLine);
+    if (App.state.activeId !== id) return false;
+    await this.revealInTree(abs);
+    return true;
+  },
+
+  scrollEditorToLine(line) {
+    const editor = $('#editor');
+    const f = App.state.openFile;
+    if (!editor || !f || f.binary) return;
+    const lines = String(editor.value).split('\n');
+    const target = Math.max(1, Math.min(Number(line) || 1, lines.length));
+    let start = 0;
+    for (let i = 0; i < target - 1; i += 1) start += lines[i].length + 1;
+    const end = start + lines[target - 1].length;
+    editor.focus();
+    editor.setSelectionRange(start, end);
+    const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 20;
+    editor.scrollTop = Math.max(0, (target - 3) * lineHeight);
+    this.syncGutter();
+  },
+
+  async navigate(path, options = {}) {
     const id = App.state.activeId;
     if (!id) return;
+    // Manual navigation (or any explicit jump) invalidates background loads.
+    if (!options.follow) this.suspendFollow(path);
+    else this._cwdToken += 1;
     try {
       const abs = await window.api.fs.realpath(id, path || '/');
+      if (App.state.activeId !== id) return;
+      if (!options.follow) this.suspendFollow(abs);
+      const token = ++this._cwdToken;
+      const loaded = await this.loadRoot(id, abs, token);
+      if (!loaded || token !== this._cwdToken || App.state.activeId !== id) return;
       App.state.cwd = abs;
-      await this.loadRoot();
+      const input = $('#path-input');
+      if (input) input.value = abs;
     } catch (e) {
-      App.toast(App.errMsg(e), { type: 'error', title: t('files.jumpFailed') });
+      if (App.state.activeId === id) {
+        App.toast(App.errMsg(e), { type: 'error', title: t('files.jumpFailed') });
+      }
     }
   },
 
-  async loadRoot() {
-    const id = App.state.activeId;
-    const cwd = App.state.cwd;
-    $('#path-input').value = cwd;
+  async loadRoot(id = App.state.activeId, cwd = App.state.cwd, token = null, guard = null) {
+    if (!id || !cwd) return false;
+    const stale = () => App.state.activeId !== id
+      || (token !== null && token !== this._cwdToken)
+      || (typeof guard === 'function' && guard());
+    if (stale()) return false;
+    // Show the requested path immediately: a slow listing must not leave the
+    // path box pointing at the previous host/directory. The success branch
+    // writes it again after the listing lands.
+    const input = $('#path-input');
+    if (input) input.value = cwd;
     const tree = $('#tree');
+    if (!tree) return false;
     tree.innerHTML = '';
     tree.append(el('li', { class: 'tree-loading' }, t('files.loading')));
     try {
       const res = await window.api.fs.list(id, cwd);
-      // A slow listing must not paint over the workspace of the connection the
-      // user switched to while it was in flight.
-      if (App.state.activeId !== id) return;
+      // A slow listing must not paint over a newer navigation or the workspace
+      // of the connection the user switched to while it was in flight.
+      if (stale()) return false;
       tree.innerHTML = '';
       if (!res.entries.length) tree.append(el('li', { class: 'tree-loading' }, t('files.emptyDir')));
       for (const entry of res.entries) tree.append(this.makeNode(entry));
+      const input = $('#path-input');
+      if (input) input.value = cwd;
       App.setStatusRight(t('files.items', { n: res.entries.length, cwd }));
+      return true;
     } catch (e) {
-      if (App.state.activeId !== id) return;
+      if (stale()) return false;
       tree.innerHTML = '';
       tree.append(el('li', { class: 'tree-loading' }, t('files.loadFailed')));
       App.toast(App.errMsg(e), { type: 'error', title: t('files.listFailed') });
+      return false;
     }
   },
 
@@ -441,8 +646,11 @@ App.files = {
       }
       if (use) use.setAttribute('href', preview ? '#i-edit' : '#i-eye');
     }
-    if (preview) this.renderMarkdownPreview();
-    else {
+    if (preview) {
+      this.renderMarkdownPreview();
+      const box = $('#markdown-preview');
+      if (box && typeof box.focus === 'function') box.focus();
+    } else {
       this.closeImagePreview();
       this.updateGutter();
       $('#editor').focus();

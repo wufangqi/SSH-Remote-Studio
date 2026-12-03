@@ -2261,3 +2261,501 @@ test('the sidebar shows the whole jump chain and welcome states chain support', 
   assert.match(r.text('conn.jump.route', { route: 'a → b' }), /a → b$/);
   assert.equal(r.text('conn.via', { host: 'bastion1 → bastion2' }), 'via bastion1 → bastion2');
 });
+
+// ---------- M0/M1 pure helpers (remote-path.js) ----------
+const RemotePath = require(path.join(SRC, 'remote-path.js'));
+
+test('remote-path extracts absolute, home and relative candidates without URLs', () => {
+  const line = 'drwxr-xr-x /var/log/app.log README.md src/main.rs https://example.com/a.md a@b.com';
+  const hits = RemotePath.extract(line).map((hit) => hit.text);
+  assert.deepEqual(hits, ['/var/log/app.log', 'README.md', 'src/main.rs']);
+
+  const relative = RemotePath.extract('open ./x/y.md and ~/notes.md and ../up/ then /tmp/dir/');
+  assert.deepEqual(relative.map((hit) => [hit.text, hit.dir]), [
+    ['./x/y.md', false],
+    ['~/notes.md', false],
+    ['../up/', true],
+    ['/tmp/dir/', true],
+  ]);
+
+  // Compiler/grep suffixes are trimmed but reported for future line jumps.
+  const suffixed = RemotePath.extract('error at src/app.js:42:7 and /tmp/a.md:12,');
+  assert.deepEqual(suffixed.map((hit) => [hit.text, hit.line, hit.column]), [
+    ['src/app.js', 42, 7],
+    ['/tmp/a.md', 12, null],
+  ]);
+  // Windows-style tokens must not leak in as remote files.
+  assert.equal(RemotePath.extract('C:\\\\tmp\\\\a.md').length, 0);
+});
+
+test('remote-path parses OSC 7 with a loose host and rejects unsafe payloads', () => {
+  assert.deepEqual(plain(RemotePath.parseOsc7('file://my-host/home/user%20x/blog')), {
+    host: 'my-host',
+    path: '/home/user x/blog',
+  });
+  // Empty host, localhost and short names all stay accepted.
+  assert.equal(RemotePath.parseOsc7('file:///home/user').path, '/home/user');
+  assert.equal(RemotePath.parseOsc7('file://localhost/home/user').path, '/home/user');
+  assert.equal(RemotePath.parseOsc7('file://bs01/var/www/').path, '/var/www');
+  // A payload that still carries the BEL terminator is cleaned first.
+  assert.equal(RemotePath.parseOsc7('file://bs01/var/www\u0007').path, '/var/www');
+  // A payload without an absolute path is ignored.
+  assert.equal(RemotePath.parseOsc7('file://host'), null);
+  assert.equal(RemotePath.parseOsc7('file://host/var/%00bad'), null);
+  assert.equal(RemotePath.parseOsc7('http://host/home/user'), null);
+});
+
+test('remote-path resolves candidates against cwd and home', () => {
+  assert.equal(RemotePath.resolve('~/a/../b.md', { cwd: '/ignored', home: '/home/u/' }), '/home/u/b.md');
+  assert.equal(RemotePath.resolve('../x', { cwd: '/a/b' }), '/a/x');
+  assert.equal(RemotePath.resolve('./y.md', { cwd: '/a/b/' }), '/a/b/y.md');
+  assert.equal(RemotePath.resolve('/var//log/./app.log', {}), '/var/log/app.log');
+  assert.equal(RemotePath.resolve('~/a.md', { cwd: '/a' }), null, 'a home candidate needs a home');
+  assert.equal(RemotePath.resolve('./a.md', {}), null, 'a relative candidate needs a cwd');
+});
+
+test('remote-path stat cache expires after its TTL', () => {
+  let clock = 0;
+  const cache = RemotePath.createStatCache({ ttl: 5000, now: () => clock });
+  cache.set('/a', { type: 'file' });
+  clock = 4000;
+  assert.deepEqual(plain(cache.get('/a')), { type: 'file' });
+  clock = 5001;
+  assert.equal(cache.get('/a'), null);
+  cache.set('/b', { type: 'dir' });
+  cache.clear();
+  assert.equal(cache.get('/b'), null);
+});
+
+// ---------- D1: safe shell-integration injection ----------
+function terminalSandbox() {
+  const sandbox = { App: {}, console, setTimeout, clearTimeout, Date, Map, t: (key) => key };
+  sandbox.window = sandbox;
+  const context = vm.createContext(sandbox);
+  vm.runInContext(read('terminal.js'), context, { filename: 'terminal.js' });
+  return sandbox;
+}
+
+function terminalForGate() {
+  return terminalSandbox().App.terminal;
+}
+
+test('injection gate never submits a half-typed command', () => {
+  const terminal = terminalForGate();
+  assert.deepEqual(plain(terminal.injectionGate({ bufferType: 'normal', line: 'user@host:~$ ', previous: [] })), {
+    ok: true, clearInput: false, hadInput: false, reason: '',
+  });
+  // Text after the prompt token must be cleared with Ctrl-U, not executed.
+  const pending = terminal.injectionGate({ bufferType: 'normal', line: 'user@host:~$ cd alpha', previous: [] });
+  assert.equal(pending.ok, true);
+  assert.equal(pending.clearInput, true);
+  assert.equal(pending.hadInput, true);
+  // A trailing $ is typed input, not a fresh prompt.
+  const dollar = terminal.injectionGate({ bufferType: 'normal', line: 'echo $', previous: [] });
+  assert.equal(dollar.ok, true);
+  assert.equal(dollar.clearInput, true);
+  // zsh's default host% prompt has no @/: marker; Ctrl-U is a safe no-op.
+  const zsh = terminal.injectionGate({ bufferType: 'normal', line: 'host% ', previous: [] });
+  assert.equal(zsh.ok, true);
+  assert.equal(zsh.clearInput, true);
+  assert.equal(zsh.hadInput, false);
+});
+
+test('injection gate defers on alternate screens and non-shell prompts', () => {
+  const terminal = terminalForGate();
+  assert.deepEqual(plain(terminal.injectionGate({ bufferType: 'alternate', line: '~', previous: [] })), {
+    ok: false, clearInput: false, hadInput: false, reason: 'alternate',
+  });
+  assert.equal(terminal.injectionGate({ bufferType: 'normal', line: 'Password: ', previous: [] }).reason, 'unknown');
+  assert.equal(terminal.injectionGate({ bufferType: 'normal', line: '>>> ', previous: [] }).reason, 'unknown');
+  // A wrapped prompt is clean; output under a running cat is not.
+  assert.equal(terminal.injectionGate({ bufferType: 'normal', line: '', previous: ['user@host:~$ '] }).ok, true);
+  assert.equal(terminal.injectionGate({ bufferType: 'normal', line: '', previous: ['user@host:~$ cat'] }).reason, 'unknown');
+});
+
+test('disabling follow keeps an already-injected PTY idempotent', () => {
+  const terminal = terminalForGate();
+  const pane = {
+    integration: true, followError: 'old', followDeferred: 'alternate',
+    retryTimer: null, retryAt: 12,
+  };
+  terminal.panes = new Map([['p1', pane]]);
+  terminal.renderFollow = () => {};
+  terminal.onFollowChanged(false);
+  assert.equal(pane.integration, true, 'the installed hooks must survive an off/on cycle');
+  assert.equal(pane.followError, '');
+  assert.equal(pane.followDeferred, '');
+});
+
+test('switch inputs stay focusable while visually hidden', () => {
+  const css = fs.readFileSync(path.join(SRC, 'styles.css'), 'utf8');
+  const block = /\.switch input\s*\{([\s\S]*?)\}/.exec(css);
+  assert.ok(block, 'the .switch input rule must exist');
+  assert.doesNotMatch(block[1], /display\s*:\s*none/);
+  assert.match(block[1], /clip-path/);
+  assert.match(block[1], /opacity\s*:\s*0/);
+  assert.match(css, /\.switch[^}]*position\s*:\s*relative/);
+  assert.match(css, /input:focus-visible\s*\+\s*\.switch-track/);
+});
+
+test('integration clears pending input before writing the hook', async () => {
+  const sandbox = terminalSandbox();
+  const terminal = sandbox.App.terminal;
+  const writes = [];
+  let lineText = 'user@host:~$ cd alpha';
+  const pane = {
+    localId: 'p1', hostId: 'c1', status: 'ready', backendId: 'term-1',
+    shell: 'bash', integration: false, integrationPending: false,
+    followError: '', followDeferred: '', statCache: null,
+    term: {
+      buffer: {
+        active: {
+          type: 'normal', baseY: 0, cursorY: 0, cursorX: lineText.length,
+          getLine: (index) => (index === 0
+            ? { translateToString: (trim, start) => (start ? lineText.slice(start) : lineText) }
+            : null),
+        },
+      },
+    },
+  };
+  sandbox.App.files = { followTerminal: true };
+  sandbox.App.toast = () => {};
+  sandbox.api = { terminal: { write: async (id, data) => { writes.push([id, data]); } } };
+  terminal.panes = new Map([['p1', pane]]);
+  terminal.detectShell = async () => 'bash';
+  terminal.renderFollow = () => {};
+
+  await terminal.ensureIntegration(pane);
+  assert.equal(pane.integration, true);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], 'term-1');
+  assert.ok(writes[0][1].startsWith('\x15'), 'the pending line must be killed first');
+  assert.ok(!writes[0][1].startsWith('\r'), 'never submit the pending command with a bare Enter');
+
+  // Alternate screen: no write at all, deferred until the buffer returns.
+  pane.integration = false;
+  pane.term.buffer.active.type = 'alternate';
+  writes.length = 0;
+  await terminal.ensureIntegration(pane);
+  assert.equal(writes.length, 0);
+  assert.equal(pane.integration, false);
+  assert.equal(pane.followDeferred, 'alternate');
+});
+
+test('integration never writes when the cursor sits inside the command line', async () => {
+  const terminal = terminalForGate();
+  const lineText = 'user@host:~$ cd alpha';
+  const pane = {
+    localId: 'p2', hostId: 'c1', status: 'ready', backendId: 'term-2',
+    shell: 'bash', integration: false, integrationPending: false,
+    followError: '', followDeferred: '', statCache: null,
+    term: {
+      buffer: {
+        active: {
+          type: 'normal', baseY: 0, cursorY: 0, cursorX: 15,
+          getLine: (index) => (index === 0
+            ? { translateToString: (trim, start) => (start ? lineText.slice(start) : lineText) }
+            : null),
+        },
+      },
+    },
+  };
+  const writes = [];
+  const sandbox = { App: { files: { followTerminal: true }, toast: () => {} }, console, setTimeout, clearTimeout, Date, Map, t: (key) => key };
+  sandbox.window = sandbox;
+  sandbox.api = { terminal: { write: async (id, data) => { writes.push([id, data]); } } };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(read('terminal.js'), context, { filename: 'terminal.js' });
+  const term = sandbox.App.terminal;
+  term.panes = new Map([['p2', pane]]);
+  term.detectShell = async () => 'bash';
+  term.renderFollow = () => {};
+
+  // Ctrl-U would keep "d alpha" to the right of the cursor: defer, no bytes.
+  await term.ensureIntegration(pane);
+  assert.equal(writes.length, 0);
+  assert.equal(pane.integration, false);
+  assert.equal(pane.followDeferred, 'cursor');
+  assert.deepEqual(plain(term.injectionGate({ bufferType: 'normal', line: lineText, cursorAtEnd: false })), {
+    ok: false, clearInput: false, hadInput: false, reason: 'cursor',
+  });
+
+  // Once the cursor reaches the end, the existing clear-and-inject path applies.
+  pane.term.buffer.active.cursorX = lineText.length;
+  await term.ensureIntegration(pane);
+  assert.equal(writes.length, 1);
+  assert.ok(writes[0][1].startsWith('\x15'));
+  assert.equal(pane.integration, true);
+});
+
+test('link columns map wide CJK prefixes to real xterm cells', () => {
+  const terminal = terminalForGate();
+  const text = '中文 /tmp/a.md';
+  const cells = [
+    { chars: '中', width: 2 }, { chars: '', width: 0 },
+    { chars: '文', width: 2 }, { chars: '', width: 0 },
+    { chars: ' ', width: 1 },
+  ];
+  for (const ch of '/tmp/a.md') cells.push({ chars: ch, width: 1 });
+  const line = {
+    length: cells.length,
+    getCell(x) {
+      const cell = cells[x];
+      return cell ? { getChars: () => cell.chars, getWidth: () => cell.width } : null;
+    },
+  };
+  const start = text.indexOf('/tmp/a.md');
+  assert.deepEqual(plain(terminal.mapCellRange(line, start, start + '/tmp/a.md'.length)), {
+    startX: 6, endX: 14,
+  });
+  // ASCII-only lines keep the previous column values.
+  const ascii = 'x /tmp/a.md';
+  const asciiCells = [...ascii].map((chars) => ({ chars, width: 1 }));
+  const asciiLine = {
+    length: asciiCells.length,
+    getCell: (x) => (asciiCells[x] ? { getChars: () => asciiCells[x].chars, getWidth: () => 1 } : null),
+  };
+  assert.deepEqual(plain(terminal.mapCellRange(asciiLine, 2, 11)), { startX: 3, endX: 11 });
+});
+
+test('relative link without a terminal cwd asks for follow instead of using the file cwd', async () => {
+  const sandbox = terminalSandbox();
+  const terminal = sandbox.App.terminal;
+  const toasts = [];
+  sandbox.App.toast = (message) => toasts.push(message);
+  sandbox.App.state = { activeId: 'conn-a' };
+  sandbox.window.RemotePath = {
+    resolve: (raw, options) => (raw.startsWith('/') ? raw : (options.cwd ? `${options.cwd}/${raw}` : null)),
+  };
+  const pane = { hostId: 'conn-a', localId: 'p9', remoteCwd: null };
+
+  assert.equal(await terminal.resolveRemotePath(pane, './a.md'), null);
+  assert.deepEqual(toasts, ['follow.needCwd']);
+  assert.equal(await terminal.resolveRemotePath(pane, '/tmp/a.md'), '/tmp/a.md');
+  pane.remoteCwd = '/work';
+  assert.equal(await terminal.resolveRemotePath(pane, './a.md'), '/work/./a.md');
+
+  sandbox.App.state.activeId = 'conn-b';
+  assert.equal(await terminal.resolveRemotePath(pane, '/tmp/a.md'), null, 'a switched host must abort');
+});
+
+test('directory link only changes cwd, focuses the files page and aborts on host switch', async () => {
+  const sandbox = terminalSandbox();
+  const terminal = sandbox.App.terminal;
+  const calls = [];
+  sandbox.App.state = { activeId: 'conn-a' };
+  sandbox.window.RemotePath = { resolve: (raw) => raw };
+  sandbox.api = { fs: { stat: async () => ({ type: 'dir' }) } };
+  sandbox.App.files = {
+    suspendFollow: (path) => calls.push(['suspend', path]),
+    setCwd: async (path, options) => { calls.push(['setCwd', path, options]); return true; },
+    focusCwd: () => calls.push(['focus']),
+    isMarkdown: () => false,
+    openFileByPath: async () => calls.push(['openFile']),
+  };
+  sandbox.App.switchTab = (name) => calls.push(['tab', name]);
+  const pane = { hostId: 'conn-a', localId: 'p10', statCache: null };
+  terminal.panes = new Map([['p10', pane]]);
+
+  await terminal.openRemotePath(pane, '/tmp/dir');
+  assert.deepEqual(plain(calls), [
+    ['suspend', '/tmp/dir'],
+    ['tab', 'files'],
+    ['setCwd', '/tmp/dir', { follow: false, reveal: false, connId: 'conn-a' }],
+    ['focus'],
+  ]);
+
+  // A host switch while stat is in flight must not touch the new workspace.
+  calls.length = 0;
+  let resolveStat;
+  sandbox.api.fs.stat = () => new Promise((resolve) => { resolveStat = resolve; });
+  const pending = terminal.openRemotePath(pane, '/tmp/dir');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  sandbox.App.state.activeId = 'conn-b';
+  resolveStat({ type: 'dir' });
+  await pending;
+  assert.deepEqual(calls, []);
+});
+
+// ---------- files.js cwd guards ----------
+function filesSandbox() {
+  const toasts = [];
+  const nodes = new Map();
+  const makeNode = () => ({
+    value: '', hidden: false, innerHTML: '', textContent: '', children: [], focused: false,
+    append(...items) { this.children.push(...items); },
+    setAttribute() { this.attributes = true; },
+    getAttribute() { return null; },
+    classList: { add() {}, remove() {}, toggle() {} },
+    addEventListener() {}, remove() {}, querySelector() { return null; },
+    focus() { this.focused = true; },
+  });
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeNode());
+    return nodes.get(id);
+  };
+  const calls = [];
+  const api = {
+    settings: { get: async (key, fallback) => fallback, set: async () => {} },
+    fs: {
+      stat: async () => { calls.push(['stat']); return { type: 'dir' }; },
+      list: async (id, path) => { calls.push(['list', id, path]); return { entries: [] }; },
+      realpath: async (id, path) => { calls.push(['realpath', id, path]); return path; },
+      home: async () => '/home',
+      read: async () => ({ content: '', size: 0, mtime: 0, mode: 0 }),
+    },
+  };
+  const App = {
+    state: {
+      activeId: 'conn-a', cwd: '/home', connections: [], openFile: null,
+      followTerminal: true, followSuspended: false, followSuspendedPath: null,
+    },
+    toast: (message) => toasts.push(message),
+    errMsg: (error) => String((error && error.message) || error || ''),
+    setStatus() {}, setStatusRight() {},
+  };
+  const sandbox = {
+    App, console, setTimeout, clearTimeout, Map, Promise, window: { api },
+  };
+  sandbox.window.window = sandbox.window;
+  sandbox.$ = (selector) => node(String(selector).replace(/^#/, ''));
+  sandbox.$all = () => [];
+  sandbox.el = (tag) => Object.assign(makeNode(), { tagName: String(tag || '').toUpperCase() });
+  sandbox.icon = () => ({});
+  sandbox.t = (key) => key;
+  sandbox.CSS = { escape: (value) => value };
+  sandbox.getComputedStyle = () => ({ lineHeight: '20px' });
+  const context = vm.createContext(sandbox);
+  vm.runInContext(read('remote-path.js'), context, { filename: 'remote-path.js' });
+  sandbox.RemotePath = sandbox.window.RemotePath;
+  vm.runInContext(read('files.js'), context, { filename: 'files.js' });
+  return { files: sandbox.App.files, App: sandbox.App, api, calls, node, toasts };
+}
+
+test('files cwd writes abort when the initiating connection is no longer active', async () => {
+  const { files, App, api, calls } = filesSandbox();
+  const refused = await files.setCwd('/old', { connId: 'conn-b' });
+  assert.equal(refused, false);
+  assert.deepEqual(calls, [], 'a mismatched connId must not touch SFTP or the tree');
+
+  let resolveStat;
+  api.fs.stat = () => new Promise((resolve) => { resolveStat = resolve; });
+  const pending = files.setCwd('/old', { follow: true, stat: true, connId: 'conn-a' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  App.state.activeId = 'conn-b';
+  resolveStat({ type: 'dir' });
+  assert.equal(await pending, false);
+  assert.equal(App.state.cwd, '/home');
+  assert.deepEqual(calls, [], 'a host switch during stat must stop before loadRoot');
+});
+
+test('manual suspension and navigation invalidate an in-flight background cwd', async () => {
+  const { files, App, api, calls } = filesSandbox();
+  let resolveStat;
+  api.fs.stat = () => new Promise((resolve) => { resolveStat = resolve; });
+  const background = files.setCwd('/old', { follow: true, stat: true });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  files.suspendFollow('/manual');
+  resolveStat({ type: 'dir' });
+  assert.equal(await background, false);
+  assert.equal(App.state.cwd, '/home');
+  assert.equal(App.state.followSuspendedPath, '/manual');
+  assert.equal(calls.some((entry) => entry[0] === 'list'), false);
+
+  calls.length = 0;
+  let resolveNavStat;
+  api.fs.stat = () => new Promise((resolve) => { resolveNavStat = resolve; });
+  const bg = files.setCwd('/old2', { follow: true, stat: true });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const nav = files.navigate('/manual2');
+  resolveNavStat({ type: 'dir' });
+  await bg;
+  await nav;
+  assert.equal(App.state.cwd, '/manual2');
+  const lists = calls.filter((entry) => entry[0] === 'list').map((entry) => entry[2]);
+  assert.deepEqual(lists, ['/manual2']);
+});
+
+test('suspended manual navigation stays put when the files tab opens', () => {
+  const { files, App, calls } = filesSandbox();
+  App.state.followSuspended = true;
+  App.state.followSuspendedPath = '/manual';
+  files.applyFollowCwd();
+  assert.deepEqual(calls, []);
+  assert.equal(App.state.followSuspendedPath, '/manual');
+});
+
+test('markdown preview receives focus after switching to preview mode', () => {
+  const { files, App, node } = filesSandbox();
+  files.renderMarkdownPreview = () => {};
+  App.state.openFile = { path: '/a.md', markdown: true, mdMode: 'edit' };
+  files.setMdMode('preview');
+  assert.equal(node('markdown-preview').focused, true);
+  assert.equal(node('markdown-preview').hidden, false);
+});
+
+test('link columns count NULL cells (TAB gaps / erased cells) as one column', () => {
+  const terminal = terminalForGate();
+  const text = '中文  /tmp/a.md';
+  const cells = [
+    { chars: '中', width: 2 }, { chars: '', width: 0 },
+    { chars: '文', width: 2 }, { chars: '', width: 0 },
+    // NULL cells from a TAB jump / erase render as spaces in translateToString.
+    { chars: '', width: 1 }, { chars: '', width: 1 },
+  ];
+  for (const ch of '/tmp/a.md') cells.push({ chars: ch, width: 1 });
+  const line = {
+    length: cells.length,
+    getCell: (x) => (cells[x] ? { getChars: () => cells[x].chars, getWidth: () => cells[x].width } : null),
+  };
+  const start = text.indexOf('/tmp/a.md');
+  assert.deepEqual(plain(terminal.mapCellRange(line, start, start + '/tmp/a.md'.length)), {
+    startX: 7, endX: 15,
+  });
+});
+
+test('path box switches to the requested cwd before a slow listing resolves', async () => {
+  const { files, api, node } = filesSandbox();
+  let resolveList;
+  api.fs.list = () => new Promise((resolve) => { resolveList = resolve; });
+  const pending = files.loadRoot('conn-a', '/new', null);
+  assert.equal(node('path-input').value, '/new');
+  resolveList({ entries: [] });
+  assert.equal(await pending, true);
+  assert.equal(node('path-input').value, '/new');
+
+  let rejectList;
+  api.fs.list = () => new Promise((resolve, reject) => { rejectList = reject; });
+  const failing = files.loadRoot('conn-a', '/broken', null);
+  assert.equal(node('path-input').value, '/broken');
+  rejectList(new Error('boom'));
+  assert.equal(await failing, false);
+  assert.equal(node('path-input').value, '/broken', 'a failed listing must not restore the old path');
+});
+
+test('disabling follow cancels an in-flight background cwd sync', async () => {
+  const { files, App, api, calls } = filesSandbox();
+  let resolveStat;
+  api.fs.stat = () => new Promise((resolve) => { resolveStat = resolve; });
+  const pending = files.setCwd('/old', { follow: true, stat: true });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await files.setFollowTerminal(false);
+  resolveStat({ type: 'dir' });
+  assert.equal(await pending, false);
+  assert.equal(App.state.cwd, '/home');
+  assert.equal(calls.some((entry) => entry[0] === 'list'), false);
+
+  // Disabling follow must not cancel a manual navigation that is in flight.
+  calls.length = 0;
+  let resolveList;
+  let listed = null;
+  api.fs.list = (id, path) => { listed = path; return new Promise((resolve) => { resolveList = resolve; }); };
+  api.fs.realpath = async (id, path) => path;
+  const nav = files.navigate('/manual');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await files.setFollowTerminal(false);
+  resolveList({ entries: [] });
+  await nav;
+  assert.equal(listed, '/manual');
+  assert.equal(App.state.cwd, '/manual');
+});
