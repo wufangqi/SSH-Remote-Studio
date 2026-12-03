@@ -965,7 +965,7 @@ async fn smoke(
             state,
             id.clone(),
             "/b2/1048576.bin".into(),
-            invalid.into(),
+            (*invalid).to_string(),
             true,
         )
         .await
