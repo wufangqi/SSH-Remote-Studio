@@ -71,6 +71,40 @@ const { TestSshServer, startEchoServer } = require('../test/test-server');
         })}\n`);
         continue;
       }
+      if (line === 'terminal-state') {
+        process.stdout.write(`${JSON.stringify({
+          type: 'terminal-state',
+          terminal: target.server.terminalState(),
+        })}\n`);
+        continue;
+      }
+      const rejectPty = /^reject-pty\s+(on|off)$/.exec(line);
+      if (rejectPty) {
+        try {
+          target.server.setRejectPty(rejectPty[1] === 'on');
+        } catch (error) {
+          console.error(`smoke reject-pty failed: ${error.message}`);
+        }
+        continue;
+      }
+      const openDelay = /^open-delay\s+(\d+)$/.exec(line);
+      if (openDelay) {
+        try {
+          target.server.setSessionDelay(Number(openDelay[1]));
+        } catch (error) {
+          console.error(`smoke open-delay failed: ${error.message}`);
+        }
+        continue;
+      }
+      const ptyDelay = /^pty-delay\s+(\d+)$/.exec(line);
+      if (ptyDelay) {
+        try {
+          target.server.setPtyDelay(Number(ptyDelay[1]));
+        } catch (error) {
+          console.error(`smoke pty-delay failed: ${error.message}`);
+        }
+        continue;
+      }
       const policy = /^remotepolicy\s+(allow|reject)$/.exec(line);
       if (policy) {
         try {

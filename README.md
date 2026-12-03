@@ -271,7 +271,8 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 - **动态 SOCKS5 `-D`**：本地 SOCKS5 代理经当前 SSH 会话访问远程网络，支持 IPv4 / IPv6 / 域名目标的 TCP CONNECT，监听端口填 `0` 自动分配；仅支持 TCP CONNECT、无认证；监听地址非回环时表单与转发列表行常驻警告，并标注「SOCKS5 未认证，将对网络开放」。
 - **转发自动恢复**：`restoreForwards` 已解禁并在连接/重连成功后真实恢复该连接保存的本地、远程与动态转发；单个转发失败不影响会话；关闭开关时定义仍保留但保持断开，可手动启动。三类转发均复用经 ProxyJump 建立的最终会话。
 - **转发错误与停止**：新建转发启动失败会回滚刚保存的定义（不残留半成品），并保留原始错误供表单/行本地化；停止与在途建链/通道的竞态通过 abandoned 标记收敛，停止后不再接受新通道；转发错误码在界面本地化。
-- **exec**：在活动会话上执行单条远程命令，返回 stdout / stderr / exit code / 信号与耗时；默认 30 s 超时（上限 300 s）、默认 1 MiB 输出（上限 4 MiB，超出截断并提示）；超时返回 `ETIMEDOUT` 且会话仍可复用。命令 tab 可直接运行并展示结果。
+- **exec（后端保留）**：在活动会话上执行单条远程命令，返回 stdout / stderr / exit code / 信号与耗时；默认 30 s 超时（上限 300 s）、默认 1 MiB 输出（上限 4 MiB，超出截断并提示）；超时返回 `ETIMEDOUT` 且会话仍可复用。原「命令」页已由交互式终端取代；后端 exec 与 `api.exec` 保留，供 smoke、ProxyJump 验收与内部断言使用。
+- **交互式终端**：每个已连接主机最多 8 个 SSH PTY + 持久 shell（`xterm.js`，随应用本地打包），标签栏支持新建/切换/关闭，第 9 个由前端禁用与后端校验双重拒绝；切换主机保留该主机各终端的 scrollback，断开清理全部终端，重连成功后按断开前数量与活动位置重建（内容清空；0 个则保持空态，可手动新建）。支持输入、Ctrl+C、vim/top 与窗口缩放。输出走 Tauri Channel 原始字节，Rust 侧以有界队列合并后发送、不在 Rust 侧切分 UTF-8（Tauri Channel 无投递确认，渲染端积压由 WebView 消息队列吸收）；控制事件区分 started / exit / closed（remote/local/transport/replaced/rejected）/ error，服务端拒绝 PTY/shell 时保留错误原因。仅样式元素获得 `unsafe-inline`（xterm 运行时主题需要），脚本仍为严格 `script-src 'self'`。
 - **SFTP（读写全量）**：懒加载目录树（含排序、符号链接标记、展开与下钻）、真实 `realpath` / `stat`、打开与保存远端文本、保存前冲突检测与覆盖确认、递归新建目录、重命名（覆盖确认）、删除文件与递归删除目录（**不跟随符号链接**）、分片上传（多文件、进度、覆盖确认）与下载到本地下载目录（覆盖确认、路径与文件名校验）。上传与下载共用 512 MiB 上限，图片读取上限 20 MiB、文本读取上限 8 MiB；`EACCES` / `ENOENT` / `ETOOLARGE` / `ETREELIMIT` 等错误码在界面本地化。
 - **界面与安全**：Markdown/Mermaid 安全预览（原始 HTML 不执行）、4 套主题、中英双语、mini 小窗、面板布局持久化、auto-start 注册表开关；CSP 不含 inline script。
 - **B2 / B3 完成状态**：exec、完整 SFTP 与 ProxyJump 跳板机，以及本地 `-L` / 远程 `-R` / 动态 SOCKS5 `-D` 与转发自动恢复均已实现并验收，无剩余延期项。
@@ -285,7 +286,7 @@ npm run dist:mac        # .dmg + .zip（x64 + arm64）→ release/
 - 保存冲突（取消保留远端内容 / 覆盖写入 UI 内容）；自动端口 `0` 的配置持久化；20 MiB 图片读取上限。
 - **B2 目录维护往返**：新建目录 → 重命名 → 递归删除；删除符号链接只移除链接本身、保留目标。
 - **B2 传输**：通过文件选择器上传的文件真实写入服务端；下载写入本地下载目录。
-- **B2 命令 tab**：在真实会话上执行命令，展示 stdout / stderr 与 exit code。
+- **B2 命令 tab（历史验收，对应旧 UI）**：在真实会话上执行命令，展示 stdout / stderr 与 exit code；该页面现已被交互式终端替换，同等后端 exec 覆盖仍保留在 smoke 与 Rust 测试中。
 - **ProxyJump 编辑器与路由**：保存含两跳的链路后，编辑器展示跳板顺序与 `local → jump → target` 路由，每跳凭据字段独立保存。
 - **ProxyJump 建链与复用**：经两跳链路连接并浏览 SFTP；exec 与上传通过同一链路成功；错误跳板密码、超过 4 跳、逐跳主机密钥变化分别被拒绝；清空跳板后可直接连接。
 - **ProxyJump 重启恢复与无明文**：重启后跳板链路恢复为已连接并可继续 exec；跳板密码不出现在配置文件中。

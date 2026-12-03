@@ -163,6 +163,42 @@ if (-not [SrsStartupClose]::PostMessage([IntPtr]${hwnd}, 0x0010, [IntPtr]::Zero,
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Poll the fixture's reported terminal state (PTY request, last window-change,
+// shell count) until the predicate holds. This is the server-side evidence that
+// the client's PTY/shell/resize calls actually crossed SSH.
+async function waitFixture(fixtureRef, predicate, label, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      last = (await fixtureRef.request('terminal-state', 'terminal-state', 5000)).terminal;
+      if (predicate(last)) return last;
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(150);
+  }
+  throw new Error(`Timed out waiting for fixture ${label}; last=${JSON.stringify(last)}`
+    + (lastError ? `; error=${lastError.message}` : ''));
+}
+
+// Feed bytes into the focused xterm pane. This is xterm's own input entry point
+// (the same `onData` path a keystroke takes) because WebView2 drops CDP
+// `Input.dispatchKeyEvent` keydowns in this window (verified in the first run:
+// the terminal was focused but no byte reached the shell). The app-level
+// shortcut guard is still checked with real DOM KeyboardEvents at the document
+// level, so Ctrl+N/Ctrl+M interception remains covered.
+async function terminalInput(cdp, id, data) {
+  await cdp.evaluate(`(() => {
+    const pane = App.terminal.panes.get(${JSON.stringify(id)});
+    if (!pane || !pane.term) throw new Error('terminal pane is missing');
+    pane.term.focus();
+    pane.term.paste(${JSON.stringify(data)});
+    return true;
+  })()`);
+}
+
 async function startFixture() {
   const child = spawn(process.execPath, [path.join(__dirname, 'smoke-server.js')], {
     cwd: path.resolve(__dirname, '..'),
@@ -175,10 +211,22 @@ async function startFixture() {
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (chunk) => { if (stderr.length < 32768) stderr += chunk; });
   const lines = createInterface({ input: child.stdout });
+  // Keep reading after the endpoint line: the fixture answers control queries
+  // (terminal-state, remote-state) on stdout with one JSON object per line.
+  const waiters = new Map();
+  lines.on('line', (text) => {
+    let payload;
+    try { payload = JSON.parse(text); } catch { return; }
+    const queue = payload && payload.type ? waiters.get(payload.type) : null;
+    if (!queue || queue.length === 0) return;
+    const waiter = queue.shift();
+    if (queue.length === 0) waiters.delete(payload.type);
+    clearTimeout(waiter.timer);
+    waiter.resolve(payload);
+  });
   try {
     const [line] = await once(lines, 'line');
     const endpoint = JSON.parse(line);
-    lines.close();
     if (!endpoint.host || !endpoint.port || !endpoint.echoPort || !endpoint.root || !endpoint.userPrivateKey) {
       throw new Error(`Invalid smoke fixture endpoint; stderr=${stderr}`);
     }
@@ -191,7 +239,32 @@ async function startFixture() {
       throw new Error(`Invalid smoke fixture jump endpoints; stderr=${stderr}`);
     }
     return { child, endpoint, stderr: () => stderr,
-      send: (line) => { if (child.stdin && !child.stdin.destroyed) child.stdin.write(`${line}\n`); } };
+      send: (line) => { if (child.stdin && !child.stdin.destroyed) child.stdin.write(`${line}\n`); },
+      // Send one control command and resolve with the matching JSON response.
+      // Used by the terminal stage to read the PTY size and shell count that
+      // the fixture actually observed over SSH.
+      request: (line, type, timeoutMs = 20000) => new Promise((resolve, reject) => {
+        const queue = waiters.get(type) || [];
+        const waiter = {
+          resolve,
+          reject,
+          timer: setTimeout(() => {
+            const current = waiters.get(type) || [];
+            const index = current.indexOf(waiter);
+            if (index >= 0) current.splice(index, 1);
+            if (current.length === 0) waiters.delete(type);
+            reject(new Error(`Fixture ${type} response timed out`));
+          }, timeoutMs),
+        };
+        queue.push(waiter);
+        waiters.set(type, queue);
+        if (!child.stdin || child.stdin.destroyed) {
+          clearTimeout(waiter.timer);
+          reject(new Error('Fixture stdin is closed'));
+          return;
+        }
+        child.stdin.write(`${line}\n`);
+      }) };
   } catch (error) {
     child.kill();
     throw error;
@@ -590,6 +663,39 @@ class Cdp {
       throw error;
     } finally {
       if (timer) clearTimeout(timer);
+    }
+  }
+
+  // Real key events for the terminal. xterm reads keydown on its hidden
+  // textarea, so synthetic KeyboardEvent objects would bypass the keyboard
+  // path; CDP dispatches at the browser input level instead.
+  async pressKey(key, { code = null, keyCode = 0, text = '', modifiers = 0 } = {}) {
+    const base = {
+      key,
+      code: code || key,
+      windowsVirtualKeyCode: keyCode || undefined,
+      nativeVirtualKeyCode: keyCode || undefined,
+      modifiers,
+    };
+    await this.send('Input.dispatchKeyEvent', {
+      ...base, type: text ? 'keyDown' : 'rawKeyDown', text, unmodifiedText: text,
+    });
+    await this.send('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
+  }
+
+  async typeText(value) {
+    for (const character of value) {
+      if (character === '\r') {
+        await this.pressKey('Enter', { code: 'Enter', keyCode: 13, text: '\r' });
+      } else if (character === ' ') {
+        await this.pressKey(' ', { code: 'Space', keyCode: 32, text: ' ' });
+      } else {
+        await this.pressKey(character, {
+          code: /[a-z]/i.test(character) ? `Key${character.toUpperCase()}` : undefined,
+          keyCode: character.toUpperCase().charCodeAt(0),
+          text: character,
+        });
+      }
     }
   }
 
@@ -4103,16 +4209,63 @@ async function main() {
       result.checks.symlinkRemoveKeepsTarget = false;
     }
 
-    // E) Exec tab: each command goes through the real input/Run button and the
-    // rendered status/notice/output are asserted. The harness only tightens the
-    // documented per-request budget (timeout 1.2 s, 1 KiB capture) so the
-    // timeout and truncation paths are reachable in a few seconds; both values
-    // are restored inside the page afterwards.
-    const execEchoText = `b2-exec-echo-${b2Stamp}`;
-    const exec = { echoText: execEchoText, timeoutMs: 1200, maxBytes: 1024 };
-    b2.exec = exec;
+// E) Terminal tabs: each host owns up to 8 PTY shells. The stage drives the
+    // real tab bar (create/switch/close/limit), per-host isolation, reconnect
+    // rebuild with lazy PTYs, per-tab exit/reopen, a >4 KiB burst on two tabs,
+    // a server-rejected PTY, and a close/disconnect racing a delayed open.
+    const terminalTokenA1 = `b2-tab-a1-${b2Stamp}`;
+    const terminalTokenA2 = `b2-tab-a2-${b2Stamp}`;
+    const terminalTokenB1 = `b2-tab-b1-${b2Stamp}`;
+    const terminalTokenB2 = `b2-tab-b2-${b2Stamp}`;
+    const terminalTokenB3 = `b2-tab-b3-${b2Stamp}`;
+    const terminalSecondHostName = `B2 terminal second host ${b2Stamp}`;
+    const terminal = { tokens: { a1: terminalTokenA1, a2: terminalTokenA2,
+      b1: terminalTokenB1, b2: terminalTokenB2, b3: terminalTokenB3 },
+      secondHostName: terminalSecondHostName };
+    b2.terminal = terminal;
     try {
-      const execPhase = await cdp.evaluate(`(async () => {
+      // Shared page helpers: xterm buffer text, pane access, tab clicks, and
+      // error-code unwrapping for direct backend calls.
+      await cdp.evaluate(`(() => {
+        window.__srsTermRead = (pane) => {
+          const buffer = pane.term.buffer.active;
+          const lines = [];
+          for (let index = 0; index < buffer.length; index += 1) {
+            const line = buffer.getLine(index);
+            if (line) lines.push(line.translateToString(true));
+          }
+          return lines.join('\\n');
+        };
+        window.__srsPane = (localId) => App.terminal.panes.get(localId) || null;
+        window.__srsRead = (localId) => {
+          const pane = window.__srsPane(localId);
+          return pane && pane.term ? window.__srsTermRead(pane) : '';
+        };
+        window.__srsTab = (localId) => document.querySelector('.terminal-tab[data-terminal-id="' + CSS.escape(localId) + '"]');
+        window.__srsClickTab = (localId) => {
+          const tab = window.__srsTab(localId);
+          if (!tab) throw new Error('tab missing: ' + localId);
+          tab.click();
+          return true;
+        };
+        window.__srsCloseTab = (localId) => {
+          const tab = window.__srsTab(localId);
+          if (!tab) throw new Error('tab missing: ' + localId);
+          const close = tab.querySelector('.terminal-tab-close');
+          if (!close) throw new Error('tab close button missing: ' + localId);
+          close.click();
+          return true;
+        };
+        window.__srsTabLabels = () => Array.from(document.querySelectorAll('#terminal-tab-list .terminal-tab'))
+          .map((tab) => tab.querySelector('.terminal-tab-label').textContent.trim());
+        window.__srsCodeOf = (error) => (App.errCode ? App.errCode(error)
+          : (error && typeof error.code === 'string' ? error.code : null));
+        return true;
+      })()`);
+
+      // 1) First visit: one tab opens its shell automatically.
+      const beforeFirst = (await fixture.request('terminal-state', 'terminal-state')).terminal;
+      const firstOpen = await cdp.evaluate(`(async () => {
         const wait = async (predicate, label, timeout = 90000) => {
           const deadline = Date.now() + timeout;
           while (Date.now() < deadline) {
@@ -4121,110 +4274,1134 @@ async function main() {
           }
           throw new Error('Timed out: ' + label);
         };
-        document.querySelector('.tab[data-tab="exec"]').click();
-        await wait(() => !document.getElementById('view-exec').hidden && !App.exec._running, 'exec tab visible');
-        const input = document.getElementById('exec-command');
-        const runButton = document.getElementById('btn-exec-run');
-        const read = () => ({
-          status: document.getElementById('exec-status').textContent,
-          statusClass: document.getElementById('exec-status').className,
-          duration: document.getElementById('exec-duration').textContent,
-          notice: document.getElementById('exec-notice').textContent,
-          noticeClass: document.getElementById('exec-notice').className,
-          noticeHidden: document.getElementById('exec-notice').hidden,
-          output: document.getElementById('exec-output').textContent,
-          outputHidden: document.getElementById('exec-output').hidden,
-          metaHidden: document.getElementById('exec-meta').hidden,
-        });
-        const run = async (command) => {
-          input.value = command;
-          runButton.click();
-          await wait(() => !App.exec._running && App.exec._last && App.exec._last.command === command, 'exec finished: ' + command);
-          const last = App.exec._last;
-          return { command, ...read(),
-            resultCode: last && last.result ? last.result.code : null,
-            resultTruncated: last && last.result ? last.result.truncated : null,
-            errorCode: last && last.error ? App.errCode(last.error) : null,
-            errorMessage: last && last.error ? App.errMsg(last.error) : null };
+        const id = ${JSON.stringify(mainId)};
+        const live = (await window.api.session.status()).find((item) => item.id === id);
+        if (!live || live.state !== 'connected') {
+          await window.api.session.connect(id);
+          App.connections.setState(id, 'connected');
+        }
+        if (App.state.activeId !== id || document.getElementById('workspace').hidden) {
+          await App.connections.setActive(id, { force: true });
+        }
+        await wait(() => App.state.activeId === id && App.state.sessions[id]
+          && App.state.sessions[id].state === 'connected', 'first host active');
+        document.querySelector('.tab[data-tab="terminal"]').click();
+        await wait(() => !document.getElementById('view-terminal').hidden, 'terminal tab visible');
+        await wait(() => {
+          const host = App.terminal.hosts.get(id);
+          const pane = host && host.activeId ? App.terminal.panes.get(host.activeId) : null;
+          return !!host && host.ids.length === 1 && !!pane && pane.status === 'ready'
+            && !!pane.backendId && !!pane.term;
+        }, 'first terminal ready');
+        const host = App.terminal.hosts.get(id);
+        const pane = App.terminal.panes.get(host.activeId);
+        await wait(() => window.__srsRead(pane.localId).includes('Test shell ready'), 'first prompt');
+        const screen = pane.el.querySelector('.xterm-screen');
+        const rect = screen ? screen.getBoundingClientRect() : { width: 0, height: 0 };
+        // Ctrl+N/Ctrl+M belong to the focused terminal, not the app shortcuts.
+        const miniBefore = App.ui.mini;
+        const fire = (key, code, keyCode) => {
+          const event = new KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true, ctrlKey: true });
+          Object.defineProperty(event, 'keyCode', { get: () => keyCode });
+          Object.defineProperty(event, 'which', { get: () => keyCode });
+          pane.term.textarea.dispatchEvent(event);
         };
-        const echo = await run('echo ' + ${JSON.stringify(execEchoText)});
-        const exitSeven = await run('exit 7');
-        const stderr = await run('stderr hello');
-        const realTimeout = App.exec.TIMEOUT_MS;
-        const realMaxBytes = App.exec.MAX_BYTES;
-        let timedOut = null;
-        let truncated = null;
-        try {
-          App.exec.TIMEOUT_MS = ${exec.timeoutMs};
-          const started = performance.now();
-          timedOut = await run('sleep 5');
-          timedOut.elapsedMs = Math.round(performance.now() - started);
-        } finally { App.exec.TIMEOUT_MS = realTimeout; }
-        try {
-          App.exec.MAX_BYTES = ${exec.maxBytes};
-          truncated = await run('yes 262144');
-        } finally { App.exec.MAX_BYTES = realMaxBytes; }
-        const statuses = await window.api.session.status();
-        const active = statuses.find((item) => item.id === App.state.activeId) || null;
-        return { echo, exitSeven, stderr, timedOut, truncated,
-          tabVisible: !document.getElementById('view-exec').hidden,
-          uiTimeoutMs: App.exec.TIMEOUT_MS, uiMaxBytes: App.exec.MAX_BYTES,
-          sessionState: active ? active.state : null,
-          expected: {
-            exit0: t('exec.exit', { code: 0 }),
-            exit7: t('exec.exit', { code: 7 }),
-            failed: t('exec.failed'),
-            timeout: t('exec.timeout'),
-            truncated: t('exec.truncated'),
-            stderrLabel: t('exec.stderrLabel'),
-            noOutput: t('exec.noOutput'),
-            running: t('exec.running'),
-          } };
+        fire('n', 'KeyN', 78);
+        fire('m', 'KeyM', 77);
+        const shortcuts = { miniBefore, miniAfter: App.ui.mini,
+          overlayHidden: document.getElementById('modal-overlay').hidden,
+          activeId: App.state.activeId };
+        return { connectionId: id, localId: pane.localId, tabCount: host.ids.length,
+          shortcuts,
+          activeIndex: host.ids.indexOf(host.activeId), labels: window.__srsTabLabels(),
+          expectedLabel: t('terminal.tab', { n: 1 }), status: pane.status,
+          backendId: pane.backendId, cols: pane.cols, rows: pane.rows,
+          screenWidth: Math.round(rect.width), screenHeight: Math.round(rect.height),
+          domRows: (pane.el.querySelectorAll('.xterm-rows > div') || []).length,
+          emptyHidden: document.getElementById('terminal-empty').hidden,
+          addDisabled: document.getElementById('btn-terminal-new').disabled,
+          hintHidden: document.getElementById('terminal-limit-hint').hidden,
+          text: window.__srsRead(pane.localId) };
       })()`);
-      exec.evidence = execPhase;
-      const expected = execPhase.expected;
-      result.checks.execTabRoundTrip = execPhase.tabVisible === true
-        && execPhase.uiTimeoutMs === 30000 && execPhase.uiMaxBytes === 1024 * 1024
-        && execPhase.sessionState === 'connected'
-        // echo: stdout plus a clean exit 0
-        && execPhase.echo.metaHidden === false && execPhase.echo.outputHidden === false
-        && execPhase.echo.output === `${execEchoText}\n`
-        && execPhase.echo.resultCode === 0 && execPhase.echo.errorCode === null
-        && execPhase.echo.status === expected.exit0 && execPhase.echo.statusClass.includes('ok')
-        && execPhase.echo.noticeHidden === true
-        // nonzero exit code is reported, not treated as an error
-        && execPhase.exitSeven.resultCode === 7 && execPhase.exitSeven.errorCode === null
-        && execPhase.exitSeven.status === expected.exit7
-        && execPhase.exitSeven.statusClass.includes('err')
-        && execPhase.exitSeven.output === expected.noOutput
-        // stderr is labelled and kept separate from stdout
-        && execPhase.stderr.resultCode === 0
-        && execPhase.stderr.output === `${expected.stderrLabel}\nhello\n`
-        && execPhase.stderr.noticeHidden === true
-        // bounded wait: the timeout notice, before the 5 s command would finish
-        && execPhase.timedOut.errorCode === 'ETIMEDOUT'
-        && execPhase.timedOut.status === expected.failed
-        && execPhase.timedOut.notice === expected.timeout
-        && execPhase.timedOut.noticeClass.includes('warn')
-        && execPhase.timedOut.noticeHidden === false
-        && execPhase.timedOut.elapsedMs >= 800 && execPhase.timedOut.elapsedMs <= 5000
-        // byte budget: truncation notice and exactly 1 KiB captured
-        && execPhase.truncated.resultCode === 0 && execPhase.truncated.resultTruncated === true
-        && execPhase.truncated.status === expected.exit0
-        && execPhase.truncated.output.length === 1024
-        && execPhase.truncated.notice === expected.truncated
-        && execPhase.truncated.noticeClass.includes('warn')
-        && execPhase.truncated.noticeHidden === false
-        // the session survives a timed-out command
-        && execPhase.sessionState === 'connected';
-      const execScreenshot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
-      const execScreenshotPath = path.join(evidenceDir, 'window-exec.png');
-      fs.writeFileSync(execScreenshotPath, Buffer.from(execScreenshot.data, 'base64'));
-      exec.screenshot = execScreenshotPath;
-      await cdp.evaluate(`document.querySelector('.tab[data-tab="files"]').click()`);
+      terminal.first = firstOpen;
+      const afterFirst = await waitFixture(fixture,
+        (state) => state.count === beforeFirst.count + 1 && state.shells === beforeFirst.shells + 1,
+        'first terminal shell');
+      result.checks.terminalOwnsShortcuts = firstOpen.shortcuts.overlayHidden === true
+        && firstOpen.shortcuts.miniAfter === firstOpen.shortcuts.miniBefore
+        && firstOpen.shortcuts.activeId === mainId;
+      result.checks.terminalTabsCreate = firstOpen.tabCount === 1 && firstOpen.activeIndex === 0
+        && firstOpen.labels.length === 1 && firstOpen.labels[0] === firstOpen.expectedLabel
+        && firstOpen.status === 'ready' && !!firstOpen.backendId
+        && firstOpen.screenWidth > 0 && firstOpen.screenHeight > 0 && firstOpen.domRows > 0
+        && firstOpen.emptyHidden === true && firstOpen.addDisabled === false && firstOpen.hintHidden === true
+        && firstOpen.text.includes('Test shell ready');
+
+      // 2) "+" adds a second independent shell; tabs keep their own scrollback.
+      const beforeSecond = (await fixture.request('terminal-state', 'terminal-state')).terminal;
+      const secondOpen = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(mainId)};
+        document.getElementById('btn-terminal-new').click();
+        const host = () => App.terminal.hosts.get(id);
+        await wait(() => host().ids.length === 2, 'second tab created');
+        const localId = host().ids[1];
+        await wait(() => {
+          const pane = App.terminal.panes.get(localId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'second tab ready');
+        return { localId, ids: [...host().ids], activeId: host().activeId,
+          labels: window.__srsTabLabels() };
+      })()`);
+      terminal.second = secondOpen;
+      const afterSecond = await waitFixture(fixture,
+        (state) => state.count === beforeSecond.count + 1 && state.shells === beforeSecond.shells + 1,
+        'second terminal shell');
+      await terminalInput(cdp, firstOpen.localId, `echo ${terminalTokenA1}\r`);
+      await terminalInput(cdp, secondOpen.localId, `echo ${terminalTokenA2}\r`);
+      const tabEchoes = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const firstId = ${JSON.stringify(firstOpen.localId)};
+        const secondId = ${JSON.stringify(secondOpen.localId)};
+        await wait(() => window.__srsRead(firstId).includes(${JSON.stringify(terminalTokenA1)}), 'first tab echo');
+        await wait(() => window.__srsRead(secondId).includes(${JSON.stringify(terminalTokenA2)}), 'second tab echo');
+        window.__srsClickTab(firstId);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        const afterFirstClick = { firstHidden: window.__srsPane(firstId).el.hidden,
+          secondHidden: window.__srsPane(secondId).el.hidden,
+          firstText: window.__srsRead(firstId) };
+        window.__srsClickTab(secondId);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        const afterSecondClick = { firstHidden: window.__srsPane(firstId).el.hidden,
+          secondHidden: window.__srsPane(secondId).el.hidden,
+          secondText: window.__srsRead(secondId) };
+        window.__srsPane(secondId).term.paste('\\u0003');
+        await wait(() => window.__srsRead(secondId).includes('^C'), 'ctrl+c prompt');
+        return { afterFirstClick, afterSecondClick,
+          ctrlC: window.__srsRead(secondId).includes('^C'),
+          activeId: App.terminal.hosts.get(${JSON.stringify(mainId)}).activeId };
+      })()`);
+      terminal.tabEchoes = tabEchoes;
+      result.checks.terminalTabsCreate = result.checks.terminalTabsCreate
+        && secondOpen.ids.length === 2 && secondOpen.activeId === secondOpen.localId
+        && secondOpen.labels.length === 2
+        && tabEchoes.afterFirstClick.firstHidden === false && tabEchoes.afterFirstClick.secondHidden === true
+        && tabEchoes.afterSecondClick.firstHidden === true && tabEchoes.afterSecondClick.secondHidden === false
+        && tabEchoes.afterFirstClick.firstText.includes(terminalTokenA1)
+        && tabEchoes.afterSecondClick.secondText.includes(terminalTokenA2)
+        && tabEchoes.ctrlC === true;
+      result.checks.terminalCtrlC = tabEchoes.ctrlC === true;
+      const tabsShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      const tabsShotPath = path.join(evidenceDir, 'window-terminal-tabs.png');
+      fs.writeFileSync(tabsShotPath, Buffer.from(tabsShot.data, 'base64'));
+      terminal.tabsScreenshot = tabsShotPath;
+
+      // 3) Close rules: non-active stays put, active falls right then left, the
+      // last tab leaves the empty state, and the empty-state button reopens one.
+      const beforeThird = (await fixture.request('terminal-state', 'terminal-state')).terminal;
+      const thirdOpen = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(mainId)};
+        document.getElementById('btn-terminal-new').click();
+        const host = () => App.terminal.hosts.get(id);
+        await wait(() => host().ids.length === 3, 'third tab created');
+        const localId = host().ids[2];
+        await wait(() => {
+          const pane = App.terminal.panes.get(localId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'third tab ready');
+        return { localId, ids: [...host().ids], activeId: host().activeId };
+      })()`);
+      terminal.third = thirdOpen;
+      await waitFixture(fixture, (state) => state.shells === beforeThird.shells + 1, 'third shell');
+      const closeState = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(mainId)};
+        const host = () => App.terminal.hosts.get(id);
+        const firstId = ${JSON.stringify(firstOpen.localId)};
+        const secondId = ${JSON.stringify(secondOpen.localId)};
+        const thirdId = ${JSON.stringify(thirdOpen.localId)};
+        // Close a non-active tab: active and remaining order are untouched.
+        window.__srsCloseTab(firstId);
+        await wait(() => host().ids.length === 2 && !App.terminal.panes.has(firstId), 'first tab closed');
+        const afterNonActive = { ids: [...host().ids], activeId: host().activeId,
+          labels: window.__srsTabLabels() };
+        // Close the active tab with a right neighbour: the right one wins.
+        window.__srsClickTab(secondId);
+        await wait(() => host().activeId === secondId, 'second tab active');
+        window.__srsCloseTab(secondId);
+        await wait(() => host().ids.length === 1 && !App.terminal.panes.has(secondId), 'second tab closed');
+        const afterActiveRight = { ids: [...host().ids], activeId: host().activeId };
+        // Close the last tab: empty state with its own create button.
+        window.__srsCloseTab(thirdId);
+        await wait(() => host().ids.length === 0, 'last tab closed');
+        const empty = { ids: [...host().ids], activeId: host().activeId,
+          emptyHidden: document.getElementById('terminal-empty').hidden,
+          emptyNewHidden: document.getElementById('btn-terminal-empty-new').hidden,
+          tabLabels: window.__srsTabLabels(),
+          addDisabled: document.getElementById('btn-terminal-new').disabled };
+        return { afterNonActive, afterActiveRight, empty };
+      })()`);
+      const emptyShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      const emptyShotPath = path.join(evidenceDir, 'window-terminal-empty.png');
+      fs.writeFileSync(emptyShotPath, Buffer.from(emptyShot.data, 'base64'));
+      const restoredState = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(mainId)};
+        const host = () => App.terminal.hosts.get(id);
+        document.getElementById('btn-terminal-empty-new').click();
+        await wait(() => host().ids.length === 1, 'empty-state new tab');
+        const restoredId = host().ids[0];
+        await wait(() => {
+          const pane = App.terminal.panes.get(restoredId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'empty-state terminal ready');
+        const restored = { localId: restoredId, activeId: host().activeId,
+          labels: window.__srsTabLabels(), status: App.terminal.panes.get(restoredId).status };
+        // Close the active with no right neighbour: the left tab wins.
+        document.getElementById('btn-terminal-new').click();
+        await wait(() => host().ids.length === 2, 'left-fallback second tab');
+        const extraId = host().ids[1];
+        await wait(() => {
+          const pane = App.terminal.panes.get(extraId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'left-fallback second ready');
+        window.__srsCloseTab(extraId);
+        await wait(() => host().ids.length === 1 && host().activeId === restoredId, 'left fallback active');
+        const leftFallback = { ids: [...host().ids], activeId: host().activeId,
+          expected: restoredId };
+        return { restored, leftFallback };
+      })()`);
+      const closePhase = { ...closeState, restored: restoredState.restored,
+        leftFallback: restoredState.leftFallback, emptyScreenshot: emptyShotPath };
+      terminal.close = closePhase;
+      result.checks.terminalTabClose = closePhase.afterNonActive.ids.length === 2
+        && !closePhase.afterNonActive.ids.includes(firstOpen.localId)
+        && closePhase.afterNonActive.activeId === thirdOpen.localId
+        && closePhase.afterActiveRight.ids.length === 1
+        && closePhase.afterActiveRight.activeId === thirdOpen.localId
+        && closePhase.leftFallback.ids.length === 1
+        && closePhase.leftFallback.activeId === closePhase.restored.localId
+        && closePhase.empty.ids.length === 0 && closePhase.empty.activeId === null
+        && closePhase.empty.emptyHidden === false && closePhase.empty.emptyNewHidden === false
+        && closePhase.empty.tabLabels.length === 0 && closePhase.empty.addDisabled === false
+        && closePhase.restored.activeId === closePhase.restored.localId
+        && closePhase.restored.labels.length === 1 && closePhase.restored.status === 'ready';
+
+      // 4) Eight tabs: the + button disables with a hint, the ninth backend call
+      // is rejected as validation, and closing one frees a slot.
+      const limitPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 120000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(mainId)};
+        const host = () => App.terminal.hosts.get(id);
+        const add = document.getElementById('btn-terminal-new');
+        const hint = document.getElementById('terminal-limit-hint');
+        while (host().ids.length < 8) {
+          const before = host().ids.length;
+          add.click();
+          await wait(() => host().ids.length === before + 1, 'tab ' + (before + 1));
+        }
+        await wait(() => host().ids.every((localId) => {
+          const pane = App.terminal.panes.get(localId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }), 'all eight terminals ready');
+        const atLimit = { count: host().ids.length, addDisabled: add.disabled,
+          hintHidden: hint.hidden, hintText: hint.textContent,
+          expectedHint: t('terminal.limit.hint', { max: 8 }) };
+        // A disabled button cannot create a tab.
+        add.click();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const afterDisabledClick = host().ids.length;
+        // The backend ceiling is independent of the renderer state.
+        let ninth;
+        try {
+          const opened = await window.api.terminal.open(id, 80, 24, { onData: () => {}, onControl: () => {} });
+          ninth = { ok: true, terminalId: opened.terminalId };
+          try { await window.api.terminal.close(opened.terminalId); } catch { /* best effort */ }
+        } catch (error) {
+          ninth = { ok: false, code: window.__srsCodeOf(error),
+            message: error && error.message ? String(error.message) : String(error) };
+        }
+        const afterNinth = { count: host().ids.length, panes: App.terminal.panes.size };
+        // Close one tab, then the freed slot accepts a new shell.
+        App.terminal.closeTerminal(host().activeId);
+        await wait(() => host().ids.length === 7, 'slot freed');
+        add.click();
+        const newId = host().ids[7];
+        await wait(() => {
+          const pane = App.terminal.panes.get(newId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'replacement tab ready');
+        const afterReopen = { count: host().ids.length, addDisabled: add.disabled,
+          hintHidden: hint.hidden, newId, status: App.terminal.panes.get(newId).status,
+          ids: [...host().ids] };
+        return { atLimit, afterDisabledClick, ninth, afterNinth, afterReopen };
+      })()`);
+      terminal.limit = limitPhase;
+      const afterLimit = await waitFixture(fixture,
+        (state) => state.count >= 8 && state.shells === 8, 'eight live shells');
+      result.checks.terminalTabLimit = limitPhase.atLimit.count === 8
+        && limitPhase.atLimit.addDisabled === true && limitPhase.atLimit.hintHidden === false
+        && limitPhase.atLimit.hintText === limitPhase.atLimit.expectedHint
+        && limitPhase.afterDisabledClick === 8
+        && limitPhase.ninth.ok === false && limitPhase.ninth.code === 'validation'
+        && limitPhase.afterNinth.count === 8
+        && limitPhase.afterReopen.count === 8 && limitPhase.afterReopen.status === 'ready'
+        && limitPhase.afterReopen.addDisabled === true && limitPhase.afterReopen.hintHidden === false
+        && afterLimit.shells === 8;
+      const limitShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      const limitShotPath = path.join(evidenceDir, 'window-terminal-limit.png');
+      fs.writeFileSync(limitShotPath, Buffer.from(limitShot.data, 'base64'));
+      terminal.limitScreenshot = limitShotPath;
+
+      // 5) Per-host tab sets: host A keeps eight, host B gets its own with its
+      // own remembered active tab.
+      const beforeHostB = (await secondFixture.request('terminal-state', 'terminal-state')).terminal;
+      const hostB = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const endpoint = ${JSON.stringify({ host: secondFixture.endpoint.host, port: secondFixture.endpoint.port, username: secondFixture.endpoint.username })};
+        const name = ${JSON.stringify(terminalSecondHostName)};
+        let profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) {
+          profile = await window.api.connections.save({ name, host: endpoint.host, port: endpoint.port,
+            username: endpoint.username, authType: 'password', password: 'testpass' });
+        }
+        await App.connections.refresh();
+        const id = profile.id;
+        const live = (await window.api.session.status()).find((item) => item.id === id);
+        if (!live || live.state !== 'connected') await window.api.session.connect(id);
+        App.connections.setState(id, 'connected');
+        await App.connections.setActive(id, { force: true });
+        await wait(() => App.state.activeId === id, 'host B active');
+        await wait(() => {
+          const host = App.terminal.hosts.get(id);
+          const pane = host && host.activeId ? App.terminal.panes.get(host.activeId) : null;
+          return !!host && host.ids.length === 1 && !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'host B first terminal');
+        document.getElementById('btn-terminal-new').click();
+        const host = () => App.terminal.hosts.get(id);
+        await wait(() => host().ids.length === 2, 'host B second tab');
+        const secondId = host().ids[1];
+        await wait(() => {
+          const pane = App.terminal.panes.get(secondId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'host B second terminal ready');
+        return { id, localIds: [...host().ids], activeId: host().activeId, secondId,
+          paneCount: App.terminal.panes.size, labels: window.__srsTabLabels() };
+      })()`);
+      terminal.hostB = hostB;
+      const afterHostB = await waitFixture(secondFixture,
+        (state) => state.count === beforeHostB.count + 2 && state.shells === beforeHostB.shells + 2,
+        'host B shells');
+      await terminalInput(cdp, hostB.localIds[0], `echo ${terminalTokenB1}\r`);
+      await terminalInput(cdp, hostB.secondId, `echo ${terminalTokenB2}\r`);
+      const hostSwitch = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const idA = ${JSON.stringify(mainId)};
+        const idB = ${JSON.stringify(hostB.id)};
+        const bFirst = ${JSON.stringify(hostB.localIds[0])};
+        const bSecond = ${JSON.stringify(hostB.secondId)};
+        await wait(() => window.__srsRead(bFirst).includes(${JSON.stringify(terminalTokenB1)}), 'B1 echo');
+        await wait(() => window.__srsRead(bSecond).includes(${JSON.stringify(terminalTokenB2)}), 'B2 echo');
+        const activeB = App.terminal.hosts.get(idB).activeId;
+        await App.connections.setActive(idA, { force: true });
+        await wait(() => App.state.activeId === idA, 'A active');
+        const hostA = App.terminal.hosts.get(idA);
+        const paneA = App.terminal.panes.get(hostA.activeId);
+        const onA = { tabCount: hostA.ids.length, activeId: hostA.activeId,
+          activeVisible: paneA ? paneA.el.hidden === false : false,
+          bPanesHidden: [bFirst, bSecond].every((localId) => {
+            const pane = App.terminal.panes.get(localId);
+            return !pane || pane.el.hidden === true;
+          }), labels: window.__srsTabLabels() };
+        await App.connections.setActive(idB, { force: true });
+        await wait(() => App.state.activeId === idB, 'B active again');
+        const hostB = App.terminal.hosts.get(idB);
+        const paneB = App.terminal.panes.get(hostB.activeId);
+        const onB = { tabCount: hostB.ids.length, activeId: hostB.activeId,
+          activeVisible: paneB ? paneB.el.hidden === false : false,
+          b1Text: window.__srsRead(bFirst), b2Text: window.__srsRead(bSecond) };
+        return { activeB, onA, onB };
+      })()`);
+      terminal.hostSwitch = hostSwitch;
+      result.checks.terminalHostIsolation = afterHostB.shells === beforeHostB.shells + 2
+        && hostB.labels.length === 2
+        && hostSwitch.onA.tabCount === 8 && hostSwitch.onA.activeVisible === true
+        && hostSwitch.onA.bPanesHidden === true
+        && hostSwitch.onB.tabCount === 2 && hostSwitch.onB.activeId === hostB.secondId
+        && hostSwitch.onB.activeVisible === true
+        && hostSwitch.onB.b1Text.includes(terminalTokenB1)
+        && hostSwitch.onB.b2Text.includes(terminalTokenB2);
+
+// 5b) NEW-2: rebuilding a background host must not steal the visible
+      // panes or the tab bar from the active host.
+      const backgroundRebuild = await (async () => {
+        const beforeB = (await secondFixture.request('terminal-state', 'terminal-state')).terminal;
+        const setup = await cdp.evaluate(`(async () => {
+          const wait = async (predicate, label, timeout = 40000) => {
+            const deadline = Date.now() + timeout;
+            while (Date.now() < deadline) {
+              if (await predicate()) return;
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+            throw new Error('Timed out: ' + label);
+          };
+          const idA = ${JSON.stringify(mainId)};
+          const idB = ${JSON.stringify(hostB.id)};
+          await App.connections.setActive(idA, { force: true });
+          await wait(() => App.state.activeId === idA, 'host A active');
+          const hostA = App.terminal.hosts.get(idA);
+          const paneA = App.terminal.panes.get(hostA.activeId);
+          // Background drop path (server close / poll), not the active-host
+          // Disconnect button: A's status bar must keep showing its own session.
+          await window.api.session.disconnect(idB);
+          App.terminal.drop(idB);
+          App.connections.setState(idB, 'disconnected');
+          await wait(() => App.terminal.hosts.get(idB).ids.length === 0
+            && App.state.sessions[idB] && App.state.sessions[idB].state === 'disconnected',
+          'host B panes remembered');
+          return { aTabCount: hostA.ids.length,
+            aVisible: paneA ? paneA.el.hidden === false : false,
+            aLabels: window.__srsTabLabels(),
+            bLastCount: App.terminal.hosts.get(idB).lastCount,
+            bLastActiveIndex: App.terminal.hosts.get(idB).lastActiveIndex };
+        })()`);
+        const rebuilt = await cdp.evaluate(`(async () => {
+          const wait = async (predicate, label, timeout = 40000) => {
+            const deadline = Date.now() + timeout;
+            while (Date.now() < deadline) {
+              if (await predicate()) return;
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+            throw new Error('Timed out: ' + label);
+          };
+          const idA = ${JSON.stringify(mainId)};
+          const idB = ${JSON.stringify(hostB.id)};
+          await window.api.session.connect(idB);
+          App.connections.setState(idB, 'connected');
+          // Same entry point the status poll uses for an automatic reconnect.
+          App.terminal.onSessionReady(idB);
+          await wait(() => App.terminal.hosts.get(idB).ids.length === 2, 'host B tabs rebuilt');
+          const hostB = App.terminal.hosts.get(idB);
+          const hostA = App.terminal.hosts.get(idA);
+          const paneA = App.terminal.panes.get(hostA.activeId);
+          const bPanes = hostB.ids.map((localId) => App.terminal.panes.get(localId));
+          return { activeId: App.state.activeId, aTabCount: hostA.ids.length,
+            aVisible: paneA ? paneA.el.hidden === false : false,
+            aLabels: window.__srsTabLabels(),
+            bIds: [...hostB.ids], bActiveIndex: hostB.ids.indexOf(hostB.activeId),
+            bHidden: bPanes.every((pane) => !pane || pane.el.hidden === true),
+            bStatuses: bPanes.map((pane) => (pane ? pane.status : null)),
+            bBackends: bPanes.map((pane) => (pane ? pane.backendId : null)) };
+        })()`);
+        const backgroundShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+        const backgroundShotPath = path.join(evidenceDir, 'window-terminal-background-rebuild.png');
+        fs.writeFileSync(backgroundShotPath, Buffer.from(backgroundShot.data, 'base64'));
+        terminal.backgroundScreenshot = backgroundShotPath;
+        const afterSwitch = await cdp.evaluate(`(async () => {
+          const wait = async (predicate, label, timeout = 60000) => {
+            const deadline = Date.now() + timeout;
+            while (Date.now() < deadline) {
+              if (await predicate()) return;
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+            throw new Error('Timed out: ' + label);
+          };
+          const idB = ${JSON.stringify(hostB.id)};
+          await App.connections.setActive(idB, { force: true });
+          await wait(() => App.state.activeId === idB, 'host B active');
+          const hostB = App.terminal.hosts.get(idB);
+          await wait(() => {
+            const pane = App.terminal.panes.get(hostB.activeId);
+            return !!pane && pane.status === 'ready' && !!pane.backendId;
+          }, 'host B active terminal ready');
+          return { bTabCount: hostB.ids.length, activeIndex: hostB.ids.indexOf(hostB.activeId),
+            labels: window.__srsTabLabels(),
+            status: App.terminal.panes.get(hostB.activeId).status };
+        })()`);
+        const after = (await secondFixture.request('terminal-state', 'terminal-state')).terminal;
+        return { beforeB: { shells: beforeB.shells, channelCloses: beforeB.channelCloses },
+          setup, rebuilt, afterSwitch, after: { shells: after.shells } };
+      })();
+      terminal.backgroundRebuild = backgroundRebuild;
+      result.checks.terminalBackgroundRebuildIsolation = backgroundRebuild.setup.aTabCount === 8
+        && backgroundRebuild.setup.aVisible === true
+        && backgroundRebuild.setup.aLabels.length === 8
+        && backgroundRebuild.setup.bLastCount === 2
+        && backgroundRebuild.rebuilt.activeId === mainId
+        && backgroundRebuild.rebuilt.aTabCount === 8
+        && backgroundRebuild.rebuilt.aVisible === true
+        && backgroundRebuild.rebuilt.aLabels.length === 8
+        && backgroundRebuild.rebuilt.bIds.length === 2
+        && backgroundRebuild.rebuilt.bActiveIndex === 1
+        && backgroundRebuild.rebuilt.bHidden === true
+        && backgroundRebuild.rebuilt.bStatuses.every((status) => status === 'idle')
+        && backgroundRebuild.rebuilt.bBackends.every((backendId) => !backendId)
+        && backgroundRebuild.beforeB.shells === 2
+        && backgroundRebuild.after.shells === 1
+        && backgroundRebuild.afterSwitch.bTabCount === 2
+        && backgroundRebuild.afterSwitch.activeIndex === 1
+        && backgroundRebuild.afterSwitch.labels.length === 2
+        && backgroundRebuild.afterSwitch.status === 'ready';
+      // 6) Reconnect restores the same tab count and active index, clears the
+      // content, and only opens the selected tab's PTY (lazy background tabs).
+      const beforeReconnect = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(hostB.id)};
+        document.getElementById('btn-terminal-new').click();
+        const host = () => App.terminal.hosts.get(id);
+        await wait(() => host().ids.length === 3, 'third host-B tab');
+        const thirdId = host().ids[2];
+        await wait(() => {
+          const pane = App.terminal.panes.get(thirdId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'host B third ready');
+        window.__srsClickTab(host().ids[1]);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return { ids: [...host().ids], activeIndex: host().ids.indexOf(host().activeId),
+          activeId: host().activeId, thirdId };
+      })()`);
+      const shellsBeforeDrop = (await secondFixture.request('terminal-state', 'terminal-state')).terminal.shells;
+      const dropped = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 40000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(hostB.id)};
+        const ids = ${JSON.stringify(beforeReconnect.ids)};
+        await App.connections.disconnect(id);
+        await wait(() => !ids.some((localId) => App.terminal.panes.has(localId)), 'host B panes dropped');
+        const host = App.terminal.hosts.get(id);
+        return { ids: [...host.ids], lastCount: host.lastCount,
+          lastActiveIndex: host.lastActiveIndex, needsRestore: host.needsRestore,
+          paneCount: App.terminal.panes.size };
+      })()`);
+      await waitFixture(secondFixture, (state) => state.shells === 0, 'host B shells closed on disconnect');
+      const rebuilt = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(hostB.id)};
+        await App.connections.connect(id);
+        const host = () => App.terminal.hosts.get(id);
+        await wait(() => host().ids.length === 3, 'three tabs rebuilt');
+        await wait(() => {
+          const pane = App.terminal.panes.get(host().activeId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'active rebuild terminal ready');
+        const ids = [...host().ids];
+        const activeIndex = ids.indexOf(host().activeId);
+        const activePane = App.terminal.panes.get(host().activeId);
+        await wait(() => window.__srsRead(activePane.localId).includes('Test shell ready'), 'rebuilt prompt');
+        return { ids, activeIndex, activeId: host().activeId,
+          statuses: ids.map((localId) => {
+            const pane = App.terminal.panes.get(localId);
+            return { localId, status: pane ? pane.status : null, backendId: pane ? pane.backendId : null };
+          }),
+          activeText: window.__srsRead(activePane.localId),
+          labels: window.__srsTabLabels() };
+      })()`);
+      const shellsAfterRebuild = await waitFixture(secondFixture,
+        (state) => state.shells === 1, 'only the active tab opens');
+      const lazy = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(hostB.id)};
+        const host = App.terminal.hosts.get(id);
+        const ids = [...host.ids];
+        const result = [];
+        for (const index of [0, 2]) {
+          const localId = ids[index];
+          window.__srsClickTab(localId);
+          await wait(() => {
+            const pane = App.terminal.panes.get(localId);
+            return !!pane && pane.status === 'ready' && !!pane.backendId;
+          }, 'lazy tab ' + index + ' ready');
+          const token = index === 0 ? ${JSON.stringify(terminalTokenB1)} : ${JSON.stringify(terminalTokenB3)};
+          window.__srsPane(localId).term.paste('echo ' + token + '\\r');
+          await wait(() => window.__srsRead(localId).includes(token), 'lazy echo ' + index);
+          result.push({ index, localId, backendId: App.terminal.panes.get(localId).backendId,
+            text: window.__srsRead(localId) });
+        }
+        return { ids, result, activeId: host.activeId };
+      })()`);
+      terminal.reconnect = { beforeReconnect, shellsBeforeDrop, dropped, rebuilt, shellsAfterRebuild, lazy };
+      const allCleared = rebuilt.statuses.every((entry) => entry.localId === rebuilt.activeId
+        || entry.status === 'idle');
+      result.checks.terminalReconnectRestore = dropped.ids.length === 0 && dropped.lastCount === 3
+        && dropped.lastActiveIndex === 1 && dropped.needsRestore === true
+        && rebuilt.ids.length === 3 && rebuilt.activeIndex === 1
+        && rebuilt.labels.length === 3 && allCleared
+        && !rebuilt.activeText.includes(terminalTokenB1) && !rebuilt.activeText.includes(terminalTokenB2)
+        && !rebuilt.activeText.includes(terminalTokenB3) && rebuilt.activeText.includes('Test shell ready')
+        && shellsAfterRebuild.shells === 1
+        && lazy.result.length === 2
+        && lazy.result.every((entry) => !entry.text.includes(terminalTokenB2))
+        && lazy.result[0].text.includes(terminalTokenB1) && lazy.result[1].text.includes(terminalTokenB3)
+        && lazy.result[0].backendId !== lazy.result[1].backendId;
+      const restoredShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      const restoredShotPath = path.join(evidenceDir, 'window-terminal-restored.png');
+      fs.writeFileSync(restoredShotPath, Buffer.from(restoredShot.data, 'base64'));
+      terminal.restoredScreenshot = restoredShotPath;
+
+      // 7) One tab exits: its notice stays on that tab and Reopen reuses the
+      // same position; sibling tabs keep running.
+      const exitState = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(hostB.id)};
+        const host = App.terminal.hosts.get(id);
+        const targetId = host.activeId;
+        const targetIndex = host.ids.indexOf(targetId);
+        window.__srsPane(targetId).term.paste('exit\\r');
+        await wait(() => {
+          const pane = App.terminal.panes.get(targetId);
+          return !!pane && pane.status === 'closed';
+        }, 'tab exited');
+        const pane = App.terminal.panes.get(targetId);
+        const notice = pane.el.querySelector('.terminal-notice');
+        const button = notice ? notice.querySelector('button') : null;
+        const pressed = { index: targetIndex, localId: targetId, status: pane.status,
+          backendId: pane.backendId,
+          reason: pane.closeInfo ? pane.closeInfo.reason : null,
+          exitCode: pane.exit ? pane.exit.code : null,
+          noticeHidden: notice ? notice.hidden : null,
+          noticeText: notice ? notice.textContent : '',
+          buttonLabel: button ? button.textContent.trim() : null,
+          expectedReopen: t('terminal.reopen'),
+          expectedRemote: t('terminal.closed.remote'),
+          siblings: host.ids.filter((localId) => localId !== targetId).map((localId) => ({
+            localId, status: (App.terminal.panes.get(localId) || {}).status,
+          })) };
+        return { pressed };
+      })()`);
+      const closedShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      const closedShotPath = path.join(evidenceDir, 'window-terminal-closed.png');
+      fs.writeFileSync(closedShotPath, Buffer.from(closedShot.data, 'base64'));
+      const reopenState = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 30000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(hostB.id)};
+        const host = App.terminal.hosts.get(id);
+        const targetId = ${JSON.stringify(exitState.pressed.localId)};
+        const pane = App.terminal.panes.get(targetId);
+        if (!pane) throw new Error('closed tab disappeared before reopen');
+        const button = pane.el.querySelector('.terminal-notice button');
+        if (!button) throw new Error('reopen button missing on the closed tab');
+        button.click();
+        await wait(() => {
+          const current = App.terminal.panes.get(targetId);
+          return !!current && current.status === 'ready' && !!current.backendId;
+        }, 'reopened in place');
+        await wait(() => window.__srsRead(targetId).includes('Test shell ready'), 'reopened prompt');
+        window.__srsPane(targetId).term.paste('echo ' + ${JSON.stringify(`reopened-${b2Stamp}`)} + '\\r');
+        await wait(() => window.__srsRead(targetId).includes(${JSON.stringify(`reopened-${b2Stamp}`)}), 'reopened echo');
+        const after = { ids: [...host.ids], index: host.ids.indexOf(targetId), activeId: host.activeId,
+          status: App.terminal.panes.get(targetId).status,
+          backendId: App.terminal.panes.get(targetId).backendId,
+          text: window.__srsRead(targetId),
+          siblings: host.ids.filter((localId) => localId !== targetId).map((localId) => ({
+            localId, status: (App.terminal.panes.get(localId) || {}).status,
+          })) };
+        return { after };
+      })()`);
+      const exitPhase = { ...exitState, ...{ after: reopenState.after },
+        closedScreenshot: closedShotPath };
+      terminal.exit = exitPhase;
+      result.checks.terminalExitReopenPerTab = exitPhase.pressed.status === 'closed'
+        && exitPhase.pressed.reason === 'remote' && exitPhase.pressed.exitCode === 0
+        && exitPhase.pressed.noticeHidden === false
+        && exitPhase.pressed.noticeText.includes(exitPhase.pressed.expectedRemote)
+        && exitPhase.pressed.buttonLabel === exitPhase.pressed.expectedReopen
+        && exitPhase.pressed.siblings.every((sibling) => sibling.status === 'ready')
+        && exitPhase.after.ids.length === 3 && exitPhase.after.index === exitPhase.pressed.index
+        && exitPhase.after.activeId === exitPhase.pressed.localId
+        && exitPhase.after.status === 'ready'
+        && exitPhase.after.backendId !== exitPhase.pressed.backendId
+        && exitPhase.after.text.includes(`reopened-${b2Stamp}`)
+        && exitPhase.after.siblings.every((sibling) => sibling.status === 'ready');
+
+      // 8) A >4 KiB burst arrives intact on two tabs at once; each tab only
+      // sees its own channel.
+      const bigPhase = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(hostB.id)};
+        const host = App.terminal.hosts.get(id);
+        const ids = [...host.ids];
+        const firstId = ids[0];
+        const secondId = ids[2];
+        for (const localId of [firstId, secondId]) {
+          window.__srsClickTab(localId);
+          await wait(() => {
+            const pane = App.terminal.panes.get(localId);
+            return !!pane && pane.status === 'ready';
+          }, 'big tab ready');
+        }
+        window.__srsPane(firstId).term.paste('echo only-' + ${JSON.stringify(`one-${b2Stamp}`)} + '\\r');
+        window.__srsPane(secondId).term.paste('echo only-' + ${JSON.stringify(`two-${b2Stamp}`)} + '\\r');
+        await wait(() => window.__srsRead(firstId).includes(${JSON.stringify(`only-one-${b2Stamp}`)}), 'first isolated echo');
+        await wait(() => window.__srsRead(secondId).includes(${JSON.stringify(`only-two-${b2Stamp}`)}), 'second isolated echo');
+        window.__srsPane(firstId).term.paste('emit-big 8192\\r');
+        window.__srsPane(secondId).term.paste('emit-big 8192\\r');
+        await wait(() => {
+          const text = window.__srsRead(firstId);
+          return text.includes('SRS-BIG-START') && text.includes('SRS-BIG-END');
+        }, 'first big burst');
+        await wait(() => {
+          const text = window.__srsRead(secondId);
+          return text.includes('SRS-BIG-START') && text.includes('SRS-BIG-END');
+        }, 'second big burst');
+        const firstText = window.__srsRead(firstId);
+        const secondText = window.__srsRead(secondId);
+
+        // Per-tab resize: wait out the selection fit, resize one tab, then ask
+        // that shell to report its own window size.
+        window.__srsClickTab(firstId);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        App.terminal.panes.get(firstId).term.resize(100, 30);
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        App.terminal.panes.get(firstId).term.paste('resize\\r');
+        await wait(() => window.__srsRead(firstId).includes('100x30'), 'first tab resize');
+        window.__srsClickTab(secondId);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        App.terminal.panes.get(secondId).term.resize(120, 40);
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        App.terminal.panes.get(secondId).term.paste('resize\\r');
+        await wait(() => window.__srsRead(secondId).includes('120x40'), 'second tab resize');
+        const firstResizedText = window.__srsRead(firstId);
+        const secondResizedText = window.__srsRead(secondId);
+        return { firstId, secondId,
+          firstHasStart: firstText.includes('SRS-BIG-START'), firstHasEnd: firstText.includes('SRS-BIG-END'),
+          secondHasStart: secondText.includes('SRS-BIG-START'), secondHasEnd: secondText.includes('SRS-BIG-END'),
+          firstXs: (firstText.match(/x/g) || []).length, secondXs: (secondText.match(/x/g) || []).length,
+          firstLeaksSecond: firstText.includes(${JSON.stringify(`only-two-${b2Stamp}`)}),
+          secondLeaksFirst: secondText.includes(${JSON.stringify(`only-one-${b2Stamp}`)}),
+          resize: { firstHas: firstResizedText.includes('100x30'),
+            secondHas: secondResizedText.includes('120x40'),
+            firstLeaksSecondSize: firstResizedText.includes('120x40'),
+            secondLeaksFirstSize: secondResizedText.includes('100x30') },
+          statuses: [firstId, secondId].map((localId) => ({ localId, status: App.terminal.panes.get(localId).status })) };
+      })()`);
+      terminal.big = bigPhase;
+      result.checks.terminalLargeOutput = bigPhase.firstHasStart && bigPhase.firstHasEnd
+        && bigPhase.secondHasStart && bigPhase.secondHasEnd
+        && bigPhase.firstXs >= 8000 && bigPhase.secondXs >= 8000
+        && bigPhase.firstLeaksSecond === false && bigPhase.secondLeaksFirst === false
+        && bigPhase.statuses.every((entry) => entry.status === 'ready');
+      result.checks.terminalResizePerTab = bigPhase.resize.firstHas
+        && bigPhase.resize.secondHas
+        && bigPhase.resize.firstLeaksSecondSize === false
+        && bigPhase.resize.secondLeaksFirstSize === false;
+
+// 9) P3/NEW-1: the server rejects PTY/shell. The renderer keeps an
+      // explicit error notice, and the backend must close the channel itself
+      // (EOF + CHANNEL_CLOSE) instead of leaking it until the tab is closed.
+      secondFixture.send('reject-pty on');
+      await sleep(200);
+      const rejectAttempts = [];
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const before = (await secondFixture.request('terminal-state', 'terminal-state')).terminal;
+        const record = await cdp.evaluate(`(async () => {
+          const wait = async (predicate, label, timeout = 30000) => {
+            const deadline = Date.now() + timeout;
+            while (Date.now() < deadline) {
+              if (await predicate()) return;
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+            throw new Error('Timed out: ' + label);
+          };
+          const id = ${JSON.stringify(hostB.id)};
+          document.getElementById('btn-terminal-new').click();
+          const host = App.terminal.hosts.get(id);
+          const localId = host.ids[host.ids.length - 1];
+          await wait(() => {
+            const pane = App.terminal.panes.get(localId);
+            return !!pane && pane.status === 'closed';
+          }, 'rejected tab settles');
+          const pane = App.terminal.panes.get(localId);
+          const notice = pane.el.querySelector('.terminal-notice');
+          const button = notice ? notice.querySelector('button') : null;
+          return { localId, tabCount: host.ids.length, status: pane.status,
+            reason: pane.closeInfo ? pane.closeInfo.reason : null,
+            errorMessage: pane.error ? (pane.error.message || '') : null,
+            noticeHidden: notice ? notice.hidden : null,
+            noticeText: notice ? notice.textContent : '',
+            buttonLabel: button ? button.textContent.trim() : null,
+            failedPrefix: t('terminal.failed', { message: '' }).trim(),
+            expectedRejected: t('terminal.closed.rejected') };
+        })()`);
+        if (attempt === 0) {
+          const rejectedErrorShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+          const rejectedErrorShotPath = path.join(evidenceDir, 'window-terminal-rejected-error.png');
+          fs.writeFileSync(rejectedErrorShotPath, Buffer.from(rejectedErrorShot.data, 'base64'));
+          terminal.rejectedErrorScreenshot = rejectedErrorShotPath;
+        }
+        const closedChannel = await waitFixture(secondFixture,
+          (state) => state.channelCloses === before.channelCloses + 1,
+          `CHANNEL_CLOSE after rejection #${attempt + 1}`);
+        const afterClose = await cdp.evaluate(`(async () => {
+          const wait = async (predicate, label, timeout = 30000) => {
+            const deadline = Date.now() + timeout;
+            while (Date.now() < deadline) {
+              if (await predicate()) return;
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+            throw new Error('Timed out: ' + label);
+          };
+          const id = ${JSON.stringify(hostB.id)};
+          const localId = ${JSON.stringify(record.localId)};
+          App.terminal.closeTerminal(localId);
+          await wait(() => !App.terminal.panes.has(localId), 'rejected tab removed');
+          return { tabCount: App.terminal.hosts.get(id).ids.length };
+        })()`);
+        const after = (await secondFixture.request('terminal-state', 'terminal-state')).terminal;
+        rejectAttempts.push({
+          before: { channelCloses: before.channelCloses, shells: before.shells },
+          record, closedChannel: { channelCloses: closedChannel.channelCloses, shells: closedChannel.shells },
+          afterClose, after: { channelCloses: after.channelCloses, shells: after.shells },
+        });
+      }
+      secondFixture.send('reject-pty off');
+      await sleep(200);
+      const acceptedAgain = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const id = ${JSON.stringify(hostB.id)};
+        document.getElementById('btn-terminal-new').click();
+        const host = App.terminal.hosts.get(id);
+        const localId = host.ids[host.ids.length - 1];
+        await wait(() => {
+          const pane = App.terminal.panes.get(localId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'terminal accepted after reset');
+        window.__srsPane(localId).term.paste('echo after-reject\\r');
+        await wait(() => window.__srsRead(localId).includes('after-reject'), 'accepted echo');
+        return { localId, status: App.terminal.panes.get(localId).status,
+          tabCount: host.ids.length, text: window.__srsRead(localId) };
+      })()`);
+      const serverRejected = await secondFixture.request('terminal-state', 'terminal-state');
+      terminal.reject = { rejectAttempts, serverRejected: serverRejected.terminal, acceptedAgain };
+      result.checks.terminalRejectPty = rejectAttempts.length === 3
+        && rejectAttempts.every((attempt) => attempt.record.status === 'closed'
+          && attempt.record.noticeHidden === false
+          && (attempt.record.noticeText.includes(attempt.record.expectedRejected)
+            || attempt.record.noticeText.includes(attempt.record.failedPrefix))
+          && !!attempt.record.buttonLabel
+          && attempt.record.reason === 'rejected'
+          && attempt.record.tabCount === 4 && attempt.afterClose.tabCount === 3)
+        && serverRejected.terminal.rejected >= 3
+        && acceptedAgain.status === 'ready' && acceptedAgain.tabCount === 4
+        && acceptedAgain.text.includes('after-reject');
+      result.checks.terminalRejectClosesChannel = rejectAttempts.length === 3
+        && rejectAttempts.every((attempt) => attempt.after.channelCloses === attempt.before.channelCloses + 1
+          && attempt.closedChannel.channelCloses === attempt.before.channelCloses + 1
+          && attempt.after.shells === attempt.before.shells)
+        && rejectAttempts[2].after.channelCloses === rejectAttempts[0].before.channelCloses + 3;
+      const rejectedShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      const rejectedShotPath = path.join(evidenceDir, 'window-terminal-rejected.png');
+      fs.writeFileSync(rejectedShotPath, Buffer.from(rejectedShot.data, 'base64'));
+      terminal.rejectedScreenshot = rejectedShotPath;
+
+      // 10) P1: a close/disconnect racing a delayed PTY must not leave a live
+      // orphan shell or a phantom tab.
+      secondFixture.send('open-delay 1500');
+      await sleep(200);
+      const beforeCancelledClose = (await secondFixture.request('terminal-state', 'terminal-state')).terminal;
+      const closedDuringOpen = await cdp.evaluate(`(async () => {
+        const id = ${JSON.stringify(hostB.id)};
+        const host = App.terminal.hosts.get(id);
+        const pane = App.terminal.createActive();
+        if (!pane) throw new Error('could not create a tab for the cancel test');
+        const localId = pane.localId;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        window.__srsCloseTab(localId);
+        return { localId, tabCount: host.ids.length, hasPane: App.terminal.panes.has(localId),
+          status: pane.status };
+      })()`);
+      await sleep(2600);
+      const afterCancelledClose = (await secondFixture.request('terminal-state', 'terminal-state')).terminal;
+      const afterCloseUi = await cdp.evaluate(`(() => {
+        const host = App.terminal.hosts.get(${JSON.stringify(hostB.id)});
+        return { tabCount: host.ids.length, panes: App.terminal.panes.size,
+          orphan: App.terminal.panes.has(${JSON.stringify(closedDuringOpen.localId)}) };
+      })()`);
+      const beforeCancelledDrop = (await secondFixture.request('terminal-state', 'terminal-state')).terminal;
+      const droppedDuringOpen = await cdp.evaluate(`(async () => {
+        const id = ${JSON.stringify(hostB.id)};
+        const pane = App.terminal.createActive();
+        if (!pane) throw new Error('could not create a tab for the disconnect test');
+        const localId = pane.localId;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        await App.connections.disconnect(id);
+        return { localId, paneCount: App.terminal.panes.size };
+      })()`);
+      await sleep(2600);
+      const afterCancelledDrop = (await secondFixture.request('terminal-state', 'terminal-state')).terminal;
+      const afterDropUi = await cdp.evaluate(`(() => {
+        const id = ${JSON.stringify(hostB.id)};
+        const host = App.terminal.hosts.get(id);
+        return { ids: host.ids, needsRestore: host.needsRestore,
+          bPanes: [...App.terminal.panes.values()].filter((pane) => pane.hostId === id).length,
+          activeId: App.state.activeId };
+      })()`);
+      secondFixture.send('open-delay 0');
+      await sleep(200);
+      terminal.cancel = { beforeCancelledClose, closedDuringOpen, afterCancelledClose, afterCloseUi,
+        beforeCancelledDrop, droppedDuringOpen, afterCancelledDrop, afterDropUi };
+      result.checks.terminalCancelOpening = afterCancelledClose.shells === beforeCancelledClose.shells
+        && afterCloseUi.tabCount === 4 && afterCloseUi.orphan === false
+        && afterCancelledDrop.shells === 0
+        && afterCancelledDrop.count === beforeCancelledDrop.count
+        && afterDropUi.ids.length === 0 && afterDropUi.bPanes === 0 && afterDropUi.needsRestore === true;
+      terminal.cancelInFlightPtyCounts = {
+        close: [beforeCancelledClose.count, afterCancelledClose.count],
+        drop: [beforeCancelledDrop.count, afterCancelledDrop.count],
+      };
+
+// 10b) Zero remembered tabs stay zero across a reconnect; only an explicit
+      // New-terminal click creates one, and duplicate onSessionReady is inert.
+      const zeroTabHostName = `B2 zero-tab host ${b2Stamp}`;
+      const zeroTab = await cdp.evaluate(`(async () => {
+        const wait = async (predicate, label, timeout = 60000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (await predicate()) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          throw new Error('Timed out: ' + label);
+        };
+        const endpoint = ${JSON.stringify({ host: secondFixture.endpoint.host, port: secondFixture.endpoint.port, username: secondFixture.endpoint.username })};
+        const name = ${JSON.stringify(zeroTabHostName)};
+        let profile = (await window.api.connections.list()).find((item) => item.name === name);
+        if (!profile) {
+          profile = await window.api.connections.save({ name, host: endpoint.host, port: endpoint.port,
+            username: endpoint.username, authType: 'password', password: 'testpass' });
+        }
+        await App.connections.refresh();
+        const id = profile.id;
+        await window.api.session.connect(id);
+        App.connections.setState(id, 'connected');
+        await App.connections.setActive(id, { force: true });
+        await wait(() => App.state.activeId === id, 'zero-tab host active');
+        let host = App.terminal.hosts.get(id);
+        await wait(() => {
+          const pane = host.activeId ? App.terminal.panes.get(host.activeId) : null;
+          return host.ids.length === 1 && !!pane && pane.status === 'ready';
+        }, 'zero-tab host first tab');
+        // Close the only tab: the host now remembers zero.
+        App.terminal.closeTerminal(host.ids[0]);
+        await wait(() => host.ids.length === 0, 'zero tabs reached');
+        const zeroBefore = { tabCount: host.ids.length, lastCount: host.lastCount };
+        await App.connections.disconnect(id);
+        await wait(() => !App.state.activeId, 'zero-tab host disconnected');
+        await App.connections.connect(id);
+        await wait(() => App.state.activeId === id, 'zero-tab host reconnected');
+        host = App.terminal.hosts.get(id);
+        await wait(() => host.ids.length === 0 && App.state.sessions[id]
+          && App.state.sessions[id].state === 'connected', 'zero tabs after reconnect');
+        const empty = { tabCount: host.ids.length, lastCount: host.lastCount,
+          emptyHidden: document.getElementById('terminal-empty').hidden,
+          emptyNewHidden: document.getElementById('btn-terminal-empty-new').hidden,
+          labels: window.__srsTabLabels(),
+          emptyTitle: document.getElementById('terminal-empty-title').textContent };
+        document.getElementById('btn-terminal-empty-new').click();
+        await wait(() => host.ids.length === 1, 'zero-tab new terminal');
+        const localId = host.ids[0];
+        await wait(() => {
+          const pane = App.terminal.panes.get(localId);
+          return !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'zero-tab new terminal ready');
+        window.__srsPane(localId).term.paste('echo zero-tab\\r');
+        await wait(() => window.__srsRead(localId).includes('zero-tab'), 'zero-tab echo');
+        // A repeated onSessionReady (manual retry + poll) must not add a tab.
+        App.terminal.onSessionReady(id);
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        const duplicate = { tabCount: host.ids.length, activeId: host.activeId,
+          sameActive: host.activeId === localId };
+        return { id, name, zeroBefore, empty,
+          afterNew: { localId, status: App.terminal.panes.get(localId).status,
+            text: window.__srsRead(localId) },
+          duplicate };
+      })()`);
+      const zeroTabFixture = (await secondFixture.request('terminal-state', 'terminal-state')).terminal;
+      const zeroTabCleanup = await cdp.evaluate(`(async () => {
+        const id = ${JSON.stringify(zeroTab.id)};
+        try { await App.connections.disconnect(id); } catch { /* already gone */ }
+        try { App.terminal.forget(id); } catch { /* already gone */ }
+        try { await window.api.connections.delete(id); } catch { /* already gone */ }
+        await App.connections.refresh();
+        return { removed: !(await window.api.connections.list()).some((item) => item.id === id),
+          activeId: App.state.activeId };
+      })()`);
+      terminal.zeroTab = { zeroTab, zeroTabFixture, zeroTabCleanup };
+      result.checks.terminalZeroTabReconnect = zeroTab.zeroBefore.tabCount === 0
+        && zeroTab.zeroBefore.lastCount === 0
+        && zeroTab.empty.tabCount === 0 && zeroTab.empty.lastCount === 0
+        && zeroTab.empty.emptyHidden === false && zeroTab.empty.emptyNewHidden === false
+        && zeroTab.empty.labels.length === 0
+        && zeroTab.afterNew.status === 'ready' && zeroTab.afterNew.text.includes('zero-tab')
+        && zeroTab.duplicate.tabCount === 1 && zeroTab.duplicate.sameActive === true
+        && zeroTabFixture.shells === 1
+        && zeroTabCleanup.removed === true;
+
+      // 11) Command page is gone, backend exec survives, and the throwaway
+      // second host is removed again.
+      const retained = await cdp.evaluate(`(async () => {
+        const execId = ${JSON.stringify(mainId)};
+        const result = await window.api.exec(execId, 'echo kept-exec');
+        return {
+          execTab: !!document.querySelector('.tab[data-tab="exec"]'),
+          execView: !!document.getElementById('view-exec'),
+          execCommand: !!document.getElementById('exec-command'),
+          execLabelMissing: !hasText('tab.exec'),
+          terminalLabel: hasText('tab.terminal'),
+          terminalText: (document.querySelector('.tab[data-tab="terminal"]') || { textContent: '' }).textContent.trim(),
+          execStdout: result.stdout, execCode: result.code,
+        };
+      })()`);
+      const cleanupB = await cdp.evaluate(`(async () => {
+        const id = ${JSON.stringify(hostB.id)};
+        try { App.terminal.forget(id); } catch { /* already gone */ }
+        try { await window.api.connections.delete(id); } catch { /* already gone */ }
+        await App.connections.refresh();
+        const idA = ${JSON.stringify(mainId)};
+        if (App.state.activeId !== idA) await App.connections.setActive(idA, { force: true });
+        document.querySelector('.tab[data-tab="files"]').click();
+        return { removed: !(await window.api.connections.list()).some((item) => item.id === id),
+          activeId: App.state.activeId };
+      })()`);
+      terminal.retained = { retained, cleanupB };
+      result.checks.terminalReplacesCommandPage = retained.execTab === false && retained.execView === false
+        && retained.execCommand === false && retained.execLabelMissing === true
+        && retained.terminalLabel === true && retained.terminalText.length > 0;
+      result.checks.backendExecRetained = retained.execCode === 0 && retained.execStdout === 'kept-exec\n'
+        && cleanupB.removed === true;
     } catch (error) {
-      exec.error = String(error && error.stack ? error.stack : error);
-      result.checks.execTabRoundTrip = false;
+      terminal.error = String(error && error.stack ? error.stack : error);
+      // Best effort: reset fixture controls, remove the throwaway host, and
+      // leave the workspace on the first host.
+      try { secondFixture.send('reject-pty off'); secondFixture.send('open-delay 0'); } catch { /* gone */ }
+      try {
+        await cdp.evaluate(`(async () => {
+          const name = ${JSON.stringify(terminalSecondHostName)};
+          const extra = (await window.api.connections.list()).find((item) => item.name === name);
+          if (extra) {
+            try { await window.api.session.disconnect(extra.id); } catch { /* already gone */ }
+            try { App.terminal.forget(extra.id); } catch { /* ignore */ }
+            try { await window.api.connections.delete(extra.id); } catch { /* already gone */ }
+            try { await App.connections.refresh(); } catch { /* non-fatal */ }
+          }
+          const id = ${JSON.stringify(mainId)};
+          if (App.state.activeId !== id) {
+            try { await App.connections.setActive(id, { force: true }); } catch { /* non-fatal */ }
+          }
+          document.querySelector('.tab[data-tab="files"]').click();
+          return true;
+        })()`);
+      } catch { /* the page may be unusable; the data root is still removed */ }
     }
 
     // ---- ProxyJump: real two-hop chain through the WebView2 UI --------------
@@ -4459,13 +5636,16 @@ async function main() {
       result.checks.proxyJumpChainConnectAndSftp = false;
     }
 
-    // 3) The Command tab runs echo through the chain session. The panel always
-    // execs on the active session, so the stage pins App.state.activeId to the
-    // jump profile and records the id exec really used: a direct session left
-    // active by an earlier stage fails the binding instead of passing silently.
+    // 3) The terminal over the chain session runs echo, and the retained backend
+    // exec keeps working for internal callers. The stage pins
+    // App.state.activeId to the jump profile and records the ids actually used,
+    // so a direct session left active by an earlier stage fails the binding
+    // instead of passing silently.
+    const jumpTermText = `jump-chain-term-${jumpStamp}`;
     const jumpExecText = `jump-chain-exec-${jumpStamp}`;
     try {
-      const jumpExec = await cdp.evaluate(`(async () => {
+      const shellsBeforeChain = (await fixture.request('terminal-state', 'terminal-state')).terminal.shells;
+      const chainTerminal = await cdp.evaluate(`(async () => {
         const wait = async (predicate, label, timeout = 60000) => {
           const deadline = Date.now() + timeout;
           while (Date.now() < deadline) {
@@ -4474,11 +5654,20 @@ async function main() {
           }
           throw new Error('Timed out: ' + label);
         };
+        window.__srsTermRead = window.__srsTermRead || ((pane) => {
+          const buffer = pane.term.buffer.active;
+          const lines = [];
+          for (let index = 0; index < buffer.length; index += 1) {
+            const line = buffer.getLine(index);
+            if (line) lines.push(line.translateToString(true));
+          }
+          return lines.join('\\n');
+        });
         const id = ${JSON.stringify(proxyJump.profileId || '')};
         if (!id) throw new Error('jump profile id missing');
         let bound = false;
         try {
-          await wait(() => App.state.activeId === id, 'jump session active before exec', 20000);
+          await wait(() => App.state.activeId === id, 'jump session active before terminal', 20000);
           bound = true;
         } catch { /* recorded as a mismatch below instead of hiding the evidence */ }
         const sessionsBefore = await window.api.session.status();
@@ -4490,39 +5679,43 @@ async function main() {
             mismatch: { expectedActiveId: id, activeId: activeIdBefore, expectedState: 'connected',
               actualState: statusBefore ? statusBefore.state : null } };
         }
-        const command = 'echo ' + ${JSON.stringify(jumpExecText)};
-        document.querySelector('.tab[data-tab="exec"]').click();
-        await wait(() => !document.getElementById('view-exec').hidden && !App.exec._running, 'jump exec tab visible');
-        const input = document.getElementById('exec-command');
-        input.value = command;
-        document.getElementById('btn-exec-run').click();
-        await wait(() => !App.exec._running && App.exec._last && App.exec._last.command === command,
-          'jump exec finished');
-        const last = App.exec._last;
-        const status = (await window.api.session.status()).find((item) => item.id === id) || null;
-        const state = { id, ran: true, activeIdBefore, activeIdAfter: App.state.activeId,
-          lastConnectionId: last ? last.connectionId : null, statusBefore,
-          output: document.getElementById('exec-output').textContent,
-          statusText: document.getElementById('exec-status').textContent,
-          statusClass: document.getElementById('exec-status').className,
-          tabVisible: !document.getElementById('view-exec').hidden,
-          resultCode: last.result ? last.result.code : null,
-          resultTruncated: last.result ? last.result.truncated : null,
-          errorCode: last.error ? App.errCode(last.error) : null,
-          sessionState: status ? status.state : null,
-          expectedExit0: t('exec.exit', { code: 0 }) };
-        document.querySelector('.tab[data-tab="files"]').click();
-        return state;
+        document.querySelector('.tab[data-tab="terminal"]').click();
+        await wait(() => !document.getElementById('view-terminal').hidden, 'jump terminal tab visible');
+        await wait(() => {
+          const host = App.terminal.hosts.get(id);
+          const pane = host && host.activeId ? App.terminal.panes.get(host.activeId) : null;
+          return !!host && host.ids.length === 1 && !!pane && pane.status === 'ready' && !!pane.backendId;
+        }, 'jump terminal ready');
+        const host = App.terminal.hosts.get(id);
+        const pane = App.terminal.panes.get(host.activeId);
+        const read = () => (window.__srsRead ? window.__srsRead(pane.localId) : window.__srsTermRead(pane));
+        pane.term.focus();
+        await wait(() => read().includes('Test shell ready'), 'jump terminal prompt');
+        const command = 'echo ' + ${JSON.stringify(jumpTermText)};
+        pane.term.paste(command + '\\r');
+        await wait(() => read().includes(${JSON.stringify(jumpTermText)}), 'jump terminal echo');
+        return { id, ran: true, activeIdBefore, activeIdAfter: App.state.activeId,
+          statusBefore, terminalBackendId: pane.backendId, localId: pane.localId,
+          status: pane.status, text: read(), command };
       })()`);
-      proxyJump.exec = jumpExec;
-      result.checks.proxyJumpExecThroughChain = jumpExec.ran === true
-        && jumpExec.activeIdBefore === jumpExec.id && jumpExec.activeIdAfter === jumpExec.id
-        && jumpExec.lastConnectionId === jumpExec.id && jumpExec.statusBefore?.state === 'connected'
-        && jumpExec.tabVisible === true
-        && jumpExec.output === `${jumpExecText}\n` && jumpExec.resultCode === 0
-        && jumpExec.errorCode === null && jumpExec.resultTruncated === false
-        && jumpExec.statusText === jumpExec.expectedExit0 && jumpExec.statusClass.includes('ok')
-        && jumpExec.sessionState === 'connected';
+      const chainExec = await cdp.evaluate(`(async () => {
+        const id = ${JSON.stringify(proxyJump.profileId || '')};
+        const result = await window.api.exec(id, ${JSON.stringify(`echo ${jumpExecText}`)});
+        return { stdout: result.stdout, code: result.code, truncated: result.truncated,
+          sessionState: (await window.api.session.status()).find((item) => item.id === id)?.state || null };
+      })()`);
+      const shellsAfterChain = (await fixture.request('terminal-state', 'terminal-state')).terminal.shells;
+      proxyJump.terminal = { chainTerminal, chainExec, shellsBeforeChain, shellsAfterChain };
+      result.checks.proxyJumpExecThroughChain = chainTerminal.ran === true
+        && chainTerminal.activeIdBefore === chainTerminal.id
+        && chainTerminal.activeIdAfter === chainTerminal.id
+        && chainTerminal.statusBefore?.state === 'connected'
+        && chainTerminal.status === 'ready' && typeof chainTerminal.terminalBackendId === 'string'
+        && chainTerminal.text.includes(jumpTermText)
+        && shellsBeforeChain >= 1
+        && shellsAfterChain === shellsBeforeChain + 1
+        && chainExec.code === 0 && chainExec.truncated === false
+        && chainExec.stdout === `${jumpExecText}\n` && chainExec.sessionState === 'connected';
     } catch (error) {
       proxyJump.execError = String(error && error.stack ? error.stack : error);
       proxyJump.execSession = await sessionBinding(cdp);
@@ -5618,7 +6811,23 @@ async function main() {
       'f7ReconnectBannerManualRetry',
       'f8FileTitleLocaleStrictAcrossSwitches',
       'directoryMaintenanceRoundTrip',
-      'execTabRoundTrip',
+      'terminalTabsCreate',
+      'terminalOwnsShortcuts',
+      'terminalCtrlC',
+      'terminalTabClose',
+      'terminalTabLimit',
+      'terminalHostIsolation',
+      'terminalBackgroundRebuildIsolation',
+      'terminalReconnectRestore',
+      'terminalExitReopenPerTab',
+      'terminalLargeOutput',
+      'terminalResizePerTab',
+      'terminalRejectPty',
+      'terminalRejectClosesChannel',
+      'terminalCancelOpening',
+      'terminalZeroTabReconnect',
+      'terminalReplacesCommandPage',
+      'backendExecRetained',
       'uploadViaFileInput',
       'downloadWritesLocalFile',
       'symlinkRemoveKeepsTarget',

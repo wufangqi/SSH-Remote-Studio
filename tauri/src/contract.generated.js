@@ -138,6 +138,36 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
+      "name": "terminal_open",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "terminal_write",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "terminal_resize",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "terminal_close",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "terminal_close_all",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
       "name": "sftp_list",
       "domain": "filesystem",
       "status": "implemented",
@@ -334,6 +364,7 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "ENOENT",
       "EINVAL",
       "exec",
+      "terminal",
       "ETIMEDOUT",
       "forward",
       "cancelled",
