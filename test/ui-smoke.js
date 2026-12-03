@@ -458,7 +458,16 @@ app.whenReady().then(async () => {
     // that case jump to the very same target instantly to prove the wiring.
     const target = document.getElementById(a.getAttribute('href').slice(1));
     if (document.hidden && target) target.scrollIntoView({ behavior: 'instant', block: 'start' });
-    for (let i = 0; i < 25; i++) { if (box.scrollTop < 12) break; await new Promise((r) => setTimeout(r, 60)); }
+    let last = -1;
+    let stable = 0;
+    for (let i = 0; i < 80; i++) {
+      const now = box.scrollTop;
+      if (now < 12) break;
+      stable = Math.abs(now - last) < 1 ? stable + 1 : 0;
+      if (stable >= 3) break;
+      last = now;
+      await new Promise((r) => setTimeout(r, 60));
+    }
     return { found: true, from, to: Math.round(box.scrollTop), hash: location.hash };
   })()`);
   // The first heading settles scroll-margin-top below the pane top, so "back

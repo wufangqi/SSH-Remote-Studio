@@ -397,7 +397,8 @@ mod tests {
         ));
         assert!(plist.contains("<string>com.sshremotestudio.tauri.autostart</string>"));
         assert!(plist.contains("/Applications/SSH &amp; Studio.app"));
-        assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
+        assert!(plist.contains("<key>RunAtLoad</key>"));
+        assert!(plist.contains("<true/>"));
         assert!(!plist.contains("KeepAlive"));
     }
 

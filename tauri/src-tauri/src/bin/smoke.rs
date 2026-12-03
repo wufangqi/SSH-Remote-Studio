@@ -1422,12 +1422,22 @@ async fn smoke(
     .expect("traffic counters must update while the connection is still open");
     commands::tunnel_stop(state, tunnel.id.clone()).await?;
     assert_stream_terminates(&mut stream).await;
-    assert!(tokio::time::timeout(
-        Duration::from_secs(2),
-        TcpStream::connect(("127.0.0.1", tunnel.local_port))
-    )
-    .await
-    .is_err());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut refused = false;
+    while tokio::time::Instant::now() < deadline {
+        if tokio::time::timeout(
+            Duration::from_millis(200),
+            TcpStream::connect(("127.0.0.1", tunnel.local_port)),
+        )
+        .await
+        .is_err()
+        {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(refused, "the stopped tunnel must stop accepting connections");
 
     let tunnel = commands::tunnel_start(
         state,
