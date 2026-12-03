@@ -28,6 +28,7 @@ use crate::model::{
     JumpConnect, JumpHost, SessionStatus, FORWARD_MAX_ATTEMPTS,
 };
 use crate::store::Store;
+use crate::terminal::{self, TerminalEntry};
 use crate::{hostkeys, secrets};
 
 // Absolute SFTP read ceiling. Markdown image previews explicitly request
@@ -119,7 +120,7 @@ pub const INVALID_INPUT_ERROR_CODE: &str = "EINVAL";
 
 // Session lookups that race with an automatic reap fail with this message. It
 // is also the text api.rs maps to the renderer's `not_found` error code.
-const SESSION_NOT_FOUND: &str = "SSH connection not found";
+pub(crate) const SESSION_NOT_FOUND: &str = "SSH connection not found";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_FORWARD_ID: AtomicU64 = AtomicU64::new(1);
@@ -429,6 +430,10 @@ fn forwarder_count(forwarders: &ForwarderRegistry) -> u64 {
 #[derive(Default)]
 pub struct AppState {
     pub connections: Mutex<HashMap<String, Connection>>,
+    // One entry per terminal id (a connection may own up to eight). Opening
+    // entries exist before their SSH channel so disconnect/close can cancel
+    // them; `ssh_disconnect` drains the connection's entries.
+    pub terminals: Mutex<HashMap<String, TerminalEntry>>,
     pub tunnels: Mutex<HashMap<String, Tunnel>>,
     // Remote (-R) forwards the server accepted, keyed by forward definition id.
     // Every entry owns its router registration, so stopping or disconnecting
@@ -627,7 +632,7 @@ impl ExecOutput {
 
 /// `Sig::name()` is private in russh; keep the protocol spelling for the
 /// renderer without depending on Debug formatting of `Custom` signals.
-fn signal_label(signal: &russh::Sig) -> String {
+pub(crate) fn signal_label(signal: &russh::Sig) -> String {
     use russh::Sig;
     match signal {
         Sig::ABRT => "ABRT".into(),
@@ -2052,6 +2057,13 @@ pub async fn ssh_disconnect(state: &AppState, connection_id: String) -> Result<(
         }
         (removed_tunnels, removed_remotes, connection)
     };
+
+    // Terminals are closed *after* the connection entry is removed: an open
+    // that registered after this point can no longer revalidate the same SSH
+    // handle, and any Opening entry registered before it is cancelled here
+    // (P1 race). The registry entry is gone even when the session was already
+    // reaped, so this also covers a concurrent teardown.
+    terminal::close_terminals_for(state, &connection_id).await;
 
     // Cleanup can block on network IO. The lifecycle lock only protects map
     // mutation; releasing it here lets unrelated connections/tunnels proceed.

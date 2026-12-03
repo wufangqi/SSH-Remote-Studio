@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SSH Remote Studio</title>
+  <link rel="stylesheet" href="vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -102,7 +103,7 @@
           <div class="welcome-logo"><svg class="ic"><use href="#i-logo"/></svg></div>
           <h1>SSH Remote Studio</h1>
           <p class="welcome-tagline" data-i18n="app.tagline">SSH 隧道工作台</p>
-          <p class="welcome-sub" data-i18n="welcome.sub">图形化管理本地 -L、远程 -R 与动态 SOCKS -D 转发、远程命令与文件：连接可保存、流量可观测，exec 与完整 SFTP 已开放；支持跳板机链（最多4跳），转发可在重连后自动恢复。</p>
+          <p class="welcome-sub" data-i18n="welcome.sub">图形化管理本地 -L、远程 -R 与动态 SOCKS -D 转发、远程文件与交互式终端：连接可保存、流量可观测，完整 SFTP 与终端已开放；支持跳板机链（最多4跳），转发可在重连后自动恢复。</p>
           <div class="welcome-cards">
             <div class="wcard">
               <span class="wcard-ic ports"><svg class="ic"><use href="#i-plug"/></svg></span>
@@ -115,14 +116,14 @@
               <span class="wcard-ic files"><svg class="ic"><use href="#i-folder"/></svg></span>
               <div class="wcard-text">
                 <h3 data-i18n="welcome.files.title">远程文件</h3>
-                <p data-i18n="welcome.files.desc">浏览、编辑、上传下载远端文件并维护目录，Ctrl+S 保存、二进制与大小保护；在「命令」页直接执行远程命令。</p>
+                <p data-i18n="welcome.files.desc">浏览、编辑、上传下载远端文件并维护目录，Ctrl+S 保存、二进制与大小保护；在「终端」页直接使用完整交互式 shell。</p>
               </div>
             </div>
             <div class="wcard">
               <span class="wcard-ic security"><svg class="ic"><use href="#i-shield"/></svg></span>
               <div class="wcard-text">
                 <h3 data-i18n="welcome.security.title">安全连接</h3>
-                <p data-i18n="welcome.security.desc">密码 / 私钥 / Agent 认证，TOFU / 严格主机密钥策略，凭据经系统级加密存储；远程命令只在已认证的 SSH 会话内执行，不写入本地历史。</p>
+                <p data-i18n="welcome.security.desc">密码 / 私钥 / Agent 认证，TOFU / 严格主机密钥策略，凭据经系统级加密存储；终端只在已认证的 SSH 会话内运行，不写入本地历史。</p>
               </div>
             </div>
           </div>
@@ -139,7 +140,7 @@
         <div id="tabbar">
           <button class="tab active" data-tab="files"><svg class="ic"><use href="#i-folder"/></svg><span data-i18n="tab.files">文件</span></button>
           <button class="tab" data-tab="ports"><svg class="ic"><use href="#i-plug"/></svg><span data-i18n="tab.ports">端口转发</span><span id="port-count" class="badge" hidden>0</span></button>
-          <button class="tab" data-tab="exec"><svg class="ic"><use href="#i-terminal"/></svg><span data-i18n="tab.exec">命令</span></button>
+          <button class="tab" data-tab="terminal"><svg class="ic"><use href="#i-terminal"/></svg><span data-i18n="tab.terminal">终端</span></button>
           <div class="tabbar-right">
             <span id="conn-label" class="conn-label"></span>
             <span id="conn-state" class="state-dot"></span>
@@ -244,23 +245,21 @@
           </div>
         </section>
 
-        <section id="view-exec" class="view" hidden>
-          <div id="exec-toolbar">
-            <input id="exec-command" type="text" spellcheck="false" autocomplete="off"
-              data-i18n-placeholder="exec.placeholder" placeholder="输入远程命令，Ctrl+Enter 运行" />
-            <button id="btn-exec-run" class="primary small"><svg class="ic"><use href="#i-terminal"/></svg><span data-i18n="exec.run">运行</span></button>
-            <button id="btn-exec-clear" class="ghost small"><svg class="ic"><use href="#i-x"/></svg><span data-i18n="exec.clear">清空</span></button>
+        <section id="view-terminal" class="view" hidden>
+          <div id="terminal-tabs" class="terminal-tabs" hidden>
+            <div id="terminal-tab-list" class="terminal-tab-list" role="tablist"></div>
+            <span id="terminal-limit-hint" class="terminal-limit-hint" hidden></span>
+            <button id="btn-terminal-new" class="icon-btn terminal-new" data-i18n-title="terminal.new.title" data-i18n-aria="terminal.new" aria-label="新建终端">
+              <svg class="ic"><use href="#i-plus"/></svg>
+            </button>
           </div>
-          <div id="exec-meta" class="exec-meta" hidden>
-            <span id="exec-status" class="exec-status"></span>
-            <span id="exec-duration" class="exec-muted"></span>
-          </div>
-          <div id="exec-notice" class="exec-notice" role="status" hidden></div>
-          <pre id="exec-output" class="exec-output" hidden></pre>
-          <div id="exec-empty" class="exec-empty">
-            <span class="empty-ic"><svg class="ic"><use href="#i-terminal"/></svg></span>
-            <p data-i18n="exec.empty">当前连接还没有执行过命令</p>
-            <p class="muted" data-i18n="exec.emptyHint">命令直接在远端会话中执行；输出上限 1 MiB、超时 30 秒。</p>
+          <div id="terminal-host" class="terminal-host">
+            <div id="terminal-empty" class="terminal-empty">
+              <span class="empty-ic"><svg class="ic"><use href="#i-terminal"/></svg></span>
+              <p id="terminal-empty-title" data-i18n="terminal.empty.noSession">还没有打开的终端</p>
+              <p id="terminal-empty-hint" class="muted" data-i18n="terminal.empty.noSessionHint">连接一个主机后，交互式终端会按连接自动建立。</p>
+              <button id="btn-terminal-empty-new" class="primary small" data-i18n="terminal.empty.new" hidden>新建终端</button>
+            </div>
           </div>
         </section>
       </div>
@@ -362,7 +361,7 @@
   <script src="connections.js"></script>
   <script src="files.js"></script>
   <script src="ports.js"></script>
-  <script src="exec.js"></script>
+  <script src="terminal.js"></script>
   <script src="mini.js"></script>
   <script src="app.js"></script>
 </body>

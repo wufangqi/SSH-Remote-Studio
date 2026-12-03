@@ -109,16 +109,19 @@ App.connections = {
     }
     App.syncRestoreForwards();
     if (App.renderReconnect) App.renderReconnect();
+    // Each host keeps its own terminal pane; only the terminal tab actually
+    // creates/opens it (a hidden xterm cannot be measured).
+    if (App.terminal) App.terminal.onConnection(id);
   },
 
   async connect(id, { force = false } = {}) {
     if (force) {
       // "Save & connect" must authenticate with the freshly saved profile. An
       // active handle would short-circuit the backend, so tear it down first;
-      // a missing session (already closed) is fine to ignore.
+      // a missing session (already closed) is fine to ignore. Either way the
+      // old terminal panes must be retired (P5).
       try {
         await window.api.session.disconnect(id);
-        this.setState(id, 'disconnected');
       } catch (e) {
         if (App.errCode(e) !== 'not_found') {
           this.setState(id, 'error');
@@ -127,12 +130,17 @@ App.connections = {
           return;
         }
       }
+      if (App.terminal) App.terminal.drop(id);
+      this.setState(id, 'disconnected');
     }
     this.setState(id, 'connecting');
     App.setStatus(t('status.connecting'));
     try {
       await window.api.session.connect(id);
       this.setState(id, 'connected');
+      // Explicitly rebuild the per-host tab set before the workspace switches,
+      // so a forced reconnect restores the same terminal count.
+      if (App.terminal) App.terminal.onSessionReady(id);
       // Force a workspace refresh: reconnecting the already-active session
       // must still reload its saved forwards and file tree.
       await this.setActive(id, { force: true });
@@ -148,19 +156,25 @@ App.connections = {
   async disconnect(id) {
     try {
       await window.api.session.disconnect(id);
-      this.setState(id, 'disconnected');
-      if (App.state.activeId === id) {
-        App.state.activeId = null;
-        App.state.openFile = null;
-        App.state.forwards = [];
-        $('#workspace').hidden = true;
-        $('#welcome').hidden = false;
-        if (App.syncRestoreForwards) App.syncRestoreForwards();
-      }
-      App.setStatus(t('status.disconnected'));
     } catch (e) {
-      App.toast(App.errMsg(e), { type: 'error' });
+      // A session already reaped by the status poll is effectively disconnected:
+      // still drop the terminal panes and leave the workspace.
+      if (App.errCode(e) !== 'not_found') {
+        App.toast(App.errMsg(e), { type: 'error' });
+        return;
+      }
     }
+    this.setState(id, 'disconnected');
+    if (App.terminal) App.terminal.drop(id);
+    if (App.state.activeId === id) {
+      App.state.activeId = null;
+      App.state.openFile = null;
+      App.state.forwards = [];
+      $('#workspace').hidden = true;
+      $('#welcome').hidden = false;
+      if (App.syncRestoreForwards) App.syncRestoreForwards();
+    }
+    App.setStatus(t('status.disconnected'));
   },
 
   async remove(id) {
@@ -169,6 +183,7 @@ App.connections = {
     try {
       await window.api.connections.delete(id);
       await App.files.forgetConnection(id);
+      if (App.terminal) App.terminal.forget(id);
       delete App.state.sessions[id];
       this.pending.delete(id);
       if (App.state.activeId === id) {

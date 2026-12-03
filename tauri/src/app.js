@@ -16,9 +16,9 @@
     $all('.tab').forEach((tb) => tb.classList.toggle('active', tb.dataset.tab === name));
     $('#view-files').hidden = name !== 'files';
     $('#view-ports').hidden = name !== 'ports';
-    $('#view-exec').hidden = name !== 'exec';
+    $('#view-terminal').hidden = name !== 'terminal';
     if (name === 'ports') App.ports.refresh();
-    if (name === 'exec' && App.exec) App.exec.onShow();
+    if (name === 'terminal' && App.terminal) App.terminal.onShow();
   }
   $all('.tab').forEach((tb) => tb.addEventListener('click', () => switchTab(tb.dataset.tab)));
 
@@ -52,15 +52,9 @@
   // opens the picker and the change handler performs the transfer.
   $('#upload-input').addEventListener('change', () => App.files.upload());
 
-  // ---------- exec ----------
-  $('#btn-exec-run').addEventListener('click', () => App.exec.run());
-  $('#btn-exec-clear').addEventListener('click', () => App.exec.clear());
-  $('#exec-command').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-      e.preventDefault();
-      App.exec.run();
-    }
-  });
+  // ---------- terminal ----------
+  $('#btn-terminal-new').addEventListener('click', () => App.terminal.createActive());
+  $('#btn-terminal-empty-new').addEventListener('click', () => App.terminal.createActive());
 
   // ---------- editor ----------
   const editor = $('#editor');
@@ -223,6 +217,9 @@
     if (pending) pending.add(id);
     App.connections.setState(id, 'connecting');
     $('#btn-reconnect-now').disabled = true;
+    // A retry authenticates again, so the old PTY channels are gone: remember
+    // the tab layout and rebuild it once the new session is ready.
+    if (App.terminal) App.terminal.drop(id);
     try {
       await api.session.reconnect(id);
       // No 'ready' event reaches the renderer on this path, so the manual
@@ -230,6 +227,7 @@
       // Refresh the way the ready handler does and keep unsaved editor content.
       App.connections.setReconnect(id, null);
       App.connections.setState(id, 'connected');
+      if (App.terminal) App.terminal.onSessionReady(id);
       try { await App.files.loadRoot(); } catch { /* tree reload is best-effort */ }
       await App.ports.refresh(id);
       App.setStatus(t('status.connected'));
@@ -283,6 +281,7 @@
     buildThemeMenu();
     if (App.ui.mini) App.mini.drawSpark();
     if (App.files && !$('#markdown-preview').hidden) App.files.renderMarkdownPreview();
+    if (App.terminal) App.terminal.applyTheme();
     try { await api.settings.set('ui.theme', id); } catch { /* non-fatal */ }
   };
 
@@ -308,7 +307,7 @@
     App.connections.render();
     App.ports.render();
     App.renderReconnect();
-    if (App.exec) App.exec.render();
+    if (App.terminal) App.terminal.render();
     if (App.ui.mini) App.mini.render();
     App.setStatus();
     try { await api.settings.set('ui.lang', getLang()); } catch { /* non-fatal */ }
@@ -363,8 +362,12 @@
 
   // ---------- global shortcuts ----------
   document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); App.connections.openForm(); }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') { e.preventDefault(); App.setMini(!App.ui.mini); }
+    // A focused terminal owns every key, including Ctrl+C; only the app-wide
+    // shortcuts are withheld while xterm has focus.
+    const inTerminal = e.target && typeof e.target.closest === 'function'
+      && e.target.closest('#terminal-host');
+    if (!inTerminal && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); App.connections.openForm(); }
+    if (!inTerminal && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') { e.preventDefault(); App.setMini(!App.ui.mini); }
     if (e.key === 'Escape') closeThemeMenu();
   });
 
@@ -372,6 +375,7 @@
   api.on('state', ({ id, state }) => App.connections.setState(id, state));
   api.on('ready', async ({ id }) => {
     App.connections.setState(id, 'connected');
+    if (App.terminal) App.terminal.onSessionReady(id);
     if (App.state.activeId === id) {
       // Keep unsaved editor content; only refresh the remote tree and tunnels.
       try { await App.files.loadRoot(); } catch { /* reconnect banner carries session diagnostics */ }
@@ -380,6 +384,7 @@
   });
   api.on('close', ({ id }) => {
     App.connections.setState(id, 'disconnected');
+    if (App.terminal) App.terminal.drop(id);
     if (App.state.activeId === id) {
       // The reconnect event follows close; defer so an expected automatic retry
       // is reported as recovery rather than a terminal disconnection.
@@ -418,6 +423,8 @@
       $('#app-version').textContent = 'v' + App.state.appInfo.version;
       $('#brand-version').textContent = 'v' + App.state.appInfo.version;
       renderEncState();
+      // A previous renderer (reload) may have left terminal shells registered.
+      if (App.terminal) await App.terminal.resetBackend();
 
       // Reconcile persisted UI settings (store is authoritative over the
       // localStorage cache applied before first paint).

@@ -167,6 +167,95 @@
     return invoke('forward_start', { connectionId: id, forwardId: forward.id });
   }
 
+  // Minimal counterpart of the official Tauri `Channel`. `withGlobalTauri` is
+  // disabled, but every Tauri 2 webview exposes transformCallback /
+  // unregisterCallback on __TAURI_INTERNALS__, and an object carrying
+  // __TAURI_TO_IPC_KEY__ serializes to the `__CHANNEL__:<id>` argument the
+  // backend expects. `index` keeps Rust sends ordered even when the webview
+  // delivers callbacks out of order; `end` unregisters the callback.
+  const SERIALIZE_TO_IPC_KEY = '__TAURI_TO_IPC_KEY__';
+  class IpcChannel {
+    constructor(onmessage) {
+      this._onmessage = typeof onmessage === 'function' ? onmessage : () => {};
+      this._next = 0;
+      this._pending = [];
+      this._endIndex = undefined;
+      this._cleaned = false;
+      const internals = window.__TAURI_INTERNALS__;
+      if (!internals || typeof internals.transformCallback !== 'function') {
+        throw coded('internal', 'Tauri channel support is unavailable');
+      }
+      this.id = internals.transformCallback((raw) => this.receive(raw));
+    }
+
+    [SERIALIZE_TO_IPC_KEY]() {
+      return `__CHANNEL__:${this.id}`;
+    }
+
+    // Also covers JSON.stringify without the IPC replacer (tests, tooling).
+    toJSON() {
+      return this[SERIALIZE_TO_IPC_KEY]();
+    }
+
+    receive(raw) {
+      if (!raw || typeof raw !== 'object') return;
+      const index = raw.index;
+      if (raw.end) {
+        if (index === this._next) this.cleanup();
+        else this._endIndex = index;
+        return;
+      }
+      if (index === this._next) {
+        this.deliver(raw.message);
+        this._next += 1;
+        while (this._pending[this._next] !== undefined) {
+          const message = this._pending[this._next];
+          delete this._pending[this._next];
+          this.deliver(message);
+          this._next += 1;
+        }
+        if (this._next === this._endIndex) this.cleanup();
+      } else {
+        this._pending[index] = raw.message;
+      }
+    }
+
+    deliver(message) {
+      try {
+        this._onmessage(message);
+      } catch (error) {
+        // A throwing listener must not stall the channel index.
+        setTimeout(() => { throw error; }, 0);
+      }
+    }
+
+    cleanup() {
+      if (this._cleaned) return;
+      this._cleaned = true;
+      try { window.__TAURI_INTERNALS__.unregisterCallback(this.id); } catch { /* already gone */ }
+    }
+  }
+
+  // PTY-backed terminals (up to 8 per connection). Rust sends raw bytes through
+  // `onData` (InvokeResponseBody::Raw -> ArrayBuffer) and lifecycle events
+  // through `onControl`; the renderer must keep the returned channels alive
+  // for the lifetime of the terminal.
+  const openTerminal = (id, cols, rows, handlers = {}) => {
+    const onData = new IpcChannel(handlers.onData);
+    const onControl = new IpcChannel(handlers.onControl);
+    return invoke('terminal_open', { connectionId: id, cols, rows, onData, onControl })
+      .then(
+        (result) => ({ ...result, onData, onControl }),
+        (error) => {
+          // A rejected open never reaches the backend registry: release both
+          // callbacks instead of leaking them until the next reload.
+          onData.cleanup();
+          onControl.cleanup();
+          throw error;
+        },
+      );
+  };
+
   // Normalize a failed batch item to the same { code, message } envelope the
   // commands reject with, so the renderer can localize every entry uniformly.
   const failure = (id, error) => ({
@@ -270,6 +359,15 @@
       },
     },
     exec: (id, command, opts = {}) => invoke('exec', { connectionId: id, command, timeoutMs: opts.timeoutMs, maxBytes: opts.maxBytes }),
+    terminal: {
+      open: openTerminal,
+      write: (terminalId, data) => invoke('terminal_write', { terminalId, data }),
+      resize: (terminalId, cols, rows) => invoke('terminal_resize', { terminalId, cols, rows }),
+      // Idempotent on the backend, so a dropped transport or a pane that never
+      // opened can be closed without a separate existence check.
+      close: (terminalId) => invoke('terminal_close', { terminalId }),
+      closeAll: () => invoke('terminal_close_all'),
+    },
     forward: {
       list: listForwards,
       // Start one saved definition by id. The backend owns the per-kind flow:

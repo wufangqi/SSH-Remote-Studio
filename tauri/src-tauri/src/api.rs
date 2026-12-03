@@ -1,4 +1,5 @@
 use serde::Serialize;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 
 use crate::commands::{
@@ -14,6 +15,7 @@ use crate::model::{
     ConnectRequest, ConnectionInput, ConnectionProfile, ForwardDefinition, ForwardView,
     SessionStatus, SshConfigPreview,
 };
+use crate::terminal::{self, TerminalEvent, TerminalOpenResult, TerminalSize};
 
 fn ssh_error(message: String) -> AppError {
     let code = if message.contains("host key") || message.contains("Host key") {
@@ -222,6 +224,88 @@ pub async fn exec(
     commands::exec(state.inner(), connection_id, command, timeout_ms, max_bytes)
         .await
         .map_err(exec_error)
+}
+
+/// Terminal failures keep the renderer's `terminal` code, while a missing
+/// session/terminal and the per-connection limit reuse the shared
+/// `not_found` / `validation` envelopes.
+fn terminal_error(message: String) -> AppError {
+    if let Some((code, detail)) = commands::split_coded_error(&message) {
+        match code {
+            terminal::TERMINAL_ERROR_CODE | "validation" | "not_found" => {
+                return AppError::new(code, detail.to_string());
+            }
+            _ => {}
+        }
+    }
+    if message.contains("not found") {
+        AppError::new("not_found", message)
+    } else {
+        AppError::new(terminal::TERMINAL_ERROR_CODE, message)
+    }
+}
+
+#[tauri::command]
+pub async fn terminal_open(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    cols: u32,
+    rows: u32,
+    on_data: Channel<InvokeResponseBody>,
+    on_control: Channel<TerminalEvent>,
+) -> Result<TerminalOpenResult, AppError> {
+    terminal::terminal_open(
+        state.inner().clone(),
+        connection_id,
+        cols,
+        rows,
+        on_data,
+        on_control,
+    )
+    .await
+    .map_err(terminal_error)
+}
+
+#[tauri::command]
+pub async fn terminal_write(
+    state: State<'_, std::sync::Arc<AppState>>,
+    terminal_id: String,
+    data: String,
+) -> Result<(), AppError> {
+    terminal::terminal_write(state.inner(), terminal_id, data)
+        .await
+        .map_err(terminal_error)
+}
+
+#[tauri::command]
+pub async fn terminal_resize(
+    state: State<'_, std::sync::Arc<AppState>>,
+    terminal_id: String,
+    cols: u32,
+    rows: u32,
+) -> Result<TerminalSize, AppError> {
+    terminal::terminal_resize(state.inner(), terminal_id, cols, rows)
+        .await
+        .map_err(terminal_error)
+}
+
+#[tauri::command]
+pub async fn terminal_close(
+    state: State<'_, std::sync::Arc<AppState>>,
+    terminal_id: String,
+) -> Result<(), AppError> {
+    terminal::terminal_close(state.inner(), terminal_id)
+        .await
+        .map_err(terminal_error)
+}
+
+#[tauri::command]
+pub async fn terminal_close_all(
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<usize, AppError> {
+    terminal::terminal_close_all(state.inner())
+        .await
+        .map_err(terminal_error)
 }
 
 #[tauri::command]

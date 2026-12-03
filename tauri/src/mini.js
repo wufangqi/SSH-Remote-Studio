@@ -54,6 +54,13 @@ App.monitor = {
       if (!cur || cur.state !== next) {
         App.state.sessions[s.id] = { ...(cur || {}), state: next };
         changed = true;
+        // The polled status is the only signal for an automatic reconnect or a
+        // backend-side drop. Terminal panes follow the transition so a rebuilt
+        // session gets a fresh shell and a dead one disappears.
+        if (App.terminal) {
+          if (next === 'connected') App.terminal.onSessionReady(s.id);
+          else if (next === 'disconnected' || next === 'error') App.terminal.drop(s.id);
+        }
       }
     }
     for (const id of Object.keys(App.state.sessions)) {

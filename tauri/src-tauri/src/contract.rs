@@ -177,6 +177,11 @@ mod tests {
                 "ssh_config_import",
                 "ssh_disconnect",
                 "exec",
+                "terminal_open",
+                "terminal_write",
+                "terminal_resize",
+                "terminal_close",
+                "terminal_close_all",
                 "sftp_list",
                 "sftp_realpath",
                 "sftp_stat",
@@ -202,6 +207,7 @@ mod tests {
         assert!(info.error_codes.contains(&"authentication".to_owned()));
         // Remote exec carries its own failure code and a timeout code.
         assert!(info.error_codes.contains(&"exec".to_owned()));
+        assert!(info.error_codes.contains(&"terminal".to_owned()));
         assert!(info.error_codes.contains(&"ETIMEDOUT".to_owned()));
         // B2 SFTP write-side failures keep distinct codes so the renderer can
         // localize them instead of showing a generic transport error.

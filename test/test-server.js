@@ -101,6 +101,21 @@ class TestSshServer {
     // client's refusal path deterministically. Empty by default: existing
     // tests keep the historical accept-then-connect behaviour.
     this._directTcpipDenyPorts = new Set();
+    // Interactive terminal state. Each `session` request owns its own PTY,
+    // window size and shell so concurrent terminals never share state. The
+    // list is exposed through the smoke control channel.
+    this._terminals = [];
+    this._terminalSeq = 0;
+    // Every server-side session channel that observes CHANNEL_CLOSE. The
+    // acceptance uses this to prove a rejected PTY/shell is really closed by
+    // the client instead of leaking an open channel.
+    this._clientChannelCloses = 0;
+    // Deterministic terminal rejection/delay controls for acceptance coverage:
+    // reject every PTY+shell request (P3) or defer the PTY reply so a close can
+    // race an in-flight open (P1).
+    this._rejectPty = false;
+    this._ptyDelayMs = 0;
+    this._sessionDelayMs = 0;
     const host = generateHostKeyPair();
     const user = utils.generateKeyPairSync('ed25519');
     // A second, RSA user key exercises the RSA signature-hash path
@@ -189,13 +204,84 @@ class TestSshServer {
         client.on('ready', () => {
           this._client = client;
           client.on('session', (accept) => {
+            const begin = () => {
+            try {
             const session = accept();
+            // One independent terminal record per SSH session channel, so a
+            // client may run several PTYs concurrently on one connection.
+            const terminal = {
+              seq: ++this._terminalSeq,
+              pty: null,
+              resize: null,
+              size: null,
+              shellOpen: false,
+              closed: false,
+              stream: null,
+              ptyRejected: false,
+              shellRejected: false,
+              clientClosed: false,
+            };
+            this._terminals.push(terminal);
+            session.on('close', () => {
+              terminal.clientClosed = true;
+              this._clientChannelCloses += 1;
+            });
             session.on('sftp', (acceptSftp) => this._setupSftp(acceptSftp()));
             session.on('exec', (acceptExec, rejectExec, info) => {
               const stream = acceptExec();
               const cmd = (info && info.command) || '';
               this._handleExec(stream, cmd);
             });
+            // Interactive terminal: accept the PTY, then stream a minimal
+            // deterministic shell. `resize` reports this session's last size.
+            // `setRejectPty` rejects both requests (a real ForceCommand/PTY-less
+            // server) and `setPtyDelay` defers the reply for the cancel race.
+            session.on('pty', (acceptPty, rejectPty, info) => {
+              const pty = info || {};
+              terminal.pty = {
+                term: pty.term,
+                cols: pty.cols,
+                rows: pty.rows,
+                width: pty.width,
+                height: pty.height,
+              };
+              terminal.size = { cols: pty.cols || 80, rows: pty.rows || 24 };
+              const accept = () => {
+                if (typeof acceptPty === 'function') acceptPty();
+              };
+              if (this._rejectPty) {
+                terminal.ptyRejected = true;
+                if (typeof rejectPty === 'function') rejectPty();
+                else accept();
+                return;
+              }
+              if (this._ptyDelayMs > 0) setTimeout(accept, this._ptyDelayMs);
+              else accept();
+            });
+            session.on('window-change', (acceptSize, rejectSize, info) => {
+              const size = info || {};
+              terminal.resize = { cols: size.cols, rows: size.rows };
+              terminal.size = { cols: size.cols || 80, rows: size.rows || 24 };
+              if (typeof acceptSize === 'function') acceptSize();
+              else if (typeof rejectSize === 'function') rejectSize();
+            });
+            session.on('shell', (acceptShell, rejectShell) => {
+              if (this._rejectPty) {
+                terminal.shellRejected = true;
+                if (typeof rejectShell === 'function') rejectShell();
+                return;
+              }
+              const stream = acceptShell();
+              this._setupShell(stream, terminal);
+            });
+            } catch (error) {
+              // A disconnect while the accept was deferred can leave a closed
+              // transport; never crash the fixture over it.
+              console.error(`fixture session accept failed: ${error.message}`);
+            }
+            };
+            if (this._sessionDelayMs > 0) setTimeout(begin, this._sessionDelayMs);
+            else begin();
           });
           client.on('request', (accept, reject, name, data) => {
             if (name === 'tcpip-forward') {
@@ -576,6 +662,153 @@ class TestSshServer {
     }
     try { stream.write(`executed: ${cmd}\n`); } catch {}
     return exit(0);
+  }
+
+  // Deterministic PTY shell used by interactive-terminal smoke coverage:
+  // echoes typed characters, handles Ctrl+C, window-size reporting, a large
+  // `emit-big N` frame and `exit`. Everything a real terminal does beyond line
+  // editing is out of scope here.
+  _setupShell(stream, terminal) {
+    terminal.shellOpen = true;
+    terminal.stream = stream;
+    let line = '';
+    let pendingCR = false;
+    const write = (text) => {
+      try { stream.write(text); } catch { /* channel already gone */ }
+    };
+    const prompt = () => write('$ ');
+    const finish = (code) => {
+      terminal.shellOpen = false;
+      terminal.closed = true;
+      terminal.stream = null;
+      try { stream.exit(code); } catch {}
+      try { stream.end(); } catch {}
+    };
+    const run = (command) => {
+      const cmd = command.trim();
+      if (!cmd) return;
+      let match;
+      if ((match = /^exit(?:\s+(\d+))?$/.exec(cmd))) {
+        write('bye\r\n');
+        return finish(match[1] ? Number(match[1]) : 0);
+      }
+      if (cmd === 'pwd') return write('/\r\n');
+      if (cmd === 'resize') {
+        const size = terminal.size || { cols: 80, rows: 24 };
+        return write(`${size.cols}x${size.rows}\r\n`);
+      }
+      if ((match = /^emit-big\s+(\d+)$/.exec(cmd))) {
+        const requested = Math.min(Math.max(Number(match[1]) || 0, 8192), 1024 * 1024);
+        const head = 'SRS-BIG-START\n';
+        const tail = '\nSRS-BIG-END\n';
+        const payload = head + 'x'.repeat(Math.max(1, requested - head.length - tail.length)) + tail;
+        // One large write: clients with a >1 KiB raw-frame path must reassemble
+        // it unchanged (head/tail markers make truncation visible).
+        try { stream.write(payload); } catch { /* channel gone */ }
+        return;
+      }
+      if ((match = /^echo(?:\s+([\s\S]*))?$/.exec(cmd))) {
+        return write(`${match[1] || ''}\r\n`);
+      }
+      write(`executed: ${cmd}\r\n`);
+    };
+
+    write('Test shell ready\r\n');
+    prompt();
+    stream.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      for (const character of text) {
+        const code = character.codePointAt(0);
+        if (code === 0x03) { // Ctrl+C
+          line = '';
+          write('^C\r\n');
+          prompt();
+          continue;
+        }
+        if (character === '\r') {
+          pendingCR = true;
+          write('\r\n');
+          run(line);
+          line = '';
+          if (terminal.shellOpen) prompt();
+          continue;
+        }
+        if (character === '\n') {
+          // xterm sends '\r'; a following '\n' belongs to the same Enter.
+          if (pendingCR) { pendingCR = false; continue; }
+          write('\r\n');
+          run(line);
+          line = '';
+          if (terminal.shellOpen) prompt();
+          continue;
+        }
+        pendingCR = false;
+        if (code === 0x7f || code === 0x08) {
+          if (line.length) {
+            line = line.slice(0, -1);
+            write('\b \b');
+          }
+          continue;
+        }
+        if (code < 0x20) continue;
+        line += character;
+        write(character);
+      }
+    });
+    stream.on('error', () => {
+      terminal.shellOpen = false;
+      terminal.closed = true;
+      terminal.stream = null;
+    });
+    stream.on('close', () => {
+      terminal.shellOpen = false;
+      terminal.closed = true;
+      terminal.stream = null;
+    });
+  }
+
+  // Acceptance controls (smoke-server forwards these lines). Rejecting the
+  // PTY/shell pair models a server that refuses interactive terminals; the
+  // delay keeps an Opening alive so a close/disconnect can race it.
+  setRejectPty(value) {
+    this._rejectPty = !!value;
+  }
+
+  setPtyDelay(ms) {
+    this._ptyDelayMs = Math.max(0, Number(ms) || 0);
+  }
+
+  // Defer accepting the SSH session channel itself. This keeps the backend's
+  // Opening entry alive (channel_open_session is pending), which is the state a
+  // tab close or disconnect must survive without leaking a shell.
+  setSessionDelay(ms) {
+    this._sessionDelayMs = Math.max(0, Number(ms) || 0);
+  }
+
+  terminalState() {
+    const sessions = this._terminals.map((terminal) => ({
+      seq: terminal.seq,
+      pty: terminal.pty,
+      resize: terminal.resize,
+      size: terminal.size,
+      shellOpen: terminal.shellOpen,
+      closed: terminal.closed,
+      ptyRejected: terminal.ptyRejected,
+      shellRejected: terminal.shellRejected,
+      clientClosed: terminal.clientClosed,
+    }));
+    const last = sessions[sessions.length - 1] || {};
+    return {
+      count: sessions.filter((session) => session.pty).length,
+      shells: sessions.filter((session) => session.shellOpen).length,
+      rejected: sessions.filter((session) => session.ptyRejected || session.shellRejected).length,
+      channelCloses: this._clientChannelCloses,
+      sessions,
+      // Convenience fields for single-terminal checks.
+      pty: last.pty || null,
+      resize: last.resize || null,
+      size: last.size || null,
+    };
   }
 
   _setupSftp(sftp) {

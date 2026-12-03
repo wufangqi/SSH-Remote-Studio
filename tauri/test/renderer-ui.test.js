@@ -48,12 +48,12 @@ const TITLED_BUTTONS = [
 
 function createNode(id = '') {
   const classes = new Set();
-  return {
+  let html = '';
+  const node = {
     id,
     nodeType: 1,
     title: '',
     textContent: '',
-    innerHTML: '',
     className: '',
     hidden: false,
     disabled: false,
@@ -99,6 +99,16 @@ function createNode(id = '') {
     },
     setAttribute() {},
   };
+  // `innerHTML = ''` is the renderer's way to clear a notice; the shim must
+  // drop the children as the real DOM does.
+  Object.defineProperty(node, 'innerHTML', {
+    get() { return html; },
+    set(value) {
+      html = String(value);
+      if (html === '') node.children = [];
+    },
+  });
+  return node;
 }
 
 function createRenderer() {
@@ -641,45 +651,524 @@ test('bridge exec forwards the command and camelCase limits to the backend', asy
   assert.deepEqual(calls[1], ['exec', { connectionId: 'conn-2', command: 'pwd' }]);
 });
 
-test('exec panel runs on the active connection with the stated caps and renders status', async () => {
-  const r = createRenderer();
-  vm.runInContext(read('exec.js'), r.context);
+test('bridge opens a terminal with Tauri channels and keeps raw bytes ordered', async () => {
   const calls = [];
-  r.api.exec = async (id, command, options) => {
-    calls.push([id, command, options]);
-    return { code: 0, signal: null, stdout: 'hi\n', stderr: 'warn\n', truncated: true, durationMs: 7 };
+  const callbacks = new Map();
+  const unregistered = [];
+  let nextId = 1;
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (...args) => {
+          calls.push(plain(args));
+          return { terminalId: 'term-9', cols: 100, rows: 30 };
+        },
+        transformCallback: (callback) => {
+          const id = nextId++;
+          callbacks.set(id, callback);
+          return id;
+        },
+        unregisterCallback: (id) => { unregistered.push(id); },
+      },
+    },
+    Uint8Array,
+    ArrayBuffer,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    btoa,
+    setTimeout,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const received = [];
+  const events = [];
+  const frames = [];
+  const opened = await context.window.api.terminal.open('conn-1', 100, 30, {
+    onData: (message) => {
+      const bytes = new Uint8Array(message);
+      frames.push({ length: bytes.length, first: bytes[0], last: bytes[bytes.length - 1] });
+      received.push(bytes[0]);
+    },
+    onControl: (event) => events.push(event),
+  });
+
+  assert.deepEqual(calls, [['terminal_open', {
+    connectionId: 'conn-1',
+    cols: 100,
+    rows: 30,
+    onData: '__CHANNEL__:1',
+    onControl: '__CHANNEL__:2',
+  }]]);
+  assert.equal(opened.terminalId, 'term-9');
+
+  // Out-of-order delivery is buffered until the missing index arrives.
+  callbacks.get(1)({ index: 1, message: new Uint8Array([66]).buffer });
+  assert.deepEqual(received, []);
+  callbacks.get(1)({ index: 0, message: new Uint8Array([65]).buffer });
+  assert.deepEqual(received, [65, 66]);
+  assert.deepEqual(frames, [
+    { length: 1, first: 65, last: 65 },
+    { length: 1, first: 66, last: 66 },
+  ]);
+
+  // A raw frame above the 1 KiB direct-eval threshold (Tauri would deliver it
+  // through the fetch channel) must arrive intact and in order.
+  const large = new Uint8Array(5000);
+  large[0] = 7;
+  large[large.length - 1] = 9;
+  callbacks.get(1)({ index: 2, message: large.buffer });
+  assert.deepEqual(frames[2], { length: 5000, first: 7, last: 9 });
+
+  callbacks.get(2)({ index: 0, message: { type: 'started', terminalId: 'term-9' } });
+  assert.equal(events[0].type, 'started');
+  callbacks.get(2)({ end: true, index: 1 });
+  assert.ok(unregistered.includes(2));
+
+  await context.window.api.terminal.write('term-9', '\u0003');
+  await context.window.api.terminal.resize('term-9', 120, 40);
+  await context.window.api.terminal.close('term-9');
+  await context.window.api.terminal.closeAll();
+  assert.deepEqual(calls.slice(1), [
+    ['terminal_write', { terminalId: 'term-9', data: '\u0003' }],
+    ['terminal_resize', { terminalId: 'term-9', cols: 120, rows: 40 }],
+    ['terminal_close', { terminalId: 'term-9' }],
+    ['terminal_close_all', {}],
+  ]);
+});
+
+function installTerminalLibrary(r) {
+  const instances = [];
+  class Terminal {
+    constructor(options) {
+      this.options = options || {};
+      this.writes = [];
+      this.disposed = false;
+      this.dataHandlers = [];
+      this.resizeHandlers = [];
+      instances.push(this);
+    }
+    loadAddon(addon) { this.addon = addon; }
+    open(element) { this.element = element; }
+    onData(handler) { this.dataHandlers.push(handler); }
+    onResize(handler) { this.resizeHandlers.push(handler); }
+    write(data) { this.writes.push(data); }
+    reset() { this.resetCount = (this.resetCount || 0) + 1; }
+    focus() {}
+    dispose() { this.disposed = true; }
+    emitData(data) { for (const handler of this.dataHandlers) handler(data); }
+    emitResize(size) { for (const handler of this.resizeHandlers) handler(size); }
+  }
+  class FitAddon {
+    fit() {}
+    proposeDimensions() { return { cols: 100, rows: 30 }; }
+  }
+  r.context.Terminal = Terminal;
+  r.context.FitAddon = { FitAddon };
+  r.context.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
   };
+  return instances;
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('terminal tab opens, streams bytes, forwards input/resize and keeps errors', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  const opens = [];
+  const writes = [];
+  const resizes = [];
+  const closes = [];
+  r.api.terminal = {
+    open: async (connectionId, cols, rows, handlers) => {
+      const terminalId = `term-${opens.length + 1}`;
+      opens.push({ connectionId, cols, rows, handlers, terminalId });
+      return { terminalId, cols, rows, onData: { cleanup() {} }, onControl: { cleanup() {} } };
+    },
+    write: async (...args) => { writes.push(args); },
+    resize: async (...args) => { resizes.push(args); },
+    close: async (terminalId) => { closes.push(terminalId); },
+    closeAll: async () => 0,
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+
+  const pane = r.App.terminal.createTerminal('conn-1', { activate: true, updateCount: true });
+  await flush();
+  const host = r.App.terminal.hosts.get('conn-1');
+  assert.deepEqual(plain(host.ids), [pane.localId]);
+  assert.equal(host.activeId, pane.localId);
+  assert.deepEqual([opens[0].connectionId, opens[0].cols, opens[0].rows], ['conn-1', 100, 30]);
+  assert.equal(pane.status, 'ready');
+  assert.equal(pane.backendId, opens[0].terminalId);
+
+  // Raw PTY bytes go to xterm as a Uint8Array (xterm decodes UTF-8 itself).
+  opens[0].handlers.onData(new Uint8Array([104, 105, 10]).buffer);
+  const term = instances[0];
+  assert.deepEqual(Array.from(term.writes[0]), [104, 105, 10]);
+
+  // Input and resize address the backend terminal id, not the connection id.
+  term.emitData('\u0003');
+  assert.deepEqual(writes[0], [opens[0].terminalId, '\u0003']);
+  term.emitResize({ cols: 120, rows: 40 });
+  assert.deepEqual(resizes[0], [opens[0].terminalId, 120, 40]);
+
+  // exit + closed update the notice and release the backend entry.
+  opens[0].handlers.onControl({ type: 'exit', terminalId: opens[0].terminalId, code: 0, signal: null });
+  opens[0].handlers.onControl({ type: 'closed', terminalId: opens[0].terminalId, reason: 'remote', message: '' });
+  await flush();
+  assert.equal(pane.status, 'closed');
+  assert.ok(closes.includes(opens[0].terminalId));
+  assert.equal(pane.notice.hidden, false);
+  const noticeText = pane.notice.children.map((child) => child.textContent || '').join(' ');
+  assert.match(noticeText, new RegExp(r.text('terminal.closed.remote')));
+  assert.match(noticeText, new RegExp(r.text('terminal.exit.code', { code: 0 }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // Reopen reuses the same tab but opens a fresh terminal id.
+  const reopen = pane.notice.children.find((child) => child.tagName === 'BUTTON');
+  assert.ok(reopen);
+  reopen.listeners.click[0]();
+  await flush();
+  assert.equal(opens.length, 2);
+  assert.equal(pane.status, 'ready');
+  assert.equal(pane.backendId, opens[1].terminalId);
+
+  // Events from the replaced channel are ignored (token changed).
+  opens[0].handlers.onControl({ type: 'closed', terminalId: opens[0].terminalId, reason: 'local', message: '' });
+  assert.equal(pane.status, 'ready');
+
+  // P3: a rejected PTY/shell keeps the error even after `closed(rejected)`.
+  opens[1].handlers.onControl({ type: 'error', terminalId: opens[1].terminalId, code: 'terminal', message: 'PTY rejected' });
+  opens[1].handlers.onControl({ type: 'closed', terminalId: opens[1].terminalId, reason: 'rejected', message: 'PTY rejected' });
+  await flush();
+  assert.equal(pane.status, 'closed');
+  assert.equal(pane.error.message, 'PTY rejected');
+  const rejectedText = pane.notice.children.map((child) => child.textContent || '').join(' ');
+  assert.match(rejectedText, /PTY rejected/);
+  assert.match(rejectedText, new RegExp(r.text('terminal.closed.rejected')));
+});
+
+test('terminal tabs create, switch, close neighbours and enforce the 8 limit', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  installTerminalLibrary(r);
+  const toasts = [];
+  r.App.toast = (message) => { toasts.push(message); };
+  r.api.terminal = {
+    open: async (connectionId, cols, rows) => ({
+      terminalId: `term-${connectionId}-${cols}`,
+      cols,
+      rows,
+      onData: { cleanup() {} },
+      onControl: { cleanup() {} },
+    }),
+    write: async () => {},
+    resize: async () => {},
+    close: async () => {},
+    closeAll: async () => 0,
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+
+  const first = r.App.terminal.createTerminal('conn-1', { activate: true });
+  const second = r.App.terminal.createTerminal('conn-1', { activate: true });
+  const third = r.App.terminal.createTerminal('conn-1', { activate: true });
+  await flush();
+  const host = r.App.terminal.hosts.get('conn-1');
+  assert.equal(host.ids.length, 3);
+  assert.equal(host.activeId, third.localId);
+  const labels = r.node('terminal-tab-list').children.map((tab) => tab.textContent);
+  assert.equal(labels.length, 3);
+  assert.match(labels[0], new RegExp(r.text('terminal.tab', { n: 1 })));
+
+  // Switching a tab only swaps visibility.
+  r.App.terminal.selectPane(first.localId);
+  assert.equal(host.activeId, first.localId);
+  assert.equal(first.el.hidden, false);
+  assert.equal(second.el.hidden, true);
+
+  // Closing the active tab selects its right neighbour.
+  r.App.terminal.closeTerminal(first.localId);
+  assert.equal(host.ids.length, 2);
+  assert.equal(host.activeId, second.localId);
+  assert.equal(r.App.terminal.panes.has(first.localId), false);
+
+  // Closing the last two leaves the empty state.
+  r.App.terminal.closeTerminal(second.localId);
+  assert.equal(host.activeId, third.localId);
+  r.App.terminal.closeTerminal(third.localId);
+  assert.equal(host.ids.length, 0);
+  assert.equal(host.activeId, null);
+  assert.equal(r.App.terminal.panes.size, 0);
+  assert.equal(r.node('terminal-empty').hidden, false);
+
+  // The ninth tab is refused and the + button states the ceiling.
+  for (let index = 0; index < 8; index += 1) {
+    r.App.terminal.createTerminal('conn-1', { activate: false, quiet: true });
+  }
+  assert.equal(host.ids.length, 8);
+  const add = r.node('btn-terminal-new');
+  const hint = r.node('terminal-limit-hint');
+  r.App.terminal.render();
+  assert.equal(add.disabled, true);
+  assert.equal(hint.hidden, false);
+  assert.equal(hint.textContent, r.text('terminal.limit.hint', { max: 8 }));
+  const ninth = r.App.terminal.createActive();
+  assert.equal(ninth, null);
+  // Drop the async boot toast ("no backend in renderer test") from the capture.
+  toasts.length = 0;
+  const blocked = r.App.terminal.createActive();
+  assert.equal(blocked, null);
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0], r.text('terminal.limit', { max: 8 }));
+  assert.equal(host.ids.length, 8);
+});
+
+test('hosts keep independent tab sets; disconnect remembers and reconnect rebuilds them', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  const opens = [];
+  const closes = [];
+  r.api.terminal = {
+    open: async (connectionId, cols, rows) => {
+      const terminalId = `term-${opens.length + 1}`;
+      opens.push({ connectionId, terminalId });
+      return { terminalId, cols, rows, onData: { cleanup() {} }, onControl: { cleanup() {} } };
+    },
+    write: async () => {},
+    resize: async () => {},
+    close: async (terminalId) => { closes.push(terminalId); },
+    closeAll: async () => 0,
+  };
+  r.App.state.sessions = { 'conn-1': { state: 'connected' }, 'conn-2': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
 
   r.App.state.activeId = 'conn-1';
-  r.node('exec-command').value = 'echo hi';
-  await r.App.exec.run();
-  assert.deepEqual(plain(calls), [['conn-1', 'echo hi', { timeoutMs: 30000, maxBytes: 1024 * 1024 }]]);
-  assert.equal(r.node('exec-output').textContent, 'hi\n' + r.text('exec.stderrLabel') + '\nwarn\n');
-  assert.equal(r.node('exec-output').hidden, false);
-  assert.equal(r.node('exec-status').textContent, r.text('exec.exit', { code: 0 }));
-  assert.equal(r.node('exec-status').className, 'exec-status ok');
-  assert.equal(r.node('exec-duration').textContent, r.text('exec.duration', { ms: 7 }));
-  assert.equal(r.node('exec-notice').textContent, r.text('exec.truncated'));
-  assert.equal(r.node('exec-notice').hidden, false);
-  assert.equal(r.node('btn-exec-run').disabled, false);
-  assert.equal(r.node('exec-empty').hidden, true);
+  const a1 = r.App.terminal.createTerminal('conn-1', { activate: true });
+  const a2 = r.App.terminal.createTerminal('conn-1', { activate: true });
+  await flush();
+  r.App.state.activeId = 'conn-2';
+  const b1 = r.App.terminal.createTerminal('conn-2', { activate: true });
+  await flush();
+  assert.equal(r.App.terminal.panes.size, 3);
+  const host1 = r.App.terminal.hosts.get('conn-1');
+  assert.equal(host1.activeId, a2.localId);
 
-  // A bounded command that runs out of time keeps the localized timeout hint
-  // and never leaves remote output on screen.
-  r.api.exec = async () => {
-    const error = new Error('command timed out after 30000 ms');
-    error.code = 'ETIMEDOUT';
-    throw error;
+  // Switching hosts only shows that host's active tab.
+  r.App.state.activeId = 'conn-1';
+  r.App.terminal.onConnection('conn-1');
+  assert.equal(a2.el.hidden, false);
+  assert.equal(a1.el.hidden, true);
+  assert.equal(b1.el.hidden, true);
+
+  // Disconnect drops the panes but remembers two tabs and the active index.
+  r.App.terminal.drop('conn-1');
+  assert.equal(r.App.terminal.panes.size, 1);
+  assert.equal(host1.ids.length, 0);
+  assert.equal(host1.lastCount, 2);
+  assert.equal(host1.lastActiveIndex, 1);
+  assert.equal(host1.needsRestore, true);
+  assert.equal(instances[0].disposed, true);
+  assert.equal(instances[1].disposed, true);
+  assert.ok(closes.length >= 2);
+
+  // A background reconnect rebuilds the tab set without opening hidden PTYs.
+  r.App.state.activeId = 'conn-2';
+  const opensBeforeRestore = opens.length;
+  r.App.terminal.onSessionReady('conn-1');
+  assert.equal(host1.ids.length, 2);
+  assert.equal(host1.activeId, host1.ids[1]);
+  assert.equal(opens.length, opensBeforeRestore);
+  assert.equal(r.App.terminal.panes.size, 3);
+
+  // Selecting the host opens only its active tab.
+  r.App.state.activeId = 'conn-1';
+  r.App.terminal.onConnection('conn-1');
+  await flush();
+  assert.equal(opens.length, opensBeforeRestore + 1);
+  const rebuiltActive = r.App.terminal.panes.get(host1.activeId);
+  assert.equal(rebuiltActive.status, 'ready');
+
+  // Deleting the connection forgets the remembered layout too.
+  r.App.state.activeId = 'conn-2';
+  r.App.terminal.forget('conn-1');
+  assert.equal(r.App.terminal.hosts.has('conn-1'), false);
+  assert.equal(r.App.terminal.panes.size, 1);
+});
+
+test('rebuilding a background host never steals the active host visibility', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  installTerminalLibrary(r);
+  const opens = [];
+  r.api.terminal = {
+    open: async (connectionId, cols, rows) => {
+      const terminalId = `term-${opens.length + 1}`;
+      opens.push({ connectionId, terminalId });
+      return { terminalId, cols, rows, onData: { cleanup() {} }, onControl: { cleanup() {} } };
+    },
+    write: async () => {},
+    resize: async () => {},
+    close: async () => {},
+    closeAll: async () => 0,
   };
-  await r.App.exec.run();
-  assert.equal(r.node('exec-status').textContent, r.text('exec.failed'));
-  assert.equal(r.node('exec-notice').textContent, r.text('exec.timeout'));
-  assert.equal(r.node('exec-notice').className, 'exec-notice warn');
-  assert.equal(r.node('exec-output').hidden, true);
+  r.App.state.sessions = { 'conn-1': { state: 'connected' }, 'conn-2': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
 
-  r.App.exec.clear();
-  assert.equal(r.node('exec-empty').hidden, false);
-  assert.equal(r.node('exec-meta').hidden, true);
+  r.App.state.activeId = 'conn-1';
+  const a = r.App.terminal.createTerminal('conn-1', { activate: true });
+  await flush();
+  r.App.state.activeId = 'conn-2';
+  r.App.terminal.createTerminal('conn-2', { activate: true });
+  await flush();
+  r.App.state.activeId = 'conn-1';
+  r.App.terminal.onConnection('conn-1');
+
+  // conn-2 disconnects and reconnects while conn-1 is on screen.
+  r.App.terminal.drop('conn-2');
+  r.App.terminal.onSessionReady('conn-2');
+  const host2 = r.App.terminal.hosts.get('conn-2');
+  assert.equal(host2.ids.length, 1);
+  const rebuilt = r.App.terminal.panes.get(host2.ids[0]);
+  assert.equal(a.el.hidden, false);
+  assert.equal(rebuilt.el.hidden, true);
+  // The tab bar still belongs to conn-1, matching the visible pane.
+  assert.equal(r.node('terminal-tab-list').children.length, 1);
+  assert.equal(r.App.terminal.hosts.get('conn-1').ids.length, 1);
+});
+
+test('reconnect with zero remembered tabs keeps the empty state', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  installTerminalLibrary(r);
+  const opens = [];
+  r.api.terminal = {
+    open: async (connectionId, cols, rows) => {
+      const terminalId = `term-${opens.length + 1}`;
+      opens.push({ connectionId, terminalId });
+      return { terminalId, cols, rows, onData: { cleanup() {} }, onControl: { cleanup() {} } };
+    },
+    write: async () => {},
+    resize: async () => {},
+    close: async () => {},
+    closeAll: async () => 0,
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+
+  const pane = r.App.terminal.createTerminal('conn-1', { activate: true });
+  await flush();
+  r.App.terminal.closeTerminal(pane.localId);
+  const host = r.App.terminal.hosts.get('conn-1');
+  assert.equal(host.ids.length, 0);
+  assert.equal(host.initialized, true);
+
+  // Disconnect with zero tabs, then reconnect: no automatic tab is created.
+  r.App.terminal.drop('conn-1');
+  assert.equal(host.needsRestore, true);
+  assert.equal(host.lastCount, 0);
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.App.terminal.onSessionReady('conn-1');
+  assert.equal(host.ids.length, 0);
+  // Duplicate ready notifications (manual retry + status poll) must not turn
+  // the zero count into an automatic tab either.
+  r.App.terminal.onSessionReady('conn-1');
+  assert.equal(host.ids.length, 0);
+  assert.equal(r.App.terminal.panes.size, 0);
+  assert.equal(r.node('terminal-empty').hidden, false);
+  assert.equal(opens.length, 1);
+
+  // The New-terminal action remains available and creates tab 1.
+  const restored = r.App.terminal.createActive();
+  assert.ok(restored);
+  await flush();
+  assert.equal(host.ids.length, 1);
+  assert.equal(opens.length, 2);
+});
+
+test('monitor poll rebuilds terminals after auto-reconnect and drops them on a backend drop', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  installTerminalLibrary(r);
+  const opens = [];
+  r.api.terminal = {
+    open: async (connectionId, cols, rows) => {
+      const terminalId = `term-${opens.length + 1}`;
+      opens.push({ connectionId, terminalId });
+      return { terminalId, cols, rows, onData: { cleanup() {} }, onControl: { cleanup() {} } };
+    },
+    write: async () => {},
+    resize: async () => {},
+    close: async () => {},
+    closeAll: async () => 0,
+  };
+  r.api.forward.list = async () => [];
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+  r.App.terminal.createTerminal('conn-1', { activate: true });
+  await flush();
+  assert.equal(r.App.terminal.panes.size, 1);
+
+  // The bridge delivers no session events: a backend-side drop only reaches
+  // the renderer through the status poll, which must drop the panes and keep
+  // the count for the next reconnect.
+  r.api.session.status = async () => [{ id: 'conn-1', state: 'disconnected' }];
+  await r.App.monitor._sample();
+  assert.equal(r.App.terminal.panes.size, 0);
+  assert.equal(r.App.terminal.hosts.get('conn-1').lastCount, 1);
+
+  // After the automatic reconnect the poll sees 'connected' and rebuilds it.
+  r.api.session.status = async () => [{ id: 'conn-1', state: 'connected' }];
+  await r.App.monitor._sample();
+  await flush();
+  assert.equal(r.App.terminal.panes.size, 1);
+  assert.deepEqual(opens.map((call) => call.connectionId), ['conn-1', 'conn-1']);
+});
+
+test('an in-flight open from a dropped generation is closed, not adopted', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  installTerminalLibrary(r);
+  const closes = [];
+  let resolveOpen;
+  const pending = new Promise((resolve) => { resolveOpen = resolve; });
+  r.api.terminal = {
+    open: () => pending,
+    write: async () => {},
+    resize: async () => {},
+    close: async (terminalId) => { closes.push(terminalId); },
+    closeAll: async () => 0,
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+  const pane = r.App.terminal.createTerminal('conn-1', { activate: true });
+  assert.equal(pane.status, 'opening');
+  await flush(); // the backend open request is now in flight
+  // The session drops while the backend channel is still opening.
+  r.App.terminal.drop('conn-1');
+  assert.equal(r.App.terminal.panes.size, 0);
+  resolveOpen({ terminalId: 'term-stale', cols: 100, rows: 30, onData: { cleanup() {} }, onControl: { cleanup() {} } });
+  await flush();
+  assert.deepEqual(closes, ['term-stale']);
+  assert.equal(r.App.terminal.panes.size, 0);
+  assert.equal(r.App.terminal.hosts.get('conn-1').needsRestore, true);
+});
+
+test('err.not_found is localized instead of leaking the raw backend message', () => {
+  const c = createUiContext();
+  c.setLang('zh');
+  assert.equal(c.App.errMsg({ code: 'not_found', message: 'raw' }), c.t('err.not_found'));
+  c.setLang('en');
+  assert.equal(c.App.errMsg({ code: 'not_found', message: 'raw' }), c.t('err.not_found'));
+  assert.match(c.t('err.not_found'), /no longer exists/);
 });
 
 test('bridge maps symlink entries and the B2 filesystem commands', async () => {

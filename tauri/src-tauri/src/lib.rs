@@ -8,6 +8,7 @@ pub mod secrets;
 mod sshconfig;
 mod store;
 mod system;
+pub mod terminal;
 pub use model::ConnectRequest;
 
 #[cfg(feature = "smoke-bin")]
@@ -103,6 +104,11 @@ pub fn run() {
             api::ssh_config_import,
             api::ssh_disconnect,
             api::exec,
+            api::terminal_open,
+            api::terminal_write,
+            api::terminal_resize,
+            api::terminal_close,
+            api::terminal_close_all,
             api::sftp_list,
             api::sftp_realpath,
             api::sftp_stat,
@@ -139,9 +145,16 @@ mod tests {
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("script-src 'self'"));
         assert!(csp.contains("style-src 'self'"));
+        // xterm.js injects its theme/measurement style elements at runtime, so
+        // only style *elements* may carry the inline allowance. Script stays
+        // strict and style attributes get no allowance.
+        assert!(csp.contains("style-src-elem 'self' 'unsafe-inline'"));
+        assert!(csp.contains("style-src-attr 'self'"));
         assert!(csp.contains("connect-src 'self' ipc: http://ipc.localhost"));
         assert!(csp.contains("object-src 'none'"));
-        assert!(!csp.contains("unsafe-inline"));
+        let without_style_elements =
+            csp.replace("style-src-elem 'self' 'unsafe-inline'", "");
+        assert!(!without_style_elements.contains("unsafe-inline"));
         assert!(!csp.contains("unsafe-eval"));
 
         let html = include_str!("../../src/index.html");

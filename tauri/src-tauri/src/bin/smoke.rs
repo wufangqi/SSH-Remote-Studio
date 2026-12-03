@@ -1,12 +1,14 @@
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use base64::Engine;
 use serde::Deserialize;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use srs_tauri::commands::{self, AppState};
 use srs_tauri::secrets;
+use srs_tauri::terminal;
 use srs_tauri::{
     smoke_configure_store, smoke_connect_request, ConnectRequest, ConnectionInput,
     ForwardDefinition, JumpConnect, JumpHost, JumpHostInput,
@@ -161,6 +163,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "exec_output_truncated",
             "exec_empty_command_validation",
             "exec_disconnected_not_found",
+            "terminal_pty_echo_resize_exit",
+            "terminal_multi_tab_limit_and_close_all",
             "image_read_limit_20mib",
             "forward_traffic_visible_before_disconnect",
             "read_limit_rejected",
@@ -350,6 +354,111 @@ async fn smoke(
     assert!(truncated.truncated, "output over the cap must be truncated");
     assert_eq!(truncated.stdout.len(), 1024);
     assert_eq!(truncated.code, Some(0));
+
+    // Interactive terminals: real PTY + persistent shells over the same handle.
+    // Each open is a new terminal id; two shells must be independent, closing
+    // one must not affect the other, and the registry must be bounded.
+    let (first, first_sink) = open_terminal(state, &id, 100, 30).await?;
+    let (second, second_sink) = open_terminal(state, &id, 100, 30).await?;
+    assert_ne!(first, second, "each open must create a new terminal id");
+    assert!(
+        wait_until(Duration::from_secs(5), || terminal_text(&first_sink.out).contains("$ "))
+            .await,
+        "the first PTY shell must print its prompt"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || terminal_text(&second_sink.out).contains("$ "))
+            .await,
+        "the second PTY shell must print its prompt"
+    );
+
+    terminal::terminal_write(state, first.clone(), "pwd\r\n".into()).await?;
+    terminal::terminal_write(state, second.clone(), "pwd\r\n".into()).await?;
+    assert!(
+        wait_until(Duration::from_secs(5), || terminal_text(&first_sink.out).contains("\r\n/\r\n"))
+            .await,
+        "the first shell must stream its stdout"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || terminal_text(&second_sink.out).contains("\r\n/\r\n"))
+            .await,
+        "the second shell must stream its stdout"
+    );
+
+    // Resize is per terminal: the first reports 120x40, the second keeps 100x30.
+    let resized = terminal::terminal_resize(state, first.clone(), 120, 40).await?;
+    assert_eq!((resized.cols, resized.rows), (120, 40));
+    terminal::terminal_write(state, first.clone(), "resize\r\n".into()).await?;
+    assert!(
+        wait_until(Duration::from_secs(5), || terminal_text(&first_sink.out).contains("120x40"))
+            .await,
+        "a window-change must reach the resized shell"
+    );
+    terminal::terminal_write(state, second.clone(), "resize\r\n".into()).await?;
+    assert!(
+        wait_until(Duration::from_secs(5), || terminal_text(&second_sink.out).contains("100x30"))
+            .await,
+        "the other terminal keeps its own window size"
+    );
+
+    // A large shell burst (>4 KiB) must arrive intact with both markers.
+    terminal::terminal_write(state, second.clone(), "emit-big 8192\r\n".into()).await?;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let text = terminal_text(&second_sink.out);
+            text.contains("SRS-BIG-START") && text.contains("SRS-BIG-END")
+        })
+        .await,
+        "a large PTY frame must arrive with both markers: {:?}",
+        terminal_text(&second_sink.out)
+    );
+
+    // Exit + events for the first shell; the second stays usable.
+    terminal::terminal_write(state, first.clone(), "exit 7\r\n".into()).await?;
+    assert!(
+        wait_until(Duration::from_secs(5), || terminal_events(&first_sink.events)
+            .iter()
+            .any(|event| event["type"] == "exit" && event["code"].as_u64() == Some(7)))
+        .await,
+        "the shell exit status must arrive on the control channel"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || terminal_events(&first_sink.events)
+            .iter()
+            .any(|event| event["type"] == "closed" && event["reason"] == "remote"))
+        .await,
+        "EOF must report a remote terminal close"
+    );
+    terminal::terminal_close(state, first.clone()).await?;
+    terminal::terminal_close(state, first.clone()).await?;
+    terminal::terminal_write(state, second.clone(), "echo still-alive\r\n".into()).await?;
+    assert!(
+        wait_until(Duration::from_secs(5), || terminal_text(&second_sink.out).contains("still-alive\r\n"))
+            .await,
+        "closing one terminal must not affect another"
+    );
+
+    // The ninth terminal is rejected before any channel is opened.
+    let mut extra = Vec::new();
+    for _ in 0..7 {
+        extra.push(open_terminal(state, &id, 80, 24).await?);
+    }
+    let ninth = open_terminal(state, &id, 80, 24).await;
+    let rejection = match ninth {
+        Ok((terminal_id, _sink)) => {
+            let _ = terminal::terminal_close(state, terminal_id).await;
+            panic!("a ninth terminal must be rejected");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        rejection.contains("at most 8 terminals"),
+        "the limit error must name the ceiling: {rejection}"
+    );
+    // Exactly eight terminals remain and close_all drains them.
+    let closed = terminal::terminal_close_all(state).await?;
+    assert_eq!(closed, 8, "close_all must report every live terminal");
+    assert!(state.terminals.lock().await.is_empty());
 
     // Optimistic concurrency: a write that carries the mtime read at open time
     // must be rejected after an out-of-band change, while omitting expected_mtime
@@ -2059,6 +2168,86 @@ async fn forward_view(
         .into_iter()
         .find(|view| view.definition.id == forward_id)
         .ok_or_else(|| format!("forward {forward_id} is missing from forwards_list"))
+}
+
+/// Raw + control sinks of one smoke terminal. Keeping both channels alive for
+/// the test scope mirrors the renderer owning them per tab.
+struct TerminalSink {
+    out: Arc<StdMutex<Vec<u8>>>,
+    events: Arc<StdMutex<Vec<serde_json::Value>>>,
+}
+
+async fn open_terminal(
+    state: &Arc<AppState>,
+    connection_id: &str,
+    cols: u32,
+    rows: u32,
+) -> Result<(String, TerminalSink), String> {
+    let out = Arc::new(StdMutex::new(Vec::<u8>::new()));
+    let events = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+    let data_sink = Arc::clone(&out);
+    let on_data = Channel::<InvokeResponseBody>::new(move |body| {
+        if let InvokeResponseBody::Raw(bytes) = body {
+            data_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(&bytes);
+        }
+        Ok(())
+    });
+    let event_sink = Arc::clone(&events);
+    let on_control = Channel::<terminal::TerminalEvent>::new(move |body| {
+        if let InvokeResponseBody::Json(json) = body {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) {
+                event_sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(value);
+            }
+        }
+        Ok(())
+    });
+    let opened = terminal::terminal_open(
+        Arc::clone(state),
+        connection_id.to_string(),
+        cols,
+        rows,
+        on_data,
+        on_control,
+    )
+    .await?;
+    Ok((opened.terminal_id, TerminalSink { out, events }))
+}
+
+fn terminal_events(events: &Arc<StdMutex<Vec<serde_json::Value>>>) -> Vec<serde_json::Value> {
+    events
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Decode the PTY bytes accumulated by the smoke channel sink.
+fn terminal_text(buffer: &Arc<StdMutex<Vec<u8>>>) -> String {
+    String::from_utf8_lossy(
+        &buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+    .into_owned()
+}
+
+/// Poll a predicate against data fed by background channel/reader tasks.
+async fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut predicate: F) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return true;
+        }
+        if tokio::time::Instant::now() > deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Poll one forward until `ready` holds. Byte counters and the connection count
