@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -39,12 +42,39 @@ impl Store {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)
             .map_err(|error| format!("Could not create data directory: {error}"))?;
+        // The configuration and its credential overflow are private to the
+        // logged-in user. Windows protects the files with its user profile ACLs
+        // and DPAPI; Unix makes the modes explicit instead of trusting umask.
+        #[cfg(unix)]
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            format!(
+                "Could not restrict data directory {}: {error}",
+                dir.display()
+            )
+        })?;
         // Secrets that do not fit the platform credential store (an RSA-2048
-        // OpenSSH private key, for example) are kept DPAPI-encrypted beside the
+        // OpenSSH private key, for example) are kept encrypted beside the
         // configuration, never inside config.json. The global directory is still
         // configured for one-off `credential_name` secrets; everything this store
         // owns is addressed through `secret_dir`.
         let secret_dir = dir.join("secrets");
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(&secret_dir).map_err(|error| {
+                format!(
+                    "Could not create secret directory {}: {error}",
+                    secret_dir.display()
+                )
+            })?;
+            fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o700)).map_err(
+                |error| {
+                    format!(
+                        "Could not restrict secret directory {}: {error}",
+                        secret_dir.display()
+                    )
+                },
+            )?;
+        }
         credential_store::configure_overflow(&secret_dir);
         let path = dir.join("config.json");
         let mut data = StoreData::default();
@@ -760,12 +790,18 @@ fn commit_file(path: &Path, data: &StoreData) -> Result<(), String> {
         .map_err(|error| format!("Could not serialize configuration: {error}"))?;
     let tmp = path.with_extension("json.tmp");
     let result = (|| -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // config.json can contain host names, user names and forwarding rules;
+        // on Unix it must never be group- or world-readable.
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
             .open(&tmp)
             .map_err(|error| format!("Could not write configuration: {error}"))?;
+        #[cfg(unix)]
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("Could not restrict configuration: {error}"))?;
         file.write_all(&json)
             .and_then(|_| file.sync_all())
             .map_err(|error| format!("Could not write configuration: {error}"))?;
@@ -774,6 +810,11 @@ fn commit_file(path: &Path, data: &StoreData) -> Result<(), String> {
         // never remove the destination first (that creates a data-loss window).
         fs::rename(&tmp, path)
             .map_err(|error| format!("Could not commit configuration: {error}"))?;
+        // A pre-existing config.json may have been created with a broader mode;
+        // the rename preserves the temporary file's mode, but make it explicit.
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("Could not restrict configuration: {error}"))?;
         Ok(())
     })();
     if result.is_err() {
@@ -1100,6 +1141,33 @@ mod tests {
             auth_type: "agent".into(),
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_configuration_and_directories_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_dir("unix-permissions");
+        let store = Store::new(&dir).expect("store must initialize");
+        store
+            .save_connection(input("conn-unix-permissions", "Permissions"))
+            .expect("profile must save");
+
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700, "data directory must be owner-only");
+        assert_eq!(
+            mode(&dir.join("secrets")),
+            0o700,
+            "secret directory must be owner-only"
+        );
+        assert_eq!(
+            mode(&dir.join("config.json")),
+            0o600,
+            "config.json must be owner-only"
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

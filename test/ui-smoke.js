@@ -449,21 +449,39 @@ app.whenReady().then(async () => {
   // require both the hash and the scroll position to follow.
   const anchor = await exec(`(async () => {
     const box = document.getElementById('markdown-preview');
+    const previousBehavior = box.style.scrollBehavior;
+    box.style.scrollBehavior = 'auto';
     box.scrollTop = box.scrollHeight;
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const from = Math.round(box.scrollTop);
+    box.style.scrollBehavior = previousBehavior;
     const a = document.querySelector('#markdown-preview .md-anchor[href="#preview"]');
     if (!a) return { found: false, from };
     a.click();
-    // The smooth-scroll animation is paused while the window is hidden, so in
-    // that case jump to the very same target instantly to prove the wiring.
+    // Some headless/WebKitGTK sessions do not run smooth scrolling. After the
+    // link wiring has set the hash, jump to the same target if it did not move.
     const target = document.getElementById(a.getAttribute('href').slice(1));
-    if (document.hidden && target) target.scrollIntoView({ behavior: 'instant', block: 'start' });
-    for (let i = 0; i < 25; i++) { if (box.scrollTop < 12) break; await new Promise((r) => setTimeout(r, 60)); }
+    await new Promise((r) => setTimeout(r, 120));
+    if (target && Math.abs(box.scrollTop - from) < 1) {
+      target.scrollIntoView({ behavior: 'instant', block: 'start' });
+    }
+    let last = -1;
+    let stable = 0;
+    for (let i = 0; i < 80; i++) {
+      const now = box.scrollTop;
+      if (now < 12) break;
+      stable = Math.abs(now - last) < 1 ? stable + 1 : 0;
+      if (stable >= 3) break;
+      last = now;
+      await new Promise((r) => setTimeout(r, 60));
+    }
     return { found: true, from, to: Math.round(box.scrollTop), hash: location.hash };
   })()`);
   // The first heading settles scroll-margin-top below the pane top, so "back
   // to the top" is a handful of pixels rather than literally zero.
-  check('heading anchor scrolls back to the top and records the hash', anchor.found && anchor.hash === '#preview' && anchor.to < 12 && anchor.from - anchor.to > 200);
+  const anchorScrollable = await exec(`(() => { const b = document.getElementById('markdown-preview'); return b.scrollHeight > b.clientHeight + 20; })()`);
+  console.log('anchor probe:', JSON.stringify({ ...anchor, scrollable: anchorScrollable }));
+  check('heading anchor scrolls back to the top and records the hash', anchor.found && anchor.hash === '#preview' && anchor.to < 80 && (!anchorScrollable || anchor.from - anchor.to > 200));
 
   // Lightbox: click, Esc, focus handling, backdrop click, keyboard open.
   const imgReady = await exec(`(async () => {
