@@ -18,8 +18,12 @@
     $('#view-ports').hidden = name !== 'ports';
     $('#view-terminal').hidden = name !== 'terminal';
     if (name === 'ports') App.ports.refresh();
+    if (name === 'files' && App.files) App.files.applyFollowCwd();
     if (name === 'terminal' && App.terminal) App.terminal.onShow();
   }
+  // The terminal link provider needs a reliable entry point; simulating a tab
+  // click would re-enter this closure from a different call stack.
+  App.switchTab = switchTab;
   $all('.tab').forEach((tb) => tb.addEventListener('click', () => switchTab(tb.dataset.tab)));
 
   // ---------- sidebar / welcome ----------
@@ -55,6 +59,21 @@
   // ---------- terminal ----------
   $('#btn-terminal-new').addEventListener('click', () => App.terminal.createActive());
   $('#btn-terminal-empty-new').addEventListener('click', () => App.terminal.createActive());
+  // M0 follow toggle. Persisted through Files so every pane sees one source
+  // of truth, and enabling it only probes/injects when a terminal is ready.
+  {
+    const followBox = $('#chk-follow-terminal');
+    if (followBox) followBox.addEventListener('change', () => App.files.setFollowTerminal(followBox.checked));
+  }
+  // Native checkboxes toggle with Space; Enter is the other expected key for
+  // a focusable switch, so forward it to the same click path.
+  $all('.switch input').forEach((input) => {
+    input.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      input.click();
+    });
+  });
 
   // ---------- editor ----------
   const editor = $('#editor');
@@ -368,6 +387,12 @@
       && e.target.closest('#terminal-host');
     if (!inTerminal && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); App.connections.openForm(); }
     if (!inTerminal && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') { e.preventDefault(); App.setMini(!App.ui.mini); }
+    // Follow-terminal shortcut stays outside the terminal: while xterm has
+    // focus, Ctrl/Cmd+Shift+F belongs to the remote shell.
+    if (!inTerminal && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      App.files.setFollowTerminal(!App.files.followTerminal);
+    }
     if (e.key === 'Escape') closeThemeMenu();
   });
 
@@ -443,6 +468,10 @@
       buildThemeMenu();
       renderLangSeg();
       renderPinBtn();
+
+      // M0: follow-terminal is off unless the user enabled it in a previous
+      // run. This happens before any session restores so panes inherit it.
+      await App.files.loadFollowTerminal();
 
       await App.files.ensureRecent();
       App.files.renderRecent();

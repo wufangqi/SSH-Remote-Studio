@@ -12,6 +12,7 @@ App.terminal = {
   _libPromise: null,
   _observer: null,
   _resizeTimer: null,
+  _homeCache: new Map(),
   SCROLLBACK: 5000,
 
   // ---------- library / theme ----------
@@ -161,6 +162,7 @@ App.terminal = {
     this.openActive(host);
     const pane = host.activeId ? this.panes.get(host.activeId) : null;
     if (pane && pane.term) setTimeout(() => this.fit(pane), 0);
+    if (pane && App.files && App.files.followTerminal) this.ensureIntegration(pane);
     this.render();
   },
 
@@ -200,6 +202,7 @@ App.terminal = {
   drop(connectionId) {
     const host = this.hosts.get(connectionId);
     if (!host) return;
+    this._homeCache.delete(connectionId);
     this.rememberOrder(host);
     host.generation += 1;
     this.detachHostPanes(host, true);
@@ -211,6 +214,7 @@ App.terminal = {
   forget(connectionId) {
     const host = this.hosts.get(connectionId);
     if (!host) return;
+    this._homeCache.delete(connectionId);
     host.generation += 1;
     this.detachHostPanes(host, true);
     this.hosts.delete(connectionId);
@@ -300,6 +304,10 @@ App.terminal = {
     host.lastActiveIndex = host.ids.indexOf(localId);
     this.showActivePane(host);
     if (open) this.openActive(host);
+    if (App.files && App.files.followTerminal) {
+      const pane = this.panes.get(localId);
+      if (pane) this.ensureIntegration(pane);
+    }
     this.render();
   },
 
@@ -368,6 +376,17 @@ App.terminal = {
     pane.exit = null;
     pane.backendId = null;
     pane.pendingInput = '';
+    // A fresh PTY means a new remote shell: old hooks and cwd are gone.
+    pane.remoteCwd = null;
+    pane.shell = null;
+    pane.integration = false;
+    pane.integrationPending = false;
+    pane.followError = '';
+    pane.followDeferred = '';
+    pane.retryAt = 0;
+    if (pane.retryTimer) clearTimeout(pane.retryTimer);
+    pane.retryTimer = null;
+    if (pane.statCache) pane.statCache.clear();
     this.render();
     try {
       await this.ensureLibrary();
@@ -411,6 +430,7 @@ App.terminal = {
       this.render();
       this.fit(pane);
       this.focus(pane);
+      if (App.files && App.files.followTerminal) this.ensureIntegration(pane);
     } catch (error) {
       if (!this.paneCurrent(pane, token, host, generation)) return;
       this.fail(pane, error);
@@ -502,6 +522,20 @@ App.terminal = {
       exit: null,
       closeInfo: null,
       error: null,
+      // M0/M1 state: OSC 7 cwd, shell integration and the per-pane stat cache.
+      remoteCwd: null,
+      shell: null,
+      integration: false,
+      integrationPending: false,
+      followError: '',
+      followDeferred: '',
+      retryTimer: null,
+      retryAt: 0,
+      statCache: window.RemotePath ? window.RemotePath.createStatCache() : null,
+      oscDisposable: null,
+      linkDisposable: null,
+      writeParsedDisposable: null,
+      bufferDisposable: null,
     };
     const root = el('div', { class: 'terminal-pane', 'data-terminal-id': localId });
     root.hidden = true;
@@ -537,7 +571,414 @@ App.terminal = {
     });
     pane.term = term;
     pane.fit = fit;
+    this.bindOsc7(pane);
+    this.bindFileLinks(pane);
+    this.bindIntegrationRetry(pane);
     this.observe();
+  },
+
+  // ---------- M0: shell integration / OSC 7 ----------
+  async detectShell(connectionId) {
+    const shellName = (text) => String(text || '').trim().split(/\s+/)[0].split('/').pop().replace(/^-/, '');
+    try {
+      const result = await window.api.exec(connectionId, 'printf %s "$SHELL"', { timeoutMs: 3000, maxBytes: 4096 });
+      const name = shellName(result && result.stdout);
+      if (name) return name;
+    } catch { /* fall through to ps */ }
+    try {
+      const result = await window.api.exec(connectionId, 'ps -p $$ -o comm=', { timeoutMs: 3000, maxBytes: 4096 });
+      return shellName(result && result.stdout) || null;
+    } catch { return null; }
+  },
+
+  // Hooks print OSC 7 on every prompt and keep any existing user hook. The
+  // script is a single line so the remote shell evaluates it atomically.
+  integrationScript(shell) {
+    if (shell === 'bash') {
+      return `if ! declare -F __srs_osc7 >/dev/null 2>&1; then __srs_osc7(){ printf '\\033]7;file://%s%s\\007' "\${HOSTNAME:-localhost}" "$PWD"; }; fi; case "\${PROMPT_COMMAND:-}" in *__srs_osc7*) ;; *) PROMPT_COMMAND="__srs_osc7\${PROMPT_COMMAND:+;$PROMPT_COMMAND}";; esac`;
+    }
+    if (shell === 'zsh') {
+      return `if ! typeset -f __srs_osc7 >/dev/null 2>&1; then __srs_osc7(){ printf '\\033]7;file://%s%s\\007' "\${HOST:-$\{HOSTNAME:-localhost\}}" "$PWD"; }; autoload -Uz add-zsh-hook; add-zsh-hook precmd __srs_osc7; fi`;
+    }
+    return null;
+  },
+
+  async ensureIntegration(pane) {
+    if (!pane || !App.files || !App.files.followTerminal) return;
+    if (pane.status !== 'ready' || !pane.backendId) return;
+    if (pane.integration || pane.integrationPending) return;
+    if (this.panes.get(pane.localId) !== pane) return;
+    pane.integrationPending = true;
+    try {
+      if (!pane.shell) pane.shell = await this.detectShell(pane.hostId);
+      if (this.panes.get(pane.localId) !== pane || pane.status !== 'ready') return;
+      if (pane.shell !== 'bash' && pane.shell !== 'zsh') {
+        pane.followError = t('follow.unsupported');
+        pane.followDeferred = '';
+        this.renderFollow();
+        return;
+      }
+      if (!App.files.followTerminal) return;
+      const script = this.integrationScript(pane.shell);
+      if (!script) {
+        pane.followError = t('follow.unsupported');
+        pane.followDeferred = '';
+        this.renderFollow();
+        return;
+      }
+      // Never submit a half-typed command or write into a full-screen app.
+      // The gate either proves a clean prompt, clears the line with Ctrl-U
+      // (only when a prompt boundary is visible), or defers until the shell
+      // prints its next prompt.
+      const gate = this.injectionState(pane);
+      if (!gate.ok) {
+        pane.followError = '';
+        pane.followDeferred = gate.reason;
+        this.renderFollow();
+        return;
+      }
+      pane.followDeferred = '';
+      await window.api.terminal.write(pane.backendId, (gate.clearInput ? '\x15' : '') + script + '\r');
+      pane.integration = true;
+      pane.followError = '';
+      if (gate.clearInput && gate.hadInput && App.toast) {
+        App.toast(t('follow.clearedInput'), { type: 'info', timeout: 2600 });
+      }
+    } catch {
+      pane.followError = t('follow.failed');
+      pane.followDeferred = '';
+    } finally {
+      pane.integrationPending = false;
+      this.renderFollow();
+    }
+  },
+
+  // Pure decision used by ensureIntegration (and unit tests). A terminal line is
+  // safe to type into only when a prompt boundary is visible:
+  //   clean     -> line is just a prompt (possibly with trailing spaces)
+  //   pending   -> text follows the prompt token, or the token has no prompt
+  //                shape; Ctrl-U clears the line first
+  //   alternate -> full-screen app owns the buffer; never write
+  //   cursor    -> non-whitespace remains right of the cursor; Ctrl-U would
+  //                leave it behind, so wait for a clean line
+  //   unknown   -> no prompt boundary (process output/password); wait
+  injectionGate({ bufferType = 'normal', line = '', previous = [], cursorAtEnd = true } = {}) {
+    if (bufferType !== 'normal') return { ok: false, clearInput: false, hadInput: false, reason: 'alternate' };
+    // Ctrl-U only kills to the left. Anything visible to the right of the
+    // cursor would be concatenated with the integration script.
+    if (!cursorAtEnd) return { ok: false, clearInput: false, hadInput: false, reason: 'cursor' };
+    const text = String(line == null ? '' : line);
+    const boundary = /([$#%❯➜λ])(?=\s|$)/.exec(text);
+    const isPromptPrefix = (prefix) => {
+      const value = String(prefix || '').trim();
+      if (!value) return true;
+      return /[@:~/\\()[\]<>]/.test(value);
+    };
+    const cleanPrompt = (value) => {
+      const source = String(value || '');
+      const match = /([$#%❯➜λ])(?=\s|$)/.exec(source);
+      if (!match || !isPromptPrefix(source.slice(0, match.index))) return false;
+      return source.slice(match.index + 1).trim() === '';
+    };
+    if (!text.trim()) {
+      // A multi-line prompt may wrap onto the cursor line; only accept a
+      // previous line that is itself a clean prompt (not a PS2 continuation).
+      for (const item of (previous || []).slice(0, 3)) {
+        if (cleanPrompt(item)) return { ok: true, clearInput: false, hadInput: false, reason: '' };
+      }
+      return { ok: false, clearInput: false, hadInput: false, reason: 'unknown' };
+    }
+    if (!boundary) return { ok: false, clearInput: false, hadInput: false, reason: 'unknown' };
+    const tail = text.slice(boundary.index + 1);
+    const hadInput = tail.trim().length > 0;
+    return {
+      ok: true,
+      clearInput: hadInput || !isPromptPrefix(text.slice(0, boundary.index)),
+      hadInput,
+      reason: '',
+    };
+  },
+
+  // Read the active xterm buffer non-destructively. Buffer APIs are optional so
+  // an older vendored bundle degrades to "wait for a prompt" instead of
+  // executing whatever happens to be on the line.
+  injectionState(pane) {
+    try {
+      const buffer = pane.term && pane.term.buffer && pane.term.buffer.active;
+      if (!buffer || typeof buffer.getLine !== 'function') {
+        return { ok: false, clearInput: false, hadInput: false, reason: 'unknown' };
+      }
+      const index = (buffer.baseY || 0) + (buffer.cursorY || 0);
+      const current = buffer.getLine(index);
+      let cursorAtEnd = true;
+      if (current) {
+        const cursorX = Number.isFinite(buffer.cursorX) ? buffer.cursorX : null;
+        // No cursor API: do not assume the line can be cleared safely.
+        cursorAtEnd = cursorX !== null
+          ? String(current.translateToString(true, cursorX)).trim() === ''
+          : false;
+      }
+      const previous = [];
+      for (let i = 1; i <= 3; i += 1) {
+        const line = buffer.getLine(index - i);
+        if (!line) continue;
+        const text = line.translateToString(true);
+        if (text) previous.push(text);
+      }
+      return this.injectionGate({
+        bufferType: buffer.type || 'normal',
+        line: current ? current.translateToString(true) : '',
+        previous,
+        cursorAtEnd,
+      });
+    } catch {
+      return { ok: false, clearInput: false, hadInput: false, reason: 'unknown' };
+    }
+  },
+
+  bindIntegrationRetry(pane) {
+    if (!pane.term) return;
+    try {
+      if (typeof pane.term.onWriteParsed === 'function') {
+        pane.writeParsedDisposable = pane.term.onWriteParsed(() => this.maybeRetryIntegration(pane));
+      }
+      const bufferApi = pane.term.buffer;
+      if (bufferApi && typeof bufferApi.onBufferChange === 'function') {
+        pane.bufferDisposable = bufferApi.onBufferChange(() => this.maybeRetryIntegration(pane));
+      }
+    } catch { /* retry is best-effort */ }
+  },
+
+  maybeRetryIntegration(pane) {
+    if (!pane || !App.files || !App.files.followTerminal) return;
+    if (pane.integration || pane.integrationPending || pane.status !== 'ready') return;
+    if (!pane.followDeferred) return;
+    const now = Date.now();
+    if (now - (pane.retryAt || 0) < 400) return;
+    pane.retryAt = now;
+    if (pane.retryTimer) clearTimeout(pane.retryTimer);
+    pane.retryTimer = setTimeout(() => {
+      pane.retryTimer = null;
+      this.ensureIntegration(pane);
+    }, 250);
+  },
+
+  onFollowChanged(enabled) {
+    if (enabled) {
+      const pane = this.activePane();
+      if (pane) this.ensureIntegration(pane);
+    } else {
+      for (const pane of this.panes.values()) {
+        pane.followError = '';
+        pane.followDeferred = '';
+        pane.retryAt = 0;
+        if (pane.retryTimer) clearTimeout(pane.retryTimer);
+        pane.retryTimer = null;
+        // Keep pane.integration: the hooks stay installed for this PTY and a
+        // disable/enable cycle must not inject them a second time.
+      }
+    }
+    this.renderFollow();
+  },
+
+  bindOsc7(pane) {
+    if (!pane.term || pane.oscDisposable || !window.RemotePath) return;
+    try {
+      pane.oscDisposable = pane.term.parser.registerOscHandler(7, (data) => {
+        const parsed = window.RemotePath.parseOsc7(data);
+        if (!parsed) return false;
+        this.onOscCwd(pane, parsed.path);
+        return true;
+      });
+    } catch { /* an older bundle without OSC handlers keeps the terminal usable */ }
+  },
+
+  onOscCwd(pane, path) {
+    if (!path || this.panes.get(pane.localId) !== pane) return;
+    pane.remoteCwd = path;
+    if (!App.files || !App.files.followTerminal) { this.renderFollow(); return; }
+    // Sync only while the terminal is the visible view; opening the files tab
+    // applies the latest cwd through Files.applyFollowCwd().
+    if (!this.visible() || this.activePane() !== pane) { this.renderFollow(); return; }
+    App.files.followCwd(path);
+    this.renderFollow();
+  },
+
+  // ---------- M1: clickable remote paths ----------
+  // Map UTF-16 [start, end) indices from translateToString() to 1-based xterm
+  // cell columns. Wide CJK cells occupy two columns while contributing one (or
+  // more) UTF-16 units, so the raw string index cannot be used as x.
+  mapCellRange(line, start, end) {
+    if (!line || typeof line.getCell !== 'function') return { startX: start + 1, endX: end };
+    let units = 0;
+    let startX = null;
+    let endX = null;
+    const limit = line.length || 0;
+    for (let x = 0; x < limit; x += 1) {
+      let cell = null;
+      try { cell = line.getCell(x); } catch { break; }
+      if (!cell) continue;
+      const chars = typeof cell.getChars === 'function' ? cell.getChars() : '';
+      const width = typeof cell.getWidth === 'function' ? cell.getWidth() : 1;
+      if (!chars) {
+        // A width-0 cell is the continuation of the previous wide character:
+        // translateToString() already skipped it when advancing by width 2.
+        if (width === 0) continue;
+        // A NULL cell (TAB gap / erased cell) renders as one space, so it
+        // contributes one UTF-16 unit even though getChars() is empty.
+        const nullEnd = units + 1;
+        if (startX === null && start < nullEnd) startX = x + 1;
+        if (startX !== null && end <= nullEnd) {
+          endX = x + Math.max(1, width);
+          break;
+        }
+        units = nullEnd;
+        continue;
+      }
+      const cellEnd = units + chars.length;
+      if (startX === null && start < cellEnd) startX = x + 1;
+      if (startX !== null && end <= cellEnd) {
+        endX = x + Math.max(1, width);
+        break;
+      }
+      units = cellEnd;
+    }
+    if (startX === null || endX === null || endX < startX) return null;
+    return { startX, endX };
+  },
+
+  bindFileLinks(pane) {
+    if (!pane.term || pane.linkDisposable || !window.RemotePath) return;
+    if (typeof pane.term.registerLinkProvider !== 'function') return;
+    const provider = {
+      provideLinks: (bufferLineNumber, callback) => {
+        if (this.panes.get(pane.localId) !== pane) { callback(undefined); return; }
+        try {
+          // xterm passes a 1-based buffer line; getLine() is 0-based.
+          const line = pane.term.buffer.active.getLine(bufferLineNumber - 1);
+          if (!line) { callback(undefined); return; }
+          const hits = window.RemotePath.extract(line.translateToString(true));
+          if (!hits.length) { callback(undefined); return; }
+          const links = [];
+          for (const hit of hits) {
+            const range = this.mapCellRange(line, hit.index, hit.end);
+            if (!range) continue;
+            links.push({
+              range: {
+                // xterm treats end.x as the last 1-based cell: hit testing uses
+                // r <= end.x and underline rendering uses end.x - 1.
+                start: { x: range.startX, y: bufferLineNumber },
+                end: { x: range.endX, y: bufferLineNumber },
+              },
+              text: hit.text,
+              activate: (event, text) => {
+                if (!event || !(event.ctrlKey || event.metaKey)) return;
+                this.openRemotePath(pane, text || hit.text).catch(() => {});
+              },
+            });
+          }
+          callback(links.length ? links : undefined);
+        } catch {
+          callback(undefined);
+        }
+      },
+    };
+    try { pane.linkDisposable = pane.term.registerLinkProvider(provider); }
+    catch { /* hover links are an enhancement, never fatal */ }
+  },
+
+  async homeFor(connectionId) {
+    const cached = this._homeCache.get(connectionId);
+    if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.path;
+    let home = null;
+    try { home = await App.files.homePath(connectionId); } catch { home = null; }
+    // A slow home lookup must not be used after the user switched hosts.
+    if (App.state.activeId !== connectionId) return null;
+    if (home) this._homeCache.set(connectionId, { path: home, at: Date.now() });
+    return home;
+  },
+
+  async resolveRemotePath(pane, raw) {
+    if (!window.RemotePath || !pane || App.state.activeId !== pane.hostId) return null;
+    const value = String(raw == null ? '' : raw).trim();
+    if (!value) return null;
+    const relative = !value.startsWith('/') && value !== '~' && !value.startsWith('~/');
+    // A relative token cannot be resolved without the shell's PWD; the file
+    // page cwd belongs to a different navigation context.
+    if (relative && !pane.remoteCwd) {
+      if (App.toast) App.toast(t('follow.needCwd'), { type: 'warn', timeout: 3200 });
+      return null;
+    }
+    let home = null;
+    if (value === '~' || value.startsWith('~/')) {
+      home = await this.homeFor(pane.hostId);
+      if (App.state.activeId !== pane.hostId) return null;
+      if (!home) return null;
+    }
+    return window.RemotePath.resolve(value, { cwd: pane.remoteCwd || null, home });
+  },
+
+  async statCached(pane, path) {
+    if (!pane || App.state.activeId !== pane.hostId || this.panes.get(pane.localId) !== pane) return null;
+    if (pane.statCache) {
+      const hit = pane.statCache.get(path);
+      if (hit) return hit;
+    }
+    const info = await window.api.fs.stat(pane.hostId, path);
+    // The connection may have changed while SFTP was in flight.
+    if (App.state.activeId !== pane.hostId || this.panes.get(pane.localId) !== pane) return null;
+    if (pane.statCache && info) pane.statCache.set(path, info);
+    return info;
+  },
+
+  async openRemotePath(pane, raw) {
+    const connId = pane && pane.hostId;
+    if (!App.files || !pane || App.state.activeId !== connId || this.panes.get(pane.localId) !== pane) return;
+    let abs;
+    try { abs = await this.resolveRemotePath(pane, raw); } catch { return; }
+    if (!abs || App.state.activeId !== connId || this.panes.get(pane.localId) !== pane) return;
+    let info;
+    try { info = await this.statCached(pane, abs); } catch { return; }
+    if (!info || App.state.activeId !== connId || this.panes.get(pane.localId) !== pane) return;
+    // Opening a path is an explicit navigation: suspend the background sync
+    // first so the files-tab cwd application cannot race this target.
+    if (App.files.suspendFollow) App.files.suspendFollow(abs);
+    if (App.switchTab) App.switchTab('files');
+    if (info.type === 'dir') {
+      const ok = await App.files.setCwd(abs, { follow: false, reveal: false, connId });
+      if (ok && App.state.activeId === connId && typeof App.files.focusCwd === 'function') {
+        App.files.focusCwd();
+      }
+      return;
+    }
+    await App.files.openFileByPath(abs, {
+      mode: App.files.isMarkdown(abs) ? 'preview' : 'edit',
+      stat: info,
+      connId,
+    });
+  },
+
+  renderFollow() {
+    const box = $('#chk-follow-terminal');
+    const follow = !!(App.files && App.files.followTerminal);
+    if (box) box.checked = follow;
+    const state = $('#follow-state');
+    if (!state) return;
+    let text = '';
+    let warn = false;
+    if (follow) {
+      const pane = this.activePane();
+      if (!pane) text = t('follow.noSession');
+      else if (pane.followError) { text = pane.followError; warn = true; }
+      else if (pane.followDeferred === 'alternate') text = t('follow.alternate');
+      else if (pane.followDeferred === 'cursor') text = t('follow.cursor');
+      else if (pane.followDeferred === 'unknown') text = t('follow.waitPrompt');
+      else if (pane.status === 'ready' && !pane.integration) text = t('follow.probing');
+      else if (pane.integration) text = t('follow.active');
+    }
+    state.hidden = !text;
+    state.textContent = text;
+    state.classList.toggle('warn', warn);
   },
 
   removePane(pane, closeBackend) {
@@ -550,6 +991,24 @@ App.terminal = {
     if (pane.term) {
       try { pane.term.dispose(); } catch { /* ignore */ }
     }
+    if (pane.oscDisposable) {
+      try { pane.oscDisposable.dispose(); } catch { /* ignore */ }
+      pane.oscDisposable = null;
+    }
+    if (pane.linkDisposable) {
+      try { pane.linkDisposable.dispose(); } catch { /* ignore */ }
+      pane.linkDisposable = null;
+    }
+    if (pane.writeParsedDisposable) {
+      try { pane.writeParsedDisposable.dispose(); } catch { /* ignore */ }
+      pane.writeParsedDisposable = null;
+    }
+    if (pane.bufferDisposable) {
+      try { pane.bufferDisposable.dispose(); } catch { /* ignore */ }
+      pane.bufferDisposable = null;
+    }
+    if (pane.retryTimer) clearTimeout(pane.retryTimer);
+    pane.retryTimer = null;
     if (pane.el && typeof pane.el.remove === 'function') pane.el.remove();
     if (closeBackend && pane.backendId) {
       try { window.api.terminal.close(pane.backendId).catch(() => {}); } catch { /* ignore */ }
@@ -663,6 +1122,7 @@ App.terminal = {
     const connected = !!host && this.connected(host.connectionId);
     if (!connected) {
       if (bar) bar.hidden = true;
+      this.renderFollow();
       return;
     }
     if (bar) bar.hidden = false;
@@ -702,6 +1162,7 @@ App.terminal = {
       hint.hidden = !atLimit;
       hint.textContent = atLimit ? t('terminal.limit.hint', { max: this.MAX }) : '';
     }
+    this.renderFollow();
   },
 
   renderNotice(pane) {

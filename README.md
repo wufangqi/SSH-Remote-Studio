@@ -50,6 +50,8 @@
 - 懒加载目录树、路径跳转、新建文件/文件夹、打开并编辑文本（Ctrl+S 保存）、上传/下载、重命名、递归删除；二进制与超大文件保护。
 - 保存前校验远端 mtime，冲突时提示覆盖而非静默覆盖；删除符号链接只移除链接本身。
 - **Markdown 预览**：安全子集（原始 HTML 不执行），支持表格、代码块、` ```mermaid ` 图与远端图片（20 MiB 上限）；可切回编辑。
+- **终端目录联动**：开启“跟随终端”后，终端 `cd` 会在切回文件页时同步目录；默认关闭，按需开启。
+- **终端路径直达**：Ctrl/Cmd 点击终端输出中的文件/目录路径，直接打开文件或切换目录；点击时才校验远端路径。
 
 ### 连接与安全
 
@@ -87,8 +89,8 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 40 项
-npm --prefix tauri test                  # renderer + Rust 单元测试（71 项）
+npm --prefix tauri run test:renderer     # renderer 60 项
+npm --prefix tauri test                  # renderer + Rust 单元测试（72 项）
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（76 项）
 ```
 
@@ -139,8 +141,8 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 检查 | 结果 |
 |---|---|
 | 契约测试 | 4/4 |
-| renderer 单元测试 | 40/40 |
-| Rust 单元测试 | 71/71（staging + pinned MSVC） |
+| renderer 单元测试 | 60/60 |
+| Rust 单元测试 | 72/72（staging + pinned MSVC） |
 | 真实 SSH/SFTP/PTY smoke | 76/76，`status: pass` |
 | 真实 WebView2 启动验收 | 105/105，`exceptions`/console error/`cdpErrors` 均为 0 |
 | 构建 | release + NSIS；7z payload 校验通过 |

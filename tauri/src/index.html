@@ -194,7 +194,7 @@
                 <div id="gutter"></div>
                 <textarea id="editor" spellcheck="false" wrap="off"></textarea>
               </div>
-              <div id="markdown-preview" hidden></div>
+              <div id="markdown-preview" tabindex="-1" hidden></div>
               <div id="editor-empty">
                 <div id="recent-files">
                   <div class="recent-head">
@@ -249,6 +249,12 @@
           <div id="terminal-tabs" class="terminal-tabs" hidden>
             <div id="terminal-tab-list" class="terminal-tab-list" role="tablist"></div>
             <span id="terminal-limit-hint" class="terminal-limit-hint" hidden></span>
+            <span id="follow-state" class="follow-state" role="status" hidden></span>
+            <label class="switch terminal-follow" data-i18n-title="follow.title">
+              <input type="checkbox" id="chk-follow-terminal" />
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+              <span class="switch-label" data-i18n="follow.label">跟随终端</span>
+            </label>
             <button id="btn-terminal-new" class="icon-btn terminal-new" data-i18n-title="terminal.new.title" data-i18n-aria="terminal.new" aria-label="新建终端">
               <svg class="ic"><use href="#i-plus"/></svg>
             </button>
@@ -358,6 +364,7 @@
   <script src="ui.js"></script>
   <script src="layout.js"></script>
   <script src="markdown.js"></script>
+  <script src="remote-path.js"></script>
   <script src="connections.js"></script>
   <script src="files.js"></script>
   <script src="ports.js"></script>
