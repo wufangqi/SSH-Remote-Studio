@@ -92,6 +92,8 @@ npm --prefix tauri test                  # renderer + Rust 单元测试（71 项
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（76 项）
 ```
 
+> CI 仅在推送 `tauri-v*` 发布标签或手动触发时运行；日常 PR 请在本地（Windows / Ubuntu / macOS）执行上述验证。发布工作流仍会在三平台重新跑全量测试、打包与安装启动 smoke。
+
 测试使用进程内 SSH 服务（`tauri/test/test-server.js`），无需外部 SSH 服务器；Windows 上 Rust 测试需要 MSVC 工具链。
 
 **Medium Integrity staging（主工作区被 D8050 / Low ACL 阻塞时）**：
