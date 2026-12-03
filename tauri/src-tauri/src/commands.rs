@@ -39,7 +39,7 @@ const DEFAULT_TEXT_READ_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WRITE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BASE64_BYTES: usize = (MAX_WRITE_BYTES + 2) / 3 * 4;
 
-// Remote exec mirrors the Electron baseline (`exec(command, {maxBytes,
+// Remote exec mirrors the legacy baseline (`exec(command, {maxBytes,
 // timeoutMs})`): stdout and stderr share one byte budget, an over-budget
 // command is reported as truncated but keeps draining, and a nonzero exit code
 // is data rather than an error. The caps only bound what one request may ask
@@ -69,7 +69,7 @@ const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
 // removing a connection/tunnel from the registry on a black-holed network.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 // A remote (-R) bind is one SSH global request with no protocol-level deadline.
-// It is bounded like the Electron baseline (remoteRequestTimeoutMs = 5000) so a
+// It is bounded like the legacy baseline (remoteRequestTimeoutMs = 5000) so a
 // silent server cannot keep the command (and the SSH handle) waiting forever.
 const REMOTE_FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -371,7 +371,7 @@ pub struct RemoteForward {
 }
 
 /// Last start failure of one forward. Kept in memory only: a restart starts with
-/// a clean slate, which matches the Electron baseline.
+/// a clean slate, which matches the legacy baseline.
 #[derive(Debug, Clone)]
 pub struct ForwardError {
     pub code: String,
@@ -571,7 +571,7 @@ pub struct ExecResult {
     pub duration_ms: u64,
 }
 
-/// Resolve the per-request exec budget. Omitted values keep the Electron
+/// Resolve the per-request exec budget. Omitted values keep the legacy
 /// defaults; explicit values are clamped into the supported range so a caller
 /// can never disable the cap or ask for an unbounded wait.
 fn exec_limits(max_bytes: Option<usize>, timeout_ms: Option<u64>) -> (usize, u64) {
@@ -4163,7 +4163,7 @@ mod tests {
             exec_limits(Some(usize::MAX), Some(u64::MAX)),
             (EXEC_MAX_BYTES, EXEC_MAX_TIMEOUT_MS)
         );
-        // The Electron baseline defaults and the agreed ceilings.
+        // The legacy baseline defaults and the agreed ceilings.
         assert_eq!(EXEC_DEFAULT_MAX_BYTES, 1024 * 1024);
         assert_eq!(EXEC_DEFAULT_TIMEOUT_MS, 30_000);
         assert_eq!(EXEC_MAX_BYTES, 4 * 1024 * 1024);

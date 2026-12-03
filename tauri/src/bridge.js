@@ -1,5 +1,5 @@
 'use strict';
-// Tauri compatibility layer for the shared Electron renderer. Local (-L),
+// Tauri compatibility layer for the shared renderer. Local (-L),
 // remote (-R) and dynamic SOCKS (-D) forwards, exec and SFTP are served by the
 // backend. Uploads read the picked <input type=file> Files in the renderer and
 // stream 1 MiB chunks; downloads land in the backend download directory instead
