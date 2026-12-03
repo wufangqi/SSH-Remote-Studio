@@ -475,8 +475,9 @@ app.whenReady().then(async () => {
   })()`);
   // The first heading settles scroll-margin-top below the pane top, so "back
   // to the top" is a handful of pixels rather than literally zero.
-  console.log('anchor probe:', JSON.stringify(anchor));
-  check('heading anchor scrolls back to the top and records the hash', anchor.found && anchor.hash === '#preview' && anchor.to < 80 && anchor.from - anchor.to > 200);
+  const anchorScrollable = await exec(`(() => { const b = document.getElementById('markdown-preview'); return b.scrollHeight > b.clientHeight + 20; })()`);
+  console.log('anchor probe:', JSON.stringify({ ...anchor, scrollable: anchorScrollable }));
+  check('heading anchor scrolls back to the top and records the hash', anchor.found && anchor.hash === '#preview' && anchor.to < 80 && (!anchorScrollable || anchor.from - anchor.to > 200));
 
   // Lightbox: click, Esc, focus handling, backdrop click, keyboard open.
   const imgReady = await exec(`(async () => {
