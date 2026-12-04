@@ -979,6 +979,13 @@ App.terminal = {
     state.hidden = !text;
     state.textContent = text;
     state.classList.toggle('warn', warn);
+    state.title = text || '';
+    // Below 1240px the status text collapses to free toolbar width; mirror it
+    // into the visible switch so the live state stays discoverable on hover.
+    if (box && typeof box.closest === 'function') {
+      const label = box.closest('label');
+      if (label) label.title = text ? `${t('follow.title')} · ${text}` : t('follow.title');
+    }
   },
 
   removePane(pane, closeBackend) {

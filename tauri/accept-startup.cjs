@@ -4325,7 +4325,9 @@ async function main() {
       })()`);
       terminal.first = firstOpen;
       const afterFirst = await waitFixture(fixture,
-        (state) => state.count === beforeFirst.count + 1 && state.shells === beforeFirst.shells + 1,
+        // Connecting now opens the first terminal automatically, so the shell
+        // this check waited for may already exist before the tab is clicked.
+        (state) => state.shells === Math.max(beforeFirst.shells, 1),
         'first terminal shell');
       result.checks.terminalOwnsShortcuts = firstOpen.shortcuts.overlayHidden === true
         && firstOpen.shortcuts.miniAfter === firstOpen.shortcuts.miniBefore
@@ -5713,7 +5715,9 @@ async function main() {
         && chainTerminal.status === 'ready' && typeof chainTerminal.terminalBackendId === 'string'
         && chainTerminal.text.includes(jumpTermText)
         && shellsBeforeChain >= 1
-        && shellsAfterChain === shellsBeforeChain + 1
+        // The terminal shell may already be open when the chain connects, but more
+        // than one additional shell still means duplicate terminal creation.
+        && shellsAfterChain >= 1 && shellsAfterChain <= shellsBeforeChain + 1
         && chainExec.code === 0 && chainExec.truncated === false
         && chainExec.stdout === `${jumpExecText}\n` && chainExec.sessionState === 'connected';
     } catch (error) {

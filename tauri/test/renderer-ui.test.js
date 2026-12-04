@@ -97,7 +97,8 @@ function createNode(id = '') {
       this.parent.children = this.parent.children.filter((child) => child !== this);
       this.parent = null;
     },
-    setAttribute() {},
+    attrs: {},
+    setAttribute(key, value) { this.attrs[key] = String(value); },
   };
   // `innerHTML = ''` is the renderer's way to clear a notice; the shim must
   // drop the children as the real DOM does.
@@ -178,7 +179,7 @@ function createRenderer() {
       return modal;
     },
     monitor: { counts: {}, start() {}, tick: async () => {} },
-    files: { ensureRecent: async () => {}, renderRecent() {}, loadRoot: async () => {} },
+    files: { ensureRecent: async () => {}, renderRecent() {}, loadRoot: async () => {}, applyFollowCwd() {} },
     ports: { refresh: async () => {}, render() {}, updateLive() {} },
     mini: { render() {}, enter() {}, drawSpark() {} },
     connections: { refresh: async () => {}, render() {}, setState() {}, setActive: async () => {} },
@@ -2758,4 +2759,284 @@ test('disabling follow cancels an in-flight background cwd sync', async () => {
   await nav;
   assert.equal(listed, '/manual');
   assert.equal(App.state.cwd, '/manual');
+});
+
+// Minimal layout harness: layout.js only needs getElementById, a style sink and
+// localStorage, plus classList that stays in sync with className (the shared
+// shim keeps them separate, which would hide rail-class mistakes).
+function createLayoutRenderer(initial = {}) {
+  const storage = new Map(Object.entries(initial));
+  const nodes = new Map();
+  const rootProps = {};
+  const makeNode = (id) => {
+    const classes = new Set();
+    const node = {
+      id,
+      hidden: false,
+      attrs: {},
+      listeners: {},
+      className: '',
+      style: {},
+      classList: {
+        add(name) { if (!classes.has(name)) { classes.add(name); node.className = [...classes].join(' '); } },
+        remove(name) { if (classes.delete(name)) node.className = [...classes].join(' '); },
+        toggle(name, force) {
+          const on = force === undefined ? !classes.has(name) : !!force;
+          if (on) classes.add(name); else classes.delete(name);
+          node.className = [...classes].join(' ');
+          return on;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      addEventListener(type, handler) { (node.listeners[type] = node.listeners[type] || []).push(handler); },
+      setAttribute(key, value) { node.attrs[key] = String(value); },
+      fire(type, event = {}) { for (const handler of node.listeners[type] || []) handler(event); },
+    };
+    return node;
+  };
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeNode(id));
+    return nodes.get(id);
+  };
+  const documentStub = {
+    documentElement: {
+      dataset: {},
+      style: { setProperty(key, value) { rootProps[key] = value; } },
+    },
+    body: { classList: { toggle() {}, add() {}, remove() {} } },
+    getElementById: (id) => node(id),
+    addEventListener() {},
+  };
+  const sandbox = {
+    console,
+    document: documentStub,
+    localStorage: {
+      getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+      setItem: (key, value) => storage.set(key, String(value)),
+    },
+    App: {},
+  };
+  sandbox.window = sandbox;
+  const context = vm.createContext(sandbox);
+  vm.runInContext(read('layout.js'), context, { filename: 'layout.js' });
+  return { App: sandbox.App, node, storage, rootProps };
+}
+
+test('sidebar collapse keeps a 56px rail instead of hiding the panel', () => {
+  const r = createLayoutRenderer();
+  const sidebar = r.node('sidebar');
+  const resizer = r.node('sidebar-resizer');
+
+  assert.equal(hasClass(sidebar, 'rail'), false);
+  assert.equal(sidebar.hidden, false);
+  assert.equal(resizer.hidden, false);
+
+  r.node('btn-collapse-sidebar').fire('click');
+  assert.equal(r.App.layout.state.sidebarCollapsed, true);
+  assert.equal(hasClass(sidebar, 'rail'), true);
+  assert.equal(sidebar.hidden, false, 'the rail must stay visible');
+  assert.equal(resizer.hidden, true, 'the fixed rail is not resizable');
+  assert.equal(r.storage.get('srs.sidebarCollapsed'), '1');
+  assert.equal(r.node('btn-collapse-sidebar').attrs['aria-expanded'], 'false');
+
+  r.node('btn-expand-sidebar').fire('click');
+  assert.equal(hasClass(sidebar, 'rail'), false);
+  assert.equal(sidebar.hidden, false);
+  assert.equal(resizer.hidden, false);
+  assert.equal(r.storage.get('srs.sidebarCollapsed'), '0');
+  assert.equal(r.node('btn-expand-sidebar').attrs['aria-expanded'], 'true');
+});
+
+test('a persisted collapsed flag restores the rail on startup', () => {
+  const r = createLayoutRenderer({ 'srs.sidebarCollapsed': '1', 'srs.sidebarWidth': '300' });
+  assert.equal(hasClass(r.node('sidebar'), 'rail'), true);
+  assert.equal(r.node('sidebar').hidden, false);
+  assert.equal(r.node('sidebar-resizer').hidden, true);
+  assert.equal(r.rootProps['--sidebar-w'], '300px');
+
+  // Expanding restores the persisted width rather than resetting to the default.
+  r.App.layout.toggleSidebar(false);
+  assert.equal(r.rootProps['--sidebar-w'], '300px');
+  assert.equal(hasClass(r.node('sidebar'), 'rail'), false);
+});
+
+test('connections render rail avatars, tones and accessible names', () => {
+  const r = createRenderer();
+  r.App.state.connections = [
+    { id: 'conn-alpha', name: 'Build Box', username: 'dev', host: 'build.example', port: 2222 },
+    { id: 'conn-beta', username: 'ops', host: 'ops.example', port: 22, jump: [] },
+  ];
+  r.App.state.sessions = { 'conn-alpha': { state: 'connected' } };
+  r.App.connections.render();
+
+  const [first, second] = r.node('conn-list').children;
+  const avatar = first.children[0];
+  assert.ok(hasClass(avatar, 'conn-avatar'), 'avatar leads every row');
+  assert.equal(avatar.textContent, 'B');
+  assert.match(avatar.className, /tone-[0-5]/);
+  assert.match(first.title, /Build Box · dev@build\.example:2222/);
+  assert.equal(first['aria-label'], 'Build Box, dev@build.example:2222');
+  assert.equal(first.tabindex, '0');
+
+  // Unnamed profiles fall back to the login name for the initial.
+  assert.equal(second.children[0].textContent, 'O');
+});
+
+test('terminal is the first and default tab, and activation lands there', async () => {
+  const html = read('index.html');
+  const order = [...html.matchAll(/data-tab="([a-z]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(order, ['terminal', 'files', 'ports']);
+  assert.match(html, /class="tab active" data-tab="terminal"/);
+  assert.match(html, /<section id="view-terminal" class="view">/);
+  assert.match(html, /<section id="view-files" class="view" hidden>/);
+
+  const r = createRenderer();
+  const terminalView = r.node('view-terminal');
+  const filesView = r.node('view-files');
+  r.App.switchTab('terminal');
+  assert.equal(terminalView.hidden, false);
+  assert.equal(filesView.hidden, true);
+  // Explicit file navigation from terminal links must still win.
+  r.App.switchTab('files');
+  assert.equal(filesView.hidden, false);
+  assert.equal(terminalView.hidden, true);
+
+  r.App.state.connections = [{ id: 'conn-1', name: 'Box', username: 'u', host: 'h', port: 22 }];
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  await r.App.connections.setActive('conn-1');
+  assert.equal(r.node('workspace').hidden, false);
+  assert.equal(terminalView.hidden, false, 'activation defaults to the terminal');
+});
+
+test('application menu opens from both triggers, lists themes and syncs aria-expanded', () => {
+  const r = createRenderer();
+  const press = (node, type = 'click') => {
+    for (const handler of node.listeners[type] || []) handler({ stopPropagation() {}, target: node });
+  };
+  const menu = r.node('app-menu');
+  const footerTrigger = r.node('app-menu-btn');
+  const railTrigger = r.node('app-menu-btn-rail');
+  const themeMenu = r.node('theme-menu');
+
+  // The shim does not parse HTML attributes; mirror hidden on both layers.
+  menu.hidden = true;
+  themeMenu.hidden = true;
+  assert.equal(menu.hidden, true);
+  assert.equal(themeMenu.hidden, true);
+
+  press(footerTrigger);
+  assert.equal(menu.hidden, false);
+  assert.equal(footerTrigger.attrs['aria-expanded'], 'true');
+  assert.equal(railTrigger.attrs['aria-expanded'], 'false');
+  assert.equal(themeMenu.hidden, false, 'opening the menu reveals the theme choices');
+  assert.equal(themeMenu.children.length, 4);
+  assert.match(themeMenu.children[0].className, /theme-option/);
+
+  press(footerTrigger);
+  assert.equal(menu.hidden, true);
+  assert.equal(footerTrigger.attrs['aria-expanded'], 'false');
+
+  // The rail trigger opens the same body-level menu and owns the expanded flag.
+  press(railTrigger);
+  assert.equal(menu.hidden, false);
+  assert.equal(railTrigger.attrs['aria-expanded'], 'true');
+  assert.equal(footerTrigger.attrs['aria-expanded'], 'false');
+
+  // The theme row collapses just the theme list, not the whole menu.
+  press(r.node('theme-btn'));
+  assert.equal(themeMenu.hidden, true);
+  assert.equal(menu.hidden, false);
+  press(r.node('theme-btn'));
+  assert.equal(themeMenu.hidden, false);
+});
+
+test('application menu owns theme, language, mini and version; follow moved to files', () => {
+  const html = read('index.html');
+  assert.doesNotMatch(html, /id="topbar"/);
+  assert.doesNotMatch(html, /id="brand-version"/);
+  assert.doesNotMatch(html, /style="/);
+
+  const menuStart = html.indexOf('id="app-menu"');
+  assert.ok(menuStart > 0, 'body-level application menu exists');
+  const menu = html.slice(menuStart, html.indexOf('id="mini"', menuStart));
+  for (const id of ['theme-btn', 'theme-menu', 'theme-swatch', 'theme-name', 'lang-switch', 'btn-mini', 'app-version']) {
+    assert.ok(menu.includes('id="' + id + '"'), id + ' lives in the application menu');
+  }
+  assert.match(menu, /id="lang-switch"[\s\S]*data-lang="zh"[\s\S]*data-lang="en"/);
+
+  // Both triggers: expanded footer and rail footer.
+  assert.match(html, /id="app-menu-btn"[\s\S]*aria-haspopup="menu"/);
+  assert.match(html, /id="app-menu-btn-rail"[\s\S]*aria-haspopup="menu"/);
+  assert.match(html, /id="btn-add-conn-rail"/);
+  assert.match(html, /id="btn-import-sshconfig-rail"/);
+
+  // Menu keyboard/ARIA contract: theme row controls the list, mini is a menu
+  // item, language buttons are radio items with a synced checked state.
+  assert.match(menu, /id="theme-btn"[^>]*aria-haspopup="menu"[^>]*aria-controls="theme-menu"/);
+  assert.match(menu, /id="btn-mini"[^>]*role="menuitem"/);
+  assert.match(menu, /data-lang="zh"[^>]*role="menuitemradio"[^>]*aria-checked/);
+  assert.match(menu, /data-lang="en"[^>]*role="menuitemradio"[^>]*aria-checked/);
+
+  const toolbarStart = html.indexOf('id="files-toolbar"');
+  const toolbarEnd = html.indexOf('id="upload-input"', toolbarStart);
+  const toolbar = html.slice(toolbarStart, toolbarEnd);
+  assert.ok(toolbar.includes('id="follow-state"'));
+  assert.ok(toolbar.includes('id="chk-follow-terminal"'));
+
+  const tabsStart = html.indexOf('id="terminal-tabs"');
+  const tabsEnd = html.indexOf('id="terminal-host"', tabsStart);
+  const terminalTabs = html.slice(tabsStart, tabsEnd);
+  assert.equal(terminalTabs.includes('chk-follow-terminal'), false);
+  assert.equal(terminalTabs.includes('follow-state'), false);
+});
+
+test('openRecent shows the files page before opening a file on another host', async () => {
+  const { files, App, node } = filesSandbox();
+  const tabs = [];
+  App.switchTab = (name) => {
+    tabs.push(name);
+    if (name === 'files') node('view-files').hidden = false;
+    if (name === 'terminal') node('view-files').hidden = true;
+  };
+  App.state.activeId = 'conn-a';
+  App.state.connections = [{ id: 'conn-b', name: 'B', username: 'u', host: 'h', port: 22 }];
+  App.state.sessions = {};
+  App.connections = {
+    connect: async (id) => {
+      App.state.activeId = id;
+      App.state.sessions[id] = { state: 'connected' };
+    },
+    setActive: async (id) => { App.state.activeId = id; },
+  };
+  let opened = null;
+  files.openFile = async (entry) => { opened = entry; };
+  files.revealInTree = async () => {};
+
+  await files.openRecent({ connId: 'conn-b', path: '/srv/app.log', name: 'app.log' });
+
+  assert.equal(App.state.activeId, 'conn-b');
+  assert.deepEqual(tabs, ['files'], 'the files tab is selected before opening');
+  assert.equal(node('view-files').hidden, false);
+  assert.equal(opened && opened.path, '/srv/app.log');
+});
+
+test('connection row keyboard handler ignores keys from its edit/delete buttons', () => {
+  const r = createRenderer();
+  r.App.state.connections = [{ id: 'conn-1', name: 'Box', username: 'u', host: 'h', port: 22 }];
+  r.App.state.sessions = {};
+  r.App.connections.render();
+
+  const item = r.node('conn-list').children[0];
+  const actions = item.children.filter((child) => hasClass(child, 'conn-actions'))[0];
+  const calls = [];
+  r.App.connections.onItemClick = (id) => calls.push(id);
+  const press = (target, key = 'Enter') => {
+    item.listeners.keydown[0]({ target, key, preventDefault() {} });
+  };
+
+  press(actions.children[0]);
+  press(actions.children[1], ' ');
+  assert.deepEqual(calls, [], 'button keys must not activate the row');
+  press(item, ' ');
+  assert.deepEqual(calls, ['conn-1']);
 });

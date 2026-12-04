@@ -45,37 +45,9 @@
     <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 7 5 5-5 5M12.5 17.5H19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-server" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="3.5" y="13" width="17" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="7" cy="7.5" r="1.1" fill="currentColor"/><circle cx="7" cy="16.5" r="1.1" fill="currentColor"/></symbol>
     <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9 4.5v15" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
     <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.8 12s3.3-6 9.2-6 9.2 6 9.2 6-3.3 6-9.2 6-9.2-6-9.2-6Z" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="12" r="2.7" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
   </svg>
-
-  <header id="topbar">
-    <button id="btn-toggle-sidebar" class="icon-btn" data-i18n-title="sidebar.toggle"><svg class="ic"><use href="#i-sidebar"/></svg></button>
-    <div class="brand">
-      <span class="brand-mark"><svg class="ic"><use href="#i-logo"/></svg></span>
-      <span class="brand-name">SSH Remote Studio</span>
-      <span id="brand-version" class="ver-chip"></span>
-    </div>
-    <span class="spacer"></span>
-    <div class="topbar-controls">
-      <div id="theme-picker" class="picker">
-        <button id="theme-btn" class="top-btn" data-i18n-title="theme.title" aria-haspopup="true">
-          <svg class="ic"><use href="#i-palette"/></svg>
-          <span id="theme-swatch" class="swatch"></span>
-          <span id="theme-name" class="top-btn-label"></span>
-          <svg class="ic ic-chev"><use href="#i-chevron"/></svg>
-        </button>
-        <div id="theme-menu" class="picker-menu" hidden role="menu"></div>
-      </div>
-      <div id="lang-switch" class="seg" role="group" data-i18n-aria="lang.title">
-        <button class="seg-btn" data-lang="zh">中文</button>
-        <button class="seg-btn" data-lang="en">EN</button>
-      </div>
-      <button id="btn-mini" class="top-btn accent" data-i18n-title="mini.button">
-        <svg class="ic"><use href="#i-pip"/></svg>
-        <span class="top-btn-label" data-i18n="mini.button">小窗模式</span>
-      </button>
-    </div>
-  </header>
 
   <div id="app">
     <aside id="sidebar">
@@ -86,11 +58,20 @@
           <button id="btn-add-conn" class="icon-btn" data-i18n-title="sidebar.new"><svg class="ic"><use href="#i-plus"/></svg></button>
           <button id="btn-collapse-sidebar" class="icon-btn" data-i18n-title="sidebar.collapse"><svg class="ic rot180"><use href="#i-chev-r"/></svg></button>
         </div>
+        <button id="btn-expand-sidebar" class="icon-btn" data-i18n-title="sidebar.expand" data-i18n-aria="sidebar.expand"><svg class="ic"><use href="#i-chev-r"/></svg></button>
       </div>
       <ul id="conn-list"></ul>
       <div class="sidebar-footer">
-        <span id="app-version"></span>
+        <button id="app-menu-btn" class="footer-menu-btn menu-trigger" aria-haspopup="menu" aria-expanded="false" data-i18n-title="menu.title">
+          <svg class="ic"><use href="#i-menu"/></svg>
+          <span data-i18n="menu.open">菜单</span>
+        </button>
         <span id="enc-state" class="enc-chip"></span>
+      </div>
+      <div class="sidebar-rail-foot">
+        <button id="btn-add-conn-rail" class="icon-btn" data-i18n-title="sidebar.new" data-i18n-aria="sidebar.new"><svg class="ic"><use href="#i-plus"/></svg></button>
+        <button id="btn-import-sshconfig-rail" class="icon-btn" data-i18n-title="sidebar.import" data-i18n-aria="sidebar.import"><svg class="ic"><use href="#i-server"/></svg></button>
+        <button id="app-menu-btn-rail" class="icon-btn menu-trigger" aria-haspopup="menu" aria-expanded="false" data-i18n-title="menu.title" data-i18n-aria="menu.title"><svg class="ic"><use href="#i-menu"/></svg></button>
       </div>
     </aside>
 
@@ -138,9 +119,9 @@
 
       <div id="workspace" hidden>
         <div id="tabbar">
-          <button class="tab active" data-tab="files"><svg class="ic"><use href="#i-folder"/></svg><span data-i18n="tab.files">文件</span></button>
+          <button class="tab active" data-tab="terminal"><svg class="ic"><use href="#i-terminal"/></svg><span data-i18n="tab.terminal">终端</span></button>
+          <button class="tab" data-tab="files"><svg class="ic"><use href="#i-folder"/></svg><span data-i18n="tab.files">文件</span></button>
           <button class="tab" data-tab="ports"><svg class="ic"><use href="#i-plug"/></svg><span data-i18n="tab.ports">端口转发</span><span id="port-count" class="badge" hidden>0</span></button>
-          <button class="tab" data-tab="terminal"><svg class="ic"><use href="#i-terminal"/></svg><span data-i18n="tab.terminal">终端</span></button>
           <div class="tabbar-right">
             <span id="conn-label" class="conn-label"></span>
             <span id="conn-state" class="state-dot"></span>
@@ -153,7 +134,7 @@
           <button id="btn-reconnect-now" class="ghost small" data-i18n="reconnect.now">立即重连</button>
         </div>
 
-        <section id="view-files" class="view">
+        <section id="view-files" class="view" hidden>
           <div id="files-toolbar">
             <button id="btn-toggle-tree" class="icon-btn" data-i18n-title="files.toggleTree"><svg class="ic"><use href="#i-sidebar"/></svg></button>
             <span class="toolbar-sep"></span>
@@ -168,6 +149,14 @@
             <button id="btn-download" class="ghost small" data-i18n-title="files.download.title"><svg class="ic"><use href="#i-download"/></svg><span data-i18n="files.download">下载</span></button>
             <button id="btn-rename" class="ghost small" data-i18n-title="files.rename.title"><svg class="ic"><use href="#i-tag"/></svg><span data-i18n="files.rename">改名</span></button>
             <button id="btn-delete" class="ghost small danger" data-i18n-title="files.delete.title"><svg class="ic"><use href="#i-trash"/></svg><span data-i18n="files.delete">删除</span></button>
+            <span class="follow-group">
+              <span id="follow-state" class="follow-state" role="status" hidden></span>
+              <label class="switch terminal-follow" data-i18n-title="follow.title">
+                <input type="checkbox" id="chk-follow-terminal" />
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+                <span class="switch-label follow-label" data-i18n="follow.label">跟随终端</span>
+              </label>
+            </span>
             <input id="upload-input" type="file" multiple hidden aria-hidden="true" tabindex="-1" />
           </div>
           <div id="upload-progress" class="upload-progress" role="status" hidden>
@@ -245,16 +234,10 @@
           </div>
         </section>
 
-        <section id="view-terminal" class="view" hidden>
+        <section id="view-terminal" class="view">
           <div id="terminal-tabs" class="terminal-tabs" hidden>
             <div id="terminal-tab-list" class="terminal-tab-list" role="tablist"></div>
             <span id="terminal-limit-hint" class="terminal-limit-hint" hidden></span>
-            <span id="follow-state" class="follow-state" role="status" hidden></span>
-            <label class="switch terminal-follow" data-i18n-title="follow.title">
-              <input type="checkbox" id="chk-follow-terminal" />
-              <span class="switch-track"><span class="switch-thumb"></span></span>
-              <span class="switch-label" data-i18n="follow.label">跟随终端</span>
-            </label>
             <button id="btn-terminal-new" class="icon-btn terminal-new" data-i18n-title="terminal.new.title" data-i18n-aria="terminal.new" aria-label="新建终端">
               <svg class="ic"><use href="#i-plus"/></svg>
             </button>
@@ -277,6 +260,38 @@
     <span id="status-text">就绪</span>
     <span class="spacer"></span>
     <span id="status-right"></span>
+  </div>
+
+  <!-- Application menu: settings that used to live in the second app bar.
+       Body-level so it can drop up/right from the sidebar footer or rail. -->
+  <div id="app-menu" class="app-menu" role="menu" hidden data-i18n-aria="menu.title">
+    <div id="theme-picker" class="menu-section">
+      <button id="theme-btn" class="menu-row" aria-haspopup="menu" aria-controls="theme-menu" aria-expanded="true" data-i18n-title="theme.title">
+        <svg class="ic"><use href="#i-palette"/></svg>
+        <span id="theme-swatch" class="swatch"></span>
+        <span id="theme-name" class="menu-row-label"></span>
+        <svg class="ic ic-chev"><use href="#i-chevron"/></svg>
+      </button>
+      <div id="theme-menu" class="menu-themes"></div>
+    </div>
+    <div class="menu-sep"></div>
+    <div class="menu-section">
+      <div class="menu-label" data-i18n="lang.title">语言</div>
+      <div id="lang-switch" class="seg menu-lang" role="group" data-i18n-aria="lang.title">
+        <button class="seg-btn" data-lang="zh" role="menuitemradio" aria-checked="false">中文</button>
+        <button class="seg-btn" data-lang="en" role="menuitemradio" aria-checked="false">EN</button>
+      </div>
+    </div>
+    <div class="menu-sep"></div>
+    <button id="btn-mini" class="menu-row" role="menuitem" data-i18n-title="mini.button">
+      <svg class="ic"><use href="#i-pip"/></svg>
+      <span class="menu-row-label" data-i18n="mini.button">小窗模式</span>
+    </button>
+    <div class="menu-sep"></div>
+    <div class="menu-about">
+      <span data-i18n="menu.about">关于</span>
+      <span id="app-version" class="ver-chip"></span>
+    </div>
   </div>
 
   <!-- ===== Mini mode: always-on-top tunnel monitor ===== -->

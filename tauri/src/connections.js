@@ -11,6 +11,21 @@ App.connections = {
     this.render();
   },
 
+  // Rail avatar helpers. The backend profile has no colour/avatar field, so a
+  // stable per-id palette index and the first letter of the display name are
+  // derived locally (no schema change).
+  tone(id) {
+    let hash = 0;
+    for (const ch of String(id || '')) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+    return hash % 6;
+  },
+
+  initial(c) {
+    const source = String((c && (c.name || c.username || c.host)) || '?').trim();
+    const first = Array.from(source)[0];
+    return first ? first.toUpperCase() : '?';
+  },
+
   render() {
     const list = $('#conn-list');
     list.innerHTML = '';
@@ -25,11 +40,25 @@ App.connections = {
       const reconnecting = session.reconnect && ['waiting', 'connecting'].includes(session.reconnect.state);
       const dotClass = st === 'connected' ? 'connected' : st === 'connecting' || reconnecting ? 'connecting' : st === 'error' ? 'error' : '';
       const nFwd = counts[c.id] || 0;
+      const name = c.name || `${c.username}@${c.host}`;
+      const endpoint = `${c.username}@${c.host}:${c.port}`;
       const item = el('li', {
         class: 'conn-item' + (App.state.activeId === c.id ? ' active' : ''),
         'data-conn-id': c.id,
+        title: `${name} · ${endpoint}`,
+        'aria-label': `${name}, ${endpoint}`,
+        tabindex: '0',
         onclick: () => this.onItemClick(c.id),
+        onkeydown: (e) => {
+          // Only the row itself activates; keys bubbling from the edit/delete
+          // buttons must not connect or switch the host.
+          if (e.target !== item) return;
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          e.preventDefault();
+          this.onItemClick(c.id);
+        },
       },
+        el('span', { class: 'conn-avatar tone-' + this.tone(c.id), 'aria-hidden': 'true' }, this.initial(c)),
         el('span', { class: 'dot ' + dotClass }),
         el('div', { class: 'conn-meta' },
           el('div', { class: 'conn-name' }, c.name || `${c.username}@${c.host}`),
@@ -99,6 +128,10 @@ App.connections = {
     const c = App.state.connections.find((x) => x.id === id);
     $('#welcome').hidden = true;
     $('#workspace').hidden = false;
+    // Terminal is the primary pane: activating a host lands there so the first
+    // terminal is created for it. Explicit switchTab('files') callers (link
+    // navigation, tree) are unaffected.
+    if (App.switchTab) App.switchTab('terminal');
     $('#conn-label').textContent = c ? `${c.username}@${c.host}:${c.port}` : id;
     const st = (App.state.sessions[id] && App.state.sessions[id].state) || 'connected';
     $('#conn-state').className = 'state-dot ' + (st === 'connected' ? 'connected' : '');
