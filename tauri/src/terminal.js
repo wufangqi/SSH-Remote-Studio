@@ -108,6 +108,23 @@ App.terminal = {
     return connectionId === this.LOCAL_HOST;
   },
 
+  // Ownership check for link/follow work. Local panes never rely on activeId
+  // (that field stays SSH-only); the files target must still be local.
+  hostIdActive(connectionId) {
+    if (!connectionId) return false;
+    if (this.isLocal(connectionId)) {
+      return App.state.localActive === true
+        && !!(App.files && App.files.targetId && App.files.targetId() === 'local');
+    }
+    return App.state.localActive !== true && App.state.activeId === connectionId;
+  },
+
+  hostActive(pane) {
+    return !!pane
+      && this.panes.get(pane.localId) === pane
+      && this.hostIdActive(pane.hostId);
+  },
+
   // Workspace owner: the local view wins while localActive, otherwise the
   // active SSH id. `App.state.activeId` stays SSH-only.
   currentHostId() {
@@ -605,16 +622,21 @@ App.terminal = {
       if (pane.status !== 'ready' || !pane.backendId) return;
       window.api.terminal.resize(pane.backendId, cols, rows).catch(() => {});
     });
+    if (typeof term.attachCustomKeyEventHandler === 'function') {
+      term.attachCustomKeyEventHandler((event) => this.handleTerminalCopyKey(pane, event));
+    }
     pane.term = term;
     pane.fit = fit;
     // OSC 7 is emitted by the local PowerShell prompt hook too, so follow works
-    // for both providers. Local paths stay non-clickable and the SSH shell
-    // integration probe never runs for the local PTY.
+    // for both providers. Link providers are installed for both; extraction
+    // differs (local supports Windows drive paths). The SSH shell integration
+    // probe never runs for the local PTY.
     this.bindOsc7(pane);
     if (!this.isLocal(pane.hostId)) {
       this.bindFileLinks(pane);
       this.bindIntegrationRetry(pane);
     } else {
+      this.bindFileLinks(pane);
       const platform = (App.state.appInfo && App.state.appInfo.platform) || '';
       if (platform && !/^win/i.test(platform)) {
         // Unix/macOS local shells have no hook yet: say so instead of probing.
@@ -625,6 +647,75 @@ App.terminal = {
       }
     }
     this.observe();
+  },
+
+  // ---------- copy selection ----------
+  // Returns false to stop xterm from sending the key to the shell.
+  handleTerminalCopyKey(pane, event) {
+    if (!pane || !pane.term || !event) return true;
+    const key = String(event.key || '').toLowerCase();
+    const hasSelection = typeof pane.term.hasSelection === 'function' && pane.term.hasSelection();
+    const ctrlC = event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey && key === 'c';
+    if (ctrlC && !hasSelection) return true; // plain Ctrl+C stays SIGINT
+    const copyShortcut = (event.ctrlKey && event.shiftKey && key === 'c')
+      || (event.metaKey && !event.ctrlKey && key === 'c')
+      || (event.ctrlKey && key === 'insert')
+      || (ctrlC && hasSelection);
+    if (!copyShortcut) return true;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    if (hasSelection) this.copyTerminalSelection(pane);
+    return false;
+  },
+
+  // CSP-safe fallback: select the offscreen container with a Range instead of
+  // textarea.select(), so xterm keeps focus and does not rewrite inline styles.
+  copyTextWithSelection(text) {
+    let box = null;
+    let selection = null;
+    try {
+      box = document.createElement('div');
+      box.className = 'terminal-copy-buffer';
+      box.textContent = text;
+      document.body.append(box);
+      selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+      if (!selection || typeof document.createRange !== 'function') {
+        box.remove();
+        return false;
+      }
+      const range = document.createRange();
+      range.selectNodeContents(box);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+      selection.removeAllRanges();
+      box.remove();
+      return !!ok;
+    } catch {
+      try { if (selection) selection.removeAllRanges(); } catch { /* ignore */ }
+      try { if (box) box.remove(); } catch { /* ignore */ }
+      return false;
+    }
+  },
+
+  copyTerminalSelection(pane) {
+    let text = '';
+    try { text = pane.term && pane.term.getSelection ? pane.term.getSelection() : ''; }
+    catch { text = ''; }
+    if (!text) return;
+    const failed = () => {
+      if (App.toast) App.toast(t('terminal.copyFailed'), { type: 'error', timeout: 3200 });
+    };
+    const fallback = () => {
+      if (!this.copyTextWithSelection(text)) failed();
+    };
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard
+        && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(text).catch(fallback);
+        return;
+      }
+    } catch { /* fall through to execCommand */ }
+    fallback();
   },
 
   // ---------- M0: shell integration / OSC 7 ----------
@@ -908,7 +999,10 @@ App.terminal = {
           // xterm passes a 1-based buffer line; getLine() is 0-based.
           const line = pane.term.buffer.active.getLine(bufferLineNumber - 1);
           if (!line) { callback(undefined); return; }
-          const hits = window.RemotePath.extract(line.translateToString(true));
+          const lineText = line.translateToString(true);
+          const hits = (this.isLocal(pane.hostId) && window.RemotePath.extractLocal)
+            ? window.RemotePath.extractLocal(lineText)
+            : window.RemotePath.extract(lineText);
           if (!hits.length) { callback(undefined); return; }
           const links = [];
           for (const hit of hits) {
@@ -944,15 +1038,33 @@ App.terminal = {
     let home = null;
     try { home = await App.files.homePath(connectionId); } catch { home = null; }
     // A slow home lookup must not be used after the user switched hosts.
-    if (App.state.activeId !== connectionId) return null;
+    if (!this.hostIdActive(connectionId)) return null;
     if (home) this._homeCache.set(connectionId, { path: home, at: Date.now() });
     return home;
   },
 
   async resolveRemotePath(pane, raw) {
-    if (!window.RemotePath || !pane || App.state.activeId !== pane.hostId) return null;
+    if (!window.RemotePath || !pane || !this.hostActive(pane)) return null;
     const value = String(raw == null ? '' : raw).trim();
     if (!value) return null;
+    const local = this.isLocal(pane.hostId);
+    if (local && window.RemotePath.resolveLocal) {
+      const platform = (App.state.appInfo && App.state.appInfo.platform) || '';
+      const windows = /^win/i.test(platform);
+      const needsHome = value === '~' || value.startsWith('~/') || value.startsWith('~\\')
+        || !pane.remoteCwd;
+      let home = null;
+      if (needsHome) {
+        home = await this.homeFor(this.LOCAL_HOST);
+        if (!this.hostActive(pane)) return null;
+        if (!home) return null;
+      }
+      return window.RemotePath.resolveLocal(value, {
+        cwd: pane.remoteCwd || null,
+        home,
+        windows,
+      });
+    }
     const relative = !value.startsWith('/') && value !== '~' && !value.startsWith('~/');
     // A relative token cannot be resolved without the shell's PWD; the file
     // page cwd belongs to a different navigation context.
@@ -963,41 +1075,45 @@ App.terminal = {
     let home = null;
     if (value === '~' || value.startsWith('~/')) {
       home = await this.homeFor(pane.hostId);
-      if (App.state.activeId !== pane.hostId) return null;
+      if (!this.hostActive(pane)) return null;
       if (!home) return null;
     }
     return window.RemotePath.resolve(value, { cwd: pane.remoteCwd || null, home });
   },
 
   async statCached(pane, path) {
-    if (!pane || App.state.activeId !== pane.hostId || this.panes.get(pane.localId) !== pane) return null;
+    if (!this.hostActive(pane)) return null;
     if (pane.statCache) {
       const hit = pane.statCache.get(path);
       if (hit) return hit;
     }
     const info = await window.api.fs.stat(pane.hostId, path);
-    // The connection may have changed while SFTP was in flight.
-    if (App.state.activeId !== pane.hostId || this.panes.get(pane.localId) !== pane) return null;
+    // The target may have changed while the stat was in flight.
+    if (!this.hostActive(pane)) return null;
     if (pane.statCache && info) pane.statCache.set(path, info);
     return info;
   },
 
   async openRemotePath(pane, raw) {
     const connId = pane && pane.hostId;
-    if (!App.files || !pane || App.state.activeId !== connId || this.panes.get(pane.localId) !== pane) return;
+    if (!App.files || !this.hostActive(pane)) return;
     let abs;
     try { abs = await this.resolveRemotePath(pane, raw); } catch { return; }
-    if (!abs || App.state.activeId !== connId || this.panes.get(pane.localId) !== pane) return;
+    if (!abs || !this.hostActive(pane)) return;
     let info;
     try { info = await this.statCached(pane, abs); } catch { return; }
-    if (!info || App.state.activeId !== connId || this.panes.get(pane.localId) !== pane) return;
+    if (!info || !this.hostActive(pane)) return;
+    if (this.isLocal(pane.hostId) && App.files.ensureLocal) {
+      await App.files.ensureLocal();
+      if (!this.hostActive(pane)) return;
+    }
     // Opening a path is an explicit navigation: suspend the background sync
     // first so the files-tab cwd application cannot race this target.
     if (App.files.suspendFollow) App.files.suspendFollow(abs);
     if (App.switchTab) App.switchTab('files');
     if (info.type === 'dir') {
       const ok = await App.files.setCwd(abs, { follow: false, reveal: false, connId });
-      if (ok && App.state.activeId === connId && typeof App.files.focusCwd === 'function') {
+      if (ok && this.hostActive(pane) && typeof App.files.focusCwd === 'function') {
         App.files.focusCwd();
       }
       return;

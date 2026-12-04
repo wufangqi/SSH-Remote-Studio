@@ -107,6 +107,7 @@
       'terminal.exit.code': '退出码 {code}',
       'terminal.exit.signal': '信号 {signal}',
       'terminal.reopen': '重新打开',
+      'terminal.copyFailed': '复制终端内容失败',
 
       // files toolbar
       'files.home': '主目录',
@@ -604,6 +605,7 @@
       'terminal.exit.code': 'exit {code}',
       'terminal.exit.signal': 'signal {signal}',
       'terminal.reopen': 'Reopen',
+      'terminal.copyFailed': 'Could not copy the terminal selection',
 
       'files.home': 'Home directory',
       'files.toggleTree': 'Show/hide file tree',
