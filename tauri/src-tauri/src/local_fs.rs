@@ -566,9 +566,19 @@ pub fn local_fs_list(path: &str) -> Result<Vec<SftpEntry>, String> {
     let (_, native) = virtual_to_native(path)?;
     let mut entries = Vec::new();
     for entry in fs::read_dir(&native).map_err(|error| io_error("list", &native, error))? {
-        let entry = entry.map_err(|error| io_error("list", &native, error))?;
+        // One malformed/reserved entry must not fail the whole directory. A
+        // `nul` file created through a WSL/extended path is the common case:
+        // lstat on the normal spelling hits the NUL device and returns os
+        // error 1. Skip only that entry; real listing/read errors still fail.
+        let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
-        entries.push(local_entry(&entry.path(), name)?);
+        if reserved_windows_name(&name) {
+            continue;
+        }
+        match local_entry(&entry.path(), name) {
+            Ok(item) => entries.push(item),
+            Err(_) => continue,
+        }
     }
     sort_entries(&mut entries);
     Ok(entries)
@@ -777,14 +787,14 @@ fn rollback_rename(temp: &Path, original: &Path) {
     }
 }
 
-/// Move source aside, then replace the destination without ever deleting the
-/// destination before the source is safe. Used for overwrite and case-only
-/// renames. The destination must not be a directory.
 #[cfg(test)]
 thread_local! {
     static FORCE_RENAME_FAILURE: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
+/// Move source aside, then replace the destination without ever deleting the
+/// destination before the source is safe. Used for overwrite and case-only
+/// renames. The destination must not be a directory.
 fn rename_via_temp(
     old_native: &Path,
     new_native: &Path,
@@ -1800,6 +1810,30 @@ mod tests {
         let file = format!("{}/a\\b.txt", temp.virtual_path());
         local_fs_write(&file, &write_base64("slash"), None, None).unwrap();
         assert_eq!(read_text(&file), "slash");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_skips_reserved_or_unstattable_entries() {
+        let temp = TempDir::new("list-tolerance");
+        fs::write(temp.0.join("other.txt"), b"other").unwrap();
+        fs::write(temp.0.join("CONSOLE.txt"), b"console").unwrap();
+        fs::write(temp.0.join("COM10"), b"com10").unwrap();
+        let nul = PathBuf::from(format!(r"\\?\{}\nul", temp.0.display()));
+        match fs::File::create(&nul) {
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("skipping reserved-entry listing test: {error}");
+                return;
+            }
+        }
+        let entries = local_fs_list(&temp.virtual_path()).expect("listing must tolerate nul");
+        let names: Vec<String> = entries.into_iter().map(|entry| entry.name).collect();
+        for name in ["other.txt", "CONSOLE.txt", "COM10"] {
+            assert!(names.iter().any(|entry| entry == name), "{name} missing: {names:?}");
+        }
+        assert!(!names.iter().any(|entry| entry.eq_ignore_ascii_case("nul")), "{names:?}");
+        let _ = fs::remove_file(&nul);
     }
 
     #[cfg(unix)]

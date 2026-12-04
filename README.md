@@ -89,8 +89,8 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 86 项
-npm --prefix tauri test                  # renderer 86 + Rust 单元测试 103 项（1 ignored）
+npm --prefix tauri run test:renderer     # renderer 92 项
+npm --prefix tauri test                  # renderer 92 + Rust 单元测试 104 项（1 ignored）
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（76 项）
 # 本机 PTY 真实 smoke（ignored，默认不跑；Windows 发布前手动执行）：
 cargo test --manifest-path tauri/src-tauri/Cargo.toml --lib smoke_local_pty_roundtrip -- --ignored
@@ -143,8 +143,8 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 检查 | 结果 |
 |---|---|
 | 契约测试 | 4/4 |
-| renderer 单元测试 | 86/86 |
-| Rust 单元测试 | 103/103（staging + pinned MSVC；1 个真实 PTY smoke ignored） |
+| renderer 单元测试 | 92/92 |
+| Rust 单元测试 | 104/104（staging + pinned MSVC；1 个真实 PTY smoke ignored） |
 | 真实 SSH/SFTP/PTY smoke | 76/76，`status: pass` |
 | 真实 WebView2 启动验收 | 108/108，`exceptions`/console error/`cdpErrors` 均为 0 |
 | 构建 | release + NSIS；7z payload 校验通过 |

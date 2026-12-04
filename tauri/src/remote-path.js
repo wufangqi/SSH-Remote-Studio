@@ -118,6 +118,60 @@
     return hits;
   }
 
+  // Local-terminal link candidates. This is deliberately separate from
+  // extract(): SSH terminals must keep ignoring Windows drive paths, while a
+  // local PowerShell pane needs them. POSIX/relative tokens reuse the remote
+  // scanner; Windows drive tokens are added on top.
+  const WINDOWS_CANDIDATE = /(^|[\s"'`(\[{<])((?:[A-Za-z]:[\\/]|\.{1,2}[\\/])[^\s"'`<>|]*)/g;
+
+  function extractLocal(text) {
+    const input = String(text == null ? '' : text);
+    const hits = extract(input);
+    const seen = new Set(hits.map((hit) => hit.index));
+    let match;
+    WINDOWS_CANDIDATE.lastIndex = 0;
+    while ((match = WINDOWS_CANDIDATE.exec(input)) !== null) {
+      const prefix = match[1] || '';
+      const start = match.index + prefix.length;
+      const cleaned = cleanToken(match[2]);
+      if (!cleaned.text || seen.has(start)) continue;
+      // A second slash/backslash is a UNC or device path, not a local file.
+      if (/^[\\/]{2}/.test(cleaned.text)) continue;
+      if (CONTROL.test(cleaned.text)) continue;
+      seen.add(start);
+      hits.push({
+        text: cleaned.text,
+        index: start,
+        end: start + cleaned.text.length,
+        dir: /[\\/]$/.test(cleaned.text),
+        line: cleaned.line,
+        column: cleaned.column,
+      });
+    }
+    hits.sort((left, right) => left.index - right.index);
+    return hits;
+  }
+
+  // Resolve a local candidate to the backend's virtual POSIX path.
+  function resolveLocal(candidate, options = {}) {
+    let value = String(candidate == null ? '' : candidate).trim();
+    if (!value) return null;
+    if (value.startsWith('\\\\')) return null; // UNC / verbatim device
+    const windows = options.windows === true;
+    if (windows) value = value.replace(/\\/g, '/');
+    if (/^[A-Za-z]:\//.test(value)) return normalize('/' + value);
+    if (value === '~' || value.startsWith('~/')) {
+      const home = options.home;
+      if (!home) return null;
+      value = value === '~' ? home : String(home).replace(/\/+$/, '') + value.slice(1);
+      return normalize(value);
+    }
+    if (value.startsWith('/')) return normalize(value);
+    const base = options.cwd || options.home;
+    if (!base) return null;
+    return normalize(String(base).replace(/\/+$/, '') + '/' + value);
+  }
+
   // OSC 7 payload: file://<host><absolute-path>. The host is intentionally
   // loose (empty/localhost/profile/short names); the same SSH session owns the
   // path, so the host never rejects the update.
@@ -176,7 +230,10 @@
     };
   }
 
-  const api = { normalize, extract, parseOsc7, resolve, createStatCache, extensions: EXTENSIONS };
+  const api = {
+    normalize, extract, extractLocal, parseOsc7, resolve, resolveLocal, createStatCache,
+    extensions: EXTENSIONS,
+  };
   if (global) global.RemotePath = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : null);

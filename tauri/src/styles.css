@@ -1061,6 +1061,14 @@ tr:hover .copy-btn { opacity: 1; }
 .terminal-empty .primary { pointer-events: auto; margin-top: 10px; }
 .terminal-empty button { pointer-events: auto; }
 
+/* Off-screen buffer used by the terminal copy fallback. It must not rely on
+   inline styles (CSP style-src-attr 'self') and must not occupy layout. */
+.terminal-copy-buffer {
+  position: fixed; left: -9999px; top: 0; width: 1px; height: 1px;
+  opacity: 0; pointer-events: none; border: 0; padding: 0; margin: 0;
+  user-select: text; -webkit-user-select: text; white-space: pre; overflow: hidden;
+}
+
 /* ---------- Statusbar ---------- */
 #statusbar {
   height: var(--statusbar-h); display: flex; align-items: center; gap: 8px;

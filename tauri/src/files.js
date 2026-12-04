@@ -1107,14 +1107,37 @@ App.files = {
         return true;
       }
     } catch { /* fall back to execCommand */ }
+    return this.copyTextWithSelection(text);
+  },
+
+  // Same CSP-safe Range copy as the terminal fallback: no inline styles and no
+  // focus/select() that could disturb the WebView or xterm.
+  copyTextWithSelection(text) {
+    let box = null;
+    let selection = null;
     try {
-      const ta = el('textarea', { style: 'position:fixed;top:-1000px;left:0;opacity:0' }, text);
-      document.body.append(ta);
-      ta.select();
-      const ok = document.execCommand('copy');
-      ta.remove();
+      box = document.createElement('div');
+      box.className = 'terminal-copy-buffer';
+      box.textContent = text;
+      document.body.append(box);
+      selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+      if (!selection || typeof document.createRange !== 'function') {
+        box.remove();
+        return false;
+      }
+      const range = document.createRange();
+      range.selectNodeContents(box);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+      selection.removeAllRanges();
+      box.remove();
       return !!ok;
-    } catch { return false; }
+    } catch {
+      try { if (selection) selection.removeAllRanges(); } catch { /* ignore */ }
+      try { if (box) box.remove(); } catch { /* ignore */ }
+      return false;
+    }
   },
 
   async copyCodeBlock(btn) {

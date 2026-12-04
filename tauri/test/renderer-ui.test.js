@@ -77,7 +77,8 @@ function createNode(id = '') {
     addEventListener(type, handler) {
       (this.listeners[type] = this.listeners[type] || []).push(handler);
     },
-    focus() {},
+    focus() { this.focused = true; },
+    select() { this.selected = true; },
     append(...nodes) {
       for (const child of nodes) {
         if (child === null || child === undefined) continue;
@@ -788,6 +789,9 @@ function installTerminalLibrary(r) {
     open(element) { this.element = element; }
     onData(handler) { this.dataHandlers.push(handler); }
     onResize(handler) { this.resizeHandlers.push(handler); }
+    attachCustomKeyEventHandler(handler) { this.customKeyHandler = handler; }
+    hasSelection() { return !!this.selection; }
+    getSelection() { return this.selectionText || ''; }
     write(data) { this.writes.push(data); }
     reset() { this.resetCount = (this.resetCount || 0) + 1; }
     focus() {}
@@ -2391,6 +2395,26 @@ test('remote-path extracts absolute, home and relative candidates without URLs',
   assert.equal(RemotePath.extract('C:\\\\tmp\\\\a.md').length, 0);
 });
 
+test('local path extraction accepts Windows drives without changing SSH extraction', () => {
+  assert.equal(RemotePath.extract('C:\\tmp\\a.md').length, 0, 'SSH extract still ignores Windows paths');
+  const hits = RemotePath.extractLocal(
+    'PS C:\\Users\\me> type C:\\Windows\\notepad.exe .\\out.txt /tmp/a.md README.md',
+  ).map((hit) => hit.text);
+  assert.ok(hits.includes('C:\\Windows\\notepad.exe'), hits.join(','));
+  assert.ok(hits.includes('.\\out.txt'), hits.join(','));
+  assert.ok(hits.includes('/tmp/a.md'), hits.join(','));
+  assert.ok(hits.includes('README.md'), hits.join(','));
+  assert.equal(RemotePath.extractLocal('\\\\server\\share\\a.md').length, 0);
+
+  assert.equal(RemotePath.resolveLocal('C:\\Users\\me', { windows: true }), '/C:/Users/me');
+  assert.equal(RemotePath.resolveLocal('C:/Users/me/../you', { windows: true }), '/C:/Users/you');
+  assert.equal(RemotePath.resolveLocal('/C:/Windows', { windows: true }), '/C:/Windows');
+  assert.equal(RemotePath.resolveLocal('~/notes.md', { home: '/C:/Users/me' }), '/C:/Users/me/notes.md');
+  assert.equal(RemotePath.resolveLocal('.\\out.txt', { cwd: '/C:/Users/me', windows: true }), '/C:/Users/me/out.txt');
+  assert.equal(RemotePath.resolveLocal('/var/log', {}), '/var/log');
+  assert.equal(RemotePath.resolveLocal('\\\\server\\share', { windows: true }), null);
+});
+
 test('remote-path parses OSC 7 with a loose host and rejects unsafe payloads', () => {
   assert.deepEqual(plain(RemotePath.parseOsc7('file://my-host/home/user%20x/blog')), {
     host: 'my-host',
@@ -2631,6 +2655,7 @@ test('relative link without a terminal cwd asks for follow instead of using the 
     resolve: (raw, options) => (raw.startsWith('/') ? raw : (options.cwd ? `${options.cwd}/${raw}` : null)),
   };
   const pane = { hostId: 'conn-a', localId: 'p9', remoteCwd: null };
+  terminal.panes = new Map([['p9', pane]]);
 
   assert.equal(await terminal.resolveRemotePath(pane, './a.md'), null);
   assert.deepEqual(toasts, ['follow.needCwd']);
@@ -2741,7 +2766,7 @@ function filesSandbox() {
   vm.runInContext(read('remote-path.js'), context, { filename: 'remote-path.js' });
   sandbox.RemotePath = sandbox.window.RemotePath;
   vm.runInContext(read('files.js'), context, { filename: 'files.js' });
-  return { files: sandbox.App.files, App: sandbox.App, api, calls, node, toasts };
+  return { files: sandbox.App.files, App: sandbox.App, api, calls, node, toasts, sandbox };
 }
 
 test('files cwd writes abort when the initiating connection is no longer active', async () => {
@@ -3648,4 +3673,250 @@ test('pending remove/upload/rename operations abort after a target switch', asyn
   await files.rename();
   assert.equal(toasted, 1);
   assert.deepEqual(renames, [], 'the failed rename never retried against another target');
+});
+
+test('local terminal links resolve Windows paths and honour the local target', async () => {
+  const sandbox = terminalSandbox();
+  const terminal = sandbox.App.terminal;
+  const RemotePathLocal = require(path.join(SRC, 'remote-path.js'));
+  sandbox.window.RemotePath = RemotePathLocal;
+  const calls = [];
+  sandbox.App.state = { localActive: true, activeId: null, appInfo: { platform: 'windows' } };
+  sandbox.App.files = {
+    targetId: () => (sandbox.App.state.localActive ? 'local' : sandbox.App.state.activeId),
+    homePath: async (id) => { calls.push(['home', id]); return '/C:/Users/me'; },
+    ensureLocal: async () => { calls.push(['ensure']); return true; },
+    suspendFollow: (path) => calls.push(['suspend', path]),
+    setCwd: async (path, options) => { calls.push(['setCwd', path, options]); return true; },
+    focusCwd: () => calls.push(['focus']),
+    isMarkdown: (path) => /\.md$/i.test(path),
+    openFileByPath: async (path, options) => { calls.push(['openFile', path, options]); },
+  };
+  sandbox.App.switchTab = (name) => calls.push(['tab', name]);
+  sandbox.api = {
+    fs: {
+      stat: async (id, filePath) => {
+        calls.push(['stat', id, filePath]);
+        return { type: /dir$/i.test(filePath) ? 'dir' : 'file' };
+      },
+    },
+  };
+  const pane = { hostId: 'local', localId: 'plocal', remoteCwd: '/C:/Users/me', statCache: null };
+  terminal.panes = new Map([['plocal', pane]]);
+
+  assert.equal(await terminal.resolveRemotePath(pane, 'C:\\Windows'), '/C:/Windows');
+  assert.equal(await terminal.resolveRemotePath(pane, '~\\notes.md'), '/C:/Users/me/notes.md');
+  assert.equal(await terminal.resolveRemotePath(pane, '.\\x.txt'), '/C:/Users/me/x.txt');
+  assert.ok(calls.some((entry) => entry[0] === 'home' && entry[1] === 'local'));
+
+  calls.length = 0;
+  await terminal.openRemotePath(pane, 'C:\\Temp\\dir');
+  assert.deepEqual(plain(calls), [
+    ['stat', 'local', '/C:/Temp/dir'],
+    ['ensure'],
+    ['suspend', '/C:/Temp/dir'],
+    ['tab', 'files'],
+    ['setCwd', '/C:/Temp/dir', { follow: false, reveal: false, connId: 'local' }],
+    ['focus'],
+  ]);
+
+  calls.length = 0;
+  await terminal.openRemotePath(pane, 'C:\\Temp\\note.md');
+  assert.ok(calls.some((entry) => entry[0] === 'openFile' && entry[1] === '/C:/Temp/note.md'));
+  const opened = calls.find((entry) => entry[0] === 'openFile');
+  assert.equal(opened[2].connId, 'local');
+  assert.equal(opened[2].mode, 'preview');
+
+  // Switching away from the local view aborts every follow-up.
+  calls.length = 0;
+  sandbox.App.state.localActive = false;
+  sandbox.App.state.activeId = 'conn-a';
+  await terminal.openRemotePath(pane, 'C:\\Temp\\dir');
+  assert.deepEqual(calls, []);
+});
+
+test('terminal copy shortcuts copy selections without writing to the PTY', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  const writes = [];
+  r.api.terminal = {
+    open: async (cols, rows) => ({
+      terminalId: 'term-copy', cols, rows,
+      onData: { cleanup() {} }, onControl: { cleanup() {} },
+    }),
+    write: async (...args) => { writes.push(args); },
+    resize: async () => {},
+    close: async () => {},
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+  const pane = r.App.terminal.createActive();
+  await flush();
+  const term = instances[0];
+  assert.equal(typeof term.customKeyHandler, 'function');
+
+  const copied = [];
+  r.context.navigator = { clipboard: { writeText: async (text) => { copied.push(text); } } };
+  term.selection = true;
+  term.selectionText = 'selected text';
+  let prevented = 0;
+  const ev = (over = {}) => ({
+    key: 'c', ctrlKey: false, shiftKey: false, metaKey: false, altKey: false,
+    preventDefault() { prevented += 1; }, ...over,
+  });
+
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true, shiftKey: true })), false);
+  await flush();
+  assert.deepEqual(copied, ['selected text']);
+  assert.deepEqual(writes, [], 'copy must not send input to the shell');
+  assert.equal(prevented, 1);
+
+  assert.equal(term.customKeyHandler(ev({ metaKey: true })), false, 'Cmd+C copies');
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true })), false, 'Ctrl+C with selection copies');
+  term.selection = false;
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true })), true, 'plain Ctrl+C stays SIGINT');
+  term.emitData('\u0003');
+  await flush();
+  assert.deepEqual(writes[0], ['term-copy', '\u0003']);
+
+  // Clipboard unavailable: execCommand fallback.
+  delete r.context.navigator.clipboard;
+  let exec = 0;
+  r.context.document.execCommand = () => { exec += 1; return true; };
+  const appended = [];
+  r.context.document.body.append = (node) => { node.parent = { children: [node] }; appended.push(node); };
+  const ranges = [];
+  const selections = [];
+  r.context.document.createRange = () => {
+    const range = { selectNodeContents(node) { range.node = node; } };
+    ranges.push(range);
+    return range;
+  };
+  r.context.window.getSelection = () => {
+    const selection = {
+      ranges: 0, removed: 0,
+      addRange(range) { selection.ranges += 1; selection.added = range; },
+      removeAllRanges() { selection.removed += 1; },
+    };
+    selections.push(selection);
+    return selection;
+  };
+  term.selection = true;
+  term.selectionText = 'fallback text';
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true, shiftKey: true })), false);
+  await flush();
+  assert.equal(exec, 1);
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].className, 'terminal-copy-buffer');
+  assert.deepEqual(Object.keys(appended[0].style), [], 'fallback uses no inline style (CSP)');
+  assert.equal(appended[0].focused, undefined, 'fallback never focuses the buffer');
+  assert.equal(appended[0].selected, undefined, 'fallback never calls select()');
+  assert.equal(appended[0].parent, null, 'buffer is detached');
+  assert.equal(selections[0].ranges, 1);
+  assert.equal(selections[0].added.node, appended[0]);
+  assert.equal(selections[0].removed, 2, 'selection is cleared before and after');
+
+  // Fallback failure shows the localized toast.
+  const toasts = [];
+  r.App.toast = (message) => toasts.push(message);
+  r.context.document.execCommand = () => false;
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true, shiftKey: true })), false);
+  await flush();
+  assert.deepEqual(toasts, [r.text('terminal.copyFailed')]);
+});
+
+test('link provider uses local Windows extraction without changing SSH providers', () => {
+  const sandbox = terminalSandbox();
+  const terminal = sandbox.App.terminal;
+  sandbox.window.RemotePath = require(path.join(SRC, 'remote-path.js'));
+  let localProvider = null;
+  let sshProvider = null;
+  const line = { translateToString: () => 'PS C:\\Users\\me> C:\\Windows\\notepad.exe' };
+  const makePane = (hostId, localId) => ({
+    hostId,
+    localId,
+    linkDisposable: null,
+    term: {
+      buffer: { active: { getLine: () => line } },
+      registerLinkProvider: (provider) => {
+        if (hostId === 'local') localProvider = provider;
+        else sshProvider = provider;
+        return { dispose() {} };
+      },
+    },
+  });
+  const localPane = makePane('local', 'pl');
+  const sshPane = makePane('conn-a', 'ps');
+  terminal.panes = new Map([['pl', localPane], ['ps', sshPane]]);
+  terminal.bindFileLinks(localPane);
+  terminal.bindFileLinks(sshPane);
+
+  let localLinks;
+  localProvider.provideLinks(1, (links) => { localLinks = links; });
+  assert.ok(localLinks && localLinks.some((link) => link.text === 'C:\\Windows\\notepad.exe'));
+
+  let sshLinks;
+  sshProvider.provideLinks(1, (links) => { sshLinks = links; });
+  assert.equal(sshLinks, undefined, 'SSH links still ignore Windows drive paths');
+});
+
+test('terminal copy fallback uses the CSP-safe offscreen class', () => {
+  const css = read('styles.css');
+  const js = read('terminal.js');
+  assert.match(css, /\.terminal-copy-buffer\s*\{[^}]*position:\s*fixed[^}]*left:\s*-9999px[^}]*opacity:\s*0[^}]*pointer-events:\s*none[^}]*user-select:\s*text[^}]*white-space:\s*pre/);
+  assert.match(js, /className = 'terminal-copy-buffer'/);
+  assert.doesNotMatch(js, /\.style\./);
+});
+
+test('markdown code copy fallback uses Range without inline styles', async () => {
+  const r = filesSandbox();
+  const appended = [];
+  const ranges = [];
+  const selections = [];
+  let execCalls = 0;
+  let execResult = true;
+  const doc = {
+    createElement: () => ({
+      className: '', textContent: '', parent: null,
+      remove() { this.parent = null; },
+    }),
+    body: {
+      append(node) { node.parent = { children: [node] }; appended.push(node); },
+    },
+    createRange: () => {
+      const range = { selectNodeContents(node) { range.node = node; } };
+      ranges.push(range);
+      return range;
+    },
+    execCommand: () => { execCalls += 1; return execResult; },
+  };
+  r.sandbox.document = doc;
+  r.sandbox.navigator = {};
+  r.sandbox.window.getSelection = () => {
+    const selection = {
+      ranges: 0, removed: 0,
+      addRange(range) { selection.ranges += 1; selection.added = range; },
+      removeAllRanges() { selection.removed += 1; },
+    };
+    selections.push(selection);
+    return selection;
+  };
+
+  assert.equal(await r.files.writeClipboard('copied code'), true);
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].className, 'terminal-copy-buffer');
+  assert.equal(Object.prototype.hasOwnProperty.call(appended[0], 'style'), false);
+  assert.equal(appended[0].parent, null);
+  assert.equal(ranges[0].node, appended[0]);
+  assert.equal(selections[0].ranges, 1);
+  assert.equal(selections[0].removed, 2);
+  assert.equal(execCalls, 1);
+
+  execResult = false;
+  assert.equal(await r.files.writeClipboard('again'), false);
+  assert.equal(execCalls, 2);
+  assert.equal(appended.length, 2);
+  assert.equal(appended[1].parent, null);
 });
