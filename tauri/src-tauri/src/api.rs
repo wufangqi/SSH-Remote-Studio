@@ -11,6 +11,8 @@ use crate::contract::{
     app_info as build_app_info, contract_info as build_contract_info, AppError, AppInfo,
     ContractInfo,
 };
+use crate::local_fs;
+use crate::local_terminal;
 use crate::model::{
     ConnectRequest, ConnectionInput, ConnectionProfile, ForwardDefinition, ForwardView,
     SessionStatus, SshConfigPreview,
@@ -267,14 +269,32 @@ pub async fn terminal_open(
 }
 
 #[tauri::command]
+pub async fn local_terminal_open(
+    state: State<'_, std::sync::Arc<AppState>>,
+    cols: u32,
+    rows: u32,
+    on_data: Channel<InvokeResponseBody>,
+    on_control: Channel<TerminalEvent>,
+) -> Result<TerminalOpenResult, AppError> {
+    local_terminal::local_terminal_open(state.inner().clone(), cols, rows, on_data, on_control)
+        .await
+        .map_err(terminal_error)
+}
+
+// Shared terminal commands dispatch to the SSH registry first and fall back to
+// the independent local registry. SSH ids never collide with `local-*`.
+#[tauri::command]
 pub async fn terminal_write(
     state: State<'_, std::sync::Arc<AppState>>,
     terminal_id: String,
     data: String,
 ) -> Result<(), AppError> {
-    terminal::terminal_write(state.inner(), terminal_id, data)
-        .await
-        .map_err(terminal_error)
+    if terminal::has_terminal(state.inner(), &terminal_id).await {
+        terminal::terminal_write(state.inner(), terminal_id, data).await
+    } else {
+        local_terminal::local_terminal_write(state.inner(), terminal_id, data).await
+    }
+    .map_err(terminal_error)
 }
 
 #[tauri::command]
@@ -284,9 +304,12 @@ pub async fn terminal_resize(
     cols: u32,
     rows: u32,
 ) -> Result<TerminalSize, AppError> {
-    terminal::terminal_resize(state.inner(), terminal_id, cols, rows)
-        .await
-        .map_err(terminal_error)
+    if terminal::has_terminal(state.inner(), &terminal_id).await {
+        terminal::terminal_resize(state.inner(), terminal_id, cols, rows).await
+    } else {
+        local_terminal::local_terminal_resize(state.inner(), terminal_id, cols, rows).await
+    }
+    .map_err(terminal_error)
 }
 
 #[tauri::command]
@@ -294,18 +317,28 @@ pub async fn terminal_close(
     state: State<'_, std::sync::Arc<AppState>>,
     terminal_id: String,
 ) -> Result<(), AppError> {
-    terminal::terminal_close(state.inner(), terminal_id)
-        .await
-        .map_err(terminal_error)
+    if terminal::has_terminal(state.inner(), &terminal_id).await {
+        terminal::terminal_close(state.inner(), terminal_id).await
+    } else {
+        local_terminal::local_terminal_close(state.inner(), terminal_id).await
+    }
+    .map_err(terminal_error)
 }
 
+/// Close every terminal from **both** registries (SSH and local). Callers that
+/// must keep SSH shells alive should close per id via `terminal_close`; the
+/// local "close all" UI path does exactly that.
 #[tauri::command]
 pub async fn terminal_close_all(
     state: State<'_, std::sync::Arc<AppState>>,
 ) -> Result<usize, AppError> {
-    terminal::terminal_close_all(state.inner())
+    let ssh = terminal::terminal_close_all(state.inner())
         .await
-        .map_err(terminal_error)
+        .map_err(terminal_error)?;
+    let local = local_terminal::local_terminal_close_all(state.inner())
+        .await
+        .map_err(terminal_error)?;
+    Ok(ssh + local)
 }
 
 #[tauri::command]
@@ -510,6 +543,40 @@ fn file_error(message: String) -> AppError {
     }
 }
 
+/// Local-filesystem errors use the same `CODE: detail` markers as SFTP, but
+/// unknown failures become `localfs` (never the SSH `sftp` message).
+fn local_fs_error(message: String) -> AppError {
+    if let Some((code, detail)) = commands::split_coded_error(&message) {
+        match code {
+            commands::EXISTS_ERROR_CODE
+            | commands::NOT_EMPTY_ERROR_CODE
+            | commands::IS_DIRECTORY_ERROR_CODE
+            | commands::NOT_FOUND_ERROR_CODE
+            | commands::INVALID_INPUT_ERROR_CODE
+            | commands::CONFLICT_ERROR_CODE
+            | "validation"
+            | "EACCES" => return AppError::new(code, detail.to_string()),
+            commands::TOO_LARGE_ERROR_CODE => {
+                let detail = detail.to_string();
+                return match size_details(&detail) {
+                    Some(details) => AppError::with_details(code, detail, details),
+                    None => AppError::new(code, detail),
+                };
+            }
+            commands::TREE_LIMIT_ERROR_CODE => {
+                let detail = detail.to_string();
+                return match tree_limit_details(&detail) {
+                    Some(details) => AppError::with_details(code, detail, details),
+                    None => AppError::new(code, detail),
+                };
+            }
+            "localfs" => return AppError::new(code, detail.to_string()),
+            _ => {}
+        }
+    }
+    AppError::new("localfs", message)
+}
+
 /// Parse the `size=<n> maxBytes=<n>` tokens emitted by the ETOOLARGE marker.
 fn size_details(detail: &str) -> Option<serde_json::Value> {
     let mut size = None;
@@ -651,6 +718,137 @@ pub async fn sftp_remove(
     )
     .await
     .map_err(file_error)
+}
+
+async fn run_local_fs<T, F>(operation: F) -> Result<T, AppError>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| AppError::new("localfs", format!("Local filesystem task failed: {error}")))?
+        .map_err(local_fs_error)
+}
+
+#[tauri::command]
+pub async fn local_fs_home() -> Result<String, AppError> {
+    run_local_fs(local_fs::local_fs_home).await
+}
+
+#[tauri::command]
+pub async fn local_fs_list(path: String) -> Result<Vec<SftpEntry>, AppError> {
+    run_local_fs(move || local_fs::local_fs_list(&path)).await
+}
+
+#[tauri::command]
+pub async fn local_fs_stat(path: String) -> Result<SftpMetadata, AppError> {
+    run_local_fs(move || local_fs::local_fs_stat(&path)).await
+}
+
+#[tauri::command]
+pub async fn local_fs_realpath(path: String) -> Result<String, AppError> {
+    run_local_fs(move || local_fs::local_fs_realpath(&path)).await
+}
+
+#[tauri::command]
+pub async fn local_fs_read(
+    path: String,
+    max_bytes: Option<usize>,
+) -> Result<SftpContent, AppError> {
+    run_local_fs(move || local_fs::local_fs_read(&path, max_bytes)).await
+}
+
+#[tauri::command]
+pub async fn local_fs_write(
+    path: String,
+    base64: String,
+    expected_mtime: Option<u64>,
+    mode: Option<u32>,
+) -> Result<SftpMetadata, AppError> {
+    run_local_fs(move || local_fs::local_fs_write(&path, &base64, expected_mtime, mode)).await
+}
+
+#[tauri::command]
+pub async fn local_fs_mkdir(
+    path: String,
+    recursive: Option<bool>,
+) -> Result<SftpPathResult, AppError> {
+    run_local_fs(move || local_fs::local_fs_mkdir(&path, recursive.unwrap_or(false))).await
+}
+
+#[tauri::command]
+pub async fn local_fs_rename(
+    old_path: String,
+    new_path: String,
+    overwrite: Option<bool>,
+) -> Result<SftpRenameResult, AppError> {
+    run_local_fs(move || {
+        local_fs::local_fs_rename(&old_path, &new_path, overwrite.unwrap_or(false))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn local_fs_remove(
+    path: String,
+    recursive: Option<bool>,
+) -> Result<SftpRemoveResult, AppError> {
+    run_local_fs(move || local_fs::local_fs_remove(&path, recursive.unwrap_or(false))).await
+}
+
+#[tauri::command]
+pub async fn local_fs_upload_begin(
+    state: State<'_, std::sync::Arc<AppState>>,
+    path: String,
+    size: u64,
+    overwrite: Option<bool>,
+) -> Result<SftpUploadBegin, AppError> {
+    let state = state.inner().clone();
+    run_local_fs(move || {
+        local_fs::local_fs_upload_begin(&state, &path, size, overwrite.unwrap_or(false))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn local_fs_upload_chunk(
+    state: State<'_, std::sync::Arc<AppState>>,
+    upload_id: String,
+    base64: String,
+) -> Result<SftpUploadChunk, AppError> {
+    let state = state.inner().clone();
+    run_local_fs(move || local_fs::local_fs_upload_chunk(&state, &upload_id, &base64)).await
+}
+
+#[tauri::command]
+pub async fn local_fs_upload_finish(
+    state: State<'_, std::sync::Arc<AppState>>,
+    upload_id: String,
+) -> Result<SftpMetadata, AppError> {
+    let state = state.inner().clone();
+    run_local_fs(move || local_fs::local_fs_upload_finish(&state, &upload_id)).await
+}
+
+#[tauri::command]
+pub async fn local_fs_upload_abort(
+    state: State<'_, std::sync::Arc<AppState>>,
+    upload_id: String,
+) -> Result<SftpUploadAbort, AppError> {
+    let state = state.inner().clone();
+    run_local_fs(move || local_fs::local_fs_upload_abort(&state, &upload_id)).await
+}
+
+#[tauri::command]
+pub async fn local_fs_download(
+    path: String,
+    file_name: String,
+    overwrite: Option<bool>,
+) -> Result<SftpDownload, AppError> {
+    run_local_fs(move || {
+        local_fs::local_fs_download(&path, &file_name, overwrite.unwrap_or(false))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -808,6 +1006,22 @@ mod tests {
             "the marker belongs in the code, not the message"
         );
         assert!(error.message.contains("1000 ms"));
+    }
+
+    #[test]
+    fn local_fs_errors_use_localfs_and_never_sftp() {
+        let generic = local_fs_error(r"localfs: open failed for C:\x: device error".into());
+        assert_eq!(generic.code, "localfs");
+        assert!(generic.message.starts_with("open failed"), "{}", generic.message);
+        assert_eq!(
+            local_fs_error("ECONFLICT: local file changed".into()).code,
+            commands::CONFLICT_ERROR_CODE
+        );
+        assert_eq!(local_fs_error("EACCES: denied".into()).code, "EACCES");
+        assert_eq!(
+            local_fs_error("ENOENT: missing".into()).code,
+            commands::NOT_FOUND_ERROR_CODE
+        );
     }
 
     #[test]

@@ -19,6 +19,9 @@
     const src = String(raw || '').trim().replace(/^<|>$/g, '');
     if (!src) return null;
     if (/^(https?:|data:image\/(?:png|jpe?g|gif|webp|svg\+xml|bmp|x-icon|avif);base64,)/i.test(src)) return src;
+    // Windows drive paths (C:/foo, C:\foo) are file paths, not URL schemes.
+    // Local preview resolves them; SSH still rejects them at read time.
+    if (/^[a-z]:[\\/]/i.test(src)) return src;
     if (/^[a-z][a-z0-9+.-]*:/i.test(src)) return null;
     return src;
   }

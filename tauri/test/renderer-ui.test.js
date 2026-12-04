@@ -160,6 +160,7 @@ function createRenderer() {
     state: {
       connections: [],
       activeId: null,
+      localActive: false,
       sessions: {},
       openFile: null,
       appInfo: null,
@@ -737,6 +738,41 @@ test('bridge opens a terminal with Tauri channels and keeps raw bytes ordered', 
   ]);
 });
 
+test('bridge opens local terminals with channels and cleans up on rejection', async () => {
+  const calls = [];
+  const unregistered = [];
+  let nextId = 1;
+  let fail = false;
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (...args) => {
+          calls.push(plain(args));
+          if (fail) throw new Error('boom');
+          return { terminalId: 'local-9', cols: 90, rows: 20 };
+        },
+        transformCallback: () => nextId++,
+        unregisterCallback: (id) => { unregistered.push(id); },
+      },
+    },
+    Uint8Array, ArrayBuffer, TextEncoder, TextDecoder, atob, btoa, setTimeout,
+  });
+  vm.runInContext(read('bridge.js'), context);
+
+  const opened = await context.window.api.localTerminal.open(90, 20, { onData() {}, onControl() {} });
+  assert.deepEqual(calls, [['local_terminal_open', {
+    cols: 90,
+    rows: 20,
+    onData: '__CHANNEL__:1',
+    onControl: '__CHANNEL__:2',
+  }]]);
+  assert.equal(opened.terminalId, 'local-9');
+
+  fail = true;
+  await assert.rejects(context.window.api.localTerminal.open(80, 24, {}), /boom/);
+  assert.deepEqual(unregistered, [3, 4], 'both rejected-open callbacks are released');
+});
+
 function installTerminalLibrary(r) {
   const instances = [];
   class Terminal {
@@ -1261,6 +1297,72 @@ test('bridge maps symlink entries and the B2 filesystem commands', async () => {
     { connectionId: 'conn-1', remotePath: '/remote/dir/b.bin', fileName: 'renamed.bin', overwrite: true },
   ]);
   assert.equal(overwritten.dir, 'C:\\downloads');
+});
+
+test('bridge routes local fs operations to local_fs_* without an SSH id', async () => {
+  const calls = [];
+  const responses = {
+    local_fs_home: '/C:/Users/me',
+    local_fs_list: [{ name: 'Users', path: '/C:/Users', isDir: true, isSymlink: false, len: 0 }],
+    local_fs_read: { bytes: 3, mtime: 1, mode: null, base64: 'YWJj' },
+    local_fs_write: { path: '/C:/a.txt', isDir: false, size: 2, mtime: 2, mode: null },
+    local_fs_upload_begin: { uploadId: 'up-1' },
+    local_fs_upload_chunk: { received: 3 },
+    local_fs_upload_finish: { path: '/C:/a.bin', isDir: false, size: 3, mtime: 3, mode: null },
+    local_fs_upload_abort: { removed: true },
+    local_fs_download: { localPath: 'C:\\downloads\\a.txt', size: 3 },
+    local_download_dir: { dir: 'C:\\downloads', source: 'env' },
+  };
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (...args) => {
+          calls.push(plain(args));
+          return responses[args[0]] ?? { path: '/x' };
+        },
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const fs = context.window.api.fs;
+
+  assert.equal(await fs.home('local'), '/C:/Users/me');
+  const listed = await fs.list('local', '/C:');
+  assert.equal(listed.entries[0].path, '/C:/Users');
+  const content = await fs.read('local', '/C:/a.txt');
+  assert.equal(content.content, 'abc');
+  await fs.write('local', '/C:/a.txt', 'hi');
+  await fs.mkdir('local', '/C:/new', { recursive: true });
+  await fs.rename('local', '/C:/a', '/C:/b', { overwrite: true });
+  await fs.remove('local', '/C:/a', { recursive: true });
+
+  const upload = await fs.uploadBegin('local', '/C:/a.bin', 3, false);
+  assert.equal(upload.uploadId, 'up-1');
+  await fs.uploadChunk('local', upload.uploadId, 'YWJj');
+  await fs.uploadFinish('local', upload.uploadId);
+  await fs.uploadAbort('local', 'up-2');
+
+  const downloaded = await fs.download('local', '/C:/a.txt');
+  assert.equal(downloaded.localPath, 'C:\\downloads\\a.txt');
+
+  const commands = calls.map((call) => call[0]);
+  for (const command of ['local_fs_home', 'local_fs_list', 'local_fs_read', 'local_fs_write',
+    'local_fs_mkdir', 'local_fs_rename', 'local_fs_remove', 'local_fs_upload_begin',
+    'local_fs_upload_chunk', 'local_fs_upload_finish', 'local_fs_upload_abort',
+    'local_fs_download']) {
+    assert.ok(commands.includes(command), `${command} is routed`);
+  }
+  assert.equal(commands.some((command) => command.startsWith('sftp_')), false,
+    'local targets never reach the SFTP commands');
+  for (const call of calls) {
+    assert.equal(Object.prototype.hasOwnProperty.call(call[1] || {}, 'connectionId'), false,
+      `${call[0]} carries no SSH connection id`);
+  }
 });
 
 test('bridge upload streams 1 MiB slices, reports progress and finishes', async () => {
@@ -2582,15 +2684,24 @@ test('directory link only changes cwd, focuses the files page and aborts on host
 function filesSandbox() {
   const toasts = [];
   const nodes = new Map();
-  const makeNode = () => ({
-    value: '', hidden: false, innerHTML: '', textContent: '', children: [], focused: false,
-    append(...items) { this.children.push(...items); },
-    setAttribute() { this.attributes = true; },
-    getAttribute() { return null; },
-    classList: { add() {}, remove() {}, toggle() {} },
-    addEventListener() {}, remove() {}, querySelector() { return null; },
-    focus() { this.focused = true; },
-  });
+  const makeNode = () => {
+    const created = {
+      value: '', hidden: false, textContent: '', children: [], focused: false, _html: '',
+      append(...items) { this.children.push(...items); },
+      setAttribute() { this.attributes = true; },
+      getAttribute() { return null; },
+      removeAttribute() {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      addEventListener() {}, remove() {}, querySelector() { return null; },
+      click() { this.clicked = (this.clicked || 0) + 1; },
+      focus() { this.focused = true; },
+    };
+    Object.defineProperty(created, 'innerHTML', {
+      get() { return created._html; },
+      set(value) { created._html = String(value); if (created._html === '') created.children = []; },
+    });
+    return created;
+  };
   const node = (id) => {
     if (!nodes.has(id)) nodes.set(id, makeNode());
     return nodes.get(id);
@@ -2684,6 +2795,15 @@ test('suspended manual navigation stays put when the files tab opens', () => {
   files.applyFollowCwd();
   assert.deepEqual(calls, []);
   assert.equal(App.state.followSuspendedPath, '/manual');
+});
+
+test('markdown accepts Windows drive image paths but rejects scripts', () => {
+  const context = vm.createContext({});
+  vm.runInContext(read('markdown.js'), context);
+  const html = context.AppMarkdown.render('![a](C:/Users/me/abs%20space.png)');
+  assert.match(html, /<img class="md-img" data-md-src="C:\/Users\/me\/abs%20space\.png"/);
+  assert.doesNotMatch(html, /&lt;script|onerror=/i);
+  assert.doesNotMatch(context.AppMarkdown.render('![x](javascript:alert(1))'), /<img/);
 });
 
 test('markdown preview receives focus after switching to preview mode', () => {
@@ -3039,4 +3159,493 @@ test('connection row keyboard handler ignores keys from its edit/delete buttons'
   assert.deepEqual(calls, [], 'button keys must not activate the row');
   press(item, ' ');
   assert.deepEqual(calls, ['conn-1']);
+});
+
+test('local terminals open without a session and route to the local backend', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  const opens = [];
+  const writes = [];
+  const resizes = [];
+  const closes = [];
+  const execs = [];
+  r.api.localTerminal = {
+    open: async (cols, rows, handlers) => {
+      const terminalId = `local-${opens.length + 1}`;
+      opens.push({ cols, rows, handlers, terminalId });
+      return { terminalId, cols, rows, onData: { cleanup() {} }, onControl: { cleanup() {} } };
+    },
+  };
+  r.api.terminal = {
+    write: async (...args) => { writes.push(args); },
+    resize: async (...args) => { resizes.push(args); },
+    close: async (terminalId) => { closes.push(terminalId); },
+  };
+  r.api.exec = (...args) => { execs.push(args); throw new Error('exec must not run for a local shell'); };
+  r.App.files = { followTerminal: true, ensureIntegration: () => execs.push(['ensureIntegration']) };
+  r.App.state.localActive = true;
+  r.App.state.activeId = null;
+  r.App.state.sessions = {};
+  r.node('view-terminal').hidden = false;
+
+  // The local host does not need App.state.sessions.
+  const pane = r.App.terminal.createActive();
+  await flush();
+  assert.ok(pane, 'a local pane is created');
+  assert.equal(pane.hostId, 'local');
+  assert.equal(pane.status, 'ready');
+  assert.equal(opens.length, 1);
+  assert.equal(opens[0].terminalId, 'local-1');
+  assert.equal(pane.backendId, 'local-1');
+  assert.match(r.node('local-state-dot').className, /connected/);
+  assert.match(r.node('conn-state').className, /connected/);
+  // SSH-only integrations (OSC 7 / file links / follow probe) stay off.
+  assert.equal(pane.oscDisposable, null);
+  assert.equal(pane.linkDisposable, null);
+  assert.deepEqual(execs, []);
+
+  const term = instances[0];
+  term.emitData('dir\r');
+  await flush();
+  assert.deepEqual(writes[0], ['local-1', 'dir\r']);
+  term.emitResize({ cols: 120, rows: 40 });
+  await flush();
+  assert.deepEqual(resizes[0], ['local-1', 120, 40]);
+
+  // A shell that exits must not leave a green dot behind.
+  opens[0].handlers.onControl({ type: 'closed', terminalId: 'local-1', reason: 'local', message: 'bye' });
+  await flush();
+  assert.equal(pane.status, 'closed');
+  assert.equal(r.node('local-state-dot').className, 'dot');
+  assert.equal(r.node('conn-state').className, 'state-dot');
+  assert.equal(pane.notice.hidden, false);
+  const closedText = pane.notice.children.map((child) => child.textContent || '').join(' ');
+  assert.match(closedText, new RegExp(r.text('local.closed')));
+  const reopen = pane.notice.children.find((child) => child.tagName === 'BUTTON');
+  assert.ok(reopen, 'local exit offers Reopen');
+  reopen.listeners.click[0]();
+  await flush();
+  assert.equal(opens.length, 2, 'Reopen starts a fresh local shell');
+  assert.equal(pane.status, 'ready');
+  assert.match(r.node('local-state-dot').className, /connected/);
+
+  // Eight local tabs are the ceiling; the ninth is refused.
+  while (r.App.terminal.hosts.get('local').ids.length < 8) r.App.terminal.createActive();
+  await flush();
+  assert.equal(r.App.terminal.hosts.get('local').ids.length, 8);
+  assert.equal(r.App.terminal.createActive(), null);
+
+  // Closing all local tabs ends their backend shells but not SSH panes.
+  const localBackends = opens.map((open) => open.terminalId);
+  r.App.terminal.closeAllLocal();
+  assert.equal(r.App.terminal.hosts.has('local'), false);
+  assert.equal(r.App.terminal.panes.size, 0);
+  for (const terminalId of localBackends) assert.ok(closes.includes(terminalId), terminalId);
+});
+
+test('local files use virtual POSIX paths with Windows display and input', async () => {
+  const { files, App, api, calls, node } = filesSandbox();
+  App.state.localActive = true;
+  App.state.activeId = null;
+  App.state.appInfo = { platform: 'windows' };
+  files._treeTargetId = null;
+  api.fs.home = async (id) => { calls.push(['home', id]); return '/C:/Users/me'; };
+
+  assert.equal(await files.ensureLocal(), true);
+  assert.equal(App.state.cwd, '/C:/Users/me');
+  assert.equal(files._treeTargetId, 'local');
+  assert.equal(node('path-input').value, 'C:/Users/me');
+  assert.deepEqual(calls.find((call) => call[0] === 'home'), ['home', 'local']);
+  assert.deepEqual(calls.find((call) => call[0] === 'list'), ['list', 'local', '/C:/Users/me']);
+
+  assert.equal(files.inputToVirtual('C:\\Program Files'), '/C:/Program Files');
+  assert.equal(files.inputToVirtual('  C:\\Program Files  '), '/C:/Program Files');
+  assert.equal(files.inputToVirtual('C:/Users/me'), '/C:/Users/me');
+  assert.equal(files.inputToVirtual('/C:/Users/me'), '/C:/Users/me');
+  assert.equal(files.displayPath('/C:/Program Files'), 'C:/Program Files');
+  assert.equal(files.recentUri({ connId: 'local', path: '/C:/a.txt' }), 'file:///C:/a.txt');
+  assert.equal(files.samePath('/C:/Users', '/c:/users'), true);
+  assert.equal(files.isUnder('/C:/Users', '/c:/users/me'), true);
+  assert.equal(files.isUnder('/C:/Users', '/C:/Windows'), false);
+
+  App.state.localActive = false;
+  App.state.activeId = 'conn-a';
+  assert.equal(files.displayPath('/home/me'), '/home/me');
+  assert.equal(files.inputToVirtual('C:\\Users'), 'C:\\Users',
+    'SSH paths and backslashes stay untouched');
+  assert.equal(files.inputToVirtual(' /home/me '), ' /home/me ',
+    'SSH paths keep leading/trailing spaces');
+});
+
+test('local entry activation owns the workspace without an SSH session', async () => {
+  const r = createRenderer();
+  const calls = [];
+  r.App.terminal = {
+    hosts: new Map([['local', { ids: ['local::1'] }]]),
+    onShow: () => calls.push(['onShow']),
+    onConnection: (id) => calls.push(['onConnection', id]),
+    closeAllLocal: () => calls.push(['closeAllLocal']),
+    render: () => {},
+  };
+  r.App.files = {
+    closeEditor: () => calls.push(['closeEditor']), renderRecent() {},
+    ensureLocal: async () => { calls.push(['ensureLocal']); return true; },
+    applyFollowCwd: () => calls.push(['applyFollowCwd']),
+  };
+  r.App.state.appInfo = { platform: 'windows' };
+
+  const ok = await r.App.connections.activateLocal();
+  assert.equal(ok, true);
+  assert.equal(r.App.state.localActive, true);
+  assert.equal(r.App.state.activeId, null, 'activeId stays SSH-only');
+  assert.equal(r.node('workspace').hidden, false);
+  assert.equal(r.node('welcome').hidden, true);
+  assert.equal(r.node('workspace').classList.contains('local'), true);
+  assert.ok(calls.some((entry) => entry[0] === 'onConnection' && entry[1] === 'local'));
+  assert.equal(r.node('conn-label').textContent, r.text('local.label', { shell: 'PowerShell' }));
+  assert.equal(r.node('btn-disconnect-label').textContent, r.text('local.close'));
+  assert.equal(r.node('local-term-entry').classList.contains('active'), true);
+  assert.equal(r.node('local-term-entry').attrs['aria-current'], 'true');
+  assert.equal(r.node('local-tab-count').hidden, false);
+  assert.equal(r.node('local-tab-count').textContent, '1');
+  assert.match(r.node('local-sub').textContent, /PowerShell/);
+
+  // The chrome follows the UI language without leaving local mode.
+  await r.App.setLang('en');
+  assert.equal(r.node('btn-disconnect-label').textContent, r.text('local.close'));
+  assert.equal(r.node('conn-label').textContent, r.text('local.label', { shell: 'PowerShell' }));
+  await r.App.setLang('zh');
+
+  // The local workspace offers terminal + files, but no port forwards.
+  r.node('view-files').hidden = true;
+  r.node('view-terminal').hidden = false;
+  r.App.switchTab('files');
+  await flush();
+  assert.equal(r.node('view-files').hidden, false);
+  assert.equal(r.node('view-terminal').hidden, true);
+  assert.ok(calls.some((entry) => entry[0] === 'ensureLocal'));
+  r.node('view-ports').hidden = true;
+  r.App.switchTab('ports');
+  assert.equal(r.node('view-ports').hidden, true, 'ports stay hidden in the local view');
+
+  await r.App.connections.closeLocal();
+  assert.equal(r.App.state.localActive, false);
+  assert.equal(r.node('workspace').hidden, true);
+  assert.equal(r.node('welcome').hidden, false);
+  assert.equal(r.node('local-term-entry').classList.contains('active'), false);
+  assert.equal(r.node('local-term-entry').attrs['aria-current'], 'false');
+  assert.equal(r.node('btn-disconnect-label').textContent, r.text('workspace.disconnect'));
+  assert.ok(calls.some((entry) => entry[0] === 'closeAllLocal'));
+});
+
+test('SSH activation clears the local view without closing local panes', async () => {
+  const r = createRenderer();
+  const calls = [];
+  r.App.state.connections = [{ id: 'conn-1', name: 'Box', username: 'u', host: 'h', port: 22 }];
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.App.state.localActive = true;
+  r.App.state.activeId = null;
+  r.node('workspace').hidden = false;
+  r.node('workspace').classList.add('local');
+  r.App.terminal = {
+    hosts: new Map([['local', { ids: ['local::1'] }]]),
+    onShow: () => {},
+    onConnection: (id) => calls.push(['onConnection', id]),
+    closeAllLocal: () => calls.push(['closeAllLocal']),
+    drop: () => calls.push(['drop']),
+  };
+  r.App.files = { init: async () => {}, closeEditor() {} };
+  r.App.ports = { refresh: async () => {} };
+
+  await r.App.connections.setActive('conn-1');
+
+  assert.equal(r.App.state.localActive, false);
+  assert.equal(r.App.state.activeId, 'conn-1');
+  assert.equal(r.node('workspace').classList.contains('local'), false);
+  assert.equal(r.node('conn-label').textContent, 'u@h:22');
+  assert.equal(r.node('btn-disconnect-label').textContent, r.text('workspace.disconnect'));
+  assert.equal(r.node('local-term-entry').classList.contains('active'), false);
+  assert.ok(calls.some((entry) => entry[0] === 'onConnection' && entry[1] === 'conn-1'));
+  assert.equal(calls.some((entry) => entry[0] === 'closeAllLocal' || entry[0] === 'drop'), false,
+    'local panes stay alive in the background');
+});
+
+test('local entry markup and CSS keep a rail-size shortcut with a local files tab', () => {
+  const html = read('index.html');
+  const css = read('styles.css');
+  for (const id of ['local-term-entry', 'local-state-dot', 'local-sub', 'local-tab-count', 'btn-disconnect-label', 'btn-disconnect-icon']) {
+    assert.ok(html.includes(`id="${id}"`), `${id} is present`);
+  }
+  assert.match(html, /id="local-term-entry"[\s\S]*data-i18n="local\.name"/);
+  assert.doesNotMatch(css, /#workspace\.local \.tab\[data-tab="files"\]/,
+    'the local file page must stay visible');
+  assert.match(css, /#workspace\.local \.tab\[data-tab="ports"\]\s*\{\s*display:\s*none/);
+  assert.match(css, /#sidebar\.rail \.local-entry/);
+});
+
+test('startup workspace gives a pending SSH restore priority over the local shell', async () => {
+  const r = createRenderer();
+  const calls = [];
+  r.App.state.connections = [{ id: 'c1' }, { id: 'c2' }];
+  r.App.state.sessions = { c1: { state: 'connected' } };
+  r.App.connections.setActive = async (id) => {
+    calls.push(['setActive', id]);
+    r.App.state.activeId = id;
+    r.App.state.localActive = false;
+  };
+  r.App.connections.activateLocal = async () => {
+    calls.push(['local']);
+    r.App.state.localActive = true;
+  };
+
+  await r.App.startupWorkspace({ resumeIds: ['c1'], attempts: 1, delayMs: 0 });
+  assert.deepEqual(calls, [['setActive', 'c1']], 'SSH restore wins and local is not opened');
+  assert.equal(r.App.state.activeId, 'c1');
+});
+
+test('startup workspace opens local only after an SSH restore fails', async () => {
+  const r = createRenderer();
+  const calls = [];
+  r.App.state.connections = [{ id: 'c1' }];
+  r.App.state.sessions = {};
+  r.App.connections.setActive = async (id) => calls.push(['setActive', id]);
+  r.App.connections.activateLocal = async () => {
+    calls.push(['local']);
+    r.App.state.localActive = true;
+  };
+
+  await r.App.startupWorkspace({ resumeIds: ['c1'], attempts: 3, delayMs: 0 });
+  assert.deepEqual(calls, [['local']], 'no connected session means local opens');
+});
+
+test('startup workspace opens local immediately without pending SSH or in mini mode', async () => {
+  const r = createRenderer();
+  const calls = [];
+  r.App.connections.activateLocal = async () => calls.push(['local']);
+  await r.App.startupWorkspace({ resumeIds: [] });
+  assert.deepEqual(calls, [['local']]);
+
+  calls.length = 0;
+  r.App.ui.mini = true;
+  r.App.state.localActive = false;
+  await r.App.startupWorkspace({ resumeIds: [] });
+  assert.deepEqual(calls, [], 'mini mode never spawns the local shell');
+});
+
+test('a slow SSH activation does not reopen its pane after switching to local', async () => {
+  const r = createRenderer();
+  let release;
+  const slowInit = new Promise((resolve) => { release = resolve; });
+  const opened = [];
+  r.App.state.connections = [{ id: 'c1', name: 'C', username: 'u', host: 'h', port: 22 }];
+  r.App.state.sessions = { c1: { state: 'connected' } };
+  r.App.terminal = {
+    hosts: new Map(),
+    onShow: () => {},
+    onConnection: (id) => opened.push(id),
+    render: () => {},
+  };
+  r.App.files = { init: () => slowInit, closeEditor() {} };
+  r.App.ports = { refresh: async () => {} };
+
+  const activation = r.App.connections.setActive('c1');
+  await Promise.resolve();
+  // The local entry takes over while files.init is still pending.
+  r.App.state.localActive = true;
+  r.App.state.activeId = null;
+  release();
+  await activation;
+
+  assert.deepEqual(opened, [], 'the stale SSH tail must not open its pane');
+  assert.equal(r.App.state.localActive, true);
+  assert.equal(r.App.state.activeId, null);
+
+  // The same tail still runs for a normal SSH activation.
+  const r2 = createRenderer();
+  r2.App.state.connections = [{ id: 'c1', name: 'C', username: 'u', host: 'h', port: 22 }];
+  r2.App.state.sessions = { c1: { state: 'connected' } };
+  r2.App.terminal = { hosts: new Map(), onShow: () => {}, onConnection: (id) => opened.push(id), render: () => {} };
+  r2.App.files = { init: async () => {}, closeEditor() {} };
+  r2.App.ports = { refresh: async () => {} };
+  await r2.App.connections.setActive('c1');
+  assert.deepEqual(opened, ['c1']);
+});
+
+test('onConnection ignores a host that no longer owns the workspace', () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  r.App.state.localActive = true;
+  r.App.state.activeId = null;
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+
+  r.App.terminal.onConnection('conn-1');
+  assert.equal(r.App.terminal.hosts.has('conn-1'), false, 'no background host is created');
+});
+
+test('mini add-forward is guarded while the local view is active', async () => {
+  const r = createRenderer();
+  const calls = [];
+  r.App.state.localActive = true;
+  r.App.ports = { openForm: () => calls.push(['openForm']) };
+  r.App.setMini = async () => calls.push(['setMini']);
+  r.App.toast = (message) => calls.push(['toast', message]);
+
+  await r.node('mini-add-fwd').listeners.click[0]();
+  assert.equal(calls.some((entry) => entry[0] === 'openForm'), false);
+  assert.ok(calls.some((entry) => entry[0] === 'toast'));
+});
+
+test('switching target clears the old tree before a slow home resolves', async () => {
+  const { files, App, api, calls, node } = filesSandbox();
+  App.state.localActive = true;
+  App.state.activeId = null;
+  App.state.appInfo = { platform: 'windows' };
+  App.state.openFile = { path: '/old.txt', dirty: false };
+  App.state.selected = '/old.txt';
+  App.state.selectedEntry = { __target: 'conn-a', path: '/old.txt', type: 'file' };
+  files._treeTargetId = 'conn-a';
+  node('tree').append({ nodeType: 1, textContent: 'old row', children: [] });
+
+  let resolveHome;
+  api.fs.home = () => new Promise((resolve) => { resolveHome = resolve; });
+  const reads = [];
+  const mutations = [];
+  api.fs.read = async (...args) => {
+    reads.push(args);
+    return { content: '', size: 0, mtime: 0, mode: 0 };
+  };
+  api.fs.download = async () => { mutations.push('download'); };
+  api.fs.rename = async () => { mutations.push('rename'); };
+  api.fs.remove = async () => { mutations.push('remove'); };
+
+  const pending = files.ensureLocal();
+  // The reset is synchronous: no window in which the old tree can act.
+  assert.equal(files._treeTargetId, null);
+  assert.equal(App.state.openFile, null);
+  assert.equal(App.state.selected, null);
+  assert.equal(App.state.selectedEntry, null);
+  assert.equal(node('path-input').value, '');
+  assert.equal(node('tree').children.length, 1, 'old rows are removed immediately');
+
+  const stale = { __target: 'conn-a', path: '/old.txt', type: 'file' };
+  files.select(stale);
+  assert.equal(App.state.selected, null, 'old selection is rejected');
+  await files.openFile(stale);
+  assert.deepEqual(reads, [], 'old row cannot read through the new target');
+
+  App.state.selectedEntry = stale;
+  await files.download();
+  await files.rename();
+  await files.remove();
+  assert.deepEqual(mutations, [], 'stale selection never reaches fs mutations');
+  assert.equal(App.state.selectedEntry, null, 'stale selection is cleared');
+
+  resolveHome('/C:/Users/me');
+  await pending;
+  assert.equal(App.state.cwd, '/C:/Users/me');
+  assert.equal(files._treeTargetId, 'local');
+  assert.ok(calls.some((entry) => entry[0] === 'list' && entry[1] === 'local'));
+});
+
+test('startup workspace stops waiting when the user opens the local shell', async () => {
+  const r = createRenderer();
+  const calls = [];
+  r.App.state.connections = [{ id: 'c1' }];
+  r.App.state.sessions = { c1: { state: 'connecting' } };
+  r.App.state.localActive = false;
+  r.App.connections.setActive = async (id) => calls.push(['setActive', id]);
+  r.App.connections.activateLocal = async () => calls.push(['local']);
+
+  const pending = r.App.startupWorkspace({ resumeIds: ['c1'], attempts: 6, delayMs: 5 });
+  setTimeout(() => { r.App.state.localActive = true; }, 1);
+  await pending;
+  assert.deepEqual(calls, [], 'a local takeover cancels the pending SSH restore');
+});
+
+test('pending create operations abort when the target switches', async () => {
+  const { files, App, api, calls, toasts } = filesSandbox();
+  App.state.activeId = 'conn-a';
+  App.state.cwd = '/home/a';
+  const writes = [];
+  const dirs = [];
+  api.fs.write = async (...args) => { writes.push(args); };
+  api.fs.mkdir = async (...args) => { dirs.push(args); };
+
+  const promptResolvers = [];
+  App.prompt = () => new Promise((resolve) => { promptResolvers.push(resolve); });
+
+  const creatingFile = files.newFile();
+  const creatingDir = files.newDir();
+  // Target changes while both prompts are still pending.
+  files.resetTargetView();
+  App.state.activeId = 'conn-b';
+  App.state.cwd = '/home/b';
+  for (const resolve of promptResolvers) resolve('x.txt');
+  await creatingFile;
+  await creatingDir;
+
+  assert.deepEqual(writes, [], 'newFile must not write into the new target');
+  assert.deepEqual(dirs, [], 'newDir must not mkdir in the new target');
+  assert.deepEqual(toasts, [], 'no stale error is shown');
+});
+
+test('pending remove/upload/rename operations abort after a target switch', async () => {
+  const { files, App, api, node, toasts } = filesSandbox();
+  App.state.activeId = 'conn-a';
+  App.state.cwd = '/home/a';
+  App.state.selectedEntry = { __target: 'conn-a', path: '/home/a/x.txt', type: 'file' };
+  App.state.selected = '/home/a/x.txt';
+
+  const removed = [];
+  const uploads = [];
+  const renames = [];
+  api.fs.remove = async (...args) => { removed.push(args); };
+  api.fs.upload = async (...args) => { uploads.push(args); };
+  api.fs.rename = async (...args) => { renames.push(args); };
+  App.guard = async (label, fn) => fn();
+  App.prompt = async () => 'renamed.txt';
+
+  // Remove: confirm is open while the target changes.
+  let resolveConfirm;
+  App.confirm = () => new Promise((resolve) => { resolveConfirm = resolve; });
+  const removing = files.remove();
+  files.resetTargetView();
+  App.state.activeId = 'conn-b';
+  App.state.cwd = '/home/b';
+  resolveConfirm(true);
+  await removing;
+  assert.deepEqual(removed, [], 'remove never runs against the new target');
+
+  // Upload: picker was opened for conn-a, then target changed.
+  App.state.activeId = 'conn-a';
+  const input = node('upload-input');
+  input.files = [];
+  await files.upload();
+  assert.equal(files._uploadTarget.id, 'conn-a');
+  files.resetTargetView();
+  App.state.activeId = 'conn-b';
+  input.files = [{ name: 'picked.txt', size: 1 }];
+  await files.upload();
+  assert.deepEqual(uploads, [], 'a file picked for conn-a never uploads to conn-b');
+
+  // Rename guard failure resolves, keeps one toast and leaks no rejection.
+  App.state.activeId = 'conn-a';
+  App.state.cwd = '/home/a';
+  App.state.selectedEntry = { __target: 'conn-a', path: '/home/a/x.txt', type: 'file' };
+  App.state.selected = '/home/a/x.txt';
+  let toasted = 0;
+  App.guard = async (label, fn) => {
+    try { return await fn(); }
+    catch (error) {
+      toasted += 1;
+      toasts.push('guard');
+      throw error;
+    }
+  };
+  api.fs.rename = async () => { throw Object.assign(new Error('target exists'), { code: 'EEXIST' }); };
+  await files.rename();
+  assert.equal(toasted, 1);
+  assert.deepEqual(renames, [], 'the failed rename never retried against another target');
 });

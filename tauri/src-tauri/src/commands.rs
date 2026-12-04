@@ -27,6 +27,8 @@ use crate::model::{
     ConnectRequest, ConnectionInput, ConnectionProfile, ForwardDefinition, ForwardView,
     JumpConnect, JumpHost, SessionStatus, FORWARD_MAX_ATTEMPTS,
 };
+use crate::local_fs::LocalUploadHandle;
+use crate::local_terminal::LocalTerminalEntry;
 use crate::store::Store;
 use crate::terminal::{self, TerminalEntry};
 use crate::{hostkeys, secrets};
@@ -434,6 +436,12 @@ pub struct AppState {
     // entries exist before their SSH channel so disconnect/close can cancel
     // them; `ssh_disconnect` drains the connection's entries.
     pub terminals: Mutex<HashMap<String, TerminalEntry>>,
+    // Local PTYs have their own registry: disconnecting an SSH session (or
+    // draining its terminals) must never terminate a local shell.
+    pub local_terminals: StdMutex<HashMap<String, LocalTerminalEntry>>,
+    // Local chunked uploads keyed by upload id. App exit drains this registry
+    // and removes the sibling `.part` files.
+    pub local_uploads: StdMutex<HashMap<String, Arc<LocalUploadHandle>>>,
     pub tunnels: Mutex<HashMap<String, Tunnel>>,
     // Remote (-R) forwards the server accepted, keyed by forward definition id.
     // Every entry owns its router registration, so stopping or disconnecting
@@ -2525,7 +2533,7 @@ fn invalid_download_name(reason: &str) -> String {
 /// A download file name is a single portable segment: it must not traverse, it
 /// must be valid on Windows (the renderer's home platform) and it must not hit
 /// a reserved device name.
-fn validate_download_file_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_download_file_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err(invalid_download_name("the name must not be empty"));
     }
@@ -2603,7 +2611,7 @@ fn default_download_dir() -> (PathBuf, &'static str) {
     (std::env::temp_dir().join("srs-downloads"), "temp")
 }
 
-fn prepare_download_dir() -> Result<PathBuf, String> {
+pub(crate) fn prepare_download_dir() -> Result<PathBuf, String> {
     let (dir, _) = default_download_dir();
     fs::create_dir_all(&dir).map_err(|error| {
         format!(

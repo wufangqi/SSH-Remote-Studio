@@ -17,7 +17,10 @@
 window.App = {
   state: {
     connections: [],
+    // SSH connection currently owning the workspace. `localActive` is the
+    // separate local-terminal view: it never reuses activeId or sessions.
     activeId: null,
+    localActive: false,
     sessions: {},        // id -> { state }
     cwd: null,
     selected: null,      // selected remote entry path
@@ -115,7 +118,7 @@ App.errMsg = (e) => {
     && hasText('err.forwardTimeout')) {
     return t('err.forwardTimeout');
   }
-  if (code && hasText('err.' + code)) return t('err.' + code, params);
+  if (code && hasText('err.' + code)) return t('err.' + code, { ...params, message });
   return message || '';
 };
 

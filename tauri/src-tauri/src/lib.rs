@@ -3,6 +3,8 @@ pub mod commands;
 mod contract;
 mod credential_store;
 mod hostkeys;
+mod local_fs;
+mod local_terminal;
 mod model;
 pub mod secrets;
 mod sshconfig;
@@ -105,6 +107,7 @@ pub fn run() {
             api::ssh_disconnect,
             api::exec,
             api::terminal_open,
+            api::local_terminal_open,
             api::terminal_write,
             api::terminal_resize,
             api::terminal_close,
@@ -117,6 +120,20 @@ pub fn run() {
             api::sftp_mkdir,
             api::sftp_rename,
             api::sftp_remove,
+            api::local_fs_home,
+            api::local_fs_list,
+            api::local_fs_stat,
+            api::local_fs_realpath,
+            api::local_fs_read,
+            api::local_fs_write,
+            api::local_fs_mkdir,
+            api::local_fs_rename,
+            api::local_fs_remove,
+            api::local_fs_upload_begin,
+            api::local_fs_upload_chunk,
+            api::local_fs_upload_finish,
+            api::local_fs_upload_abort,
+            api::local_fs_download,
             api::sftp_upload_begin,
             api::sftp_upload_chunk,
             api::sftp_upload_finish,
@@ -129,8 +146,30 @@ pub fn run() {
             api::credential_delete,
             api::credential_exists,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run SSH Remote Studio");
+        .build(tauri::generate_context!())
+        .expect("failed to build SSH Remote Studio")
+        .run(|app_handle, event| {
+            // Local shells are not tied to an SSH session, so nothing else
+            // tears them down. App exit and closing the main window must reap
+            // them or PowerShell/$SHELL children survive the UI.
+            let teardown = matches!(event, tauri::RunEvent::Exit)
+                || matches!(
+                    &event,
+                    tauri::RunEvent::WindowEvent {
+                        label,
+                        event: tauri::WindowEvent::Destroyed,
+                        ..
+                    } if label == "main"
+                );
+            if !teardown {
+                return;
+            }
+            use tauri::Manager;
+            if let Some(state) = app_handle.try_state::<std::sync::Arc<commands::AppState>>() {
+                local_terminal::local_terminal_close_all_blocking(state.inner());
+                local_fs::local_fs_cleanup_uploads(state.inner());
+            }
+        });
 }
 
 #[cfg(test)]

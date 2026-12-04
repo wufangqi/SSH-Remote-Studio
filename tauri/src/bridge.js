@@ -11,6 +11,7 @@
   // interpolation params (size/maxBytes) for localized messages.
   const coded = (code, message, details = {}) => new Error(JSON.stringify({ __srs: 1, code, message, ...details }));
   const UPLOAD_CHUNK_BYTES = 1024 * 1024;
+  const isLocal = (id) => id === 'local';
   const MAX_TRANSFER_BYTES = 512 * 1024 * 1024;
   const encodeBytes = (bytes) => {
     let binary = '';
@@ -71,7 +72,9 @@
   };
 
   async function readFile(id, path, options = {}) {
-    const result = await invoke('sftp_read', { connectionId: id, path, maxBytes: options.maxBytes });
+    const result = isLocal(id)
+      ? await invoke('local_fs_read', { path, maxBytes: options.maxBytes })
+      : await invoke('sftp_read', { connectionId: id, path, maxBytes: options.maxBytes });
     const metadata = { size: result.bytes, mtime: result.mtime, mode: result.mode };
     if (options.encoding === 'base64') {
       return { ...metadata, content: result.base64, encoding: 'base64', binary: false };
@@ -92,7 +95,9 @@
     mode: metadata.mode,
   });
   async function statFile(id, path) {
-    return mapStat(await invoke('sftp_stat', { connectionId: id, path }));
+    return mapStat(isLocal(id)
+      ? await invoke('local_fs_stat', { path })
+      : await invoke('sftp_stat', { connectionId: id, path }));
   }
 
   async function listForwards(id) {
@@ -130,31 +135,42 @@
         maxBytes: MAX_TRANSFER_BYTES,
       });
     }
-    const { uploadId } = await invoke('sftp_upload_begin', {
-      connectionId: id,
-      path: remotePath,
-      size: file.size,
-      overwrite: !!options.overwrite,
-    });
+    const local = isLocal(id);
+    const { uploadId } = local
+      ? await invoke('local_fs_upload_begin', {
+        path: remotePath,
+        size: file.size,
+        overwrite: !!options.overwrite,
+      })
+      : await invoke('sftp_upload_begin', {
+        connectionId: id,
+        path: remotePath,
+        size: file.size,
+        overwrite: !!options.overwrite,
+      });
     const report = typeof options.onProgress === 'function' ? options.onProgress : null;
     try {
       let sent = 0;
       while (sent < file.size) {
         const end = Math.min(sent + UPLOAD_CHUNK_BYTES, file.size);
         const buffer = await file.slice(sent, end).arrayBuffer();
-        await invoke('sftp_upload_chunk', {
-          connectionId: id,
-          uploadId,
-          base64: encodeBytes(new Uint8Array(buffer)),
-        });
+        const chunk = encodeBytes(new Uint8Array(buffer));
+        await (local
+          ? invoke('local_fs_upload_chunk', { uploadId, base64: chunk })
+          : invoke('sftp_upload_chunk', { connectionId: id, uploadId, base64: chunk }));
         sent = end;
         if (report) report(sent, file.size);
       }
-      return await invoke('sftp_upload_finish', { connectionId: id, uploadId });
+      return local
+        ? await invoke('local_fs_upload_finish', { uploadId })
+        : await invoke('sftp_upload_finish', { connectionId: id, uploadId });
     } catch (error) {
       // Abort is idempotent on the backend, so a lost race with finish only
       // costs an extra no-op call while the original failure stays reported.
-      try { await invoke('sftp_upload_abort', { connectionId: id, uploadId }); } catch { /* best-effort cleanup */ }
+      try {
+        if (local) await invoke('local_fs_upload_abort', { uploadId });
+        else await invoke('sftp_upload_abort', { connectionId: id, uploadId });
+      } catch { /* best-effort cleanup */ }
       throw error;
     }
   }
@@ -256,6 +272,22 @@
       );
   };
 
+  // Local PTY: the backend chooses the shell/cwd; the renderer only supplies
+  // dimensions and the same two channels as an SSH terminal.
+  const openLocalTerminal = (cols, rows, handlers = {}) => {
+    const onData = new IpcChannel(handlers.onData);
+    const onControl = new IpcChannel(handlers.onControl);
+    return invoke('local_terminal_open', { cols, rows, onData, onControl })
+      .then(
+        (result) => ({ ...result, onData, onControl }),
+        (error) => {
+          onData.cleanup();
+          onControl.cleanup();
+          throw error;
+        },
+      );
+  };
+
   // Normalize a failed batch item to the same { code, message } envelope the
   // commands reject with, so the renderer can localize every entry uniformly.
   const failure = (id, error) => ({
@@ -296,52 +328,56 @@
       status: () => invoke('session_status'),
     },
     fs: {
-      home: (id) => invoke('sftp_realpath', { connectionId: id, path: '.' }),
-      realpath: (id, path) => invoke('sftp_realpath', { connectionId: id, path }),
-      list: async (id, path) => ({ entries: mapEntries(await invoke('sftp_list', { connectionId: id, path })) }),
+      home: (id) => (isLocal(id)
+        ? invoke('local_fs_home')
+        : invoke('sftp_realpath', { connectionId: id, path: '.' })),
+      realpath: (id, path) => (isLocal(id)
+        ? invoke('local_fs_realpath', { path })
+        : invoke('sftp_realpath', { connectionId: id, path })),
+      list: async (id, path) => ({
+        entries: mapEntries(isLocal(id)
+          ? await invoke('local_fs_list', { path })
+          : await invoke('sftp_list', { connectionId: id, path })),
+      }),
       stat: statFile,
       read: readFile,
-      write: (id, path, content, options = {}) => invoke('sftp_write', {
-        connectionId: id,
-        path,
-        base64: encodeText(content),
-        // Undefined (or omitted) keeps the unconditional overwrite path; a
-        // millisecond mtime turns stale saves into ECONFLICT.
-        expectedMtime: options.expectedMtime ?? null,
-        mode: options.mode ?? null,
-      }),
-      mkdir: (id, path, options = {}) => invoke('sftp_mkdir', {
-        connectionId: id,
-        path,
-        recursive: !!options.recursive,
-      }),
-      rename: (id, oldPath, newPath, options = {}) => invoke('sftp_rename', {
-        connectionId: id,
-        oldPath,
-        newPath,
-        overwrite: !!options.overwrite,
-      }),
-      remove: (id, path, options = {}) => invoke('sftp_remove', {
-        connectionId: id,
-        path,
-        recursive: !!options.recursive,
-      }),
+      write: (id, path, content, options = {}) => {
+        const args = {
+          path,
+          base64: encodeText(content),
+          // Undefined (or omitted) keeps the unconditional overwrite path; a
+          // millisecond mtime turns stale saves into ECONFLICT.
+          expectedMtime: options.expectedMtime ?? null,
+          mode: options.mode ?? null,
+        };
+        return isLocal(id)
+          ? invoke('local_fs_write', args)
+          : invoke('sftp_write', { connectionId: id, ...args });
+      },
+      mkdir: (id, path, options = {}) => (isLocal(id)
+        ? invoke('local_fs_mkdir', { path, recursive: !!options.recursive })
+        : invoke('sftp_mkdir', { connectionId: id, path, recursive: !!options.recursive })),
+      rename: (id, oldPath, newPath, options = {}) => (isLocal(id)
+        ? invoke('local_fs_rename', { oldPath, newPath, overwrite: !!options.overwrite })
+        : invoke('sftp_rename', { connectionId: id, oldPath, newPath, overwrite: !!options.overwrite })),
+      remove: (id, path, options = {}) => (isLocal(id)
+        ? invoke('local_fs_remove', { path, recursive: !!options.recursive })
+        : invoke('sftp_remove', { connectionId: id, path, recursive: !!options.recursive })),
       // Chunked upload primitives. The renderer reads the picked File and
       // sends 1 MiB base64 chunks; upload() is the wired entry point used by
       // the file toolbar.
-      uploadBegin: (id, path, size, overwrite = false) => invoke('sftp_upload_begin', {
-        connectionId: id,
-        path,
-        size,
-        overwrite,
-      }),
-      uploadChunk: (id, uploadId, base64) => invoke('sftp_upload_chunk', {
-        connectionId: id,
-        uploadId,
-        base64,
-      }),
-      uploadFinish: (id, uploadId) => invoke('sftp_upload_finish', { connectionId: id, uploadId }),
-      uploadAbort: (id, uploadId) => invoke('sftp_upload_abort', { connectionId: id, uploadId }),
+      uploadBegin: (id, path, size, overwrite = false) => (isLocal(id)
+        ? invoke('local_fs_upload_begin', { path, size, overwrite })
+        : invoke('sftp_upload_begin', { connectionId: id, path, size, overwrite })),
+      uploadChunk: (id, uploadId, base64) => (isLocal(id)
+        ? invoke('local_fs_upload_chunk', { uploadId, base64 })
+        : invoke('sftp_upload_chunk', { connectionId: id, uploadId, base64 })),
+      uploadFinish: (id, uploadId) => (isLocal(id)
+        ? invoke('local_fs_upload_finish', { uploadId })
+        : invoke('sftp_upload_finish', { connectionId: id, uploadId })),
+      uploadAbort: (id, uploadId) => (isLocal(id)
+        ? invoke('local_fs_upload_abort', { uploadId })
+        : invoke('sftp_upload_abort', { connectionId: id, uploadId })),
       upload: uploadFile,
       // Downloads never cross IPC: the backend streams the remote file into
       // the download directory and returns only its path. The caller confirms
@@ -349,12 +385,18 @@
       downloadDir: () => invoke('local_download_dir'),
       download: async (id, remotePath, options = {}) => {
         const dir = await invoke('local_download_dir');
-        const result = await invoke('sftp_download', {
-          connectionId: id,
-          remotePath,
-          fileName: options.fileName || baseName(remotePath),
-          overwrite: !!options.overwrite,
-        });
+        const result = isLocal(id)
+          ? await invoke('local_fs_download', {
+            path: remotePath,
+            fileName: options.fileName || baseName(remotePath),
+            overwrite: !!options.overwrite,
+          })
+          : await invoke('sftp_download', {
+            connectionId: id,
+            remotePath,
+            fileName: options.fileName || baseName(remotePath),
+            overwrite: !!options.overwrite,
+          });
         return { localPath: result.localPath, size: result.size, dir: dir.dir };
       },
     },
@@ -367,6 +409,9 @@
       // opened can be closed without a separate existence check.
       close: (terminalId) => invoke('terminal_close', { terminalId }),
       closeAll: () => invoke('terminal_close_all'),
+    },
+    localTerminal: {
+      open: openLocalTerminal,
     },
     forward: {
       list: listForwards,

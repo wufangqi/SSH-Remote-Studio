@@ -12,6 +12,13 @@ App.files = {
   // the terminal tab deliberately does not resume.
   followTerminal: false,
   _followLoaded: false,
+  // Which target the visible tree belongs to ('local' or an SSH id); prevents
+  // a local tree from being reused by an SSH host (and vice versa).
+  _treeTargetId: null,
+  // Monotonic target generation; any switch invalidates pending pickers,
+  // prompts and confirmations even if the same target id is active again.
+  _targetEpoch: 0,
+  _uploadTarget: null,
   _cwdToken: 0,
   _followEpoch: 0,
   join(dir, name) { return dir.endsWith('/') ? dir + name : dir + '/' + name; },
@@ -29,10 +36,181 @@ App.files = {
     return '/' + out.join('/');
   },
 
+  targetId() {
+    return App.state.localActive ? 'local' : App.state.activeId;
+  },
+
+  isLocalTarget(id = this.targetId()) {
+    return id === 'local';
+  },
+
+  isTargetAlive(id) {
+    if (!id) return false;
+    if (id === 'local') return App.state.localActive === true;
+    return App.state.localActive !== true && App.state.activeId === id;
+  },
+
+  localWindows() {
+    const platform = (App.state.appInfo && App.state.appInfo.platform) || '';
+    if (platform) return /^win/i.test(platform);
+    return typeof navigator !== 'undefined'
+      && /win/i.test(navigator.platform || navigator.userAgent || '');
+  },
+
+  // Display-only virtual path: Windows local roots drop the leading slash
+  // (C:/Users), while /C: itself becomes C:. SSH paths stay POSIX.
+  displayPathFor(target, path) {
+    const value = String(path || '');
+    if (target !== 'local' || !this.localWindows() || !value) return value;
+    const normalized = this.normalizeRemote(value);
+    return /^\/[A-Za-z]:/.test(normalized) ? normalized.slice(1) : normalized;
+  },
+
+  displayPath(path) {
+    return this.displayPathFor(this.targetId(), path);
+  },
+
+  samePath(left, right) {
+    const a = this.normalizeRemote(left || '/');
+    const b = this.normalizeRemote(right || '/');
+    return (this.isLocalTarget() && this.localWindows()) ? a.toLowerCase() === b.toLowerCase() : a === b;
+  },
+
+  // User input: accept C:\Users, C:/Users and /C:/Users for a Windows local
+  // target and normalize to the virtual /C:/Users. SSH input is unchanged.
+  inputToVirtual(raw) {
+    const original = String(raw == null ? '' : raw);
+    // SSH paths (and Unix local names) may legitimately contain leading or
+    // trailing spaces; only the Windows local drive input is trimmed.
+    if (!this.isLocalTarget() || !this.localWindows()) return original;
+    let text = original.trim().replace(/\\/g, '/');
+    if (/^[A-Za-z]:($|\/)/.test(text)) text = '/' + text;
+    return text;
+  },
+
+  setPathInput(path) {
+    const input = $('#path-input');
+    if (input) input.value = this.displayPath(path);
+  },
+
+  // A target switch must invalidate the old view synchronously: the tree,
+  // selection and editor belong to the previous target and must not be able to
+  // issue reads/writes/deletes against the new one while a home/listing await
+  // is still in flight.
+  resetTargetView() {
+    this._treeTargetId = null;
+    this._targetEpoch += 1;
+    this._cwdToken += 1;
+    this._revealToken += 1;
+    App.state.openFile = null;
+    App.state.selected = null;
+    App.state.selectedEntry = null;
+    App.state.cwd = null;
+    this.closeEditor();
+    const tree = $('#tree');
+    if (tree) {
+      tree.innerHTML = '';
+      tree.append(el('li', { class: 'tree-loading' }, t('files.loading')));
+    }
+    const input = $('#path-input');
+    if (input) {
+      input.value = '';
+      input.placeholder = t(this.isLocalTarget() ? 'files.path.localPlaceholder' : 'files.path.placeholder');
+    }
+  },
+
+  clearSelection() {
+    App.state.selected = null;
+    App.state.selectedEntry = null;
+    $all('.tree-node.selected').forEach((node) => node.classList.remove('selected'));
+  },
+
+  // Snapshot before the first await/picker. All toolbar operations use the
+  // captured id/cwd and abort if the target changed while waiting.
+  captureTarget() {
+    return {
+      id: this.targetId(),
+      cwd: App.state.cwd,
+      epoch: this._targetEpoch,
+    };
+  },
+
+  targetUnchanged(snapshot) {
+    return !!snapshot
+      && snapshot.epoch === this._targetEpoch
+      && snapshot.id === this.targetId()
+      && this.isTargetAlive(snapshot.id);
+  },
+
+  selectedForTarget() {
+    const sel = App.state.selectedEntry;
+    const id = this.targetId();
+    if (!sel || !this.isTargetAlive(id)) return null;
+    if (sel.__target && sel.__target !== id) {
+      this.clearSelection();
+      return null;
+    }
+    return sel;
+  },
+
+  // Target-dependent labels: local placeholder and the download button hint
+  // ("copy to the download directory").
+  syncTargetChrome() {
+    const local = this.isLocalTarget();
+    const input = $('#path-input');
+    if (input) {
+      input.placeholder = t(local ? 'files.path.localPlaceholder' : 'files.path.placeholder');
+      if (App.state.cwd) input.value = this.displayPath(App.state.cwd);
+    }
+    const download = $('#btn-download');
+    if (download) download.title = t(local ? 'files.downloadLocal.title' : 'files.download.title');
+    const editorPath = $('#editor-path');
+    if (editorPath && App.state.openFile) {
+      editorPath.textContent = this.displayPath(App.state.openFile.path);
+    }
+  },
+
+  async goUp() {
+    const cwd = this.normalizeRemote(App.state.cwd || '/');
+    if (cwd === '/') return;
+    await this.navigate(this.dirname(cwd));
+  },
+
+  // First entry into the local files page (or after an SSH host owned the
+  // tree) loads the local home once; later tab switches keep the live tree.
+  async ensureLocal() {
+    if (!App.state.localActive) return false;
+    if (this._treeTargetId === 'local' && App.state.cwd) {
+      this.syncTargetChrome();
+      return true;
+    }
+    // Old local/SSH tree and selection are invalid from here on.
+    this.resetTargetView();
+    let home = null;
+    try { home = await this.homePath('local'); }
+    catch (e) {
+      App.toast(App.errMsg(e), { type: 'error', title: t('files.listFailed') });
+      return false;
+    }
+    if (!this.isTargetAlive('local')) return false;
+    App.state.cwd = home || '/';
+    this.syncTargetChrome();
+    const loaded = await this.loadRoot('local', App.state.cwd);
+    this.syncTargetChrome();
+    return loaded;
+  },
+
   resolveRemoteImage(mdPath, src) {
     let s = String(src || '').trim().split('#')[0].split('?')[0];
     if (!s) return null;
     try { s = decodeURIComponent(s); } catch { /* keep raw */ }
+    if (this.isLocalTarget() && this.localWindows()) {
+      // Windows markdown links may use backslashes, and C:/foo must be treated
+      // as an absolute disk path rather than a URL scheme.
+      s = s.replace(/\\/g, '/');
+      if (/^[A-Za-z]:\//.test(s)) return this.normalizeRemote('/' + s);
+      if (/^\/[A-Za-z]:\//.test(s)) return this.normalizeRemote(s);
+    }
     if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return null;
     if (s.startsWith('/')) return this.normalizeRemote(s);
     return this.normalizeRemote(this.dirname(mdPath) + '/' + s);
@@ -82,10 +260,14 @@ App.files = {
 
   recentUri(item) {
     const path = String(item.path || '').startsWith('/') ? item.path : `/${item.path || ''}`;
+    if (item.connId === 'local') return `file://${path}`;
     return `ssh://${item.connId}${path}`;
   },
 
   recentConn(item) {
+    if (item.connId === 'local') {
+      return { local: true, name: t('recent.local'), host: '' };
+    }
     const c = (App.state.connections || []).find((x) => x.id === item.connId);
     if (!c) return null;
     return {
@@ -95,10 +277,11 @@ App.files = {
   },
 
   async rememberRecent(entry) {
-    if (!entry || !entry.path || !App.state.activeId) return;
+    const id = this.targetId();
+    if (!entry || !entry.path || !this.isTargetAlive(id)) return;
     await this.ensureRecent();
     const item = {
-      connId: App.state.activeId,
+      connId: id,
       path: entry.path,
       name: entry.name || this.basename(entry.path),
       at: Date.now(),
@@ -119,9 +302,9 @@ App.files = {
       const name = item.name || this.basename(item.path);
       const conn = this.recentConn(item);
       const mark = conn
-        ? el('span', { class: 'recent-conn' },
+        ? el('span', { class: 'recent-conn' + (conn.local ? ' local' : '') },
             el('span', { class: 'recent-conn-name' }, conn.name),
-            el('span', { class: 'recent-conn-host' }, conn.host))
+            conn.host ? el('span', { class: 'recent-conn-host' }, conn.host) : null)
         : el('span', { class: 'recent-conn missing' }, t('recent.connMissing'));
       list.append(el('li', {},
         el('button', {
@@ -132,7 +315,7 @@ App.files = {
         },
           el('span', { class: 'recent-name' }, name),
           mark,
-          el('span', { class: 'recent-path' }, item.path))));
+          el('span', { class: 'recent-path' }, this.displayPathFor(item.connId, item.path)))));
     }
   },
 
@@ -166,6 +349,18 @@ App.files = {
   },
 
   async openRecent(item) {
+    if (item.connId === 'local') {
+      // The local view must own the workspace before opening its file.
+      if (!App.state.localActive
+        && !(await App.connections.activateLocal({ force: true }))) return;
+      if (App.switchTab) App.switchTab('files');
+      if (this.ensureLocal && !(await this.ensureLocal())) return;
+      if (!this.isTargetAlive('local')) return;
+      const entry = { __target: 'local', path: item.path, name: item.name || this.basename(item.path), type: 'file' };
+      await this.openFile(entry);
+      await this.revealInTree(entry.path);
+      return;
+    }
     const conn = App.state.connections.find((c) => c.id === item.connId);
     if (!conn) {
       App.toast(t('recent.missing'), { type: 'warn' });
@@ -180,14 +375,18 @@ App.files = {
     // Activating a host now lands on the terminal. A recent file must be
     // visible on the files page before it opens, especially across hosts.
     if (App.switchTab) App.switchTab('files');
-    const entry = { path: item.path, name: item.name || this.basename(item.path), type: 'file' };
+    const entry = { __target: item.connId, path: item.path, name: item.name || this.basename(item.path), type: 'file' };
     await this.openFile(entry);
     await this.revealInTree(entry.path);
   },
 
   isUnder(root, filePath) {
-    const base = this.normalizeRemote(root || '/');
-    const file = this.normalizeRemote(filePath || '/');
+    let base = this.normalizeRemote(root || '/');
+    let file = this.normalizeRemote(filePath || '/');
+    if (this.isLocalTarget() && this.localWindows()) {
+      base = base.toLowerCase();
+      file = file.toLowerCase();
+    }
     if (base === '/') return file.startsWith('/');
     return file === base || file.startsWith(base + '/');
   },
@@ -198,9 +397,9 @@ App.files = {
   // there, otherwise to the file's parent folder.
   async revealInTree(filePath) {
     const token = ++this._revealToken;
-    const id = App.state.activeId;
-    if (!id || !filePath) return;
-    const alive = () => token === this._revealToken && App.state.activeId === id;
+    const id = this.targetId();
+    if (!id || !filePath || !this.isTargetAlive(id)) return;
+    const alive = () => token === this._revealToken && this.isTargetAlive(id);
     let target = this.normalizeRemote(filePath);
     try {
       const real = await window.api.fs.realpath(id, filePath);
@@ -269,14 +468,19 @@ App.files = {
   },
 
   async init(id) {
+    // Everything that can still reference the previous target is cleared
+    // before the first await.
+    this.resetTargetView();
+    if (!this.isTargetAlive(id)) return;
     await this.ensureRecent();
+    if (!this.isTargetAlive(id)) return;
     this.resumeFollow();
-    App.state.openFile = null;
-    App.state.selected = null;
-    this.closeEditor();
     const home = await this.homePath(id);
+    if (!this.isTargetAlive(id)) return;
     App.state.cwd = home || '/';
-    await this.loadRoot();
+    this.syncTargetChrome();
+    await this.loadRoot(id, App.state.cwd);
+    this.syncTargetChrome();
   },
 
   // ---------- follow terminal (M0) ----------
@@ -342,7 +546,7 @@ App.files = {
       if (App.state.followSuspendedPath === path) return false;
       this.resumeFollow();
     }
-    if (this.normalizeRemote(App.state.cwd || '/') === path) return false;
+    if (this.samePath(App.state.cwd || '/', path)) return false;
     this.setCwd(path, { follow: true, stat: true }).catch(() => {});
     return true;
   },
@@ -354,7 +558,7 @@ App.files = {
     const pane = App.terminal && App.terminal.activePane ? App.terminal.activePane() : null;
     const target = pane && pane.remoteCwd;
     if (!target) return;
-    if (this.normalizeRemote(App.state.cwd || '/') === target) return;
+    if (this.samePath(App.state.cwd || '/', target)) return;
     this.setCwd(target, { follow: true, stat: true }).catch(() => {});
   },
 
@@ -363,9 +567,9 @@ App.files = {
   // connId pins every fs/UI write to the connection that initiated the call;
   // a tab switch to another host aborts instead of cross-writing.
   async setCwd(path, { follow = false, reveal = false, stat = false, connId = null } = {}) {
-    const id = connId || App.state.activeId;
+    const id = connId || this.targetId();
     const abs = this.normalizeRemote(path);
-    if (!id || !abs || App.state.activeId !== id) return false;
+    if (!id || !abs || !this.isTargetAlive(id)) return false;
     const token = ++this._cwdToken;
     const followEpoch = this._followEpoch;
     const followStale = () => follow && followEpoch !== this._followEpoch;
@@ -375,17 +579,17 @@ App.files = {
       try { st = await window.api.fs.stat(id, abs); }
       catch { st = null; }
       // A newer navigation, a connection switch, or follow being disabled wins.
-      if (token !== this._cwdToken || App.state.activeId !== id || followStale()) return false;
+      if (token !== this._cwdToken || !this.isTargetAlive(id) || followStale()) return false;
       if (!st || st.type !== 'dir') {
         App.toast(t('files.cwdMissing', { path: abs }), { type: 'warn', title: t('files.listFailed') });
         return false;
       }
     }
     const loaded = await this.loadRoot(id, abs, token, followStale);
-    if (!loaded || token !== this._cwdToken || App.state.activeId !== id || followStale()) return false;
+    if (!loaded || token !== this._cwdToken || !this.isTargetAlive(id) || followStale()) return false;
     App.state.cwd = abs;
-    const input = $('#path-input');
-    if (input) input.value = abs;
+    this.setPathInput(abs);
+    this.syncTargetChrome();
     if (reveal) await this.revealInTree(abs);
     return true;
   },
@@ -399,13 +603,13 @@ App.files = {
   // optional stat lets the terminal reuse its 5s cache; scrollToLine is used by
   // the deferred M4 search but stays dormant here. connId guards every await.
   async openFileByPath(path, { mode = null, scrollToLine = 0, stat = null, connId = null } = {}) {
-    const id = connId || App.state.activeId;
+    const id = connId || this.targetId();
     const raw = String(path || '').trim();
-    if (!id || !raw || App.state.activeId !== id) return false;
+    if (!id || !raw || !this.isTargetAlive(id)) return false;
     let home = null;
     if (raw === '~' || raw.startsWith('~/')) {
       try { home = await this.homePath(id); } catch { home = null; }
-      if (App.state.activeId !== id) return false;
+      if (!this.isTargetAlive(id)) return false;
     }
     const abs = RemotePath.resolve(raw, { cwd: App.state.cwd || '/', home });
     if (!abs) return false;
@@ -413,25 +617,25 @@ App.files = {
     if (!info) {
       try { info = await window.api.fs.stat(id, abs); }
       catch { return false; }
-      if (App.state.activeId !== id) return false;
+      if (!this.isTargetAlive(id)) return false;
     }
     if (info.type === 'dir') {
       const ok = await this.setCwd(abs, { connId: id });
-      if (ok && App.state.activeId === id) this.focusCwd();
+      if (ok && this.isTargetAlive(id)) this.focusCwd();
       return ok;
     }
     if (!this.isUnder(App.state.cwd || '/', abs)) {
       const ok = await this.setCwd(this.dirname(abs), { connId: id });
-      if (!ok || App.state.activeId !== id) return false;
+      if (!ok || !this.isTargetAlive(id)) return false;
     }
-    await this.openFile({ path: abs, name: this.basename(abs), type: 'file' });
-    if (App.state.activeId !== id) return false;
+    await this.openFile({ __target: id, path: abs, name: this.basename(abs), type: 'file' });
+    if (!this.isTargetAlive(id)) return false;
     const opened = App.state.openFile;
     if (!opened || opened.path !== abs) return false;
     if (mode === 'edit' && opened.markdown) this.setMdMode('edit');
     else if (mode === 'preview' && opened.markdown) this.setMdMode('preview');
     if (scrollToLine > 0 && opened.mdMode !== 'preview') this.scrollEditorToLine(scrollToLine);
-    if (App.state.activeId !== id) return false;
+    if (!this.isTargetAlive(id)) return false;
     await this.revealInTree(abs);
     return true;
   },
@@ -453,39 +657,53 @@ App.files = {
   },
 
   async navigate(path, options = {}) {
-    const id = App.state.activeId;
-    if (!id) return;
+    const id = this.targetId();
+    if (!id || !this.isTargetAlive(id)) return;
+    const requested = this.inputToVirtual(path || '/');
+    if (this._treeTargetId && this._treeTargetId !== id) {
+      // The visible tree still belongs to another target. Loading the target's
+      // home is safe; the requested path may belong to the old target, so it is
+      // deliberately not followed in this branch.
+      if (this.isLocalTarget(id) && this.ensureLocal) {
+        await this.ensureLocal();
+      }
+      return;
+    }
     // Manual navigation (or any explicit jump) invalidates background loads.
-    if (!options.follow) this.suspendFollow(path);
+    if (!options.follow) this.suspendFollow(requested);
     else this._cwdToken += 1;
     try {
-      const abs = await window.api.fs.realpath(id, path || '/');
-      if (App.state.activeId !== id) return;
+      // Windows local "/" is the drive list, not a canonicalizable path.
+      const abs = (this.isLocalTarget(id) && this.localWindows()
+        && this.normalizeRemote(requested) === '/')
+        ? '/'
+        : await window.api.fs.realpath(id, requested);
+      if (!this.isTargetAlive(id)) return;
       if (!options.follow) this.suspendFollow(abs);
       const token = ++this._cwdToken;
       const loaded = await this.loadRoot(id, abs, token);
-      if (!loaded || token !== this._cwdToken || App.state.activeId !== id) return;
+      if (!loaded || token !== this._cwdToken || !this.isTargetAlive(id)) return;
       App.state.cwd = abs;
-      const input = $('#path-input');
-      if (input) input.value = abs;
+      this.setPathInput(abs);
+      this.syncTargetChrome();
     } catch (e) {
-      if (App.state.activeId === id) {
+      if (this.isTargetAlive(id)) {
         App.toast(App.errMsg(e), { type: 'error', title: t('files.jumpFailed') });
       }
     }
   },
 
-  async loadRoot(id = App.state.activeId, cwd = App.state.cwd, token = null, guard = null) {
+  async loadRoot(id = this.targetId(), cwd = App.state.cwd, token = null, guard = null) {
     if (!id || !cwd) return false;
-    const stale = () => App.state.activeId !== id
+    const stale = () => !this.isTargetAlive(id)
       || (token !== null && token !== this._cwdToken)
       || (typeof guard === 'function' && guard());
     if (stale()) return false;
     // Show the requested path immediately: a slow listing must not leave the
     // path box pointing at the previous host/directory. The success branch
     // writes it again after the listing lands.
-    const input = $('#path-input');
-    if (input) input.value = cwd;
+    this._treeTargetId = null;
+    this.setPathInput(cwd);
     const tree = $('#tree');
     if (!tree) return false;
     tree.innerHTML = '';
@@ -497,10 +715,13 @@ App.files = {
       if (stale()) return false;
       tree.innerHTML = '';
       if (!res.entries.length) tree.append(el('li', { class: 'tree-loading' }, t('files.emptyDir')));
-      for (const entry of res.entries) tree.append(this.makeNode(entry));
-      const input = $('#path-input');
-      if (input) input.value = cwd;
-      App.setStatusRight(t('files.items', { n: res.entries.length, cwd }));
+      for (const entry of res.entries) {
+        entry.__target = id;
+        tree.append(this.makeNode(entry, id));
+      }
+      this._treeTargetId = id;
+      this.setPathInput(cwd);
+      App.setStatusRight(t('files.items', { n: res.entries.length, cwd: this.displayPath(cwd) }));
       return true;
     } catch (e) {
       if (stale()) return false;
@@ -511,12 +732,13 @@ App.files = {
     }
   },
 
-  makeNode(entry) {
+  makeNode(entry, id = this.targetId()) {
+    entry.__target = id;
     const isDir = entry.type === 'dir';
     const twisty = el('span', { class: 'twisty' }, isDir ? icon('chev-r') : null);
     const iconCls = isDir ? 'dir' : entry.type === 'symlink' ? 'link' : 'file';
     const iconNode = el('span', { class: 'ticon ' + iconCls }, icon(isDir ? 'folder' : entry.type === 'symlink' ? 'link' : 'file'));
-    const name = el('span', { class: 'tname', title: entry.path }, entry.name);
+    const name = el('span', { class: 'tname', title: this.displayPathFor(id, entry.path) }, entry.name);
     const size = el('span', { class: 'tsize' }, isDir ? '' : fmtBytes(entry.size));
     const row = el('div', { class: 'tree-node', 'data-path': entry.path }, twisty, iconNode, name, size);
     const li = el('li', {}, row);
@@ -535,15 +757,19 @@ App.files = {
           pending = (async () => {
             childUl.append(el('li', { class: 'tree-loading' }, t('files.loading')));
             try {
-              const res = await window.api.fs.list(App.state.activeId, entry.path);
+              const res = await window.api.fs.list(id, entry.path);
+              if (!this.isTargetAlive(id)) return;
               childUl.innerHTML = '';
               if (!res.entries.length) childUl.append(el('li', { class: 'tree-loading' }, t('files.empty')));
-              for (const ch of res.entries) childUl.append(this.makeNode(ch));
+              for (const ch of res.entries) {
+                ch.__target = id;
+                childUl.append(this.makeNode(ch, id));
+              }
               state.loaded = true;
             } catch (err) {
               childUl.innerHTML = '';
               childUl.append(el('li', { class: 'tree-loading' }, t('files.loadFailed')));
-              App.toast(App.errMsg(err), { type: 'error' });
+              if (this.isTargetAlive(id)) App.toast(App.errMsg(err), { type: 'error' });
               state.loaded = false;
               state.expanded = false;
               twisty.classList.remove('open');
@@ -572,6 +798,11 @@ App.files = {
   },
 
   select(entry, row) {
+    if (!entry) return;
+    const id = this.targetId();
+    if (entry.__target && entry.__target !== id) return;
+    if (!this.isTargetAlive(id)) return;
+    entry.__target = id;
     App.state.selected = entry.path;
     App.state.selectedEntry = entry;
     $all('.tree-node.selected').forEach((n) => n.classList.remove('selected'));
@@ -583,14 +814,16 @@ App.files = {
   },
 
   async openFile(entry) {
-    const id = App.state.activeId;
+    const id = this.targetId();
+    if (!entry || (entry.__target && entry.__target !== id) || !this.isTargetAlive(id)) return;
+    entry.__target = id;
     try {
       App.setStatus(t('status.opening'));
       const data = await window.api.fs.read(id, entry.path);
       App.setStatus();
       // The user may have switched connections while the read was in flight;
       // opening the old session's file would mislabel the new workspace.
-      if (App.state.activeId !== id) return;
+      if (!this.isTargetAlive(id)) return;
       if (data.binary) {
         App.toast(t('files.binary', { name: entry.name, size: fmtBytes(data.size) }), { type: 'warn', title: t('files.binary.title') });
         return;
@@ -604,6 +837,7 @@ App.files = {
       this.closeImagePreview();
       $('#markdown-preview').innerHTML = '';
       App.state.openFile = {
+        __target: id,
         path: entry.path, content: data.content, original: data.content,
         binary: false, size: data.size, mtime: data.mtime, mode: data.mode, dirty: false,
         markdown, mdMode: markdown ? 'preview' : 'edit',
@@ -614,7 +848,7 @@ App.files = {
       $('#markdown-preview').hidden = true;
       $('#btn-md-mode').hidden = !markdown;
       $('#btn-save').hidden = false;
-      $('#editor-path').textContent = entry.path;
+      $('#editor-path').textContent = this.displayPath(entry.path);
       $('#editor-path').title = t('files.reveal.title');
       $('#editor-info').textContent = `${fmtBytes(data.size)} · ${fmtTime(data.mtime)} · UTF-8`;
       $('#editor-modified').hidden = true;
@@ -971,8 +1205,8 @@ App.files = {
 
   async loadMarkdownImages(box, token) {
     const f = App.state.openFile;
-    const id = App.state.activeId;
-    if (!f || !id) return;
+    const id = this.targetId();
+    if (!f || !id || !this.isTargetAlive(id)) return;
     const imgs = Array.from(box.querySelectorAll('img[data-md-src]'));
     await Promise.all(imgs.map(async (img) => {
       const raw = img.getAttribute('data-md-src') || '';
@@ -983,7 +1217,7 @@ App.files = {
       if (!remote || !mime) { this.markImageError(img, raw); return; }
       try {
         const data = await window.api.fs.read(id, remote, { encoding: 'base64', maxBytes: 20 * 1024 * 1024 });
-        if (token !== this._mdToken || App.state.openFile !== f || App.state.activeId !== id) return;
+        if (token !== this._mdToken || App.state.openFile !== f || !this.isTargetAlive(id)) return;
         img.removeAttribute('data-md-src');
         img.src = `data:${mime};base64,${data.content}`;
       } catch (e) {
@@ -1020,7 +1254,8 @@ App.files = {
   async save({ force = false } = {}) {
     const f = App.state.openFile;
     if (!f || f.binary) return;
-    const id = App.state.activeId;
+    const id = f.__target || this.targetId();
+    if (id !== this.targetId() || !this.isTargetAlive(id)) return;
     try {
       App.setStatus(t('status.saving'));
       const content = $('#editor').value;
@@ -1028,6 +1263,8 @@ App.files = {
         mode: f.mode,
         expectedMtime: force ? undefined : f.mtime,
       });
+      // Do not write the old target's response into a newer editor.
+      if (!this.isTargetAlive(id) || App.state.openFile !== f) return;
       f.original = content; f.content = content; f.dirty = false;
       f.size = res.size; f.mtime = res.mtime; f.mode = res.mode;
       $('#editor-modified').hidden = true;
@@ -1086,21 +1323,33 @@ App.files = {
 
   // ---- toolbar operations ----
   async newFile() {
+    const snapshot = this.captureTarget();
+    if (!this.targetUnchanged(snapshot) || !snapshot.cwd) return;
     const name = await App.prompt({ title: t('newFile.title'), label: t('newFile.label'), placeholder: t('newFile.ph') });
-    if (!name) return;
-    const id = App.state.activeId;
-    const p = this.join(App.state.cwd, name);
-    await App.guard(t('newFile.title'), () => window.api.fs.write(id, p, ''));
-    await this.loadRoot();
-    await this.openFile({ path: p, name, type: 'file' });
+    if (!name || !this.targetUnchanged(snapshot)) return;
+    const p = this.join(snapshot.cwd, name);
+    try {
+      await App.guard(t('newFile.title'), () => window.api.fs.write(snapshot.id, p, ''));
+    } catch {
+      return; // App.guard already showed the error
+    }
+    if (!this.targetUnchanged(snapshot)) return;
+    await this.loadRoot(snapshot.id, snapshot.cwd);
+    await this.openFile({ __target: snapshot.id, path: p, name, type: 'file' });
   },
 
   async newDir() {
+    const snapshot = this.captureTarget();
+    if (!this.targetUnchanged(snapshot) || !snapshot.cwd) return;
     const name = await App.prompt({ title: t('newDir.title'), label: t('newDir.label'), placeholder: t('newDir.ph') });
-    if (!name) return;
-    const id = App.state.activeId;
-    await App.guard(t('newDir.title'), () => window.api.fs.mkdir(id, this.join(App.state.cwd, name)));
-    await this.loadRoot();
+    if (!name || !this.targetUnchanged(snapshot)) return;
+    try {
+      await App.guard(t('newDir.title'), () => window.api.fs.mkdir(snapshot.id, this.join(snapshot.cwd, name)));
+    } catch {
+      return;
+    }
+    if (!this.targetUnchanged(snapshot)) return;
+    await this.loadRoot(snapshot.id, snapshot.cwd);
   },
 
   // The toolbar button opens the hidden picker; the change handler calls back
@@ -1112,17 +1361,21 @@ App.files = {
     if (this._uploading) return;
     const files = Array.from(input.files || []);
     if (!files.length) {
+      // Remember the target that opened the picker; a later change event must
+      // not upload into whatever target happens to be active then.
+      this._uploadTarget = this.captureTarget();
       input.value = '';
       input.click();
       return;
     }
-    const id = App.state.activeId;
-    if (!id) {
+    const snapshot = this._uploadTarget || this.captureTarget();
+    this._uploadTarget = null;
+    if (!this.targetUnchanged(snapshot) || !snapshot.cwd) {
       input.value = '';
-      App.toast(t('files.noConnection'), { type: 'warn' });
       return;
     }
-    const cwd = App.state.cwd || '/';
+    const id = snapshot.id;
+    const cwd = snapshot.cwd;
     const total = files.length;
     const progress = $('#upload-progress');
     const progressText = $('#upload-progress-text');
@@ -1135,7 +1388,7 @@ App.files = {
     if (progress) progress.hidden = false;
     try {
       for (let index = 0; index < files.length; index++) {
-        if (App.state.activeId !== id) { interrupted = true; break; }
+        if (!this.isTargetAlive(id)) { interrupted = true; break; }
         const file = files[index];
         const remote = this.join(cwd, file.name);
         const paint = (sent, size) => {
@@ -1145,14 +1398,14 @@ App.files = {
         };
         const send = (overwrite) => window.api.fs.upload(id, remote, file, {
           overwrite,
-          onProgress: (sent, size) => { if (App.state.activeId === id) paint(sent, size); },
+          onProgress: (sent, size) => { if (this.isTargetAlive(id)) paint(sent, size); },
         });
         paint(0, file.size);
         try {
           await send(false);
           ok++;
         } catch (e) {
-          if (App.state.activeId !== id) { interrupted = true; break; }
+          if (!this.isTargetAlive(id)) { interrupted = true; break; }
           if (App.errCode(e) !== 'EEXIST') { failed.push({ name: file.name, error: e }); continue; }
           const overwrite = await App.confirm({
             title: t('upload.conflict.title'),
@@ -1160,6 +1413,7 @@ App.files = {
             danger: true,
             okLabel: t('upload.conflict.ok'),
           });
+          if (!this.targetUnchanged(snapshot)) { interrupted = true; break; }
           if (!overwrite) { skipped++; continue; }
           try { await send(true); ok++; }
           catch (retryError) { failed.push({ name: file.name, error: retryError }); }
@@ -1172,7 +1426,9 @@ App.files = {
       if (progressBar) progressBar.value = 0;
       input.value = '';
     }
-    if (ok && App.state.activeId === id) await this.loadRoot();
+    const stillTarget = this.targetUnchanged(snapshot);
+    if (ok && stillTarget) await this.loadRoot(id, snapshot.cwd || App.state.cwd);
+    if (!stillTarget) return;
     for (const failure of failed) {
       App.toast(App.errMsg(failure.error), { type: 'error', title: t('upload.failed', { name: failure.name }) });
     }
@@ -1194,10 +1450,12 @@ App.files = {
   // EEXIST once and then retries with overwrite. The returned dir is surfaced
   // in the status bar so the user can find the file.
   async download() {
-    const sel = App.state.selectedEntry;
-    if (!sel || sel.type === 'dir') { App.toast(t('download.selectFile'), { type: 'warn' }); return; }
-    const id = App.state.activeId;
-    if (!id) { App.toast(t('files.noConnection'), { type: 'warn' }); return; }
+    const sel = this.selectedForTarget();
+    if (!sel) { App.toast(t('files.selectFirst'), { type: 'warn' }); return; }
+    if (sel.type === 'dir') { App.toast(t('download.selectFile'), { type: 'warn' }); return; }
+    const snapshot = this.captureTarget();
+    if (!this.targetUnchanged(snapshot)) { App.toast(t('files.noConnection'), { type: 'warn' }); return; }
+    const id = snapshot.id;
     const run = (overwrite) => window.api.fs.download(id, sel.path, { fileName: sel.name, overwrite });
     App.setStatus(t('download.guard') + '…');
     try {
@@ -1212,10 +1470,12 @@ App.files = {
           danger: true,
           okLabel: t('download.conflict.ok'),
         });
+        if (!this.targetUnchanged(snapshot)) { App.setStatus(); return; }
         if (!overwrite) { App.setStatus(); return; }
         result = await run(true);
       }
       App.setStatus();
+      if (!this.targetUnchanged(snapshot)) return;
       App.setStatusRight(t('download.dir', { dir: result.dir }));
       App.toast(t('toast.downloaded', { path: result.localPath }), {
         type: 'success',
@@ -1228,36 +1488,51 @@ App.files = {
   },
 
   async rename() {
-    const sel = App.state.selectedEntry;
+    const sel = this.selectedForTarget();
     if (!sel) { App.toast(t('files.selectFirst'), { type: 'warn' }); return; }
-    const id = App.state.activeId;
+    const snapshot = this.captureTarget();
+    if (!this.targetUnchanged(snapshot)) return;
     const newName = await App.prompt({ title: t('rename.title'), label: t('rename.label'), value: sel.name });
-    if (!newName || newName === sel.name) return;
+    if (!newName || newName === sel.name || !this.targetUnchanged(snapshot)) return;
     const newPath = this.join(this.dirname(sel.path), newName);
-    await App.guard(t('rename.guard'), () => window.api.fs.rename(id, sel.path, newPath));
-    await this.retargetRecent(id, sel.path, newPath);
+    try {
+      await App.guard(t('rename.guard'), () => window.api.fs.rename(snapshot.id, sel.path, newPath));
+    } catch {
+      return; // App.guard already toasted; never leak an unhandled rejection
+    }
+    if (!this.targetUnchanged(snapshot)) return;
+    await this.retargetRecent(snapshot.id, sel.path, newPath);
     if (App.state.openFile && App.state.openFile.path === sel.path) this.closeEditor();
     App.state.selected = null; App.state.selectedEntry = null;
-    await this.loadRoot();
+    await this.loadRoot(snapshot.id, App.state.cwd);
   },
 
   async remove() {
-    const sel = App.state.selectedEntry;
+    const sel = this.selectedForTarget();
     if (!sel) { App.toast(t('files.selectFirst'), { type: 'warn' }); return; }
     // Removing a symlink unlinks the link itself; say so explicitly so nobody
     // expects the target to go away too.
     const dirHint = sel.type === 'symlink' ? t('files.symlink.removeHint')
       : sel.type === 'dir' ? t('remove.dirPart') : '';
+    const snapshot = this.captureTarget();
     const ok = await App.confirm({
       title: t('remove.title'), danger: true, okLabel: t('conn.delete.ok'),
       message: t('remove.msg', { name: sel.name, dir: dirHint }),
     });
     if (!ok) return;
-    const id = App.state.activeId;
-    await App.guard(t('remove.guard'), () => window.api.fs.remove(id, sel.path, { recursive: true }));
-    if (App.state.openFile && App.state.openFile.path === sel.path) this.closeEditor();
+    const current = this.selectedForTarget();
+    if (!current || current.path !== sel.path || current.__target !== sel.__target
+      || !this.targetUnchanged(snapshot)) return;
+    const id = current.__target || snapshot.id;
+    try {
+      await App.guard(t('remove.guard'), () => window.api.fs.remove(id, current.path, { recursive: true }));
+    } catch {
+      return; // App.guard already toasted
+    }
+    if (!this.targetUnchanged(snapshot)) return;
+    if (App.state.openFile && App.state.openFile.path === current.path) this.closeEditor();
     App.state.selected = null; App.state.selectedEntry = null;
-    await this.loadRoot();
+    await this.loadRoot(id, App.state.cwd);
     App.toast(t('toast.removed'), { type: 'success' });
   },
 };

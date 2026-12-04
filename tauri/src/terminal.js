@@ -4,6 +4,9 @@
 // xterm.js is vendored and loaded on first use (no bundler).
 App.terminal = {
   MAX: 8,
+  // The local shell is its own host. It never enters App.state.sessions and
+  // keeps panes while an SSH host owns the workspace.
+  LOCAL_HOST: 'local',
   // localId -> pane. The backend terminal id only exists after open resolves.
   panes: new Map(),
   // connectionId -> { ids, activeId, nextSeq, lastCount, lastActiveIndex,
@@ -101,9 +104,20 @@ App.terminal = {
     return host;
   },
 
+  isLocal(connectionId) {
+    return connectionId === this.LOCAL_HOST;
+  },
+
+  // Workspace owner: the local view wins while localActive, otherwise the
+  // active SSH id. `App.state.activeId` stays SSH-only.
+  currentHostId() {
+    return App.state.localActive ? this.LOCAL_HOST : App.state.activeId;
+  },
+
   currentHost() {
-    const id = App.state.activeId;
-    return id ? this.host(id) : null;
+    const id = this.currentHostId();
+    // Read-only: closing the local host must not resurrect it by rendering.
+    return id ? this.hosts.get(id) || null : null;
   },
 
   activePane() {
@@ -112,6 +126,7 @@ App.terminal = {
   },
 
   connected(connectionId) {
+    if (this.isLocal(connectionId)) return true;
     const session = App.state.sessions[connectionId];
     return !!session && session.state === 'connected';
   },
@@ -123,6 +138,12 @@ App.terminal = {
 
   // ---------- host lifecycle ----------
   onConnection(connectionId) {
+    // A slow caller may resolve after the workspace moved to another host or
+    // to the local shell; never show/create panes for a host that lost focus.
+    if (connectionId && connectionId !== this.currentHostId()) {
+      this.render();
+      return;
+    }
     const host = this.host(connectionId);
     this.syncActive();
     if (!connectionId || !this.visible() || !this.connected(connectionId)) {
@@ -141,7 +162,7 @@ App.terminal = {
   },
 
   onShow() {
-    const connectionId = App.state.activeId;
+    const connectionId = this.currentHostId();
     if (!connectionId) {
       this.render();
       return;
@@ -162,7 +183,9 @@ App.terminal = {
     this.openActive(host);
     const pane = host.activeId ? this.panes.get(host.activeId) : null;
     if (pane && pane.term) setTimeout(() => this.fit(pane), 0);
-    if (pane && App.files && App.files.followTerminal) this.ensureIntegration(pane);
+    if (pane && !this.isLocal(connectionId) && App.files && App.files.followTerminal) {
+      this.ensureIntegration(pane);
+    }
     this.render();
   },
 
@@ -221,6 +244,14 @@ App.terminal = {
     this.render();
   },
 
+  // Close every local pane and forget the local host. SSH panes are untouched.
+  closeAllLocal() {
+    const host = this.hosts.get(this.LOCAL_HOST);
+    if (host) this.detachHostPanes(host, true);
+    this.hosts.delete(this.LOCAL_HOST);
+    this.render();
+  },
+
   rememberOrder(host) {
     if (!host.ids.length) return;
     host.lastCount = host.ids.length;
@@ -255,13 +286,13 @@ App.terminal = {
     }
     // Rebuilding a background host must not steal the visible panes/tabs from
     // the active host (NEW-2).
-    if (host.connectionId === App.state.activeId) this.showActivePane(host);
+    if (host.connectionId === this.currentHostId()) this.showActivePane(host);
     else this.syncActive();
     this.render();
   },
 
   createActive() {
-    const connectionId = App.state.activeId;
+    const connectionId = this.currentHostId();
     if (!connectionId || !this.connected(connectionId)) return null;
     return this.createTerminal(connectionId, { activate: true, updateCount: true });
   },
@@ -270,7 +301,8 @@ App.terminal = {
     const host = this.host(connectionId);
     if (host.ids.length >= this.MAX) {
       if (!quiet) {
-        App.toast(t('terminal.limit', { max: this.MAX }), { type: 'warn' });
+        const key = this.isLocal(connectionId) ? 'local.limit' : 'terminal.limit';
+        App.toast(t(key, { max: this.MAX }), { type: 'warn' });
         this.render();
       }
       return null;
@@ -289,7 +321,7 @@ App.terminal = {
       this.showActivePane(host);
       this.render();
     }
-    if (activate && this.visible() && connectionId === App.state.activeId) {
+    if (activate && this.visible() && connectionId === this.currentHostId()) {
       this.openPane(pane);
     }
     return pane;
@@ -304,9 +336,8 @@ App.terminal = {
     host.lastActiveIndex = host.ids.indexOf(localId);
     this.showActivePane(host);
     if (open) this.openActive(host);
-    if (App.files && App.files.followTerminal) {
-      const pane = this.panes.get(localId);
-      if (pane) this.ensureIntegration(pane);
+    if (!this.isLocal(pane.hostId) && App.files && App.files.followTerminal) {
+      this.ensureIntegration(pane);
     }
     this.render();
   },
@@ -351,7 +382,7 @@ App.terminal = {
   },
 
   openActive(host) {
-    if (!host || !this.visible() || host.connectionId !== App.state.activeId) return;
+    if (!host || !this.visible() || host.connectionId !== this.currentHostId()) return;
     if (!this.connected(host.connectionId)) return;
     const pane = host.activeId ? this.panes.get(host.activeId) : null;
     if (!pane) return;
@@ -362,7 +393,7 @@ App.terminal = {
   // ---------- PTY open / events ----------
   async openPane(pane) {
     const host = this.hosts.get(pane.hostId);
-    if (!host || !this.visible() || host.connectionId !== App.state.activeId) return;
+    if (!host || !this.visible() || host.connectionId !== this.currentHostId()) return;
     if (!this.connected(host.connectionId)) {
       this.render();
       return;
@@ -405,7 +436,7 @@ App.terminal = {
       pane.cols = Math.max(1, dims.cols || 80);
       pane.rows = Math.max(1, dims.rows || 24);
 
-      const result = await window.api.terminal.open(host.connectionId, pane.cols, pane.rows, {
+      const channels = {
         onData: (message) => {
           if (pane.token !== token || !pane.term) return;
           const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
@@ -415,7 +446,10 @@ App.terminal = {
           if (pane.token !== token) return;
           this.onControl(pane, event);
         },
-      });
+      };
+      const result = this.isLocal(host.connectionId)
+        ? await window.api.localTerminal.open(pane.cols, pane.rows, channels)
+        : await window.api.terminal.open(host.connectionId, pane.cols, pane.rows, channels);
       if (!this.paneCurrent(pane, token, host, generation)) {
         // Closed/replaced while the channel was opening.
         try { await window.api.terminal.close(result.terminalId); } catch { /* already gone */ }
@@ -430,7 +464,9 @@ App.terminal = {
       this.render();
       this.fit(pane);
       this.focus(pane);
-      if (App.files && App.files.followTerminal) this.ensureIntegration(pane);
+      if (!this.isLocal(host.connectionId) && App.files && App.files.followTerminal) {
+        this.ensureIntegration(pane);
+      }
     } catch (error) {
       if (!this.paneCurrent(pane, token, host, generation)) return;
       this.fail(pane, error);
@@ -571,9 +607,23 @@ App.terminal = {
     });
     pane.term = term;
     pane.fit = fit;
+    // OSC 7 is emitted by the local PowerShell prompt hook too, so follow works
+    // for both providers. Local paths stay non-clickable and the SSH shell
+    // integration probe never runs for the local PTY.
     this.bindOsc7(pane);
-    this.bindFileLinks(pane);
-    this.bindIntegrationRetry(pane);
+    if (!this.isLocal(pane.hostId)) {
+      this.bindFileLinks(pane);
+      this.bindIntegrationRetry(pane);
+    } else {
+      const platform = (App.state.appInfo && App.state.appInfo.platform) || '';
+      if (platform && !/^win/i.test(platform)) {
+        // Unix/macOS local shells have no hook yet: say so instead of probing.
+        pane.followError = t('follow.unsupported');
+      } else {
+        // The backend hook installs integration before the first prompt.
+        pane.integration = true;
+      }
+    }
     this.observe();
   },
 
@@ -604,7 +654,8 @@ App.terminal = {
   },
 
   async ensureIntegration(pane) {
-    if (!pane || !App.files || !App.files.followTerminal) return;
+    if (!pane || this.isLocal(pane.hostId)) return;
+    if (!App.files || !App.files.followTerminal) return;
     if (pane.status !== 'ready' || !pane.backendId) return;
     if (pane.integration || pane.integrationPending) return;
     if (this.panes.get(pane.localId) !== pane) return;
@@ -1089,9 +1140,10 @@ App.terminal = {
     if (pane.status === 'opening') return t('terminal.opening');
     const errorMessage = pane.error && pane.error.message ? pane.error.message : '';
     if (pane.status === 'error') {
+      const local = this.isLocal(pane.hostId);
       return errorMessage
-        ? t('terminal.failed', { message: errorMessage })
-        : t('terminal.failed.generic');
+        ? t(local ? 'local.failed' : 'terminal.failed', { message: errorMessage })
+        : t(local ? 'local.failed.generic' : 'terminal.failed.generic');
     }
     if (pane.status === 'closed') {
       const info = pane.closeInfo || {};
@@ -1106,7 +1158,7 @@ App.terminal = {
       } else if (info.reason === 'transport') {
         closedText = t('terminal.closed.transport');
       } else {
-        closedText = t('terminal.closed.local');
+        closedText = t(this.isLocal(pane.hostId) ? 'local.closed' : 'terminal.closed.local');
       }
       if (pane.exit) {
         if (pane.exit.signal) closedText += ' · ' + t('terminal.exit.signal', { signal: pane.exit.signal });
@@ -1163,7 +1215,7 @@ App.terminal = {
     const atLimit = host.ids.length >= this.MAX;
     if (add) {
       add.disabled = atLimit;
-      add.title = t('terminal.new.title', { max: this.MAX });
+      add.title = t(this.isLocal(host.connectionId) ? 'local.new.title' : 'terminal.new.title', { max: this.MAX });
     }
     if (hint) {
       hint.hidden = !atLimit;
@@ -1195,13 +1247,24 @@ App.terminal = {
   render() {
     const host = this.currentHost();
     const connected = !!host && this.connected(host.connectionId);
+    const local = !!host && this.isLocal(host.connectionId);
     const pane = this.activePane();
     const title = $('#terminal-empty-title');
     const hint = $('#terminal-empty-hint');
     const newButton = $('#btn-terminal-empty-new');
-    if (title) title.textContent = connected ? t('terminal.empty.title') : t('terminal.empty.noSession');
-    if (hint) hint.textContent = connected ? t('terminal.empty.hint') : t('terminal.empty.noSessionHint');
-    if (newButton) newButton.hidden = !connected;
+    if (title) {
+      title.textContent = local ? t('local.empty.title')
+        : connected ? t('terminal.empty.title') : t('terminal.empty.noSession');
+    }
+    if (hint) {
+      hint.textContent = local ? t('local.empty.hint')
+        : connected ? t('terminal.empty.hint') : t('terminal.empty.noSessionHint');
+    }
+    if (newButton) {
+      newButton.hidden = !connected;
+      newButton.textContent = local ? t('local.empty.new') : t('terminal.empty.new');
+    }
+    if (App.connections && App.connections.updateLocalEntry) App.connections.updateLocalEntry();
     this.renderTabs();
     if (!pane) {
       this.showEmpty(true);
