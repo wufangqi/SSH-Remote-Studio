@@ -144,6 +144,12 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
+      "name": "local_terminal_open",
+      "domain": "session",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
       "name": "terminal_write",
       "domain": "session",
       "status": "implemented",
@@ -211,6 +217,90 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
     },
     {
       "name": "sftp_remove",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_home",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_list",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_stat",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_realpath",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_read",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_write",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_mkdir",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_rename",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_remove",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_upload_begin",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_upload_chunk",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_upload_finish",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_upload_abort",
+      "domain": "filesystem",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "local_fs_download",
       "domain": "filesystem",
       "status": "implemented",
       "sensitiveInputs": []
@@ -368,7 +458,8 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "ETIMEDOUT",
       "forward",
       "cancelled",
-      "internal"
+      "internal",
+      "localfs"
     ],
     "details": "optional JSON object; must not contain passwords, private keys or credential values"
   },

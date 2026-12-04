@@ -743,6 +743,9 @@ async function main() {
   let tempKeyDir = null;
   let tempUploadDir = null;
   let jumpUploadDir = null;
+  let localFilesRoot = null;
+  let localFilesWin = null;
+  let localFilesVirt = null;
   // Profiles created by the ProxyJump stages. The main scope keeps them for the
   // cleanup block, which runs even when a stage threw.
   const jumpProfileIds = [];
@@ -876,6 +879,172 @@ async function main() {
       && ipc.contract.schemaVersion === 1
       && ipc.contract.commands.includes('credential_set')
       && ipc.contract.events.every((event) => event.status === 'reserved');
+
+    // Local-terminal startup baseline: no activeSessions means the app now
+    // opens the local shell instead of the welcome page. Assert that view, then
+    // close it so the existing SSH stages start from the welcome baseline.
+    const localStartup = await cdp.evaluate(`(async () => {
+      const wait = async (predicate, label, timeout = 30000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      await wait(() => App.state.localActive && App.terminal.hosts.has('local'), 'local startup');
+      const host = App.terminal.hosts.get('local');
+      const pane = host && host.activeId ? App.terminal.panes.get(host.activeId) : null;
+      await wait(() => !!pane && pane.status === 'ready' && !!pane.backendId, 'local shell ready');
+      const entry = document.getElementById('local-term-entry');
+      const er = entry.getBoundingClientRect();
+      const filesTab = document.querySelector('.tab[data-tab="files"]');
+      const portsTab = document.querySelector('.tab[data-tab="ports"]');
+      return {
+        localActive: App.state.localActive, activeId: App.state.activeId,
+        workspaceHidden: document.getElementById('workspace').hidden,
+        welcomeHidden: document.getElementById('welcome').hidden,
+        workspaceLocal: document.getElementById('workspace').classList.contains('local'),
+        entryVisible: er.width > 0 && er.height > 0,
+        entryActive: entry.classList.contains('active'),
+        entryCurrent: entry.getAttribute('aria-current'),
+        filesDisplay: getComputedStyle(filesTab).display,
+        portsDisplay: getComputedStyle(portsTab).display,
+        tabOrder: [...document.querySelectorAll('#tabbar .tab')].map((tab) => tab.dataset.tab),
+        activeTab: (document.querySelector('#tabbar .tab.active') || {}).dataset?.tab || null,
+        paneStatus: pane.status, paneBackend: pane.backendId, paneHost: pane.hostId,
+        sshSessions: Object.keys(App.state.sessions).length,
+        sshPanes: [...App.terminal.panes.values()].filter((item) => item.hostId !== 'local').length,
+        closeLabel: document.getElementById('btn-disconnect-label').textContent,
+      };
+    })()`);
+    result.localStartup = localStartup;
+    result.checks.localStartupEntry = localStartup.localActive === true && localStartup.activeId === null
+      && localStartup.workspaceHidden === false && localStartup.welcomeHidden === true
+      && localStartup.workspaceLocal === true && localStartup.entryVisible === true
+      && localStartup.entryActive === true && localStartup.entryCurrent === 'true'
+      && localStartup.filesDisplay !== 'none' && localStartup.portsDisplay === 'none'
+      && localStartup.tabOrder.join(',') === 'terminal,files,ports'
+      && localStartup.activeTab === 'terminal' && localStartup.paneStatus === 'ready'
+      && !!localStartup.paneBackend && localStartup.paneHost === 'local'
+      && localStartup.sshSessions === 0 && localStartup.sshPanes === 0
+      && !!localStartup.closeLabel;
+    const localShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    const localShotPath = path.join(evidenceDir, 'window-local-startup.png');
+    fs.writeFileSync(localShotPath, Buffer.from(localShot.data, 'base64'));
+    result.localStartupScreenshot = localShotPath;
+
+    // Local file page: create/write/read back/rename/delete a test file using
+    // the real toolbar and prompts, then leave the existing close-local stage
+    // to return to the welcome page.
+    localFilesRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srs-accept-local-files-'));
+    localFilesWin = localFilesRoot.replace(/\\/g, '/');
+    localFilesVirt = '/' + localFilesWin;
+    const localFileVirt = localFilesVirt + '/accept-local.txt';
+    const localFileRenamedVirt = localFilesVirt + '/accept-local-renamed.txt';
+    const localFiles = await cdp.evaluate(`(async () => {
+      const wait = async (predicate, label, timeout = 20000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.querySelector('.tab[data-tab="files"]').click();
+      await wait(() => !document.getElementById('view-files').hidden && App.files._treeTargetId === 'local', 'local files view');
+      const input = document.getElementById('path-input');
+      input.value = ${JSON.stringify(localFilesWin)};
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await wait(() => App.state.cwd === ${JSON.stringify(localFilesVirt)}, 'local files cwd');
+      await wait(() => document.getElementById('path-input').value === ${JSON.stringify(localFilesWin)}, 'local files display');
+      const display = document.getElementById('path-input').value;
+      document.getElementById('btn-new-file').click();
+      await wait(() => !document.getElementById('modal-overlay').hidden, 'new local file modal');
+      const promptInput = document.querySelector('#modal input[type="text"]');
+      if (!promptInput) throw new Error('new local file prompt input missing');
+      promptInput.value = 'accept-local.txt';
+      promptInput.dispatchEvent(new Event('input', { bubbles: true }));
+      [...document.querySelectorAll('#modal .modal-foot button')].pop().click();
+      await wait(() => App.state.openFile && App.state.openFile.path === ${JSON.stringify(localFileVirt)}, 'new local file opened');
+      const editor = document.getElementById('editor');
+      editor.value = 'accept local content';
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-save').click();
+      await wait(async () => {
+        const data = await window.api.fs.read('local', ${JSON.stringify(localFileVirt)});
+        return data && data.content === 'accept local content';
+      }, 'local file content');
+      await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(localFileVirt)}) + '"]'), 'local file row');
+      const createdRow = document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(localFileVirt)}) + '"]');
+      createdRow.click();
+      await wait(() => App.state.selectedEntry && App.state.selectedEntry.path === ${JSON.stringify(localFileVirt)}, 'local file selected');
+      document.getElementById('btn-rename').click();
+      await wait(() => !document.getElementById('modal-overlay').hidden, 'local rename modal');
+      const renameInput = document.querySelector('#modal input[type="text"]');
+      if (!renameInput) throw new Error('local rename prompt input missing');
+      renameInput.value = 'accept-local-renamed.txt';
+      renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      [...document.querySelectorAll('#modal .modal-foot button')].pop().click();
+      await wait(() => document.getElementById('modal-overlay').hidden, 'local rename closed');
+      await wait(async () => {
+        const list = await window.api.fs.list('local', ${JSON.stringify(localFilesVirt)});
+        return list.entries.some((entry) => entry.name === 'accept-local-renamed.txt')
+          && !list.entries.some((entry) => entry.name === 'accept-local.txt');
+      }, 'local renamed on disk');
+      await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(localFileRenamedVirt)}) + '"]'), 'local renamed row');
+      const renamedRow = document.querySelector('.tree-node[data-path="' + CSS.escape(${JSON.stringify(localFileRenamedVirt)}) + '"]');
+      renamedRow.click();
+      await wait(() => App.state.selectedEntry && App.state.selectedEntry.path === ${JSON.stringify(localFileRenamedVirt)}, 'local renamed selected');
+      document.getElementById('btn-delete').click();
+      await wait(() => !document.getElementById('modal-overlay').hidden, 'local delete modal');
+      [...document.querySelectorAll('#modal .modal-foot button')].pop().click();
+      await wait(() => document.getElementById('modal-overlay').hidden, 'local delete closed');
+      await wait(async () => {
+        const list = await window.api.fs.list('local', ${JSON.stringify(localFilesVirt)});
+        return !list.entries.some((entry) => entry.name === 'accept-local-renamed.txt');
+      }, 'local deleted on disk');
+      return { cwd: App.state.cwd, display, created: true, content: 'accept local content', renamed: true, deleted: true };
+    })()`);
+    result.localFiles = localFiles;
+    result.checks.localFilesRoundTrip = localFiles.cwd === localFilesVirt
+      && localFiles.display === localFilesWin
+      && localFiles.created === true && localFiles.content === 'accept local content'
+      && localFiles.renamed === true && localFiles.deleted === true;
+    const localFilesShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    const localFilesShotPath = path.join(evidenceDir, 'window-local-files.png');
+    fs.writeFileSync(localFilesShotPath, Buffer.from(localFilesShot.data, 'base64'));
+    result.localFilesScreenshot = localFilesShotPath;
+    try { fs.rmSync(localFilesRoot, { recursive: true, force: true }); } catch { /* best effort */ }
+    result.localFilesCleanup = { dir: localFilesRoot, removed: !fs.existsSync(localFilesRoot) };
+
+    const localClosed = await cdp.evaluate(`(async () => {
+      const wait = async (predicate, label, timeout = 15000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error('Timed out: ' + label);
+      };
+      document.getElementById('btn-disconnect').click();
+      await wait(() => !App.state.localActive && document.getElementById('workspace').hidden, 'local close');
+      const entry = document.getElementById('local-term-entry');
+      return {
+        localActive: App.state.localActive,
+        workspaceHidden: document.getElementById('workspace').hidden,
+        welcomeHidden: document.getElementById('welcome').hidden,
+        localHost: App.terminal.hosts.has('local'),
+        localPanes: [...App.terminal.panes.values()].filter((item) => item.hostId === 'local').length,
+        entryVisible: entry.getBoundingClientRect().width > 0,
+        entryActive: entry.classList.contains('active'),
+      };
+    })()`);
+    result.localStartupClosed = localClosed;
+    result.checks.localStartupClosed = localClosed.localActive === false
+      && localClosed.workspaceHidden === true && localClosed.welcomeHidden === false
+      && localClosed.localHost === false && localClosed.localPanes === 0
+      && localClosed.entryVisible === true && localClosed.entryActive === false;
 
     const shellInteraction = await cdp.evaluate(`(async () => {
       const wait = async (predicate, label) => {
@@ -1769,7 +1938,7 @@ async function main() {
     const conflictCancel = await cdp.evaluate(`(async () => {
       ${conflictHelpers}
       document.getElementById('btn-save').click();
-      await wait(() => !overlay.hidden && /File changed on remote/.test(dialogTitle()), 'save conflict dialog');
+      await wait(() => !overlay.hidden && /File changed/.test(dialogTitle()), 'save conflict dialog');
       const snapshot = { title: dialogTitle(), labels: dialogButtons().map((button) => button.textContent.trim()),
         message: ((modal.querySelector('.modal-body') || {}).textContent || '').trim() };
       const cancel = dialogButtons().find((button) => button.textContent.trim() === 'Cancel');
@@ -1785,7 +1954,7 @@ async function main() {
     const conflictOverwrite = await cdp.evaluate(`(async () => {
       ${conflictHelpers}
       document.getElementById('btn-save').click();
-      await wait(() => !overlay.hidden && /File changed on remote/.test(dialogTitle()), 'second save conflict dialog');
+      await wait(() => !overlay.hidden && /File changed/.test(dialogTitle()), 'second save conflict dialog');
       const overwrite = dialogButtons().find((button) => button.textContent.trim() === 'Overwrite');
       if (!overwrite) throw new Error('Conflict Overwrite button missing');
       overwrite.click();
@@ -1803,7 +1972,7 @@ async function main() {
       diskAfterOverwrite: conflictDiskAfterOverwrite };
     result.checks.saveConflictDialogAndCancelPreservesRemote = conflictOpen.content === conflictInitial
       && conflictOpen.mtime === Math.floor(conflictOpenDiskMtimeMs / 1000) * 1000
-      && conflictCancel.snapshot.title === 'File changed on remote'
+      && conflictCancel.snapshot.title === 'File changed'
       && conflictCancel.snapshot.labels.includes('Cancel') && conflictCancel.snapshot.labels.includes('Overwrite')
       && /modified by another process/.test(conflictCancel.snapshot.message)
       && conflictCancel.dialogClosed === true && conflictCancel.dirty === true
@@ -3646,6 +3815,10 @@ async function main() {
           throw new Error('Timed out: ' + label);
         };
         const selectRow = async (path) => {
+          // A rename schedules a tree refresh; the row can be briefly absent
+          // between the wait in the create phase and this selection.
+          await wait(() => !!document.querySelector('.tree-node[data-path="' + CSS.escape(path) + '"]'),
+            'tree row present ' + path);
           const row = document.querySelector('.tree-node[data-path="' + CSS.escape(path) + '"]');
           if (!row) throw new Error('Tree row missing: ' + path);
           row.click();
@@ -6741,6 +6914,9 @@ async function main() {
       'frontendReady',
       'ipcRoundTrip',
       'contractRoundTrip',
+      'localStartupEntry',
+      'localStartupClosed',
+      'localFilesRoundTrip',
       'bilingualThemeInteraction',
       'authAndHostKeyControls',
       'fileOperationsEnabled',

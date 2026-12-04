@@ -13,12 +13,23 @@
 
   // ---------- tabs ----------
   function switchTab(name) {
+    // Local has a terminal and a file page; port forwards need an SSH host.
+    if (App.state.localActive && name !== 'terminal' && name !== 'files') return;
     $all('.tab').forEach((tb) => tb.classList.toggle('active', tb.dataset.tab === name));
     $('#view-files').hidden = name !== 'files';
     $('#view-ports').hidden = name !== 'ports';
     $('#view-terminal').hidden = name !== 'terminal';
     if (name === 'ports') App.ports.refresh();
-    if (name === 'files' && App.files) App.files.applyFollowCwd();
+    if (name === 'files' && App.files) {
+      if (App.state.localActive && typeof App.files.ensureLocal === 'function') {
+        // First switch loads the local home; a later one keeps the live tree.
+        Promise.resolve(App.files.ensureLocal())
+          .then(() => { if (App.files.applyFollowCwd) App.files.applyFollowCwd(); })
+          .catch(() => {});
+      } else if (typeof App.files.applyFollowCwd === 'function') {
+        App.files.applyFollowCwd();
+      }
+    }
     if (name === 'terminal' && App.terminal) App.terminal.onShow();
   }
   // The terminal link provider needs a reliable entry point; simulating a tab
@@ -35,20 +46,27 @@
   const railImport = $('#btn-import-sshconfig-rail');
   if (railImport) railImport.addEventListener('click', () => App.connections.importFromSshConfig());
   $('#btn-welcome-add').addEventListener('click', () => App.connections.openForm());
-  $('#btn-disconnect').addEventListener('click', () => {
+  $('#btn-disconnect').addEventListener('click', async () => {
+    if (App.state.localActive) {
+      await App.connections.closeLocal();
+      return;
+    }
     if (App.state.activeId) App.connections.disconnect(App.state.activeId);
   });
+  const localEntry = $('#local-term-entry');
+  if (localEntry) localEntry.addEventListener('click', () => App.connections.activateLocal());
 
   // ---------- files toolbar ----------
   $('#btn-home').addEventListener('click', async () => {
     try {
-      const h = await App.files.homePath(App.state.activeId);
+      const target = App.files.targetId ? App.files.targetId() : App.state.activeId;
+      const h = await App.files.homePath(target);
       await App.files.navigate(h);
     } catch (e) {
       App.toast(App.errMsg(e), { type: 'error', title: t('files.listFailed') });
     }
   });
-  $('#btn-up').addEventListener('click', () => App.files.navigate(App.files.dirname(App.state.cwd || '/')));
+  $('#btn-up').addEventListener('click', () => App.files.goUp());
   $('#btn-refresh').addEventListener('click', () => App.files.loadRoot());
   $('#path-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') App.files.navigate(e.target.value); });
   $('#btn-new-file').addEventListener('click', () => App.files.newFile());
@@ -254,7 +272,7 @@
       if (App.terminal) App.terminal.onSessionReady(id);
       try { await App.files.loadRoot(); } catch { /* tree reload is best-effort */ }
       await App.ports.refresh(id);
-      App.setStatus(t('status.connected'));
+      App.setStatus(App.state.localActive ? t('local.status.ready') : t('status.connected'));
     } catch (e) {
       App.connections.setState(id, 'error');
       App.toast(App.errMsg(e), { type: 'error', title: t('reconnect.failedTitle') });
@@ -416,6 +434,7 @@
   App.setLang = async (l) => {
     setLang(l);
     applyI18n();
+    if (App.files && App.files.syncTargetChrome) App.files.syncTargetChrome();
     renderLangSeg();
     renderThemeButton();
     buildThemeMenu();
@@ -425,7 +444,7 @@
     App.renderReconnect();
     if (App.terminal) App.terminal.render();
     if (App.ui.mini) App.mini.render();
-    App.setStatus();
+    App.setStatus(App.state.localActive ? t('local.status.ready') : undefined);
     try { await api.settings.set('ui.lang', getLang()); } catch { /* non-fatal */ }
     try { await api.app.rebuildMenu(); } catch { /* non-fatal */ }
   };
@@ -469,6 +488,10 @@
     if (App.ui.mini) App.mini.render();
   });
   $('#mini-add-fwd').addEventListener('click', async () => {
+    if (App.state.localActive) {
+      App.toast(t('local.mini.forward'), { type: 'info' });
+      return;
+    }
     await App.setMini(false);
     App.ports.openForm();
   });
@@ -539,6 +562,33 @@
   api.on('menu-new-connection', () => App.connections.openForm());
   api.on('menu-toggle-mini', () => App.setMini(!App.ui.mini));
 
+  // ---------- startup workspace ----------
+  // SSH restore has priority: a pending recovered session may still be
+  // connecting, so opening local first would hand focus to a shell and then
+  // yank it away. `attempts`/`delayMs` are injectable for tests.
+  async function startupWorkspace({ resumeIds = [], attempts = 24, delayMs = 250 } = {}) {
+    const pending = Array.isArray(resumeIds) && resumeIds.length > 0;
+    if (pending) {
+      for (let i = 0; i < attempts && !App.state.activeId; i += 1) {
+        // The user explicitly opened the local shell while SSH was still
+        // connecting: local owns the workspace, so stop waiting for SSH.
+        if (App.state.localActive) break;
+        const first = App.state.connections.find((c) => App.state.sessions[c.id]
+          && App.state.sessions[c.id].state === 'connected');
+        if (first) {
+          if (App.state.localActive) break;
+          await App.connections.setActive(first.id, { background: true });
+          break;
+        }
+        if (i + 1 < attempts) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+    if (!App.state.activeId && !App.state.localActive && !App.ui.mini) {
+      try { await App.connections.activateLocal({ force: true }); } catch { /* non-fatal */ }
+    }
+  }
+  App.startupWorkspace = startupWorkspace;
+
   // ---------- boot ----------
   async function boot() {
     try {
@@ -590,20 +640,14 @@
 
       App.monitor.start();
 
-      // Resume the workspace of a session restored at startup: wait briefly
-      // for the auto-reconnect to land, then activate it (loads its tree and
-      // forwards). If it never connects, the user can pick one manually.
+      // Restore the SSH workspace first. Only when no SSH session claims the
+      // workspace do we open the local shell, so recovery cannot steal focus
+      // from a local terminal the user already started typing into.
       const resumeIds = await api.settings.get('activeSessions', []);
-      if (Array.isArray(resumeIds) && resumeIds.length && !App.state.activeId) {
-        for (let i = 0; i < 24; i++) {
-          const first = App.state.connections.find((c) => App.state.sessions[c.id] && App.state.sessions[c.id].state === 'connected');
-          if (first) { await App.connections.setActive(first.id); break; }
-          await new Promise((r) => setTimeout(r, 250));
-        }
-      }
+      await App.startupWorkspace({ resumeIds });
       App.state.legacyRestoreForwards = (await api.settings.get('restoreForwards', true)) !== false;
       App.syncRestoreForwards();
-      App.setStatus();
+      App.setStatus(App.state.localActive ? t('local.status.ready') : undefined);
     } catch (e) {
       App.toast(App.errMsg(e), { type: 'error', title: t('init.failed') });
     }

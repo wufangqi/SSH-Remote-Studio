@@ -26,7 +26,141 @@ App.connections = {
     return first ? first.toUpperCase() : '?';
   },
 
+  // The backend owns the actual shell; the renderer only labels it.
+  localShell() {
+    const platform = (App.state.appInfo && App.state.appInfo.platform) || '';
+    const windows = platform
+      ? /^win/i.test(platform)
+      : (typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent || ''));
+    return t(windows ? 'local.shell.powershell' : 'local.shell.unix');
+  },
+
+  async confirmDiscard() {
+    const f = App.state.openFile;
+    if (!f || !f.dirty) return true;
+    return App.confirm({ title: t('discard.title'), message: t('discard.msg'), danger: true, okLabel: t('discard.ok') });
+  },
+
+  // Live state of the local tab set (not just "a tab exists"): a shell that
+  // exited or failed must not leave a green dot behind.
+  localStateClass() {
+    const host = App.terminal && App.terminal.hosts ? App.terminal.hosts.get('local') : null;
+    const panes = host && App.terminal.panes
+      ? host.ids.map((id) => App.terminal.panes.get(id)).filter(Boolean)
+      : [];
+    const states = panes.map((pane) => pane.status);
+    if (states.includes('ready')) return 'connected';
+    if (states.includes('opening')) return 'connecting';
+    if (states.includes('error')) return 'error';
+    return '';
+  },
+
+  // Fixed local entry above the connection list. Badge mirrors the tab count;
+  // the dot mirrors the live pane state. The entry is active only while the
+  // local view owns the workspace (activeId stays null in that state).
+  updateLocalEntry() {
+    const entry = $('#local-term-entry');
+    if (!entry) return;
+    const host = App.terminal && App.terminal.hosts ? App.terminal.hosts.get('local') : null;
+    const count = host ? host.ids.length : 0;
+    const shell = this.localShell();
+    const stateClass = this.localStateClass();
+    const sub = $('#local-sub');
+    if (sub) sub.textContent = t('local.entry.sub', { shell });
+    const badge = $('#local-tab-count');
+    if (badge) {
+      badge.hidden = count === 0;
+      badge.textContent = String(count);
+    }
+    const dot = $('#local-state-dot');
+    if (dot) dot.className = 'dot' + (stateClass ? ' ' + stateClass : '');
+    if (App.state.localActive) {
+      const stateDot = $('#conn-state');
+      if (stateDot) {
+        const state = stateClass === 'ready' ? 'connected' : stateClass;
+        stateDot.className = 'state-dot' + (state === 'connected' || state === 'connecting' ? ' ' + state : '');
+      }
+    }
+    entry.title = t('local.entry.title');
+    entry.setAttribute('aria-label', t('local.entry.aria', { shell, count }));
+  },
+
+  // Single place for the workspace chrome that differs between SSH and local.
+  renderLocalChrome() {
+    const local = !!App.state.localActive;
+    const ws = $('#workspace');
+    if (ws) ws.classList.toggle('local', local);
+    const entry = $('#local-term-entry');
+    if (entry) {
+      entry.classList.toggle('active', local);
+      entry.setAttribute('aria-current', local ? 'true' : 'false');
+    }
+    const btnLabel = $('#btn-disconnect-label');
+    const btnIcon = $('#btn-disconnect-icon');
+    if (btnIcon) btnIcon.setAttribute('href', local ? '#i-x' : '#i-power');
+    if (local) {
+      const label = $('#conn-label');
+      if (label) label.textContent = t('local.label', { shell: this.localShell() });
+      if (btnLabel) btnLabel.textContent = t('local.close');
+    } else if (btnLabel) {
+      btnLabel.textContent = t('workspace.disconnect');
+    }
+    this.updateLocalEntry();
+  },
+
+  async activateLocal({ force = false } = {}) {
+    if (App.state.localActive && !$('#workspace').hidden && !force) {
+      if (App.terminal) App.terminal.onConnection('local');
+      return true;
+    }
+    if (!(await this.confirmDiscard())) return false;
+    if (App.files && App.files.closeEditor) App.files.closeEditor();
+    App.state.selected = null;
+    App.state.selectedEntry = null;
+    App.state.localActive = true;
+    App.state.activeId = null;
+    $('#welcome').hidden = true;
+    $('#workspace').hidden = false;
+    if (App.switchTab) App.switchTab('terminal');
+    if (App.renderReconnect) App.renderReconnect();
+    this.render();
+    App.setStatus(t('local.status.ready'));
+    if (App.setStatusRight) App.setStatusRight('');
+    if (App.terminal) App.terminal.onConnection('local');
+    this.render();
+    return true;
+  },
+
+  // Close every local tab and return to the welcome page. SSH sessions stay
+  // untouched (the backend keeps their panes while the local view runs).
+  async closeLocal() {
+    if (!App.state.localActive) return;
+    if (!(await this.confirmDiscard())) return;
+    App.state.localActive = false;
+    if (App.terminal) App.terminal.closeAllLocal();
+    $('#workspace').hidden = true;
+    $('#welcome').hidden = false;
+    if (App.files) {
+      if (App.files.resetTargetView) {
+        // Increments the target generation so pending prompts/pickers from
+        // this local session cannot resume after reopening it.
+        App.files.resetTargetView();
+      } else {
+        App.files.closeEditor();
+        App.files._treeTargetId = null;
+        App.state.cwd = null;
+        App.state.selected = null;
+        App.state.selectedEntry = null;
+      }
+    }
+    if (App.renderReconnect) App.renderReconnect();
+    App.setStatus(t('status.ready'));
+    if (App.setStatusRight) App.setStatusRight('');
+    this.render();
+  },
+
   render() {
+    this.renderLocalChrome();
     const list = $('#conn-list');
     list.innerHTML = '';
     if (!App.state.connections.length) {
@@ -117,13 +251,21 @@ App.connections = {
 
   // Activate a session AND switch the whole workspace (file tree, editor,
   // forwards panel) to it. Guards against losing unsaved editor changes.
-  async setActive(id, { force = false } = {}) {
-    if (App.state.activeId === id && !$('#workspace').hidden && !force) { this.render(); return; }
-    const f = App.state.openFile;
-    if (f && f.dirty) {
-      const ok = await App.confirm({ title: t('discard.title'), message: t('discard.msg'), danger: true, okLabel: t('discard.ok') });
-      if (!ok) return;
+  async setActive(id, { force = false, background = false } = {}) {
+    // Startup restore must never steal the workspace from a local shell the
+    // user opened while the SSH session was still connecting.
+    if (background && App.state.localActive) return;
+    if (App.state.activeId === id && !App.state.localActive && !$('#workspace').hidden && !force) {
+      this.render();
+      return;
     }
+    if (!(await this.confirmDiscard())) return;
+    if (background && App.state.localActive) return;
+    // An SSH host owns the workspace again: local panes stay alive in the
+    // background, only the chrome/tabs switch back.
+    App.state.localActive = false;
+    const ws = $('#workspace');
+    if (ws) ws.classList.remove('local');
     App.state.activeId = id;
     const c = App.state.connections.find((x) => x.id === id);
     $('#welcome').hidden = true;
@@ -143,8 +285,11 @@ App.connections = {
     App.syncRestoreForwards();
     if (App.renderReconnect) App.renderReconnect();
     // Each host keeps its own terminal pane; only the terminal tab actually
-    // creates/opens it (a hidden xterm cannot be measured).
-    if (App.terminal) App.terminal.onConnection(id);
+    // creates/opens it (a hidden xterm cannot be measured). The async tail may
+    // finish after the user switched to local, so re-check ownership.
+    if (App.state.activeId === id && !App.state.localActive && App.terminal) {
+      App.terminal.onConnection(id);
+    }
   },
 
   async connect(id, { force = false } = {}) {
@@ -207,7 +352,8 @@ App.connections = {
       $('#welcome').hidden = false;
       if (App.syncRestoreForwards) App.syncRestoreForwards();
     }
-    App.setStatus(t('status.disconnected'));
+    // A background SSH disconnect must not overwrite the local shell status.
+    if (!App.state.localActive) App.setStatus(t('status.disconnected'));
   },
 
   async remove(id) {

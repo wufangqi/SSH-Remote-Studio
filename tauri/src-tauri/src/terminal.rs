@@ -129,8 +129,14 @@ impl TerminalEntry {
     }
 }
 
-fn clamp_dimension(value: u32) -> u32 {
+pub(crate) fn clamp_dimension(value: u32) -> u32 {
     value.clamp(1, 1000)
+}
+
+/// Registry probe used by the IPC dispatcher to route shared terminal
+/// commands (write/resize/close) to the SSH or local implementation.
+pub async fn has_terminal(state: &AppState, terminal_id: &str) -> bool {
+    state.terminals.lock().await.contains_key(terminal_id)
 }
 
 fn terminal_error(message: impl Into<String>) -> String {

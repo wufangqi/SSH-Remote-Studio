@@ -60,6 +60,15 @@
         </div>
         <button id="btn-expand-sidebar" class="icon-btn" data-i18n-title="sidebar.expand" data-i18n-aria="sidebar.expand"><svg class="ic"><use href="#i-chev-r"/></svg></button>
       </div>
+      <button id="local-term-entry" type="button" class="local-entry" data-i18n-title="local.entry.title" data-i18n-aria="local.entry.title">
+        <span class="local-mark" aria-hidden="true"><svg class="ic"><use href="#i-terminal"/></svg></span>
+        <span id="local-state-dot" class="dot" aria-hidden="true"></span>
+        <span class="local-meta">
+          <span class="local-name" data-i18n="local.name">本机终端</span>
+          <span id="local-sub" class="local-sub"></span>
+        </span>
+        <span id="local-tab-count" class="local-badge" hidden aria-hidden="true">0</span>
+      </button>
       <ul id="conn-list"></ul>
       <div class="sidebar-footer">
         <button id="app-menu-btn" class="footer-menu-btn menu-trigger" aria-haspopup="menu" aria-expanded="false" data-i18n-title="menu.title">
@@ -125,7 +134,7 @@
           <div class="tabbar-right">
             <span id="conn-label" class="conn-label"></span>
             <span id="conn-state" class="state-dot"></span>
-            <button id="btn-disconnect" class="ghost small"><svg class="ic"><use href="#i-power"/></svg><span data-i18n="workspace.disconnect">断开</span></button>
+            <button id="btn-disconnect" class="ghost small"><svg class="ic"><use id="btn-disconnect-icon" href="#i-power"/></svg><span id="btn-disconnect-label" data-i18n="workspace.disconnect">断开</span></button>
           </div>
         </div>
         <div id="conn-reconnect" class="reconnect-banner" role="status" hidden>

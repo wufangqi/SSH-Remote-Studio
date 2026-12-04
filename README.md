@@ -2,7 +2,7 @@
 
 **SSH 隧道工作台**：图形化管理本地 `-L`、远程 `-R` 与动态 SOCKS `-D` 转发——隧道可保存、断线可恢复、流量可观测；**无需在远端安装任何 agent**。支持从 `~/.ssh/config` 导入主机、跳板机与转发规则，提供远程文件浏览/编辑与最多 8 个/主机的交互式 SSH 终端。
 
-跨平台桌面应用（**Windows 优先；macOS / Linux 为 beta**）。当前产品线基于 **Tauri 2（Rust 后端 + WebView2 / WKWebView / WebKitGTK 前端）**，前端为原生 HTML/CSS/JS（无打包器），终端使用本地打包的 `xterm.js`。
+跨平台桌面应用（**Windows 优先；macOS / Linux 为 beta**）。当前产品线基于 **Tauri 2（Rust 后端 + WebView2 / WKWebView / WebKitGTK 前端）**，前端为原生 HTML/CSS/JS（无打包器），终端使用本地打包的 `xterm.js`。本机终端依赖 Windows ConPTY，因此 **Windows 最低版本为 10 1809**（更早系统会在打开本机终端时返回明确错误）。
 
 > **当前发布**：[`tauri-v0.4.0` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.4.0)。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
 
@@ -89,9 +89,11 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 60 项
-npm --prefix tauri test                  # renderer + Rust 单元测试（72 项）
+npm --prefix tauri run test:renderer     # renderer 86 项
+npm --prefix tauri test                  # renderer 86 + Rust 单元测试 103 项（1 ignored）
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（76 项）
+# 本机 PTY 真实 smoke（ignored，默认不跑；Windows 发布前手动执行）：
+cargo test --manifest-path tauri/src-tauri/Cargo.toml --lib smoke_local_pty_roundtrip -- --ignored
 ```
 
 > CI 仅在推送 `tauri-v*` 发布标签或手动触发时运行；日常 PR 请在本地（Windows / Ubuntu / macOS）执行上述验证。发布工作流仍会在三平台重新跑全量测试、打包与安装启动 smoke。
@@ -141,13 +143,13 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 检查 | 结果 |
 |---|---|
 | 契约测试 | 4/4 |
-| renderer 单元测试 | 60/60 |
-| Rust 单元测试 | 72/72（staging + pinned MSVC） |
+| renderer 单元测试 | 86/86 |
+| Rust 单元测试 | 103/103（staging + pinned MSVC；1 个真实 PTY smoke ignored） |
 | 真实 SSH/SFTP/PTY smoke | 76/76，`status: pass` |
-| 真实 WebView2 启动验收 | 105/105，`exceptions`/console error/`cdpErrors` 均为 0 |
+| 真实 WebView2 启动验收 | 108/108，`exceptions`/console error/`cdpErrors` 均为 0 |
 | 构建 | release + NSIS；7z payload 校验通过 |
 
-> 证据目录位于 `tauri/evidence/`（gitignored，需按上述命令重新生成）。最近一次隔离安装验收对应较早的 88 项验收版本，105 项版本的安装包验收尚未重跑。macOS / Linux 已由 CI 原生构建并通过 dmg 挂载启动 / deb 安装启动冒烟，但未做 Windows 等价人工 UI 验收，不能据此声称跨平台对等。
+> 证据目录位于 `tauri/evidence/`（gitignored，需按上述命令重新生成）。最近一次隔离安装验收对应较早的 88 项验收版本，108 项版本的安装包验收尚未重跑。macOS / Linux 已由 CI 原生构建并通过 dmg 挂载启动 / deb 安装启动冒烟，但未做 Windows 等价人工 UI 验收，不能据此声称跨平台对等。
 
 ## 里程碑
 
@@ -166,6 +168,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 ## 已知限制
 
 - 终端依赖服务端允许 PTY/shell；受限 sshd（ForceCommand、禁 PTY）只能显示后端拒绝错误。真实 Linux 主机上的 `vim/top`、CJK/IME 与物理键盘输入仍需人工验收。
+- 本机文件：Windows 下虚拟路径为 `/C:/...`；拒绝 UNC 与 `\\?\` 设备路径，且不支持超长路径（>260）。非 UTF-8 文件名经有损转换后可能无法精确往返；macOS/Linux 本机终端的目录跟随（OSC 7）尚未实现。
 - SFTP：上传有进度但无取消 UI；退出不主动清理遗留远端 `.part`（正常断开/失败会清理）；覆盖式 rename 非原子；递归删除超过 50,000 条目或 64 层返回 `ETREELIMIT` 且可能已部分删除；下载固定落到本地下载目录，没有原生「另存为」。
 - ProxyJump：最多 4 跳；不支持 ProxyCommand、SOCKS 跳板与每跳独立策略；建链不可取消。
 - `-D` 仅 SOCKS5 TCP CONNECT，无 UDP/认证；没有持续健康检查，转发恢复只在连接/重连成功时执行一次。
