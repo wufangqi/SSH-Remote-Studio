@@ -177,6 +177,9 @@ App.files = {
     if (App.state.activeId !== item.connId) return;
     const session = App.state.sessions[item.connId];
     if (!session || session.state !== 'connected') return;
+    // Activating a host now lands on the terminal. A recent file must be
+    // visible on the files page before it opens, especially across hosts.
+    if (App.switchTab) App.switchTab('files');
     const entry = { path: item.path, name: item.name || this.basename(item.path), type: 'file' };
     await this.openFile(entry);
     await this.revealInTree(entry.path);

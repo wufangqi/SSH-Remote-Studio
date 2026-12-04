@@ -29,6 +29,11 @@
   // ---------- sidebar / welcome ----------
   $('#btn-add-conn').addEventListener('click', () => App.connections.openForm());
   $('#btn-import-sshconfig').addEventListener('click', () => App.connections.importFromSshConfig());
+  // Duplicated in the rail footer; the expanded header copies stay for width.
+  const railAdd = $('#btn-add-conn-rail');
+  if (railAdd) railAdd.addEventListener('click', () => App.connections.openForm());
+  const railImport = $('#btn-import-sshconfig-rail');
+  if (railImport) railImport.addEventListener('click', () => App.connections.importFromSshConfig());
   $('#btn-welcome-add').addEventListener('click', () => App.connections.openForm());
   $('#btn-disconnect').addEventListener('click', () => {
     if (App.state.activeId) App.connections.disconnect(App.state.activeId);
@@ -267,12 +272,14 @@
   }
   function buildThemeMenu() {
     const menu = $('#theme-menu');
+    if (!menu) return;
     menu.innerHTML = '';
     for (const th of THEMES) {
       const opt = el('button', {
         class: 'theme-option' + (th.id === App.ui.theme ? ' current' : ''),
-        role: 'menuitem',
-        onclick: () => { App.setTheme(th.id); closeThemeMenu(); },
+        role: 'menuitemradio',
+        'aria-checked': String(th.id === App.ui.theme),
+        onclick: () => App.setTheme(th.id),
       },
         el('span', { class: 'trio' }, th.trio.map((c) => el('i', { style: `background:${c}` }))),
         el('span', { class: 't-name' }, t('theme.' + th.id)),
@@ -280,16 +287,102 @@
       menu.append(opt);
     }
   }
-  function closeThemeMenu() { $('#theme-menu').hidden = true; }
+  function closeThemeMenu() {
+    const menu = $('#theme-menu');
+    if (menu) menu.hidden = true;
+    const btn = $('#theme-btn');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+  function openThemeMenu() {
+    buildThemeMenu();
+    const menu = $('#theme-menu');
+    if (menu) menu.hidden = false;
+    const btn = $('#theme-btn');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+  }
   $('#theme-btn').addEventListener('click', (e) => {
     e.stopPropagation();
     const menu = $('#theme-menu');
-    menu.hidden = !menu.hidden;
-    if (!menu.hidden) buildThemeMenu();
+    if (!menu) return;
+    if (menu.hidden) openThemeMenu();
+    else closeThemeMenu();
   });
+
+  // ---------- application menu (sidebar footer / rail) ----------
+  function triggerVisible(el) {
+    if (!el) return false;
+    // display:none (mini mode / hidden rail footer) has no client rects.
+    if (typeof el.getClientRects === 'function') return el.getClientRects().length > 0;
+    return el.offsetParent !== null && el.offsetParent !== undefined;
+  }
+  function closeAppMenu({ restoreFocus = true } = {}) {
+    const menu = $('#app-menu');
+    const active = document.activeElement;
+    const focusInside = !!(menu && active && menu.contains && menu.contains(active));
+    if (menu) menu.hidden = true;
+    for (const id of ['app-menu-btn', 'app-menu-btn-rail']) {
+      const btn = $('#' + id);
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+    // Escape/trigger/mini return focus to the opener; an outside click keeps
+    // the focus it just moved to the clicked element.
+    if (restoreFocus && focusInside && menuTrigger && triggerVisible(menuTrigger)
+      && typeof menuTrigger.focus === 'function') {
+      menuTrigger.focus();
+    }
+  }
+  let menuTrigger = null;
+  function positionAppMenu(trigger) {
+    const menu = $('#app-menu');
+    if (!menu || !trigger || typeof trigger.getBoundingClientRect !== 'function') return;
+    const r = trigger.getBoundingClientRect();
+    const mw = menu.offsetWidth || 250;
+    const mh = menu.offsetHeight || 300;
+    // Open up and to the right of the trigger; fall back to the other side /
+    // below when the window is too small.
+    let left = r.right + 8;
+    if (left + mw > window.innerWidth - 8) left = Math.max(8, r.left - mw - 8);
+    let top = r.top - mh - 6;
+    if (top < 8) top = Math.min(window.innerHeight - mh - 8, r.bottom + 6);
+    menu.style.left = Math.max(8, left) + 'px';
+    menu.style.top = Math.max(8, top) + 'px';
+  }
+  function openAppMenu(trigger) {
+    const menu = $('#app-menu');
+    if (!menu) return;
+    menuTrigger = trigger;
+    menu.hidden = false;
+    openThemeMenu();
+    for (const id of ['app-menu-btn', 'app-menu-btn-rail']) {
+      const btn = $('#' + id);
+      if (btn) btn.setAttribute('aria-expanded', String(btn === trigger));
+    }
+    positionAppMenu(trigger);
+    // Keyboard entry point: the first actionable control inside the popup.
+    const first = $('#theme-btn');
+    if (first && typeof first.focus === 'function') first.focus();
+  }
+  function toggleAppMenu(trigger) {
+    const menu = $('#app-menu');
+    if (!menu) return;
+    if (menu.hidden || menuTrigger !== trigger) openAppMenu(trigger);
+    else closeAppMenu();
+  }
+  for (const id of ['app-menu-btn', 'app-menu-btn-rail']) {
+    const btn = $('#' + id);
+    if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); toggleAppMenu(btn); });
+  }
   document.addEventListener('click', (e) => {
-    if (!$('#theme-picker').contains(e.target)) closeThemeMenu();
+    const menu = $('#app-menu');
+    const inMenu = !!(menu && !menu.hidden && menu.contains && menu.contains(e.target));
+    // Outside click: do not pull focus back to the trigger.
+    if (menu && !menu.hidden && !inMenu) closeAppMenu({ restoreFocus: false });
+    // Clicks inside the menu (language, mini) keep the theme list open.
+    if (inMenu) return;
+    const picker = $('#theme-picker');
+    if (picker && picker.contains && !picker.contains(e.target)) closeThemeMenu();
   });
+  window.addEventListener('resize', () => closeAppMenu({ restoreFocus: false }));
 
   App.setTheme = async (id) => {
     if (!THEMES.some((x) => x.id === id)) return;
@@ -306,7 +399,11 @@
 
   // ---------- language ----------
   function renderLangSeg() {
-    $all('#lang-switch .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.lang === getLang()));
+    $all('#lang-switch .seg-btn').forEach((b) => {
+      const active = b.dataset.lang === getLang();
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-checked', String(active));
+    });
   }
   function renderEncState() {
     if (!App.state.appInfo) return;
@@ -347,6 +444,7 @@
     App.ui.mini = !!st.mini;
     document.body.classList.toggle('mini', App.ui.mini);
     $('#mini').hidden = !App.ui.mini;
+    closeAppMenu();
     closeThemeMenu();
     if (App.ui.mini) {
       // Seed fresh counters before the first render so a just-added forward
@@ -393,7 +491,7 @@
       e.preventDefault();
       App.files.setFollowTerminal(!App.files.followTerminal);
     }
-    if (e.key === 'Escape') closeThemeMenu();
+    if (e.key === 'Escape') { closeAppMenu(); closeThemeMenu(); }
   });
 
   // ---------- main-process events ----------
@@ -446,7 +544,6 @@
     try {
       App.state.appInfo = await api.app.info();
       $('#app-version').textContent = 'v' + App.state.appInfo.version;
-      $('#brand-version').textContent = 'v' + App.state.appInfo.version;
       renderEncState();
       // A previous renderer (reload) may have left terminal shells registered.
       if (App.terminal) await App.terminal.resetBackend();

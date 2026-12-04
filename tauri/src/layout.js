@@ -47,16 +47,25 @@
     const sidebarResizer = byId('sidebar-resizer');
     const tree = byId('tree-pane');
     const treeResizer = byId('tree-resizer');
-    if (sidebar) sidebar.hidden = state.sidebarCollapsed;
+    // Collapsing now leaves a 56px icon rail in place; the resizer is still
+    // hidden because the rail width is fixed.
+    if (sidebar) {
+      sidebar.hidden = false;
+      sidebar.classList.toggle('rail', state.sidebarCollapsed);
+    }
     if (sidebarResizer) sidebarResizer.hidden = state.sidebarCollapsed;
     if (tree) tree.hidden = state.treeCollapsed;
     if (treeResizer) treeResizer.hidden = state.treeCollapsed;
 
-    for (const [id, collapsed] of [['btn-toggle-sidebar', state.sidebarCollapsed], ['btn-toggle-tree', state.treeCollapsed]]) {
+    for (const id of ['btn-collapse-sidebar', 'btn-expand-sidebar']) {
       const btn = byId(id);
       if (!btn) continue;
-      btn.classList.toggle('active', collapsed);
-      btn.setAttribute('aria-pressed', String(collapsed));
+      btn.setAttribute('aria-expanded', String(!state.sidebarCollapsed));
+    }
+    const treeBtn = byId('btn-toggle-tree');
+    if (treeBtn) {
+      treeBtn.classList.toggle('active', state.treeCollapsed);
+      treeBtn.setAttribute('aria-pressed', String(state.treeCollapsed));
     }
   }
 
@@ -127,10 +136,10 @@
   state.sidebarCollapsed = readBool(KEYS.sidebarCollapsed);
   state.treeCollapsed = readBool(KEYS.treeCollapsed);
 
-  const toggleSidebarBtn = byId('btn-toggle-sidebar');
-  if (toggleSidebarBtn) toggleSidebarBtn.addEventListener('click', () => App.layout.toggleSidebar());
   const collapseSidebarBtn = byId('btn-collapse-sidebar');
   if (collapseSidebarBtn) collapseSidebarBtn.addEventListener('click', () => App.layout.toggleSidebar(true));
+  const expandSidebarBtn = byId('btn-expand-sidebar');
+  if (expandSidebarBtn) expandSidebarBtn.addEventListener('click', () => App.layout.toggleSidebar(false));
   const toggleTreeBtn = byId('btn-toggle-tree');
   if (toggleTreeBtn) toggleTreeBtn.addEventListener('click', () => App.layout.toggleTree());
 

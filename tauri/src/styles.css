@@ -151,7 +151,6 @@ html[data-theme="nebula"] {
   --radius-sm: 6px;
   --mono: "Cascadia Code", "JetBrains Mono", "SF Mono", Menlo, "DejaVu Sans Mono", "Ubuntu Mono", "Liberation Mono", "Consolas", monospace;
   --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Microsoft YaHei", sans-serif;
-  --topbar-h: 46px;
   --statusbar-h: 26px;
 }
 * { box-sizing: border-box; }
@@ -190,19 +189,7 @@ kbd {
 ::-webkit-scrollbar-thumb:hover { background: var(--thumb-hover); border: 2px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-corner { background: transparent; }
 
-/* ---------- Topbar ---------- */
-#topbar {
-  height: var(--topbar-h); display: flex; align-items: center; gap: 12px;
-  padding: 0 12px; background: linear-gradient(180deg, var(--surface-2), var(--surface));
-  border-bottom: 1px solid var(--border);
-  position: relative; z-index: 20;
-}
-#topbar::after {
-  content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px;
-  background: linear-gradient(90deg, transparent, var(--accent), var(--accent-2), transparent);
-  opacity: .35; pointer-events: none;
-}
-.brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+/* ---------- Brand ---------- */
 .brand-mark {
   width: 28px; height: 28px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
@@ -211,32 +198,39 @@ kbd {
 .brand-mark .ic { width: 18px; height: 18px; }
 .brand-mark.small { width: 24px; height: 24px; border-radius: 7px; }
 .brand-mark.small .ic { width: 15px; height: 15px; }
-.brand-name { font-weight: 700; font-size: 13.5px; letter-spacing: .2px; white-space: nowrap; }
 .ver-chip {
   font-family: var(--mono); font-size: 10px; color: var(--fg-dim);
   border: 1px solid var(--border); border-radius: 20px; padding: 1px 7px; white-space: nowrap;
 }
-.topbar-controls { display: flex; align-items: center; gap: 8px; }
-.top-btn {
-  display: inline-flex; align-items: center; gap: 7px;
-  background: var(--surface-3); border: 1px solid var(--border); color: var(--fg-muted);
-  padding: 5px 10px; border-radius: 8px; font-size: 12px;
-  transition: background .14s, color .14s, border-color .14s, transform .14s;
-}
-.top-btn:hover { background: var(--hover); color: var(--fg); border-color: var(--thumb); }
-.top-btn:active { transform: scale(.97); }
-.top-btn.accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); background: var(--accent-soft); }
-.top-btn.accent:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
-.top-btn-label { white-space: nowrap; }
-.swatch { width: 12px; height: 12px; border-radius: 4px; background: var(--accent); box-shadow: inset 0 0 0 1px rgba(0,0,0,.25); }
+.swatch { width: 12px; height: 12px; border-radius: 4px; background: var(--accent); box-shadow: inset 0 0 0 1px rgba(0,0,0,.25); flex-shrink: 0; }
 
-/* theme picker popover */
-.picker { position: relative; }
-.picker-menu {
-  position: absolute; top: calc(100% + 6px); right: 0; min-width: 210px;
-  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
-  box-shadow: var(--shadow); padding: 5px; z-index: 60;
+/* ---------- Application menu (sidebar footer / rail) ---------- */
+.app-menu {
+  position: fixed; z-index: 90; width: 250px; max-height: calc(100vh - 16px); overflow-y: auto;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: var(--shadow); padding: 6px;
   animation: pop-in .14s ease;
+}
+.menu-section { display: flex; flex-direction: column; }
+.menu-label {
+  font-size: 10.5px; text-transform: uppercase; letter-spacing: 1.1px;
+  color: var(--fg-dim); font-weight: 700; padding: 6px 9px 4px;
+}
+.menu-row {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  background: transparent; border: none; border-radius: 8px; padding: 8px 9px;
+  color: var(--fg); font-size: 12.5px; text-align: left; white-space: nowrap;
+}
+.menu-row:hover { background: var(--hover); }
+.menu-row .ic { color: var(--fg-muted); }
+.menu-row-label { flex: 1; min-width: 0; }
+.menu-sep { height: 1px; background: var(--border-soft); margin: 5px 4px; }
+.menu-themes { display: flex; flex-direction: column; gap: 1px; padding-bottom: 2px; }
+.menu-themes[hidden] { display: none; }
+.menu-lang { align-self: flex-start; margin: 0 9px 8px; }
+.menu-about {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 9px 3px; font-size: 11px; color: var(--fg-dim);
 }
 .theme-option {
   display: flex; align-items: center; gap: 9px; width: 100%;
@@ -260,7 +254,7 @@ kbd {
 .seg-btn.active { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
 
 /* ---------- Layout ---------- */
-#app { display: flex; height: calc(100vh - var(--topbar-h) - var(--statusbar-h)); }
+#app { display: flex; height: calc(100vh - var(--statusbar-h)); }
 
 /* ---------- Sidebar ---------- */
 #sidebar {
@@ -269,6 +263,55 @@ kbd {
   border-right: 1px solid var(--border);
   display: flex; flex-direction: column;
 }
+/* Collapsed state: a 56px icon rail instead of hiding the panel entirely. */
+#sidebar.rail {
+  width: 56px; min-width: 56px; max-width: 56px; flex-basis: 56px;
+}
+#sidebar.rail .sidebar-section-title,
+#sidebar.rail .sidebar-actions,
+#sidebar.rail .sidebar-footer,
+#sidebar.rail .conn-meta,
+#sidebar.rail .conn-actions { display: none; }
+#sidebar.rail .sidebar-header { padding: 8px 0; justify-content: center; }
+#btn-expand-sidebar { display: none; }
+#sidebar.rail #btn-expand-sidebar { display: inline-flex; }
+.sidebar-rail-foot { display: none; }
+#sidebar.rail .sidebar-rail-foot {
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  padding: 6px 0; border-top: 1px solid var(--border);
+}
+#sidebar.rail #conn-list {
+  padding: 6px 0; display: flex; flex-direction: column; align-items: center; gap: 4px;
+  overflow-x: hidden;
+}
+#sidebar.rail .conn-item {
+  width: 46px; height: 46px; padding: 0; margin: 0; gap: 0;
+  justify-content: center; border-radius: 11px;
+}
+#sidebar.rail .conn-item.active::before { display: none; }
+#sidebar.rail .conn-item .dot {
+  position: absolute; right: 4px; bottom: 4px; width: 9px; height: 9px;
+  box-shadow: 0 0 0 2px var(--bg-soft);
+}
+#sidebar.rail .conn-fwd-chip {
+  position: absolute; top: -3px; right: -3px; padding: 0 4px;
+  font-size: 9px; line-height: 14px;
+}
+#sidebar.rail .sidebar-empty { display: none; }
+.conn-avatar {
+  display: none; width: 34px; height: 34px; border-radius: 10px;
+  align-items: center; justify-content: center; flex-shrink: 0;
+  font-weight: 700; font-size: 14px; color: #fff; text-transform: uppercase;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  user-select: none;
+}
+#sidebar.rail .conn-avatar { display: inline-flex; }
+.conn-avatar.tone-0 { background: linear-gradient(135deg, #1e3a8a, #1d4ed8); }
+.conn-avatar.tone-1 { background: linear-gradient(135deg, #065f46, #047857); }
+.conn-avatar.tone-2 { background: linear-gradient(135deg, #92400e, #b45309); }
+.conn-avatar.tone-3 { background: linear-gradient(135deg, #86198f, #a21caf); }
+.conn-avatar.tone-4 { background: linear-gradient(135deg, #075985, #0369a1); }
+.conn-avatar.tone-5 { background: linear-gradient(135deg, #991b1b, #b91c1c); }
 .sidebar-header {
   display: flex; align-items: center; justify-content: space-between;
   padding: 12px 12px 6px; gap: 6px;
@@ -307,9 +350,21 @@ kbd {
 .conn-item:hover .conn-actions, .conn-item:focus-within .conn-actions { opacity: 1; }
 .sidebar-empty { padding: 14px 12px; font-size: 12px; color: var(--fg-dim); line-height: 1.6; }
 .sidebar-footer {
-  padding: 8px 12px; border-top: 1px solid var(--border);
-  font-size: 10.5px; color: var(--fg-dim); display: flex; justify-content: space-between; align-items: center;
+  padding: 7px 10px; border-top: 1px solid var(--border);
+  font-size: 10.5px; color: var(--fg-dim); display: flex; gap: 8px; justify-content: space-between; align-items: center;
   font-family: var(--mono);
+}
+.footer-menu-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--surface-3); border: 1px solid var(--border); color: var(--fg-muted);
+  border-radius: 7px; padding: 4px 9px; font-size: 11.5px; font-family: var(--sans);
+  transition: background .13s, color .13s, border-color .13s;
+}
+.footer-menu-btn .ic { width: 14px; height: 14px; }
+.footer-menu-btn:hover { background: var(--hover); color: var(--fg); border-color: var(--thumb); }
+.footer-menu-btn[aria-expanded="true"] {
+  color: var(--accent); background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
 }
 .enc-chip { display: inline-flex; align-items: center; gap: 4px; }
 .enc-chip.ok { color: var(--ok); }
@@ -881,13 +936,33 @@ tr:hover .copy-btn { opacity: 1; }
   font-size: 10.5px; color: var(--warn); white-space: nowrap;
 }
 .terminal-limit-hint[hidden] { display: none; }
-.terminal-follow { flex: 0 0 auto; margin-left: 4px; }
+/* Follow-terminal moved from the terminal sub-bar to the files toolbar. */
+.follow-group { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.terminal-follow { flex: 0 0 auto; }
 .follow-state {
   font-size: 10.5px; color: var(--fg-dim); white-space: nowrap;
-  max-width: 210px; overflow: hidden; text-overflow: ellipsis;
+  max-width: 130px; overflow: hidden; text-overflow: ellipsis;
 }
 .follow-state.warn { color: var(--warn); }
 .follow-state[hidden] { display: none; }
+/* Keep the files toolbar on one row at 1100px. Below 1240px the live status
+   text is visually hidden (still in the accessibility tree) so the switch is
+   never pushed past the window edge; the status is mirrored into the switch
+   tooltip. Below 1120px the switch label is visually hidden for the same
+   reason while remaining its accessible name. */
+@media (max-width: 1240px) {
+  #files-toolbar .follow-state {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
+  #path-input { min-width: 84px; }
+}
+@media (max-width: 1120px) {
+  .follow-label {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
+}
 .terminal-new { flex: 0 0 auto; }
 .terminal-new:disabled { opacity: .4; cursor: not-allowed; }
 .terminal-host {
@@ -1048,7 +1123,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 /* ============================================================
    Mini mode — compact always-on-top tunnel monitor
    ============================================================ */
-body.mini #topbar, body.mini #app, body.mini #statusbar { display: none; }
+body.mini #app, body.mini #statusbar, body.mini #app-menu { display: none; }
 body.mini { background: var(--bg-soft); }
 #mini { display: none; }
 body.mini #mini {
