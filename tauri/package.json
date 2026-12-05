@@ -1,6 +1,6 @@
 {
   "name": "ssh-remote-studio-tauri",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Production Tauri v2 baseline for SSH Remote Studio",
   "scripts": {
