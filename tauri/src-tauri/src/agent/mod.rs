@@ -1,0 +1,3513 @@
+//! Local agent bridge (M0): a loopback-only IPC server that lets a local
+//! terminal agent (Pi, Codex, …) drive the panel through the `srs` CLI.
+//!
+//! Boundaries this module deliberately keeps, so the service layer can move
+//! into a standalone `srsd` process later without touching the callers:
+//!
+//! * the wire protocol lives in [`protocol`] and has no Tauri types,
+//! * a request is dispatched to service functions in [`crate::commands`] that
+//!   the Tauri commands call too, never to `#[tauri::command]` wrappers,
+//! * persistence sits behind the [`tasks::TaskRepository`] trait,
+//! * the endpoint file names its transport (`tcp` today) so a named pipe or
+//!   Unix socket is an added implementation rather than a protocol change.
+//!
+//! Security posture: the listener binds `127.0.0.1` only, every request needs
+//! the per-launch token written to the app data directory, and a connection
+//! that presents a wrong token is closed after one `unauthorized` error.
+//!
+//! Resource posture: one request line is capped at [`MAX_REQUEST_BYTES`], at
+//! most [`MAX_CONNECTIONS`] peers are served at once, the first request (the
+//! one carrying the token) has a deadline, a bridged command's output is
+//! budgeted, and a task log stops growing at its budget. Every cap exists so a
+//! local process cannot turn the bridge into an unbounded read, write or
+//! channel producer.
+
+pub mod cli;
+pub mod protocol;
+pub mod tasks;
+
+use std::fs;
+use std::io::{BufWriter, Write};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
+
+use base64::Engine;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, Semaphore};
+
+use crate::commands::{self, AppState};
+use crate::model::{ConnectRequest, ConnectionProfile};
+use crate::store::Store;
+use protocol::{
+    Envelope, Event, ExecParams, HostSummary, NetOpenParams, Request, TaskIdParams, TaskRunParams,
+};
+use tasks::{JsonTaskRepository, TaskDraft, TaskRepository};
+
+/// Bundle identifier shared with `tauri.conf.json`. Used only to locate the app
+/// data directory from the CLI when the app did not override it.
+pub const APP_IDENTIFIER: &str = "com.sshremotestudio.tauri";
+/// Subdirectory of the app data directory that holds the bridge descriptor.
+pub const AGENT_DIR: &str = "agent";
+pub const ENDPOINT_FILE: &str = "endpoint.json";
+pub const TOKEN_FILE: &str = "token";
+/// Cross-process lock that keeps a second app instance from replacing the
+/// descriptor/token of the instance that already serves the bridge.
+pub const LOCK_FILE: &str = "bridge.lock";
+/// Subdirectory of the app data directory that holds task records.
+pub const TASKS_DIR: &str = "tasks";
+/// Default wall-clock limit for bridging commands. `--timeout 0` disables it,
+/// any explicit value is honoured up to [`MAX_TIMEOUT_SEC`].
+pub const DEFAULT_TIMEOUT_SEC: u64 = 300;
+pub const MAX_TIMEOUT_SEC: u64 = 86_400;
+
+/// Hard ceiling for one request line. A request is one JSON object; 64 KiB fits
+/// the largest legitimate command text with room to spare, and the cap stops a
+/// peer from making the bridge buffer an unbounded line before it is even
+/// authenticated.
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// Peers served concurrently. Beyond this the socket is refused instead of
+/// queued, so one local process cannot starve every other client.
+const MAX_CONNECTIONS: usize = 16;
+/// Deadline for the first request on a connection, i.e. the request that
+/// carries the token. An idle socket cannot hold a slot indefinitely.
+const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Consecutive malformed lines tolerated before the connection is dropped.
+const MAX_PARSE_FAILURES: u32 = 3;
+/// Output budget for one bridged `ssh exec` (stdout+stderr combined). Past this
+/// the command is stopped, so memory and IPC traffic stay bounded.
+const EXEC_OUTPUT_BUDGET: u64 = 8 * 1024 * 1024;
+/// Output budget for one bridged task (stdout+stderr combined, which also caps
+/// each of its log files). A task that exceeds it is stopped and marked failed.
+const TASK_OUTPUT_BUDGET: u64 = 64 * 1024 * 1024;
+/// How often a bridged `net open` checks that its forward is still registered.
+const TUNNEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A running in-process server. Dropping the handle leaves the listener task
+/// alive, so [`AgentHandle::stop`] must be called explicitly (the app does this
+/// on exit through [`shutdown`]).
+pub struct AgentHandle {
+    address: SocketAddr,
+    token: String,
+    endpoint_path: PathBuf,
+    token_path: PathBuf,
+    accept: tauri::async_runtime::JoinHandle<()>,
+    /// Instance lock. Held for as long as this instance owns the descriptor
+    /// files; `stop` releases it so a later instance may take over.
+    lock: StdMutex<Option<fs::File>>,
+}
+
+impl std::fmt::Debug for AgentHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHandle")
+            .field("address", &self.address)
+            .field("endpoint_path", &self.endpoint_path)
+            .field("token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentHandle {
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Endpoint token. Only the CLI needs it; never log this value.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn endpoint_path(&self) -> &Path {
+        &self.endpoint_path
+    }
+
+    /// Stop accepting connections and remove the descriptor/token files so a
+    /// later CLI invocation reports "app not running" instead of a connect
+    /// timeout against a closed port.
+    pub fn stop(&self) {
+        self.accept.abort();
+        let _ = fs::remove_file(&self.endpoint_path);
+        let _ = fs::remove_file(&self.token_path);
+        // Release the instance lock last, after the files it protects are gone.
+        release_lock(&self.lock);
+    }
+}
+
+/// What the CLI needs to reach the server.
+#[derive(Clone)]
+pub struct EndpointInfo {
+    /// Descriptor file the information came from (empty for `host:port`).
+    pub path: PathBuf,
+    pub transport: String,
+    pub address: String,
+    /// Never print this.
+    pub token: String,
+}
+
+impl std::fmt::Debug for EndpointInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EndpointInfo")
+            .field("path", &self.path)
+            .field("transport", &self.transport)
+            .field("address", &self.address)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+static GLOBAL: OnceLock<StdMutex<Option<Arc<AgentHandle>>>> = OnceLock::new();
+
+/// Publish the handle so the app teardown path can stop the server and remove
+/// its files.
+pub fn install(handle: AgentHandle) {
+    let slot = GLOBAL.get_or_init(|| StdMutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(Arc::new(handle));
+    }
+}
+
+/// Stop the installed server (app exit / main window close).
+pub fn shutdown() {
+    let Some(slot) = GLOBAL.get() else {
+        return;
+    };
+    let handle = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(handle) = handle {
+        handle.stop();
+    }
+}
+
+/// Honor `SRS_DATA_DIR` when set, so tests and the CLI can point at an
+/// isolated data directory without changing how the app resolves it.
+pub fn apply_data_dir_override(default: PathBuf) -> PathBuf {
+    match env_value("SRS_DATA_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => default,
+    }
+}
+
+/// Per-launch resource limits. Only tests build a non-default set; the app and
+/// the CLI always use [`Limits::default`].
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    max_request_bytes: usize,
+    max_connections: usize,
+    first_request_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_request_bytes: MAX_REQUEST_BYTES,
+            max_connections: MAX_CONNECTIONS,
+            first_request_timeout: FIRST_REQUEST_TIMEOUT,
+        }
+    }
+}
+
+/// Start the loopback server and publish its descriptor.
+///
+/// Failure is not fatal for the app: the caller can log it and keep the UI
+/// running without the bridge. A failure caused by another instance already
+/// serving the bridge is expected and deliberately leaves that instance intact.
+pub fn start(state: Arc<AppState>, data_dir: impl AsRef<Path>) -> Result<AgentHandle, String> {
+    start_with(state, data_dir, Limits::default())
+}
+
+fn start_with(
+    state: Arc<AppState>,
+    data_dir: impl AsRef<Path>,
+    limits: Limits,
+) -> Result<AgentHandle, String> {
+    let data_dir = data_dir.as_ref();
+    let agent_dir = data_dir.join(AGENT_DIR);
+    ensure_private_dir(&agent_dir)?;
+    warn_if_shared_data_dir(data_dir);
+    // Take the instance lock before touching the descriptor or token: a second
+    // instance must never overwrite files the first one still owns.
+    let lock = acquire_instance_lock(&agent_dir)?;
+    let tasks_dir = data_dir.join(TASKS_DIR);
+    let repository: Arc<dyn TaskRepository> = Arc::new(JsonTaskRepository::new(&tasks_dir)?);
+
+    // Bind before writing the descriptor: the file must never point at a port
+    // nothing listens on.
+    let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .map_err(|error| format!("Could not bind the agent listener: {error}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("Could not make the agent listener non-blocking: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("Could not read the agent listener address: {error}"))?;
+
+    let token = random_token()?;
+    let endpoint_path = agent_dir.join(ENDPOINT_FILE);
+    let token_path = agent_dir.join(TOKEN_FILE);
+    write_private_file(&token_path, &token)?;
+    let endpoint = protocol::EndpointFile {
+        transport: "tcp".into(),
+        address: address.to_string(),
+        protocol: protocol::PROTOCOL_VERSION,
+        pid: std::process::id(),
+        token_file: TOKEN_FILE.into(),
+    };
+    let encoded = serde_json::to_string_pretty(&endpoint)
+        .map_err(|error| format!("Could not encode the agent endpoint: {error}"))?;
+    write_private_file(&endpoint_path, &encoded)?;
+
+    let accept = tauri::async_runtime::spawn(serve(
+        listener,
+        state,
+        token.clone(),
+        repository,
+        limits,
+    ));
+    Ok(AgentHandle {
+        address,
+        token,
+        endpoint_path,
+        token_path,
+        accept,
+        lock: StdMutex::new(Some(lock)),
+    })
+}
+
+/// Hold `agent/bridge.lock` for the lifetime of this instance. Failing to lock
+/// means another instance already published a descriptor, so this one leaves
+/// the bridge alone instead of replacing the endpoint/token files.
+fn acquire_instance_lock(agent_dir: &Path) -> Result<fs::File, String> {
+    use fs2::FileExt;
+
+    let path = agent_dir.join(LOCK_FILE);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("Could not open the agent bridge lock {}: {error}", path.display()))?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(file),
+        Err(error) => Err(format!(
+            "another SSH Remote Studio instance already serves the agent bridge (lock {} is held: {error}); this instance will not replace its endpoint",
+            path.display()
+        )),
+    }
+}
+
+fn release_lock(lock: &StdMutex<Option<fs::File>>) {
+    if let Ok(mut slot) = lock.lock() {
+        if let Some(file) = slot.take() {
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// `SRS_DATA_DIR` points the bridge at an arbitrary directory. Keeping the
+/// token there is fine as long as that directory is inside the user profile;
+/// outside it (a shared temp dir, a network share) the platform ACL may let
+/// other local users read the token, so say so once at startup.
+fn warn_if_shared_data_dir(data_dir: &Path) {
+    let Some(raw) = env_value("SRS_DATA_DIR") else {
+        return;
+    };
+    let custom = PathBuf::from(raw);
+    let private_roots = ["HOME", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(|name| env_value(name))
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    if private_roots.iter().any(|root| data_dir.starts_with(root)) {
+        return;
+    }
+    eprintln!(
+        "srs agent: warning: SRS_DATA_DIR {} is outside the user profile; other local users may be able to read the agent token there",
+        custom.display()
+    );
+}
+
+async fn serve(
+    listener: std::net::TcpListener,
+    state: Arc<AppState>,
+    token: String,
+    repository: Arc<dyn TaskRepository>,
+    limits: Limits,
+) {
+    let listener = match tokio::net::TcpListener::from_std(listener) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("srs agent: could not adopt the listener: {error}");
+            return;
+        }
+    };
+    let permits = Arc::new(Semaphore::new(limits.max_connections.max(1)));
+    loop {
+        match listener.accept().await {
+            Ok((stream, _peer)) => {
+                let permit = match Arc::clone(&permits).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        // At the cap: close the socket instead of queueing it.
+                        // A peer that keeps its slot idle is dropped by the
+                        // first-request timeout, so this is backpressure, not a
+                        // permanent refusal.
+                        eprintln!(
+                            "srs agent: refusing a connection: {} peers are already connected",
+                            limits.max_connections
+                        );
+                        drop(stream);
+                        continue;
+                    }
+                };
+                let state = Arc::clone(&state);
+                let token = token.clone();
+                let repository = Arc::clone(&repository);
+                tokio::spawn(async move {
+                    // Held for the whole connection; dropping it frees the slot.
+                    let _permit = permit;
+                    handle_connection(stream, state, token, repository, limits).await;
+                });
+            }
+            Err(error) => {
+                // A transient accept error must not kill the bridge.
+                eprintln!("srs agent: accept failed: {error}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+type RequestReader = BufReader<tokio::net::tcp::OwnedReadHalf>;
+
+#[derive(Debug)]
+enum LineError {
+    /// The line is longer than the configured ceiling.
+    TooLong,
+    Io(std::io::Error),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Close,
+}
+
+/// Read one newline-terminated line without ever buffering more than `limit`
+/// bytes of it. `BufReader::lines()` cannot do this: it grows its `String`
+/// until a newline shows up, which is exactly what a hostile peer would avoid
+/// sending.
+async fn read_request_line(reader: &mut RequestReader, limit: usize) -> Result<Option<String>, LineError> {
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(buffer) => buffer,
+            Err(error) => return Err(LineError::Io(error)),
+        };
+        if available.is_empty() {
+            // EOF. A trailing fragment without a newline is not a request.
+            return Ok(None);
+        }
+        match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => {
+                let length = index;
+                let consumed = index + 1;
+                if line.len() + length > limit {
+                    return Err(LineError::TooLong);
+                }
+                line.extend_from_slice(&available[..length]);
+                reader.consume(consumed);
+                // Tolerate CRLF so a client that writes "\r\n" is not rejected.
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return match String::from_utf8(line) {
+                    Ok(text) => Ok(Some(text)),
+                    Err(error) => Err(LineError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("request line is not UTF-8: {error}"),
+                    ))),
+                };
+            }
+            None => {
+                let length = available.len();
+                if line.len() + length > limit {
+                    return Err(LineError::TooLong);
+                }
+                line.extend_from_slice(available);
+                reader.consume(length);
+            }
+        }
+    }
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    state: Arc<AppState>,
+    token: String,
+    repository: Arc<dyn TaskRepository>,
+    limits: Limits,
+) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // One writer task per connection serializes events; handlers only push
+    // pre-encoded lines, so a slow socket never blocks the SSH work itself.
+    let writer = tokio::spawn(async move {
+        while let Some(mut line) = rx.recv().await {
+            line.push(b'\n');
+            if write_half.write_all(&line).await.is_err() {
+                break;
+            }
+            if write_half.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = write_half.shutdown().await;
+    });
+
+    send_event(
+        &tx,
+        Envelope {
+            id: String::new(),
+            event: Event::Hello {
+                protocol: protocol::PROTOCOL_VERSION,
+                app: "ssh-remote-studio".into(),
+                transport: "tcp".into(),
+            },
+        },
+    );
+
+    let mut failures = 0u32;
+    let mut authenticated = false;
+    loop {
+        // The token must arrive before the connection is authenticated. Until
+        // then every read has a deadline, so a peer cannot hold a slot by
+        // sending one blank/garbage line and then going idle.
+        let read = if authenticated {
+            read_request_line(&mut reader, limits.max_request_bytes).await
+        } else {
+            match tokio::time::timeout(
+                limits.first_request_timeout,
+                read_request_line(&mut reader, limits.max_request_bytes),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    send_error(
+                        &tx,
+                        "",
+                        protocol::CODE_TIMEOUT,
+                        format!(
+                            "Agent authentication did not complete within {} seconds",
+                            limits.first_request_timeout.as_secs_f32()
+                        ),
+                    );
+                    break;
+                }
+            }
+        };
+        let line = match read {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(LineError::Io(error)) => {
+                eprintln!("srs agent: request read failed: {error}");
+                break;
+            }
+            Err(LineError::TooLong) => {
+                send_error(
+                    &tx,
+                    "",
+                    protocol::CODE_BAD_REQUEST,
+                    format!(
+                        "Request line exceeds the {} byte limit",
+                        limits.max_request_bytes
+                    ),
+                );
+                break;
+            }
+        };
+        if line.trim().is_empty() {
+            if !authenticated {
+                failures += 1;
+                if failures >= MAX_PARSE_FAILURES {
+                    break;
+                }
+            }
+            continue;
+        }
+        let request: Request = match serde_json::from_str(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                failures += 1;
+                send_error(&tx, "", protocol::CODE_BAD_REQUEST, format!("Request is not valid JSON: {error}"));
+                if failures >= MAX_PARSE_FAILURES {
+                    break;
+                }
+                continue;
+            }
+        };
+        if !token_matches(&request.token, &token) {
+            send_error(
+                &tx,
+                &request.id,
+                protocol::CODE_UNAUTHORIZED,
+                "Missing or invalid agent token".to_string(),
+            );
+            // An unauthenticated peer gets exactly one answer and no session.
+            break;
+        }
+        authenticated = true;
+        failures = 0;
+        if dispatch(&state, &repository, &tx, &mut reader, limits, request)
+            .await
+            == Flow::Close
+        {
+            break;
+        }
+    }
+
+    drop(tx);
+    let _ = writer.await;
+}
+
+async fn dispatch(
+    state: &Arc<AppState>,
+    repository: &Arc<dyn TaskRepository>,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    reader: &mut RequestReader,
+    limits: Limits,
+    request: Request,
+) -> Flow {
+    let id = request.id.clone();
+    match request.method.as_str() {
+        protocol::METHOD_PING => {
+            send_result(tx, &id, serde_json::json!({ "ok": true }));
+            Flow::Continue
+        }
+        protocol::METHOD_HOSTS_LIST => {
+            match list_hosts(state) {
+                Ok(hosts) => send_result(tx, &id, serde_json::json!({ "hosts": hosts })),
+                Err(message) => send_error(tx, &id, classify(&message), message),
+            }
+            Flow::Continue
+        }
+        protocol::METHOD_SSH_EXEC => {
+            let params: ExecParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            run_exec(state, tx, &id, reader, limits, params).await
+        }
+        protocol::METHOD_NET_OPEN => {
+            let params: NetOpenParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            run_net_open(state, tx, &id, reader, limits, params).await
+        }
+        protocol::METHOD_TASK_RUN => {
+            let params: TaskRunParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            run_task(state, repository, tx, &id, params).await;
+            Flow::Continue
+        }
+        protocol::METHOD_TASK_STATUS => {
+            let params: TaskIdParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            match repository.get(params.id.trim()) {
+                Ok(record) => send_result(tx, &id, serde_json::json!(record)),
+                Err(message) => send_error(tx, &id, classify(&message), message),
+            }
+            Flow::Continue
+        }
+        protocol::METHOD_TASK_LOGS => {
+            let params: TaskIdParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            stream_task_logs(repository, tx, &id, params.id.trim()).await;
+            Flow::Continue
+        }
+        other => {
+            send_error(
+                tx,
+                &id,
+                protocol::CODE_INVALID_METHOD,
+                format!("Unknown method: {other}"),
+            );
+            Flow::Continue
+        }
+    }
+}
+
+fn parse_params<T: serde::de::DeserializeOwned>(
+    request: &Request,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+) -> Option<T> {
+    match serde_json::from_value(request.params.clone()) {
+        Ok(params) => Some(params),
+        Err(error) => {
+            send_error(
+                tx,
+                id,
+                protocol::CODE_VALIDATION,
+                format!("Invalid parameters for {}: {error}", request.method),
+            );
+            None
+        }
+    }
+}
+
+/// `srs hosts list`: saved hosts without any credential material.
+fn list_hosts(state: &AppState) -> Result<Vec<HostSummary>, String> {
+    let store = commands::store(state)?;
+    let profiles = store.list_connections()?;
+    Ok(profiles.iter().map(summarize).collect())
+}
+
+fn summarize(profile: &ConnectionProfile) -> HostSummary {
+    HostSummary {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        host: profile.host.clone(),
+        port: profile.port,
+        username: profile.username.clone(),
+        auth_type: profile.auth_type.clone(),
+        host_key_policy: profile.host_key_policy.clone(),
+        has_password: profile.has_password,
+        has_passphrase: profile.has_passphrase,
+        has_private_key: profile.has_private_key,
+        jump_hops: profile.jump.len(),
+    }
+}
+
+/// Resolve `--host <id|name>` against the saved profiles. An exact id wins, a
+/// unique name (case-insensitive) is accepted, and anything ambiguous is an
+/// error that names the candidates instead of guessing.
+fn resolve_profile(store: &Store, needle: &str) -> Result<ConnectionProfile, String> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return Err("Host must not be empty".into());
+    }
+    let profiles = store.list_connections()?;
+    if let Some(profile) = profiles.iter().find(|profile| profile.id == needle) {
+        return Ok(profile.clone());
+    }
+    let matches = profiles
+        .iter()
+        .filter(|profile| profile.name.eq_ignore_ascii_case(needle))
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => Err(format!(
+            "Host not found: {needle} (saved hosts: {})",
+            if profiles.is_empty() {
+                "none".to_string()
+            } else {
+                profiles
+                    .iter()
+                    .map(|profile| profile.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        )),
+        [profile] => Ok((*profile).clone()),
+        _ => Err(format!(
+            "Host name is ambiguous: {needle} matches {}",
+            matches
+                .iter()
+                .map(|profile| profile.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// Reuse a live session, otherwise dial it with the saved credentials.
+///
+/// `session_connect_transient` is idempotent and also tears down a session
+/// whose transport already closed, which is exactly the reuse contract the
+/// bridge needs. It deliberately does not persist the host in `activeSessions`:
+/// an agent command must not make the next app start reconnect (or restore
+/// forwards for) a host the user never opened. The profile's saved forwards are
+/// *not* restored here either: an agent command must not start listeners the
+/// user did not ask for.
+async fn ensure_connected(state: &AppState, connection_id: &str) -> Result<(), String> {
+    commands::session_connect_transient(
+        state,
+        ConnectRequest {
+            connection_id: connection_id.to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Resolves when the peer stops sending, i.e. when the CLI process exited.
+/// `ssh exec` cancels its remote command on it; `task run` never does.
+///
+/// Any *extra* well-formed request on the connection is ignored: the CLI sends
+/// exactly one request per connection, so it can only be stray traffic.
+async fn wait_for_disconnect(reader: &mut RequestReader, limit: usize) {
+    loop {
+        match read_request_line(reader, limit).await {
+            // Any well-formed line (including a blank one) is stray traffic;
+            // only EOF/error means the peer is gone.
+            Ok(Some(_)) => continue,
+            _ => return,
+        }
+    }
+}
+
+async fn run_exec(
+    state: &Arc<AppState>,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    reader: &mut RequestReader,
+    limits: Limits,
+    params: ExecParams,
+) -> Flow {
+    if params.command.trim().is_empty() {
+        send_error(tx, id, protocol::CODE_VALIDATION, "Command must not be empty".into());
+        return Flow::Continue;
+    }
+    let profile = match resolve_host(state, &params.host, tx, id) {
+        Some(profile) => profile,
+        None => return Flow::Continue,
+    };
+    if let Err(message) = ensure_connected(state, &profile.id).await {
+        send_error(tx, id, classify(&message), message);
+        return Flow::Continue;
+    }
+    // The cancel future is the disconnect detector: the CLI sends nothing else
+    // on this connection, so EOF means the process is gone. `exec_streaming`
+    // closes the SSH channel when it fires, which stops the remote command.
+    let cancel = wait_for_disconnect(reader, limits.max_request_bytes);
+    let result = commands::exec_streaming(
+        state,
+        &profile.id,
+        &params.command,
+        timeout_of(params.timeout_sec),
+        Some(EXEC_OUTPUT_BUDGET),
+        cancel,
+        |chunk, is_stderr| {
+            send_event(
+                tx,
+                Envelope {
+                    id: id.to_string(),
+                    event: if is_stderr {
+                        Event::Stderr {
+                            data: encode_chunk(chunk),
+                        }
+                    } else {
+                        Event::Stdout {
+                            data: encode_chunk(chunk),
+                        }
+                    },
+                },
+            );
+        },
+    )
+    .await;
+    match result {
+        // The peer is gone; there is nobody left to answer.
+        Ok(stream) if stream.cancelled => Flow::Close,
+        Ok(stream) if stream.limit_exceeded => {
+            send_event(
+                tx,
+                Envelope {
+                    id: id.to_string(),
+                    event: Event::Notice {
+                        message: format!(
+                            "The command produced more than {} MiB of output; it was stopped",
+                            EXEC_OUTPUT_BUDGET / (1024 * 1024)
+                        ),
+                    },
+                },
+            );
+            send_error(
+                tx,
+                id,
+                protocol::CODE_OUTPUT_LIMIT,
+                format!(
+                    "Command output exceeded the {} byte agent limit; the remote command was stopped",
+                    EXEC_OUTPUT_BUDGET
+                ),
+            );
+            Flow::Continue
+        }
+        Ok(stream) => {
+            finish_stream(tx, id, Ok(stream));
+            Flow::Continue
+        }
+        Err(message) => {
+            send_error(tx, id, classify(&message), message);
+            Flow::Continue
+        }
+    }
+}
+
+/// Turn the streaming result into the terminal event of the request.
+fn finish_stream(
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    result: Result<commands::ExecStreamResult, String>,
+) {
+    match result {
+        Ok(stream) => send_event(
+            tx,
+            Envelope {
+                id: id.to_string(),
+                event: Event::Exit {
+                    code: stream.code.map(|code| code as i32),
+                    signal: stream.signal,
+                    timed_out: stream.timed_out,
+                },
+            },
+        ),
+        Err(message) => send_error(tx, id, classify(&message), message),
+    }
+}
+
+async fn run_net_open(
+    state: &Arc<AppState>,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    reader: &mut RequestReader,
+    limits: Limits,
+    params: NetOpenParams,
+) -> Flow {
+    let (dest_host, dest_port) = match parse_destination(&params.dest) {
+        Ok(dest) => dest,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return Flow::Continue;
+        }
+    };
+    let profile = match resolve_host(state, &params.host, tx, id) {
+        Some(profile) => profile,
+        None => return Flow::Continue,
+    };
+    if let Err(message) = ensure_connected(state, &profile.id).await {
+        send_error(tx, id, classify(&message), message);
+        return Flow::Continue;
+    }
+    // Reuse the existing -L implementation: an ephemeral loopback listener
+    // registered in the same tunnel registry the UI and disconnect paths use.
+    let started = match commands::tunnel_start(
+        state,
+        profile.id.clone(),
+        0,
+        dest_host.clone(),
+        dest_port,
+        None,
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(message) => {
+            send_error(tx, id, classify(&message), message);
+            return Flow::Continue;
+        }
+    };
+    let endpoint = format!("127.0.0.1:{}", started.local_port);
+    send_result(
+        tx,
+        id,
+        serde_json::json!({
+            "endpoint": endpoint,
+            "dest": format!("{dest_host}:{dest_port}"),
+            "host": profile.id,
+            "forwardId": started.id.clone(),
+            "ttlSec": params.ttl_sec,
+        }),
+    );
+
+    // The forward lives exactly as long as this IPC connection (or its TTL),
+    // and only for as long as the app still owns it: disconnecting the SSH
+    // session (or stopping the row in the UI) removes the registry entry, and
+    // the poll below is what turns that into a `closed` event instead of a
+    // client waiting forever.
+    let ttl_deadline = params
+        .ttl_sec
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds.min(MAX_TIMEOUT_SEC)));
+    let limit = limits.max_request_bytes;
+    let reason = match ttl_deadline {
+        Some(deadline) => tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => "ttl",
+            line = read_request_line(reader, limit) => match line {
+                Ok(Some(_)) => "client-request",
+                _ => "client-disconnected",
+            },
+            _ = wait_for_tunnel_close(state, &started.id) => "tunnel-closed",
+        },
+        None => tokio::select! {
+            line = read_request_line(reader, limit) => match line {
+                Ok(Some(_)) => "client-request",
+                _ => "client-disconnected",
+            },
+            _ = wait_for_tunnel_close(state, &started.id) => "tunnel-closed",
+        },
+    };
+    // The tunnel may already be gone: the UI stopped it, its SSH session
+    // dropped, or it ended with the request stream. That is the normal outcome
+    // of this race, so a "not found" stop is not worth a notice.
+    if tunnel_is_live(state, &started.id).await {
+        if let Err(message) = commands::tunnel_stop(state, started.id.clone()).await {
+            if !message.contains("not found") {
+                send_event(
+                    tx,
+                    Envelope {
+                        id: id.to_string(),
+                        event: Event::Notice {
+                            message: format!("Could not stop the forward cleanly: {message}"),
+                        },
+                    },
+                );
+            }
+        }
+    }
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Closed {
+                reason: reason.to_string(),
+            },
+        },
+    );
+    Flow::Close
+}
+
+async fn tunnel_is_live(state: &AppState, tunnel_id: &str) -> bool {
+    state.tunnels.lock().await.contains_key(tunnel_id)
+        || state.remote_forwards.lock().await.contains_key(tunnel_id)
+}
+
+/// Resolves once the forward this request owns is no longer registered, i.e.
+/// the UI or an SSH disconnect tore it down.
+async fn wait_for_tunnel_close(state: &AppState, tunnel_id: &str) {
+    loop {
+        tokio::time::sleep(TUNNEL_POLL_INTERVAL).await;
+        if !tunnel_is_live(state, tunnel_id).await {
+            return;
+        }
+    }
+}
+
+async fn run_task(
+    state: &Arc<AppState>,
+    repository: &Arc<dyn TaskRepository>,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    params: TaskRunParams,
+) {
+    if params.command.trim().is_empty() {
+        send_error(tx, id, protocol::CODE_VALIDATION, "Command must not be empty".into());
+        return;
+    }
+    let shell = match RemoteShell::parse(params.shell.as_deref()) {
+        Ok(shell) => shell,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    let remote_command = match with_working_dir(params.cwd.as_deref(), &params.command, shell) {
+        Ok(command) => command,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    let profile = match resolve_host(state, &params.host, tx, id) {
+        Some(profile) => profile,
+        None => return,
+    };
+    if let Err(message) = ensure_connected(state, &profile.id).await {
+        send_error(tx, id, classify(&message), message);
+        return;
+    }
+    let draft = TaskDraft {
+        host_id: profile.id.clone(),
+        host: params.host.trim().to_string(),
+        command: params.command.clone(),
+        cwd: params.cwd.clone(),
+    };
+    let mut record = match repository.create(draft) {
+        Ok(record) => record,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_INTERNAL, message);
+            return;
+        }
+    };
+    // The id reaches the caller before the first byte of output so a long
+    // command can be inspected while it runs.
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Task {
+                task: record.clone(),
+            },
+        },
+    );
+
+    let (mut stdout_log, mut stderr_log, mut combined_log) = match (
+        LogFile::open(&record.stdout_path, TASK_OUTPUT_BUDGET),
+        LogFile::open(&record.stderr_path, TASK_OUTPUT_BUDGET),
+        LogFile::open(&record.log_path, TASK_OUTPUT_BUDGET),
+    ) {
+        (Ok(stdout), Ok(stderr), Ok(combined)) => (stdout, stderr, combined),
+        (stdout, stderr, combined) => {
+            let error = [stdout.err(), stderr.err(), combined.err()]
+                .into_iter()
+                .flatten()
+                .next()
+                .unwrap_or_else(|| "Could not open the task log files".to_string());
+            record.status = "error".into();
+            record.finished_at = Some(tasks::now_millis());
+            record.error = Some(error.clone());
+            let _ = repository.save(&record);
+            send_error(tx, id, protocol::CODE_INTERNAL, error);
+            return;
+        }
+    };
+
+    // A task is a persistent job; the CLI is only a viewer. Its disconnect must
+    // never cancel the command, so the cancel future can never resolve (unlike
+    // `ssh exec`, where the CLI is the only consumer of the output). The output
+    // budget still applies, so neither the log files nor the event queue can
+    // grow without bound.
+    let result = commands::exec_streaming(
+        state,
+        &profile.id,
+        &remote_command,
+        timeout_of(params.timeout_sec),
+        Some(TASK_OUTPUT_BUDGET),
+        std::future::pending::<()>(),
+        |chunk, is_stderr| {
+            if is_stderr {
+                stderr_log.write(chunk);
+            } else {
+                stdout_log.write(chunk);
+            }
+            combined_log.write(chunk);
+            send_event(
+                tx,
+                Envelope {
+                    id: id.to_string(),
+                    event: if is_stderr {
+                        Event::Stderr {
+                            data: encode_chunk(chunk),
+                        }
+                    } else {
+                        Event::Stdout {
+                            data: encode_chunk(chunk),
+                        }
+                    },
+                },
+            );
+        },
+    )
+    .await;
+
+    // A buffered tail only reports a full disk here, so the flush result is part
+    // of the record: a task must never be "succeeded" with incomplete logs.
+    let io_error = [stdout_log.finish(), stderr_log.finish(), combined_log.finish()]
+        .into_iter()
+        .flatten()
+        .next();
+    let limit_message = format!(
+        "Task output exceeded the {} MiB agent limit; the remote command was stopped",
+        TASK_OUTPUT_BUDGET / (1024 * 1024)
+    );
+    match &result {
+        Ok(stream) => {
+            if let Some(error) = io_error {
+                record.exit_code = stream.code.map(|code| code as i32);
+                record.signal = stream.signal.clone();
+                record.status = "error".into();
+                record.error = Some(error);
+            } else if stream.limit_exceeded {
+                // The command was cancelled at the budget, so it never produced
+                // an exit status of its own.
+                record.exit_code = None;
+                record.status = "error".into();
+                record.error = Some(limit_message);
+            } else if stream.timed_out {
+                record.exit_code = None;
+                record.status = "timeout".into();
+            } else {
+                record.exit_code = stream.code.map(|code| code as i32);
+                record.signal = stream.signal.clone();
+                record.status = if stream.code == Some(0) {
+                    "succeeded".into()
+                } else {
+                    "failed".into()
+                };
+            }
+        }
+        Err(message) => {
+            record.status = "error".into();
+            record.error = Some(message.clone());
+        }
+    }
+    record.finished_at = Some(tasks::now_millis());
+    if let Err(message) = repository.save(&record) {
+        send_error(tx, id, protocol::CODE_INTERNAL, message);
+        return;
+    }
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Task {
+                task: record.clone(),
+            },
+        },
+    );
+    match &result {
+        Ok(stream) => match &record.error {
+            Some(error) => {
+                send_event(
+                    tx,
+                    Envelope {
+                        id: id.to_string(),
+                        event: Event::Notice {
+                            message: format!("Task {}: {error}", record.id),
+                        },
+                    },
+                );
+                send_error(
+                    tx,
+                    id,
+                    if stream.limit_exceeded {
+                        protocol::CODE_OUTPUT_LIMIT
+                    } else {
+                        protocol::CODE_INTERNAL
+                    },
+                    error.clone(),
+                );
+            }
+            None => finish_stream(tx, id, Ok(stream.clone())),
+        },
+        Err(message) => send_error(tx, id, classify(message), message.clone()),
+    }
+}
+
+/// One task log file with a hard byte budget.
+///
+/// Buffered so a chatty task does not turn every SSH chunk into a syscall, and
+/// every write is checked: a full disk or a revoked permission must surface as
+/// a record error instead of a "succeeded" task whose logs stop mid-command.
+struct LogFile {
+    path: String,
+    file: BufWriter<fs::File>,
+    written: u64,
+    limit: u64,
+    error: Option<String>,
+}
+
+impl LogFile {
+    fn open(path: &str, limit: u64) -> Result<Self, String> {
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .map_err(|error| format!("Could not open the task log {path}: {error}"))?;
+        Ok(Self {
+            path: path.to_string(),
+            file: BufWriter::new(file),
+            written: 0,
+            limit,
+            error: None,
+        })
+    }
+
+    /// Returns false once this file can no longer accept output (budget spent or
+    /// a write failed); the first failure is kept for the record.
+    fn write(&mut self, chunk: &[u8]) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        if self.written + chunk.len() as u64 > self.limit {
+            self.error = Some(format!(
+                "Task log {} reached its {} MiB limit; no further output was written",
+                self.path,
+                self.limit / (1024 * 1024)
+            ));
+            return false;
+        }
+        match self.file.write_all(chunk) {
+            Ok(()) => {
+                self.written += chunk.len() as u64;
+                true
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not write the task log {}: {error}", self.path));
+                false
+            }
+        }
+    }
+
+    /// Flush the buffered tail and return the first failure seen by this file.
+    fn finish(&mut self) -> Option<String> {
+        if let Err(error) = self.file.flush() {
+            if self.error.is_none() {
+                self.error = Some(format!("Could not flush the task log {}: {error}", self.path));
+            }
+        }
+        self.error.take()
+    }
+}
+
+/// Remote shell that interprets the `--cwd` prefix. The command text itself is
+/// always handed over verbatim; only the directory is quoted, per shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteShell {
+    Posix,
+    Cmd,
+    PowerShell,
+}
+
+impl RemoteShell {
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).unwrap_or("") {
+            "" | "posix" => Ok(Self::Posix),
+            "cmd" => Ok(Self::Cmd),
+            "powershell" => Ok(Self::PowerShell),
+            other => Err(format!(
+                "--shell must be posix, cmd or powershell, got `{other}`"
+            )),
+        }
+    }
+}
+
+/// Prefix a command with a `cd` into `cwd` for the target shell. POSIX is the
+/// default because remote hosts are usually Unix; a Windows remote needs
+/// `--shell cmd` or `--shell powershell`, whose `cd` syntax differs.
+fn with_working_dir(
+    cwd: Option<&str>,
+    command: &str,
+    shell: RemoteShell,
+) -> Result<String, String> {
+    let cwd = match cwd.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(cwd) => cwd,
+        None => return Ok(command.to_string()),
+    };
+    Ok(match shell {
+        RemoteShell::Posix => format!("cd {} && {}", shell_quote(cwd), command),
+        RemoteShell::Cmd => format!("cd /d {} && {}", cmd_quote(cwd)?, command),
+        RemoteShell::PowerShell => format!(
+            "Set-Location -LiteralPath {}; {}",
+            powershell_quote(cwd),
+            command
+        ),
+    })
+}
+
+/// Quote a directory for the remote POSIX shell used by `--cwd`.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Quote a directory for `cmd.exe`. A `"` cannot be escaped inside a quoted
+/// `cd` argument, and `%NAME%` would be expanded, so both are rejected instead
+/// of silently running the command in the wrong directory.
+fn cmd_quote(value: &str) -> Result<String, String> {
+    if value.contains('"') || value.contains('%') || value.contains(['\r', '\n']) {
+        return Err(
+            "--cwd must not contain `\"`, `%` or newlines for --shell cmd".into(),
+        );
+    }
+    Ok(format!("\"{value}\""))
+}
+
+/// Quote a directory for PowerShell's `-LiteralPath`.
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+async fn stream_task_logs(
+    repository: &Arc<dyn TaskRepository>,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    task_id: &str,
+) {
+    let record = match repository.get(task_id) {
+        Ok(record) => record,
+        Err(message) => {
+            send_error(tx, id, classify(&message), message);
+            return;
+        }
+    };
+    let mut file = match tokio::fs::File::open(&record.log_path).await {
+        Ok(file) => file,
+        Err(error) => {
+            send_error(
+                tx,
+                id,
+                protocol::CODE_INTERNAL,
+                format!("Could not read {}: {error}", record.log_path),
+            );
+            return;
+        }
+    };
+    let mut buffer = vec![0u8; 32 * 1024];
+    loop {
+        match file.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => send_event(
+                tx,
+                Envelope {
+                    id: id.to_string(),
+                    event: Event::Stdout {
+                        data: encode_chunk(&buffer[..read]),
+                    },
+                },
+            ),
+            Err(error) => {
+                send_error(
+                    tx,
+                    id,
+                    protocol::CODE_INTERNAL,
+                    format!("Could not read {}: {error}", record.log_path),
+                );
+                return;
+            }
+        }
+    }
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Exit {
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+            },
+        },
+    );
+}
+
+/// Resolve a host param and report the failure as an error event.
+fn resolve_host(
+    state: &AppState,
+    host: &str,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+) -> Option<ConnectionProfile> {
+    let store = match commands::store(state) {
+        Ok(store) => store,
+        Err(message) => {
+            send_error(tx, id, classify(&message), message);
+            return None;
+        }
+    };
+    match resolve_profile(&store, host) {
+        Ok(profile) => Some(profile),
+        Err(message) => {
+            send_error(tx, id, classify(&message), message);
+            None
+        }
+    }
+}
+
+fn timeout_of(seconds: Option<u64>) -> Option<Duration> {
+    match seconds {
+        None => Some(Duration::from_secs(DEFAULT_TIMEOUT_SEC)),
+        Some(0) => None,
+        Some(value) => Some(Duration::from_secs(value.min(MAX_TIMEOUT_SEC))),
+    }
+}
+
+fn parse_destination(dest: &str) -> Result<(String, u16), String> {
+    let dest = dest.trim();
+    if dest.is_empty() {
+        return Err("Destination must not be empty (expected host:port)".into());
+    }
+    let (host, port) = if let Some(rest) = dest.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("Destination is missing the closing ']': {dest}"))?;
+        let port = tail
+            .strip_prefix(':')
+            .ok_or_else(|| format!("Destination is missing :port: {dest}"))?;
+        (host.to_string(), port)
+    } else {
+        let (host, port) = dest
+            .rsplit_once(':')
+            .ok_or_else(|| format!("Destination must be host:port: {dest}"))?;
+        (host.to_string(), port)
+    };
+    let host = host.trim().to_string();
+    if host.is_empty() {
+        return Err("Destination host must not be empty".into());
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("Destination port must be 1-65535: {dest}"))?;
+    if port == 0 {
+        return Err("Destination port must be 1-65535".into());
+    }
+    Ok((host, port))
+}
+
+/// Map a service error onto the protocol error vocabulary. The renderer's
+/// `api.rs` does the same classification for Tauri commands; keeping the codes
+/// aligned means an agent and the UI see one error language.
+fn classify(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("not initialized") {
+        protocol::CODE_NOT_READY
+    } else if lower.contains("may only")
+        || lower.contains("must not be")
+        || lower.contains("must not contain")
+        || lower.contains("must be posix")
+    {
+        protocol::CODE_VALIDATION
+    } else if lower.contains("host not found") || lower.contains("not found") {
+        protocol::CODE_NOT_FOUND
+    } else if lower.contains("must not be empty")
+        || lower.contains("must be")
+        || lower.contains("is ambiguous")
+        || lower.contains("invalid parameters")
+    {
+        protocol::CODE_VALIDATION
+    } else if lower.contains("authentication") || lower.contains("host key") {
+        protocol::CODE_AUTHENTICATION
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        protocol::CODE_TIMEOUT
+    } else {
+        protocol::CODE_INTERNAL
+    }
+}
+
+fn encode_chunk(chunk: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(chunk)
+}
+
+fn send_event(tx: &mpsc::UnboundedSender<Vec<u8>>, envelope: Envelope) {
+    if let Ok(line) = serde_json::to_vec(&envelope) {
+        let _ = tx.send(line);
+    }
+}
+
+fn send_result(tx: &mpsc::UnboundedSender<Vec<u8>>, id: &str, data: serde_json::Value) {
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Result { data },
+        },
+    );
+}
+
+fn send_error(tx: &mpsc::UnboundedSender<Vec<u8>>, id: &str, code: &str, message: String) {
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Error {
+                code: code.to_string(),
+                message,
+            },
+        },
+    );
+}
+
+/// Compare the presented token without short-circuiting on the first differing
+/// byte, so a local process cannot learn the token by timing requests.
+fn token_matches(presented: &str, expected: &str) -> bool {
+    let presented = presented.as_bytes();
+    let expected = expected.as_bytes();
+    if expected.is_empty() || presented.len() != expected.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for index in 0..expected.len() {
+        difference |= presented[index] ^ expected[index];
+    }
+    difference == 0
+}
+
+fn random_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    fill_random(&mut bytes)?;
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        token.push_str(&format!("{byte:02x}"));
+    }
+    Ok(token)
+}
+
+#[cfg(unix)]
+fn fill_random(buffer: &mut [u8]) -> Result<(), String> {
+    use std::io::Read;
+
+    let mut source = fs::File::open("/dev/urandom")
+        .map_err(|error| format!("Could not open /dev/urandom: {error}"))?;
+    source
+        .read_exact(buffer)
+        .map_err(|error| format!("Could not read /dev/urandom: {error}"))
+}
+
+#[cfg(windows)]
+fn fill_random(buffer: &mut [u8]) -> Result<(), String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+
+    // SAFETY: the buffer is valid for `buffer.len()` bytes and the system
+    // preferred RNG algorithm requires no handle.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        Err(format!("BCryptGenRandom failed with status {status}"))
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            format!("Could not restrict {}: {error}", dir.display())
+        })?;
+    }
+    Ok(())
+}
+
+/// Write a file only the current user can read. Windows relies on the data
+/// directory's user-profile ACL (and DPAPI-protected credential storage);
+/// Unix makes the mode explicit instead of trusting the umask.
+fn write_private_file(path: &Path, contents: &str) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
+    file.flush()
+        .map_err(|error| format!("Could not flush {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A pre-existing file keeps its old mode through `open`, so set it.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("Could not restrict {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Data directories the CLI probes for `agent/endpoint.json`, most specific
+/// first. The app publishes the descriptor under whatever directory it resolved
+/// at startup (`app.path().app_data_dir()`, or `SRS_DATA_DIR`), so this list
+/// mirrors the layouts the app can actually be installed with:
+///
+/// * `SRS_DATA_DIR` — explicit override used by tests and power users,
+/// * `startup-data` beside the executable and its parent (the Windows install
+///   layout, which ships the data directory next to the binary),
+/// * the platform app data directory (default when no override is configured).
+///
+/// The working directory is deliberately *not* probed: a descriptor below
+/// `./startup-data` would let any repository the CLI is started from redirect
+/// the token to a server it controls.
+pub fn data_dir_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = env_value("SRS_DATA_DIR") {
+        candidates.push(PathBuf::from(dir));
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(parent) = executable.parent() {
+            candidates.push(parent.join("startup-data"));
+            if let Some(grand_parent) = parent.parent() {
+                candidates.push(grand_parent.join("startup-data"));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = env_value("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(&local).join("SSH Remote Studio").join("startup-data"));
+            candidates.push(
+                PathBuf::from(&local)
+                    .join("Programs")
+                    .join("SSH Remote Studio")
+                    .join("startup-data"),
+            );
+        }
+        if let Some(roaming) = env_value("APPDATA") {
+            candidates.push(PathBuf::from(roaming).join(APP_IDENTIFIER));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env_value("HOME") {
+            candidates.push(
+                PathBuf::from(home)
+                    .join("Library/Application Support")
+                    .join(APP_IDENTIFIER),
+            );
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        match env_value("XDG_DATA_HOME") {
+            Some(data) => candidates.push(PathBuf::from(data).join(APP_IDENTIFIER)),
+            None => {
+                if let Some(home) = env_value("HOME") {
+                    candidates.push(
+                        PathBuf::from(&home)
+                            .join(".local/share")
+                            .join(APP_IDENTIFIER),
+                    );
+                }
+            }
+        }
+        // Older builds and some distributions keep the configuration here.
+        if let Some(home) = env_value("HOME") {
+            candidates.push(PathBuf::from(home).join(".config").join(APP_IDENTIFIER));
+        }
+    }
+    candidates.dedup();
+    candidates
+}
+
+/// Resolve the endpoint the CLI should talk to.
+///
+/// `SRS_AGENT_ENDPOINT` may be the descriptor file, a data directory, or a
+/// literal `127.0.0.1:<port>` (which then needs `SRS_AGENT_TOKEN`). A host name
+/// is refused: the token must never leave the loopback interface. Without the
+/// variable the descriptor is probed in [`data_dir_candidates`].
+pub fn load_endpoint() -> Result<EndpointInfo, String> {
+    if let Some(raw) = env_value("SRS_AGENT_ENDPOINT") {
+        let path = PathBuf::from(&raw);
+        if path.is_dir() {
+            return read_endpoint(&path.join(AGENT_DIR).join(ENDPOINT_FILE));
+        }
+        if path.is_file() {
+            return read_endpoint(&path);
+        }
+        if raw.contains(['/', '\\']) || path.components().count() > 1 {
+            // Looks like a path (Windows drive letters included); let the
+            // reader produce the "could not read" error.
+            return read_endpoint(&path);
+        }
+        if let Ok(address) = raw.parse::<SocketAddr>() {
+            let address = require_loopback_address(address)?;
+            let token = env_value("SRS_AGENT_TOKEN").ok_or_else(|| {
+                "SRS_AGENT_TOKEN must be set when SRS_AGENT_ENDPOINT is an address".to_string()
+            })?;
+            return Ok(EndpointInfo {
+                path: PathBuf::new(),
+                transport: "tcp".into(),
+                address: address.to_string(),
+                token,
+            });
+        }
+        if raw.contains(':') {
+            return Err(format!(
+                "SRS_AGENT_ENDPOINT `{raw}` is neither an existing descriptor/data directory nor an IP:port address; use 127.0.0.1:<port> for a literal endpoint"
+            ));
+        }
+        return read_endpoint(&path);
+    }
+
+    let mut tried: Vec<String> = Vec::new();
+    for dir in data_dir_candidates() {
+        let path = dir.join(AGENT_DIR).join(ENDPOINT_FILE);
+        if path.is_file() {
+            return read_endpoint(&path);
+        }
+        tried.push(path.display().to_string());
+    }
+    Err(format!(
+        "No agent endpoint found. Is SSH Remote Studio running?\nLooked in:\n  {}\nSet SRS_AGENT_ENDPOINT to the agent/endpoint.json file (or its data directory).",
+        tried.join("\n  ")
+    ))
+}
+
+/// A descriptor may only point at a loopback address. Anything else would send
+/// the endpoint token to a host the user did not choose (a forged descriptor in
+/// a repository, a poisoned environment variable).
+fn require_loopback_address(address: SocketAddr) -> Result<SocketAddr, String> {
+    if !address.ip().is_loopback() {
+        return Err(format!(
+            "Agent endpoint address {address} is not loopback; refusing to send the agent token off this machine"
+        ));
+    }
+    Ok(address)
+}
+
+fn parse_endpoint_address(raw: &str, path: &Path) -> Result<String, String> {
+    let address: SocketAddr = raw.trim().parse().map_err(|_| {
+        format!(
+            "Agent endpoint {} address `{raw}` must be an IP:port such as 127.0.0.1:4321",
+            path.display()
+        )
+    })?;
+    Ok(require_loopback_address(address)?.to_string())
+}
+
+/// Resolve `token_file` from a descriptor to a readable regular file that is
+/// guaranteed to live in the descriptor's own directory.
+///
+/// The descriptor is attacker-reachable (it is a file on disk), so a name with a
+/// separator, `..`, an absolute path or a symlink escaping the directory is
+/// refused instead of being joined blindly.
+fn resolve_token_file(endpoint_path: &Path, token_file: &str) -> Result<PathBuf, String> {
+    let name = token_file.trim();
+    let name = if name.is_empty() { TOKEN_FILE } else { name };
+    let components: Vec<Component> = Path::new(name).components().collect();
+    let single_plain_name = matches!(components.as_slice(), [Component::Normal(_)]);
+    if !single_plain_name
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || Path::new(name).is_absolute()
+    {
+        return Err(format!(
+            "Agent endpoint {} has an unsafe tokenFile `{name}`: it must be a plain file name in the same directory",
+            endpoint_path.display()
+        ));
+    }
+    let directory = endpoint_path
+        .parent()
+        .ok_or_else(|| format!("Agent endpoint {} has no directory", endpoint_path.display()))?;
+    let directory = fs::canonicalize(directory).map_err(|error| {
+        format!(
+            "Could not resolve the agent endpoint directory {}: {error}",
+            directory.display()
+        )
+    })?;
+    let candidate = directory.join(name);
+    let resolved = fs::canonicalize(&candidate).map_err(|error| {
+        format!(
+            "Could not read the agent token {}: {error}",
+            candidate.display()
+        )
+    })?;
+    if resolved.parent() != Some(directory.as_path()) {
+        return Err(format!(
+            "Agent token {} escapes the agent directory {}; refusing to read it",
+            candidate.display(),
+            directory.display()
+        ));
+    }
+    let metadata = fs::metadata(&resolved)
+        .map_err(|error| format!("Could not read the agent token {}: {error}", resolved.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "Agent token {} is not a regular file",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+fn read_endpoint(path: &Path) -> Result<EndpointInfo, String> {
+    let bytes = fs::read(path)
+        .map_err(|error| format!("Could not read agent endpoint {}: {error}", path.display()))?;
+    let descriptor: protocol::EndpointFile = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Agent endpoint {} is not readable: {error}", path.display()))?;
+    if descriptor.protocol != protocol::PROTOCOL_VERSION {
+        return Err(format!(
+            "Agent endpoint {} speaks protocol {}, this CLI speaks {}; update both to the same version",
+            path.display(),
+            descriptor.protocol,
+            protocol::PROTOCOL_VERSION
+        ));
+    }
+    let address = parse_endpoint_address(&descriptor.address, path)?;
+    let token = match env_value("SRS_AGENT_TOKEN") {
+        Some(token) => token,
+        None => {
+            let token_path = resolve_token_file(path, &descriptor.token_file)?;
+            let token = fs::read_to_string(&token_path).map_err(|error| {
+                format!(
+                    "Could not read the agent token {}: {error}",
+                    token_path.display()
+                )
+            })?;
+            token.trim().to_string()
+        }
+    };
+    if token.is_empty() {
+        return Err(format!("The agent token in {} is empty", path.display()));
+    }
+    Ok(EndpointInfo {
+        path: path.to_path_buf(),
+        transport: descriptor.transport,
+        address,
+        token,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ConnectionInput;
+    use serde_json::Value;
+    use std::process::{Child, Command, Stdio};
+
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "srs-agent-test-{label}-{}-{}",
+            std::process::id(),
+            tasks::now_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A state wired to an isolated configuration store.
+    fn test_state(dir: &Path) -> Arc<AppState> {
+        let store = Store::new(dir).expect("store must initialize");
+        let state = Arc::new(AppState::default());
+        *state.store.lock().expect("store lock") = Some(Arc::new(store));
+        state
+    }
+
+    struct Client {
+        reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+        writer: tokio::net::tcp::OwnedWriteHalf,
+        next_id: u64,
+    }
+
+    impl Client {
+        async fn connect(handle: &AgentHandle) -> Self {
+            let stream = TcpStream::connect(handle.address())
+                .await
+                .expect("client must connect");
+            let (read_half, write_half) = stream.into_split();
+            let mut client = Self {
+                reader: BufReader::new(read_half),
+                writer: write_half,
+                next_id: 1,
+            };
+            let hello = client.next().await.expect("hello must arrive");
+            assert_eq!(hello["event"], "hello");
+            assert_eq!(hello["protocol"], protocol::PROTOCOL_VERSION);
+            client
+        }
+
+        async fn send(&mut self, method: &str, params: Value, token: &str) -> String {
+            let id = format!("req-{}", self.next_id);
+            self.next_id += 1;
+            let request = Request {
+                id: id.clone(),
+                method: method.into(),
+                params,
+                token: token.into(),
+            };
+            let mut line = serde_json::to_vec(&request).expect("request must encode");
+            line.push(b'\n');
+            self.writer
+                .write_all(&line)
+                .await
+                .expect("request must be written");
+            self.writer.flush().await.expect("request must flush");
+            id
+        }
+
+        /// Read one event for `id`, skipping nothing: events arrive in order.
+        async fn next(&mut self) -> Option<Value> {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => None,
+                Ok(_) => serde_json::from_str(&line).ok(),
+            }
+        }
+
+        async fn next_for(&mut self, id: &str) -> Value {
+            loop {
+                let event = self.next().await.expect("event must arrive");
+                if event["id"] == id {
+                    return event;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_must_present_the_endpoint_token() {
+        let dir = test_dir("token");
+        let state = test_state(&dir);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+
+        // Missing token: one error, then the connection is closed.
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), "")
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "error");
+        assert_eq!(event["code"], protocol::CODE_UNAUTHORIZED);
+        assert!(client.next().await.is_none(), "unauthenticated peer must be disconnected");
+
+        // Wrong token is rejected the same way.
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_HOSTS_LIST,
+                serde_json::json!({}),
+                "not-the-token",
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["code"], protocol::CODE_UNAUTHORIZED);
+
+        // The right token reaches the service layer.
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), handle.token())
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert!(event["data"]["hosts"].as_array().is_some());
+
+        handle.stop();
+        assert!(!handle.endpoint_path().exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A bare TCP client that speaks the wire protocol by hand, so the connection
+/// level rules (line ceiling, concurrent cap, first-request deadline) can be
+/// exercised without the `Client` helper's assumptions.
+    struct RawClient {
+        reader: tokio::io::BufReader<TcpStream>,
+    }
+
+    impl RawClient {
+        async fn connect(handle: &AgentHandle) -> Self {
+            let stream = TcpStream::connect(handle.address())
+                .await
+                .expect("raw client must connect");
+            Self {
+                reader: tokio::io::BufReader::new(stream),
+            }
+        }
+
+        async fn line(&mut self) -> Option<String> {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => None,
+                Ok(_) => Some(line.trim_end().to_string()),
+            }
+        }
+
+        async fn write(&mut self, bytes: &[u8]) {
+            // The server may close while we are still writing (it rejected the
+            // line already); that is the expected outcome here.
+            let _ = self.reader.get_mut().write_all(bytes).await;
+        }
+
+        async fn closed(&mut self) -> bool {
+            let mut buffer = [0u8; 128];
+            loop {
+                match self.reader.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => continue,
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn request_lines_are_bounded() {
+        let dir = test_dir("long-line");
+        let state = test_state(&dir);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+
+        let mut client = RawClient::connect(&handle).await;
+        let hello = client.line().await.expect("hello must arrive");
+        assert!(hello.contains("hello"), "{hello}");
+
+        // A request line past the ceiling is answered and the connection is
+        // dropped instead of being buffered.
+        client.write(&vec![b'a'; MAX_REQUEST_BYTES + 1024]).await;
+        client.write(b"\n").await;
+        let line = tokio::time::timeout(Duration::from_secs(10), client.line())
+            .await
+            .expect("the limit error must arrive")
+            .expect("an error line must be sent");
+        let event: Value = serde_json::from_str(&line).expect("the error must be JSON");
+        assert_eq!(event["event"], "error", "{event}");
+        assert_eq!(event["code"], protocol::CODE_BAD_REQUEST);
+        assert!(
+            event["message"].as_str().unwrap_or_default().contains("limit"),
+            "{event}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), client.closed())
+                .await
+                .expect("the connection must be closed"),
+            "an oversized request must close the connection"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_connections_are_capped() {
+        let dir = test_dir("connection-cap");
+        let state = test_state(&dir);
+        let limits = Limits {
+            max_connections: 2,
+            ..Limits::default()
+        };
+        let handle = start_with(Arc::clone(&state), &dir, limits).expect("agent must start");
+
+        let mut first = RawClient::connect(&handle).await;
+        let mut second = RawClient::connect(&handle).await;
+        assert!(first.line().await.expect("first hello").contains("hello"));
+        assert!(second.line().await.expect("second hello").contains("hello"));
+
+        // At the cap the extra socket is closed instead of queued.
+        let mut extra = RawClient::connect(&handle).await;
+        assert!(
+            extra.line().await.is_none(),
+            "a connection past the cap must be refused"
+        );
+
+        // Releasing a slot lets a new peer in again.
+        drop(first);
+        let mut recovered = false;
+        for _ in 0..100 {
+            let mut candidate = RawClient::connect(&handle).await;
+            match tokio::time::timeout(Duration::from_secs(2), candidate.line()).await {
+                Ok(Some(line)) if line.contains("hello") => {
+                    recovered = true;
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        assert!(recovered, "a closed connection must free its slot");
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_is_dropped_after_the_first_request_deadline() {
+        let dir = test_dir("first-request-timeout");
+        let state = test_state(&dir);
+        let limits = Limits {
+            first_request_timeout: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let handle = start_with(Arc::clone(&state), &dir, limits).expect("agent must start");
+
+        let mut client = RawClient::connect(&handle).await;
+        assert!(client.line().await.expect("hello").contains("hello"));
+        let line = tokio::time::timeout(Duration::from_secs(5), client.line())
+            .await
+            .expect("the deadline must fire")
+            .expect("an error line must be sent");
+        let event: Value = serde_json::from_str(&line).expect("the error must be JSON");
+        assert_eq!(event["event"], "error", "{event}");
+        assert_eq!(event["code"], protocol::CODE_TIMEOUT);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), client.closed())
+                .await
+                .expect("the idle connection must be closed"),
+            "an idle peer must not keep its slot"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_blank_line_does_not_hold_an_unauthenticated_slot() {
+        let dir = test_dir("preauth-blank-line");
+        let state = test_state(&dir);
+        let limits = Limits {
+            max_connections: 1,
+            first_request_timeout: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let handle = start_with(Arc::clone(&state), &dir, limits).expect("agent must start");
+
+        let mut client = RawClient::connect(&handle).await;
+        assert!(client.line().await.expect("hello").contains("hello"));
+        // Before the auth-state fix this blank line switched the connection to
+        // an untimed read and held the only slot forever.
+        client.write(b"\n").await;
+        let line = tokio::time::timeout(Duration::from_secs(5), client.line())
+            .await
+            .expect("the auth deadline must fire")
+            .expect("an error line must be sent");
+        let event: Value = serde_json::from_str(&line).expect("the error must be JSON");
+        assert_eq!(event["event"], "error", "{event}");
+        assert_eq!(event["code"], protocol::CODE_TIMEOUT);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), client.closed())
+                .await
+                .expect("the connection must be closed"),
+            "an unauthenticated peer must not keep its slot"
+        );
+
+        // The slot is free again: a fresh peer receives a hello.
+        let mut next = RawClient::connect(&handle).await;
+        assert!(
+            next.line().await.expect("hello after release").contains("hello"),
+            "the slot must be reusable"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hosts_list_reports_no_credential_material() {
+        let dir = test_dir("redaction");
+        let state = test_state(&dir);
+        let store = commands::store(&state).expect("store must exist");
+        store
+            .save_connection(ConnectionInput {
+                id: "conn-web".into(),
+                name: "Web".into(),
+                host: "10.0.0.5".into(),
+                username: "deploy".into(),
+                auth_type: "key".into(),
+                private_key_path: "/keys/id_ed25519".into(),
+                ..Default::default()
+            })
+            .expect("profile must save");
+
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), handle.token())
+            .await;
+        let event = client.next_for(&id).await;
+        let hosts = event["data"]["hosts"].as_array().expect("hosts array");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["id"], "conn-web");
+        assert_eq!(hosts[0]["name"], "Web");
+        assert_eq!(hosts[0]["host"], "10.0.0.5");
+        assert_eq!(hosts[0]["username"], "deploy");
+        let text = serde_json::to_string(&event).expect("event must encode");
+        for forbidden in [
+            "\"password\"",
+            "\"passphrase\"",
+            "\"privateKey\"",
+            "\"privateKeyPath\"",
+            "\"agent\"",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "hosts.list must not leak {forbidden}: {text}"
+            );
+        }
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destinations_parse_and_validate() {
+        assert_eq!(
+            parse_destination("db.internal:5432").unwrap(),
+            ("db.internal".to_string(), 5432)
+        );
+        assert_eq!(
+            parse_destination("[::1]:8080").unwrap(),
+            ("::1".to_string(), 8080)
+        );
+        assert!(parse_destination("db.internal").is_err());
+        assert!(parse_destination("db:0").is_err());
+        assert!(parse_destination(":22").is_err());
+    }
+
+    #[test]
+    fn cwd_is_quoted_for_each_remote_shell() {
+        // POSIX (default): single quotes, with the usual '\'' escape.
+        assert_eq!(shell_quote("/srv/app"), "'/srv/app'");
+        assert_eq!(shell_quote("/srv/it's"), "'/srv/it'\\''s'");
+        assert_eq!(
+            with_working_dir(Some("/srv/it's"), "pwd", RemoteShell::Posix).unwrap(),
+            "cd '/srv/it'\\''s' && pwd"
+        );
+        // cmd.exe needs `cd /d` and double quotes.
+        assert_eq!(
+            with_working_dir(Some(r"C:\Program Files\App"), "dir", RemoteShell::Cmd).unwrap(),
+            "cd /d \"C:\\Program Files\\App\" && dir"
+        );
+        assert!(
+            with_working_dir(Some(r#"C:\a"b"#), "dir", RemoteShell::Cmd).is_err(),
+            "a double quote cannot be escaped inside a quoted cmd path"
+        );
+        assert!(
+            with_working_dir(Some(r"C:\a%PATH%b"), "dir", RemoteShell::Cmd).is_err(),
+            "cmd would expand %NAME% instead of using the literal directory"
+        );
+        // PowerShell: -LiteralPath with doubled single quotes.
+        assert_eq!(
+            with_working_dir(Some(r"C:\it's"), "Get-Location", RemoteShell::PowerShell).unwrap(),
+            "Set-Location -LiteralPath 'C:\\it''s'; Get-Location"
+        );
+        // No cwd: the command is passed through unchanged.
+        assert_eq!(
+            with_working_dir(None, "pwd", RemoteShell::Posix).unwrap(),
+            "pwd"
+        );
+        assert_eq!(
+            with_working_dir(Some("   "), "pwd", RemoteShell::Posix).unwrap(),
+            "pwd"
+        );
+        // Shell selection is explicit and validated.
+        assert_eq!(RemoteShell::parse(None).unwrap(), RemoteShell::Posix);
+        assert_eq!(RemoteShell::parse(Some("posix")).unwrap(), RemoteShell::Posix);
+        assert_eq!(RemoteShell::parse(Some("cmd")).unwrap(), RemoteShell::Cmd);
+        assert_eq!(
+            RemoteShell::parse(Some("powershell")).unwrap(),
+            RemoteShell::PowerShell
+        );
+        assert!(RemoteShell::parse(Some("bash")).is_err());
+    }
+
+    #[test]
+    fn task_logs_stop_at_their_byte_budget() {
+        let dir = test_dir("log-budget");
+        fs::create_dir_all(&dir).expect("test dir");
+        let path = dir.join("stdout.log");
+        fs::write(&path, "").expect("log file");
+        let mut log = LogFile::open(path.to_str().expect("utf-8 path"), 8).expect("log must open");
+        assert!(log.write(b"12345678"));
+        assert!(!log.write(b"9"), "a write past the budget must be refused");
+        let error = log.finish().expect("the budget must be reported");
+        assert!(error.contains("limit"), "{error}");
+        assert_eq!(fs::read(&path).expect("log file").len(), 8);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_id_and_shell_errors_classify_as_validation() {
+        assert_eq!(
+            classify("Task id may only contain letters, digits, '-', '_' and '.'"),
+            protocol::CODE_VALIDATION
+        );
+        assert_eq!(
+            classify("--cwd must not contain `\"`, `%` or newlines for --shell cmd"),
+            protocol::CODE_VALIDATION
+        );
+        assert_eq!(
+            classify("Host must not be empty"),
+            protocol::CODE_VALIDATION
+        );
+        assert_eq!(
+            classify("Task not found: task-1 (os error 2)"),
+            protocol::CODE_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn timeout_arguments_map_to_documented_bounds() {
+        assert_eq!(timeout_of(None), Some(Duration::from_secs(DEFAULT_TIMEOUT_SEC)));
+        assert_eq!(timeout_of(Some(0)), None);
+        assert_eq!(timeout_of(Some(15)), Some(Duration::from_secs(15)));
+        assert_eq!(
+            timeout_of(Some(u64::MAX)),
+            Some(Duration::from_secs(MAX_TIMEOUT_SEC))
+        );
+    }
+
+    #[test]
+    fn exit_code_prefers_the_timeout_marker_on_the_agent_side() {
+        // The CLI maps the terminal event to an exit code; a timeout ends the
+        // stream and must win over any status the server reported first.
+        assert_eq!(crate::agent::cli::exit_code_of(Some(3), true), 124);
+        assert_eq!(crate::agent::cli::exit_code_of(Some(0), false), 0);
+    }
+
+    // ------------------------------------------------------- endpoint trust
+    //
+    // The descriptor and the environment are attacker-influenced (a file in a
+    // directory, a variable), so the CLI validates both before it sends the
+    // token anywhere. These tests lock the environment against the CLI test
+    // that briefly sets SRS_AGENT_TOKEN/SRS_AGENT_ENDPOINT.
+
+    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_endpoint(dir: &Path, address: &str, token_file: &str) -> PathBuf {
+        let agent_dir = dir.join(AGENT_DIR);
+        fs::create_dir_all(&agent_dir).expect("agent dir");
+        let endpoint = protocol::EndpointFile {
+            transport: "tcp".into(),
+            address: address.into(),
+            protocol: protocol::PROTOCOL_VERSION,
+            pid: 1,
+            token_file: token_file.into(),
+        };
+        let path = agent_dir.join(ENDPOINT_FILE);
+        fs::write(
+            &path,
+            serde_json::to_vec_pretty(&endpoint).expect("descriptor must encode"),
+        )
+        .expect("descriptor must be written");
+        path
+    }
+
+    #[test]
+    fn endpoint_addresses_must_be_loopback() {
+        let _env = env_guard();
+        let dir = test_dir("endpoint-address");
+        fs::create_dir_all(dir.join(AGENT_DIR)).expect("agent dir");
+        fs::write(dir.join(AGENT_DIR).join(TOKEN_FILE), "secret\n").expect("token file");
+
+        for address in ["203.0.113.10:4000", "[2001:db8::1]:4000", "[::ffff:8.8.8.8]:53"] {
+            let path = write_endpoint(&dir, address, TOKEN_FILE);
+            let error = read_endpoint(&path).expect_err("non-loopback must be refused");
+            assert!(error.contains("loopback"), "{address}: {error}");
+        }
+        // A host name is not an address at all: it could resolve anywhere.
+        let path = write_endpoint(&dir, "evil.example:4000", TOKEN_FILE);
+        let error = read_endpoint(&path).expect_err("a host name must be refused");
+        assert!(error.contains("IP:port"), "{error}");
+        // The port still has to parse.
+        let path = write_endpoint(&dir, "127.0.0.1:not-a-port", TOKEN_FILE);
+        assert!(read_endpoint(&path).is_err());
+
+        // A legitimate loopback descriptor still loads, with the trimmed token.
+        let path = write_endpoint(&dir, "127.0.0.1:4321", TOKEN_FILE);
+        let info = read_endpoint(&path).expect("loopback descriptor must load");
+        assert_eq!(info.address, "127.0.0.1:4321");
+        assert_eq!(info.token, "secret");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_file_cannot_leave_the_agent_directory() {
+        let _env = env_guard();
+        let dir = test_dir("endpoint-token");
+        fs::create_dir_all(dir.join(AGENT_DIR)).expect("agent dir");
+        fs::write(dir.join("victim"), "stolen\n").expect("victim file");
+        fs::write(dir.join(AGENT_DIR).join(TOKEN_FILE), "secret\n").expect("token file");
+
+        for name in [
+            "../victim",
+            "..\\victim",
+            "nested/token",
+            "nested\\token",
+            "/etc/passwd",
+            r"C:\Windows\win.ini",
+            "..",
+            ".",
+            "token/..",
+        ] {
+            let path = write_endpoint(&dir, "127.0.0.1:4321", name);
+            let error = read_endpoint(&path).expect_err("an escaping tokenFile must be refused");
+            assert!(
+                error.contains("unsafe tokenFile"),
+                "{name} must be rejected, got: {error}"
+            );
+        }
+
+        // A directory or a missing file is not a token file either.
+        fs::create_dir_all(dir.join(AGENT_DIR).join("token-dir")).expect("token dir");
+        let path = write_endpoint(&dir, "127.0.0.1:4321", "token-dir");
+        let error = read_endpoint(&path).expect_err("a directory must be refused");
+        assert!(error.contains("not a regular file"), "{error}");
+
+        let path = write_endpoint(&dir, "127.0.0.1:4321", "absent");
+        let error = read_endpoint(&path).expect_err("a missing token must be refused");
+        assert!(error.contains("Could not read the agent token"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_symlinks_cannot_escape_the_agent_directory() {
+        use std::os::unix::fs::symlink;
+
+        let _env = env_guard();
+        let dir = test_dir("endpoint-symlink");
+        fs::create_dir_all(dir.join(AGENT_DIR)).expect("agent dir");
+        let victim = dir.join("victim");
+        fs::write(&victim, "stolen\n").expect("victim file");
+        symlink(&victim, dir.join(AGENT_DIR).join(TOKEN_FILE)).expect("symlink");
+        let path = write_endpoint(&dir, "127.0.0.1:4321", TOKEN_FILE);
+        let error = read_endpoint(&path).expect_err("a symlink escape must be refused");
+        assert!(error.contains("escapes"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_working_directory_is_not_probed_for_a_descriptor() {
+        let _env = env_guard();
+        let cwd = std::env::current_dir().expect("cwd");
+        // Some harnesses run the test binary from its own directory. In that
+        // layout the exe-relative `startup-data` is the legitimate install
+        // location and would coincidence with the forged path; skip only that
+        // ambiguous case. The production behaviour (no cwd candidate) is also
+        // covered by the black-box CLI tests.
+        if std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .as_deref()
+            == Some(cwd.as_path())
+        {
+            return;
+        }
+        // A repository-relative `startup-data/agent/endpoint.json` must never be
+        // a candidate: it would let a cloned repo point the CLI's token at a
+        // server it controls.
+        let forged = cwd.join("startup-data");
+        let candidates = data_dir_candidates();
+        assert!(
+            !candidates.contains(&forged),
+            "the working directory must not be probed: {candidates:?}"
+        );
+        assert!(!candidates
+            .iter()
+            .any(|dir| dir.join(AGENT_DIR).join(ENDPOINT_FILE) == forged.join(AGENT_DIR).join(ENDPOINT_FILE)));
+    }
+
+    #[test]
+    fn literal_endpoint_addresses_must_be_loopback() {
+        let address: SocketAddr = "203.0.113.9:1234".parse().expect("address");
+        let error = require_loopback_address(address).expect_err("non-loopback must be refused");
+        assert!(error.contains("loopback"), "{error}");
+        let address: SocketAddr = "127.0.0.1:1234".parse().expect("address");
+        assert!(require_loopback_address(address).is_ok());
+        let address: SocketAddr = "[::1]:1234".parse().expect("address");
+        assert!(require_loopback_address(address).is_ok());
+    }
+
+    #[test]
+    fn a_second_instance_does_not_replace_the_endpoint() {
+        let dir = test_dir("instance-lock");
+        let state = test_state(&dir);
+        let handle = start(Arc::clone(&state), &dir).expect("the first instance must start");
+        let endpoint_before = fs::read_to_string(handle.endpoint_path()).expect("descriptor");
+
+        let error = start(Arc::clone(&state), &dir)
+            .expect_err("a second instance must not take over the bridge");
+        assert!(error.contains("instance"), "{error}");
+        assert_eq!(
+            fs::read_to_string(handle.endpoint_path()).expect("descriptor"),
+            endpoint_before,
+            "the first instance's descriptor must stay intact"
+        );
+
+        // `stop` releases the lock, so a later start may take over.
+        handle.stop();
+        let handle = start(Arc::clone(&state), &dir).expect("the lock must be released on stop");
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------- fixture
+    //
+    // End-to-end coverage of exec, net.open and task persistence against the
+    // repository's Node SSH fixture (tauri/test/test-server.js, the same server
+    // the Rust smoke suite uses). Requires `node` on PATH; the test reports a
+    // skip instead of failing when it is missing so a Rust-only machine still
+    // gets the unit coverage above.
+
+    struct Fixture {
+        child: Child,
+        host: String,
+        port: u16,
+        username: String,
+        private_key: String,
+        echo_port: u16,
+        root: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn start_fixture() -> Option<Fixture> {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/agent-fixture.js");
+        let mut child = match Command::new("node")
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(child) => child,
+            // A Rust-only machine without Node is the one legitimate skip. Any
+            // other startup failure would silently drop the only end-to-end
+            // coverage, so it must fail the test instead.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if std::env::var_os("SRS_AGENT_E2E").is_some() {
+                    panic!("SRS_AGENT_E2E is set but node was not found");
+                }
+                return None;
+            }
+            Err(error) => panic!("could not start the Node agent fixture: {error}"),
+        };
+        let stdout = child
+            .stdout
+            .take()
+            .expect("agent fixture stdout must be piped");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let read = std::io::BufRead::read_line(&mut reader, &mut line)
+            .expect("agent fixture must write its JSON line");
+        assert!(
+            read > 0,
+            "agent fixture exited before writing its JSON line"
+        );
+        let value: Value = serde_json::from_str(line.trim())
+            .unwrap_or_else(|error| panic!("agent fixture JSON must parse: {error}; line={line:?}"));
+        Some(Fixture {
+            child,
+            host: value["host"].as_str().expect("fixture host").to_string(),
+            port: value["port"].as_u64().expect("fixture port") as u16,
+            username: value["username"].as_str().expect("fixture username").to_string(),
+            private_key: value["userPrivateKey"]
+                .as_str()
+                .expect("fixture userPrivateKey")
+                .to_string(),
+            echo_port: value["echoPort"].as_u64().expect("fixture echoPort") as u16,
+            root: PathBuf::from(value["root"].as_str().expect("fixture root")),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exec_forward_and_task_round_trip_against_a_real_ssh_server() {
+        let Some(fixture) = start_fixture() else {
+            eprintln!("skipping agent end-to-end test: node fixture unavailable");
+            return;
+        };
+        let dir = test_dir("e2e");
+        let state = test_state(&dir);
+        let key_path = dir.join("fixture_key");
+        fs::write(&key_path, &fixture.private_key).expect("key must be written");
+        commands::store(&state)
+            .expect("store must exist")
+            .save_connection(ConnectionInput {
+                id: "conn-fixture".into(),
+                name: "Fixture".into(),
+                host: fixture.host.clone(),
+                port: fixture.port,
+                username: fixture.username.clone(),
+                auth_type: "key".into(),
+                private_key_path: key_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .expect("fixture profile must save");
+
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+
+        // ---- ssh exec streams stdout and reports the exit status ----
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Fixture", "command": "echo ok", "timeoutSec": 30}),
+                &token,
+            )
+            .await;
+        let mut stdout = Vec::new();
+        let exit = loop {
+            let event = client.next().await.expect("exec stream must not end early");
+            assert_eq!(event["id"], id, "{event}");
+            match event["event"].as_str().unwrap_or_default() {
+                "stdout" => {
+                    let data = event["data"].as_str().expect("stdout data");
+                    stdout.extend(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .expect("stdout must be base64"),
+                    );
+                }
+                "exit" => break event,
+                other => panic!("unexpected exec event {other}: {event}"),
+            }
+        };
+        assert_eq!(String::from_utf8_lossy(&stdout), "ok\n");
+        assert_eq!(exit["code"], 0);
+
+        // ---- task run persists a record and its log ----
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "conn-fixture", "command": "echo task-ok", "timeoutSec": 30}),
+                &token,
+            )
+            .await;
+        let mut task_id = None;
+        let mut task_stdout = Vec::new();
+        loop {
+            let event = client.next().await.expect("task stream must not end early");
+            assert_eq!(event["id"], id, "{event}");
+            match event["event"].as_str().unwrap_or_default() {
+                "task" => {
+                    if task_id.is_none() {
+                        assert_eq!(event["task"]["status"], "running");
+                        task_id = event["task"]["id"].as_str().map(str::to_string);
+                    }
+                }
+                "stdout" => {
+                    let data = event["data"].as_str().expect("stdout data");
+                    task_stdout.extend(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .expect("stdout must be base64"),
+                    );
+                }
+                "exit" => break,
+                "stderr" => {}
+                other => panic!("unexpected task event {other}: {event}"),
+            }
+        }
+        let task_id = task_id.expect("task id must arrive before the output");
+        assert_eq!(String::from_utf8_lossy(&task_stdout), "task-ok\n");
+
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({"id": task_id}),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "succeeded");
+        assert_eq!(event["data"]["exitCode"], 0);
+        assert_eq!(event["data"]["hostId"], "conn-fixture");
+        let log_path = event["data"]["logPath"].as_str().expect("log path").to_string();
+        assert_eq!(fs::read_to_string(&log_path).expect("log file"), "task-ok\n");
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({"id": task_id}),
+                &token,
+            )
+            .await;
+        let mut logged = Vec::new();
+        loop {
+            let event = client.next().await.expect("log stream must not end early");
+            assert_eq!(event["id"], id, "{event}");
+            match event["event"].as_str().unwrap_or_default() {
+                "stdout" => logged.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(event["data"].as_str().expect("log data"))
+                        .expect("log must be base64"),
+                ),
+                "exit" => break,
+                other => panic!("unexpected log event {other}: {event}"),
+            }
+        }
+        assert_eq!(String::from_utf8_lossy(&logged), "task-ok\n");
+
+        let unknown = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({"id": "../../escape"}),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&unknown).await;
+        assert_eq!(event["event"], "error", "{event}");
+
+        // ---- net open: a live -L forward that ends with its IPC connection ----
+        let mut tunnel_client = Client::connect(&handle).await;
+        let id = tunnel_client
+            .send(
+                protocol::METHOD_NET_OPEN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "dest": format!("127.0.0.1:{}", fixture.echo_port),
+                }),
+                &token,
+            )
+            .await;
+        let event = tunnel_client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        let endpoint = event["data"]["endpoint"]
+            .as_str()
+            .expect("endpoint must be reported")
+            .to_string();
+        let forward_id = event["data"]["forwardId"]
+            .as_str()
+            .expect("the forward id must be reported")
+            .to_string();
+        assert!(endpoint.starts_with("127.0.0.1:"), "{endpoint}");
+
+        // The listener really carries bytes to the remote side.
+        let mut tunnel = TcpStream::connect(&endpoint).await.expect("tunnel must accept");
+        tunnel.write_all(b"ping").await.expect("tunnel write");
+        let mut echoed = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(10), tunnel.read_exact(&mut echoed))
+            .await
+            .expect("echo must arrive")
+            .expect("echo must be readable");
+        assert_eq!(&echoed, b"ping");
+        drop(tunnel);
+        assert!(!state.tunnels.lock().await.is_empty(), "forward must be live");
+
+        // The UI (or an SSH disconnect) tearing the forward down must end the
+        // stream instead of leaving the CLI waiting forever. `tunnel_stop`
+        // already removed the entry, so the later stop inside the bridge sees
+        // "not found" and must not report it as a problem.
+        commands::tunnel_stop(&state, forward_id.clone())
+            .await
+            .expect("the forward must stop");
+        let event = tokio::time::timeout(Duration::from_secs(10), tunnel_client.next_for(&id))
+            .await
+            .expect("the closed event must arrive");
+        assert_eq!(event["event"], "closed", "{event}");
+        assert_eq!(event["reason"], "tunnel-closed", "{event}");
+        drop(tunnel_client);
+
+        // Client disconnect still reaps the forward.
+        let mut tunnel_client = Client::connect(&handle).await;
+        let id = tunnel_client
+            .send(
+                protocol::METHOD_NET_OPEN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "dest": format!("127.0.0.1:{}", fixture.echo_port),
+                }),
+                &token,
+            )
+            .await;
+        let event = tunnel_client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        drop(tunnel_client);
+        let mut reaped = false;
+        for _ in 0..100 {
+            if state.tunnels.lock().await.is_empty() {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(reaped, "the forward must stop when its IPC connection closes");
+
+        // An agent-driven session must not become a persisted session, or the
+        // next app start would reconnect (and restore forwards for) a host the
+        // user never opened.
+        assert!(
+            commands::store(&state)
+                .expect("store")
+                .active_sessions()
+                .is_empty(),
+            "agent commands must not write activeSessions"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+        // The fixture writes its host key pin through TOFU; remove it so a rerun
+        // does not fail on a changed key for the same 127.0.0.1:<port>.
+        if let Ok(name) = crate::hostkeys::credential_name(&fixture.host, fixture.port) {
+            if let Ok(secret) = crate::credential_store::hostkey_secret(&name) {
+                let _ = crate::credential_store::delete(&secret);
+            }
+        }
+    }
+
+    /// Shared setup for the agent-side behaviour tests: a fixture SSH server, a
+    /// saved profile and a started bridge.
+    async fn start_fixture_bridge(label: &str) -> Option<(Fixture, PathBuf, Arc<AppState>, AgentHandle, String)> {
+        let fixture = start_fixture()?;
+        let dir = test_dir(label);
+        let state = test_state(&dir);
+        let key_path = dir.join("fixture_key");
+        fs::write(&key_path, &fixture.private_key).expect("key must be written");
+        commands::store(&state)
+            .expect("store must exist")
+            .save_connection(ConnectionInput {
+                id: "conn-fixture".into(),
+                name: "Fixture".into(),
+                host: fixture.host.clone(),
+                port: fixture.port,
+                username: fixture.username.clone(),
+                auth_type: "key".into(),
+                private_key_path: key_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .expect("fixture profile must save");
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        Some((fixture, dir, state, handle, token))
+    }
+
+    fn cleanup_fixture(fixture: &Fixture, dir: &Path, handle: AgentHandle) {
+        handle.stop();
+        let _ = fs::remove_dir_all(dir);
+        if let Ok(name) = crate::hostkeys::credential_name(&fixture.host, fixture.port) {
+            if let Ok(secret) = crate::credential_store::hostkey_secret(&name) {
+                let _ = crate::credential_store::delete(&secret);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exec_output_is_budgeted_and_reported() {
+        let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("budget").await else {
+            eprintln!("skipping agent budget test: node fixture unavailable");
+            return;
+        };
+
+        // `yes` writes 16 MiB; the bridge budget is 8 MiB, so the stream must be
+        // stopped, reported and never exceed the budget.
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "command": format!("yes {}", 16 * 1024 * 1024),
+                    "timeoutSec": 120,
+                }),
+                &token,
+            )
+            .await;
+        let mut received = 0u64;
+        let mut notice = false;
+        let error = loop {
+            let event = tokio::time::timeout(Duration::from_secs(60), client.next())
+                .await
+                .expect("the stream must end")
+                .expect("the stream must not drop");
+            assert_eq!(event["id"], id, "{event}");
+            match event["event"].as_str().unwrap_or_default() {
+                "stdout" => {
+                    received += base64::engine::general_purpose::STANDARD
+                        .decode(event["data"].as_str().expect("stdout data"))
+                        .expect("stdout must be base64")
+                        .len() as u64;
+                }
+                "stderr" => {}
+                "notice" => notice = true,
+                "error" => break event,
+                other => panic!("unexpected budget event {other}: {event}"),
+            }
+        };
+        assert_eq!(error["code"], protocol::CODE_OUTPUT_LIMIT, "{error}");
+        assert!(notice, "the truncation must be announced");
+        assert!(
+            received <= EXEC_OUTPUT_BUDGET,
+            "the bridge forwarded {received} bytes, past its {EXEC_OUTPUT_BUDGET} byte budget"
+        );
+        assert!(
+            received >= EXEC_OUTPUT_BUDGET - 64 * 1024,
+            "the budget must be used, not cut short: {received}"
+        );
+
+        // The connection survives the truncation and stays usable.
+        let ping = client
+            .send(protocol::METHOD_PING, serde_json::json!({}), &token)
+            .await;
+        let event = client.next_for(&ping).await;
+        assert_eq!(event["event"], "result", "{event}");
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exec_is_cancelled_when_its_client_disconnects() {
+        let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("exec-cancel").await
+        else {
+            eprintln!("skipping agent cancel test: node fixture unavailable");
+            return;
+        };
+        let marker = dir.join("cancelled.txt");
+
+        // The command never produces output; its SSH channel is only closed when
+        // its client goes away (the remote fixture writes the marker then).
+        let mut client = Client::connect(&handle).await;
+        let _id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "command": format!("touch-on-close {}", marker.display()),
+                    "timeoutSec": 120,
+                }),
+                &token,
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(client);
+
+        let mut cancelled = false;
+        for _ in 0..100 {
+            if marker.exists() {
+                cancelled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            cancelled,
+            "dropping the IPC client must close the SSH channel (remote command cancelled)"
+        );
+
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_keeps_running_after_its_client_disconnects() {
+        let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("task-persist").await
+        else {
+            eprintln!("skipping agent task persistence test: node fixture unavailable");
+            return;
+        };
+
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "command": "sleep 1",
+                    "timeoutSec": 30,
+                }),
+                &token,
+            )
+            .await;
+        let event = tokio::time::timeout(Duration::from_secs(10), client.next_for(&id))
+            .await
+            .expect("the task id must arrive");
+        let task_id = event["task"]["id"]
+            .as_str()
+            .expect("task id must be reported")
+            .to_string();
+        // The viewer leaves while the command is still sleeping.
+        drop(client);
+
+        let mut finished = None;
+        for _ in 0..150 {
+            let mut probe = Client::connect(&handle).await;
+            let probe_id = probe
+                .send(
+                    protocol::METHOD_TASK_STATUS,
+                    serde_json::json!({ "id": task_id }),
+                    &token,
+                )
+                .await;
+            let event = probe.next_for(&probe_id).await;
+            let status = event["data"]["status"].as_str().unwrap_or_default().to_string();
+            if status != "running" {
+                finished = Some(status);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            finished.as_deref(),
+            Some("succeeded"),
+            "a persistent task must finish after its viewer disconnects"
+        );
+
+        // The record and its log survived the viewer.
+        let log_path = dir
+            .join(TASKS_DIR)
+            .join(&task_id)
+            .join(tasks::OUTPUT_LOG);
+        assert!(log_path.is_file(), "the task log must exist");
+        let stored = JsonTaskRepository::new(dir.join(TASKS_DIR))
+            .expect("repository must open")
+            .get(&task_id)
+            .expect("the record must be readable");
+        assert_eq!(stored.status, "succeeded");
+        assert_eq!(stored.exit_code, Some(0));
+
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ui_connect_after_a_transient_session_records_active_session() {
+        let Some((fixture, dir, state, handle, _token)) =
+            start_fixture_bridge("transient-then-ui").await
+        else {
+            eprintln!("skipping transient/UI activeSessions test: node fixture unavailable");
+            return;
+        };
+
+        // The agent opens the host without persisting it.
+        commands::session_connect_transient(
+            &state,
+            ConnectRequest {
+                connection_id: "conn-fixture".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the transient session must connect");
+        assert!(
+            commands::store(&state)
+                .expect("store")
+                .active_sessions()
+                .is_empty(),
+            "the transient session must not be persisted"
+        );
+
+        // An explicit UI connect of the same already-registered host must still
+        // persist it, otherwise the next start would not restore it.
+        commands::session_connect(
+            &state,
+            ConnectRequest {
+                connection_id: "conn-fixture".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the UI connect must reuse the session");
+        let active = commands::store(&state).expect("store").active_sessions();
+        assert!(
+            active.iter().any(|id| id == "conn-fixture"),
+            "a UI connect after a transient session must persist activeSessions: {active:?}"
+        );
+
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+
+    // ------------------------------------------------------------------- CLI
+    //
+    // The CLI shares the process with the server here: `cli::run` is the same
+    // function `src/bin/srs.rs` calls, so this covers argument parsing, the
+    // endpoint/token lookup and every command end to end.
+
+    struct EnvGuard {
+        name: &'static str,
+    }
+
+    impl EnvGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            std::env::set_var(name, value);
+            Self { name }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(self.name);
+        }
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_drives_the_bridge_end_to_end() {
+        // The descriptor/token tests read the environment too; keep those from
+        // observing this test's overrides (and vice versa).
+        let _env = env_guard();
+        let Some(fixture) = start_fixture() else {
+            eprintln!("skipping srs CLI test: node fixture unavailable");
+            return;
+        };
+        let dir = test_dir("cli");
+        let state = test_state(&dir);
+        let key_path = dir.join("fixture_key");
+        fs::write(&key_path, &fixture.private_key).expect("key must be written");
+        commands::store(&state)
+            .expect("store must exist")
+            .save_connection(ConnectionInput {
+                id: "conn-fixture".into(),
+                name: "Fixture".into(),
+                host: fixture.host.clone(),
+                port: fixture.port,
+                username: fixture.username.clone(),
+                auth_type: "key".into(),
+                private_key_path: key_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .expect("fixture profile must save");
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let _endpoint = EnvGuard::set(
+            "SRS_AGENT_ENDPOINT",
+            handle
+                .endpoint_path()
+                .to_str()
+                .expect("endpoint path must be UTF-8"),
+        );
+
+        // hosts list: saved hosts, no credential material.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(&args(&["hosts", "list"]), &mut out, &mut err)
+            .expect("hosts list must succeed");
+        let stdout = String::from_utf8_lossy(&out).into_owned();
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(stdout.contains("conn-fixture"), "{stdout}");
+        assert!(stdout.contains("Fixture"), "{stdout}");
+        assert!(!stdout.contains("password"), "{stdout}");
+        assert!(!stdout.contains("privateKey"), "{stdout}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        cli::run(&args(&["hosts", "list", "--json"]), &mut out, &mut err)
+            .expect("hosts list --json must succeed");
+        let json: Value = serde_json::from_slice(&out).expect("hosts list --json must be JSON");
+        assert_eq!(json["hosts"][0]["id"], "conn-fixture");
+        assert!(json["hosts"][0].get("password").is_none());
+        assert!(json["hosts"][0].get("privateKey").is_none());
+
+        // A wrong token is refused by the server, not ignored by the CLI.
+        {
+            let _token = EnvGuard::set("SRS_AGENT_TOKEN", "wrong-token");
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let error = cli::run(&args(&["hosts", "list"]), &mut out, &mut err)
+                .expect_err("a bad token must fail");
+            assert!(error.contains("token"), "{error}");
+        }
+
+        // ssh exec: stdout and the remote exit status reach the caller.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(
+            &args(&["ssh", "exec", "--host", "Fixture", "--", "echo ok"]),
+            &mut out,
+            &mut err,
+        )
+        .expect("ssh exec must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8_lossy(&out), "ok\n");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = cli::run(
+            &args(&["ssh", "exec", "--host", "no-such-host", "--", "echo ok"]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("an unknown host must fail");
+        assert!(error.contains("Host not found"), "{error}");
+
+        // task run persists a record, prints its id and streams the output.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(
+            &args(&[
+                "task",
+                "run",
+                "--host",
+                "conn-fixture",
+                "--command",
+                "echo cli-task",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("task run must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8_lossy(&out), "cli-task\n");
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        let task_id = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("task: "))
+            .expect("task id is printed on stderr")
+            .trim()
+            .to_string();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(
+            &args(&["task", "status", &task_id, "--json"]),
+            &mut out,
+            &mut err,
+        )
+        .expect("task status must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let record: Value = serde_json::from_slice(&out).expect("status must be JSON");
+        assert_eq!(record["status"], "succeeded");
+        assert_eq!(record["exitCode"], 0);
+        let log_path = record["logPath"].as_str().expect("log path").to_string();
+        assert_eq!(fs::read_to_string(&log_path).expect("log file"), "cli-task\n");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code =
+            cli::run(&args(&["task", "logs", &task_id]), &mut out, &mut err).expect("task logs");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8_lossy(&out), "cli-task\n");
+
+        // --cwd is applied as a remote `cd '<dir>' && <command>` prefix.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(
+            &args(&[
+                "task",
+                "run",
+                "--host",
+                "conn-fixture",
+                "--cwd",
+                "/srv/app",
+                "--command",
+                "pwd",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("task run with cwd must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            String::from_utf8_lossy(&out).contains("cd '/srv/app' && pwd"),
+            "stdout: {}",
+            String::from_utf8_lossy(&out)
+        );
+
+        // `--shell cmd` reaches the remote as cmd.exe syntax (the fixture echoes
+        // commands it does not recognize, so this asserts the generated text).
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(
+            &args(&[
+                "task",
+                "run",
+                "--host",
+                "conn-fixture",
+                "--shell",
+                "cmd",
+                "--cwd",
+                r"C:\Program Files\App",
+                "--command",
+                "dir",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("task run with --shell cmd must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            String::from_utf8_lossy(&out).contains(r#"executed: cd /d "C:\Program Files\App" && dir"#),
+            "stdout: {}",
+            String::from_utf8_lossy(&out)
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(
+            &args(&[
+                "task",
+                "run",
+                "--host",
+                "conn-fixture",
+                "--shell",
+                "powershell",
+                "--cwd",
+                r"C:\it's",
+                "--command",
+                "Get-Location",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("task run with --shell powershell must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            String::from_utf8_lossy(&out)
+                .contains(r#"executed: Set-Location -LiteralPath 'C:\it''s'; Get-Location"#),
+            "stdout: {}",
+            String::from_utf8_lossy(&out)
+        );
+
+        // A timeout closes the stream with 124 instead of hanging.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(
+            &args(&[
+                "ssh", "exec", "--host", "Fixture", "--timeout", "1", "--", "sleep 5",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a timed-out exec is still a normal result");
+        assert_eq!(code, 124, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            String::from_utf8_lossy(&err).contains("timed out"),
+            "stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+
+        // net open prints the loopback endpoint and ends with its TTL.
+        let dest = format!("127.0.0.1:{}", fixture.echo_port);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(
+            &args(&[
+                "net", "open", "--host", "Fixture", "--dest", &dest, "--ttl", "1",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("net open must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            String::from_utf8_lossy(&out).trim().starts_with("127.0.0.1:"),
+            "stdout: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(String::from_utf8_lossy(&err).contains("forward closed"));
+
+        // Usage errors are rejected before any IPC traffic.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = cli::run(
+            &args(&["net", "open", "--host", "Fixture"]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("--dest is required");
+        assert!(error.contains("--dest"), "{error}");
+
+        // An agent-driven session must stay out of the persisted restart list.
+        assert!(
+            commands::store(&state)
+                .expect("store")
+                .active_sessions()
+                .is_empty(),
+            "srs commands must not write activeSessions"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+        if let Ok(name) = crate::hostkeys::credential_name(&fixture.host, fixture.port) {
+            if let Ok(secret) = crate::credential_store::hostkey_secret(&name) {
+                let _ = crate::credential_store::delete(&secret);
+            }
+        }
+    }
+
+    /// Argument-level rules that must hold before any connection is attempted.
+    #[test]
+    fn cli_requires_exactly_one_command_string_after_the_separator() {
+        let _env = env_guard();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = cli::run(
+            &args(&["ssh", "exec", "--host", "Fixture", "--"]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("a missing command must be a usage error");
+        assert!(error.contains("exactly one command"), "{error}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = cli::run(
+            &args(&["ssh", "exec", "--host", "Fixture", "--", "echo", "ok"]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("several arguments must be a usage error, not a join");
+        assert!(error.contains("exactly one command"), "{error}");
+
+        // The same rule rejects a positional command that skipped `--`.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = cli::run(
+            &args(&["ssh", "exec", "--host", "Fixture", "echo ok"]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("the command must follow `--`");
+        assert!(error.contains("exactly one command"), "{error}");
+    }
+
+    #[test]
+    fn cli_rejects_an_unknown_shell_before_connecting() {
+        let _env = env_guard();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = cli::run(
+            &args(&[
+                "task",
+                "run",
+                "--host",
+                "Fixture",
+                "--shell",
+                "bash",
+                "--command",
+                "pwd",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("an unknown shell must be a usage error");
+        assert!(error.contains("--shell"), "{error}");
+    }
+
+    #[test]
+    fn cli_rejects_trailing_task_arguments_before_connecting() {
+        let _env = env_guard();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = cli::run(
+            &args(&[
+                "task",
+                "run",
+                "--host",
+                "Fixture",
+                "--command",
+                "echo",
+                "ok",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("trailing positional arguments must be a usage error");
+        assert!(error.contains("positional"), "{error}");
+    }
+}

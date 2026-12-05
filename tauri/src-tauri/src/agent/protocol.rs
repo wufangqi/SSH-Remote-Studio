@@ -1,0 +1,307 @@
+//! Wire protocol of the local agent bridge (M0).
+//!
+//! The transport is line-delimited JSON over loopback TCP: one JSON object per
+//! line in both directions. The endpoint file records `"transport": "tcp"` so a
+//! later move to a named pipe / Unix socket (or to a separate `srsd` process)
+//! only has to add a transport implementation, not change the messages.
+//!
+//! Every request carries the endpoint token. The server answers with a `hello`
+//! event first, then zero or more streaming events for the request id, and the
+//! stream always ends in `exit`, `error` or `closed`. A request id is chosen by
+//! the client and echoed on every event so interleaved streams stay
+//! distinguishable.
+//!
+//! Binary payloads (stdout/stderr bytes) travel base64 encoded so arbitrary
+//! remote output survives the JSON round trip without lossy re-encoding.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Bumped when a message shape changes incompatibly. The CLI refuses to talk
+/// to a server with a different version instead of misreading its events.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Methods implemented by the in-app server. Kept as constants so the CLI and
+/// the service layer cannot drift apart on spelling.
+pub const METHOD_PING: &str = "ping";
+pub const METHOD_HOSTS_LIST: &str = "hosts.list";
+pub const METHOD_SSH_EXEC: &str = "ssh.exec";
+pub const METHOD_NET_OPEN: &str = "net.open";
+pub const METHOD_TASK_RUN: &str = "task.run";
+pub const METHOD_TASK_STATUS: &str = "task.status";
+pub const METHOD_TASK_LOGS: &str = "task.logs";
+
+/// Error codes the server reports. They mirror the renderer's error vocabulary
+/// where it exists (`not_found`, `validation`, `authentication`, `ETIMEDOUT`).
+pub const CODE_UNAUTHORIZED: &str = "unauthorized";
+pub const CODE_BAD_REQUEST: &str = "bad_request";
+pub const CODE_INVALID_METHOD: &str = "invalid_method";
+pub const CODE_VALIDATION: &str = "validation";
+pub const CODE_NOT_FOUND: &str = "not_found";
+pub const CODE_NOT_READY: &str = "not_ready";
+pub const CODE_AUTHENTICATION: &str = "authentication";
+pub const CODE_TIMEOUT: &str = "ETIMEDOUT";
+/// The command produced more output than the bridge's budget allows. The
+/// remote command was stopped so neither memory nor the task log can grow
+/// without bound.
+pub const CODE_OUTPUT_LIMIT: &str = "output_limit";
+pub const CODE_INTERNAL: &str = "internal";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    #[serde(default)]
+    pub id: String,
+    pub method: String,
+    /// Method-specific payload, deserialized into the param structs below.
+    #[serde(default)]
+    pub params: Value,
+    /// Endpoint token. Required on every request: the server never keeps an
+    /// authenticated session, so a leaked connection cannot issue more calls.
+    #[serde(default)]
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "event")]
+pub enum Event {
+    /// First event on every connection.
+    Hello {
+        protocol: u32,
+        app: String,
+        transport: String,
+    },
+    /// Raw command output, base64 encoded.
+    Stdout { data: String },
+    /// Raw command error output, base64 encoded.
+    Stderr { data: String },
+    /// One-shot result payload (host list, endpoint, task record).
+    Result { data: Value },
+    /// Task record snapshot. Sent once when the task starts (`running`) and
+    /// again when it finished so the CLI can print the id early and the final
+    /// state afterwards.
+    Task { task: TaskRecord },
+    /// The command finished. `code` is the remote exit status when the server
+    /// reported one; a timeout ends the stream with `timedOut` and no code.
+    Exit {
+        code: Option<i32>,
+        signal: Option<String>,
+        timed_out: bool,
+    },
+    /// The request failed; no further events for this id follow.
+    Error { code: String, message: String },
+    /// Informational, non-terminal.
+    Notice { message: String },
+    /// A long-lived stream (net.open) ended. The connection closes afterwards.
+    Closed { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    #[serde(default)]
+    pub id: String,
+    #[serde(flatten)]
+    pub event: Event,
+}
+
+/// A saved host as exposed to a local agent. Deliberately a distinct type from
+/// `ConnectionProfile`: nothing secret (password, passphrase, private key,
+/// private key path, agent socket) can reach the bridge by accident, and a new
+/// sensitive field on the profile only shows up here when it is added on
+/// purpose.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSummary {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_type: String,
+    pub host_key_policy: String,
+    /// Presence flags only. They tell an agent whether a host can be used
+    /// non-interactively without revealing the credential itself.
+    pub has_password: bool,
+    pub has_passphrase: bool,
+    pub has_private_key: bool,
+    pub jump_hops: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecParams {
+    pub host: String,
+    /// Command text handed to the remote shell verbatim. The bridge never
+    /// re-quotes or splits it.
+    pub command: String,
+    /// Optional wall-clock limit. `0` means no limit; omitted means the server
+    /// default (`AGENT_DEFAULT_TIMEOUT_SEC`).
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetOpenParams {
+    pub host: String,
+    /// `host:port` destination reached from the remote side (a `-L` forward).
+    pub dest: String,
+    #[serde(default)]
+    pub ttl_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRunParams {
+    pub host: String,
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Shell that runs the `cwd` prefix: `posix` (default), `cmd` or
+    /// `powershell`. A Windows remote needs `cmd`/`powershell` explicitly
+    /// because the default `cd '<dir>' && <cmd>` is POSIX syntax.
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskIdParams {
+    pub id: String,
+}
+
+/// One persisted task. `status` is one of `running`, `succeeded`, `failed`,
+/// `timeout`, `error` or `interrupted` (the app stopped before the task
+/// finished; the record is closed out at the next start). Timestamps are Unix
+/// milliseconds (UTC). A timed-out or over-budget task has no `exit_code`:
+/// neither value is something the remote command produced.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRecord {
+    pub id: String,
+    /// Saved connection id the task ran against.
+    pub host_id: String,
+    /// Host text the caller asked for (id or name), kept for humans.
+    pub host: String,
+    /// Command as requested (before a `cwd` prefix is applied).
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<String>,
+    pub started_at: u64,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    pub stdout_path: String,
+    pub stderr_path: String,
+    /// Interleaved stdout+stderr in arrival order; what `task logs` prints.
+    pub log_path: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Contents of `agent/endpoint.json`. The token itself lives in a sibling file
+/// so it is never part of a machine-readable descriptor that tools might log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointFile {
+    pub transport: String,
+    /// `127.0.0.1:<port>` for the tcp transport.
+    pub address: String,
+    pub protocol: u32,
+    #[serde(default)]
+    pub pid: u32,
+    /// Token file name, relative to this file.
+    #[serde(default)]
+    pub token_file: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_serialize_with_the_documented_tags() {
+        let value = serde_json::to_value(Envelope {
+            id: "7".into(),
+            event: Event::Stdout {
+                data: "b2sK".into(),
+            },
+        })
+        .expect("envelope must serialize");
+        assert_eq!(value["event"], "stdout");
+        assert_eq!(value["id"], "7");
+        assert_eq!(value["data"], "b2sK");
+
+        let exit = serde_json::to_value(Envelope {
+            id: "7".into(),
+            event: Event::Exit {
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+            },
+        })
+        .expect("exit must serialize");
+        assert_eq!(exit["event"], "exit");
+        assert_eq!(exit["timedOut"], false);
+        assert!(exit.get("signal").is_some(), "null signal stays present");
+    }
+
+    #[test]
+    fn host_summary_has_no_secret_bearing_field() {
+        let summary = HostSummary {
+            id: "conn-1".into(),
+            name: "web".into(),
+            host: "10.0.0.5".into(),
+            port: 22,
+            username: "deploy".into(),
+            auth_type: "key".into(),
+            host_key_policy: "tofu".into(),
+            has_password: false,
+            has_passphrase: false,
+            has_private_key: true,
+            jump_hops: 0,
+        };
+        let text = serde_json::to_string(&summary).expect("summary must serialize");
+        for forbidden in [
+            "\"password\"",
+            "\"passphrase\"",
+            "\"privateKey\"",
+            "\"privateKeyPath\"",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "host summary must not expose {forbidden}: {text}"
+            );
+        }
+        assert!(text.contains("\"hasPrivateKey\":true"));
+    }
+
+    #[test]
+    fn task_record_round_trips_through_json() {
+        let record = TaskRecord {
+            id: "task-1".into(),
+            host_id: "conn-1".into(),
+            host: "web".into(),
+            command: "echo ok".into(),
+            cwd: None,
+            status: "succeeded".into(),
+            exit_code: Some(0),
+            signal: None,
+            started_at: 1,
+            finished_at: Some(2),
+            stdout_path: "a".into(),
+            stderr_path: "b".into(),
+            log_path: "c".into(),
+            error: None,
+        };
+        let text = serde_json::to_string(&record).expect("record must serialize");
+        let parsed: TaskRecord = serde_json::from_str(&text).expect("record must parse");
+        assert_eq!(parsed, record);
+    }
+}

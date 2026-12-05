@@ -1,4 +1,5 @@
 mod api;
+pub mod agent;
 pub mod commands;
 mod contract;
 mod credential_store;
@@ -87,6 +88,9 @@ pub fn run() {
             let data_dir = app.path().app_data_dir().map_err(|error| {
                 std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
             })?;
+            // `SRS_DATA_DIR` is an explicit override for tests and power users;
+            // without it the resolved app data directory is used unchanged.
+            let data_dir = agent::apply_data_dir_override(data_dir);
             let store = std::sync::Arc::new(
                 store::Store::new(&data_dir)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?,
@@ -114,6 +118,13 @@ pub fn run() {
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Store lock poisoned"))?
                 .replace(store);
             app.manage(state.clone());
+            // Local agent bridge: loopback-only, token authenticated. A failure
+            // (for example a blocked port) must not keep the UI from starting,
+            // so it is reported and the app continues without it.
+            match agent::start(state.clone(), &data_dir) {
+                Ok(handle) => agent::install(handle),
+                Err(error) => eprintln!("srs agent bridge unavailable: {error}"),
+            }
             tauri::async_runtime::spawn(async move { commands::restore_sessions(state).await });
             Ok(())
         })
@@ -215,6 +226,10 @@ pub fn run() {
                 return;
             }
             use tauri::Manager;
+            // Remove the agent descriptor first so a CLI started while the app is
+            // shutting down reports "not running" instead of dialing a dying
+            // listener.
+            agent::shutdown();
             if let Some(state) = app_handle.try_state::<std::sync::Arc<commands::AppState>>() {
                 local_terminal::local_terminal_close_all_blocking(state.inner());
                 local_fs::local_fs_cleanup_uploads(state.inner());

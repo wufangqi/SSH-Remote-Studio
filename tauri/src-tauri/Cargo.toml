@@ -23,6 +23,12 @@ name = "transfer-smoke"
 path = "src/bin/transfer_smoke.rs"
 required-features = ["smoke-bin"]
 
+# Local agent bridge CLI (M0). Speaks the loopback IPC implemented in
+# `src/agent`; keeps no GUI dependency of its own.
+[[bin]]
+name = "srs"
+path = "src/bin/srs.rs"
+
 [build-dependencies]
 tauri-build = { version = "=2.7.6", features = [] }
 
@@ -39,12 +45,15 @@ keyring-core = "=1.1.0"
 base64 = "0.22"
 sha2 = "0.10"
 portable-pty = "=0.9.0"
+# Cross-platform advisory file lock: a second app instance must not replace the
+# agent endpoint/token of the instance that already serves the bridge.
+fs2 = "=0.4.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "=1.1.0"
 # ConPTY preflight (CreatePseudoConsole) so an old Windows fails cleanly
 # instead of panicking inside portable-pty's lazy loader.
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Security_Cryptography"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
