@@ -66,6 +66,22 @@ function generateHostKeyPair() {
   throw new Error('ssh2 could not generate a parsable ed25519 host key');
 }
 
+// The user key has the same rare ssh2 generation flake as the host key
+// ("Invalid private key: length invalid" on the client side). Parse it the
+// same way the client will and regenerate instead of failing a whole suite.
+function generateUserKeyPair(type, options) {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const pair = utils.generateKeyPairSync(type, options);
+    try {
+      if (utils.parseKey(pair.private) instanceof Error) throw new Error('unparsable');
+      return pair;
+    } catch {
+      // Try again with a fresh key.
+    }
+  }
+  throw new Error(`ssh2 could not generate a parsable ${type} user key`);
+}
+
 class TestSshServer {
   constructor({ root, username = 'tester', password = 'testpass', remoteBindPolicy = 'allow' } = {}) {
     this.root = root;
@@ -117,10 +133,10 @@ class TestSshServer {
     this._ptyDelayMs = 0;
     this._sessionDelayMs = 0;
     const host = generateHostKeyPair();
-    const user = utils.generateKeyPairSync('ed25519');
+    const user = generateUserKeyPair('ed25519');
     // A second, RSA user key exercises the RSA signature-hash path
     // (rsa-sha2-256/512 instead of legacy ssh-rsa/SHA-1).
-    const rsaUser = utils.generateKeyPairSync('rsa', { bits: 2048 });
+    const rsaUser = generateUserKeyPair('rsa', { bits: 2048 });
     this.hostPrivateKey = host.private;
     this.userPrivateKey = user.private;
     this.userPublicKey = user.public;

@@ -27,15 +27,17 @@ struct StoreData {
     settings: HashMap<String, Value>,
 }
 
-/// Cheap change detector for `config.json`: size plus modification time.
+/// Change detector for `config.json`: size plus a SHA-256 content digest.
 ///
-/// The app writes through an atomic rename, so a different signature always
-/// describes a complete file, never a half-written one. `None` means the file
+/// Size plus mtime is not enough: two edits can keep the same length and land
+/// in the same filesystem timestamp tick, which would keep a long-running
+/// reader on the old snapshot. The app writes through an atomic rename, so a
+/// different digest always describes a complete file. `None` means the file
 /// does not exist (fresh store, or deleted from outside the app).
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct FileSignature {
     len: u64,
-    modified: Option<std::time::SystemTime>,
+    digest: [u8; 32],
 }
 
 pub struct Store {
@@ -162,7 +164,7 @@ impl Store {
         commit_file(&self.path, next)?;
         *self.lock_data()? = next.clone();
         // Remember what we just wrote so the next `reload_if_changed` does not
-        // re-read our own commit. A failed stat only costs one redundant
+        // re-read our own commit. A failed read-back only costs one redundant
         // reload, so it must not turn a successful write into an error.
         *self.lock_signature()? = file_signature(&self.path).unwrap_or_default();
         Ok(())
@@ -179,8 +181,8 @@ impl Store {
     /// * `mutation` is taken first: a reload never interleaves with this
     ///   store's own `commit`, and the later data replacement is atomic for
     ///   readers.
-    /// * An unchanged signature (size + modification time) returns after one
-    ///   `stat`; the common case does not touch the file.
+    /// * An unchanged signature (size + SHA-256 of the contents) returns after one
+    ///   read+hash; the common case does not parse the JSON.
     /// * A deleted `config.json` means "no saved connections": the profile list
     ///   is cleared instead of resurrecting hosts the user removed. The app
     ///   itself only replaces the file through an atomic rename, so a deletion
@@ -880,15 +882,18 @@ fn restore_secrets(
 /// Signature of `config.json`, or `None` when it does not exist. A missing file
 /// is not an inspection error; any other failure is, because it prevents us from
 /// deciding whether the in-memory configuration is still current.
+///
+/// The file is small, so hashing it on every `store()` lookup is cheaper than
+/// ever serving a stale host and avoids the mtime-resolution trap entirely.
 fn file_signature(path: &Path) -> Result<Option<FileSignature>, String> {
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(Some(FileSignature {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(FileSignature {
+            len: bytes.len() as u64,
+            digest: Sha256::digest(&bytes).into(),
         })),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!(
-            "Could not inspect configuration {}: {error}",
+            "Could not read configuration {}: {error}",
             path.display()
         )),
     }

@@ -3127,7 +3127,7 @@ pub(crate) mod tests {
             .expect("the task id must arrive");
         let task_id = event["task"]["id"]
             .as_str()
-            .expect("task id must be reported")
+            .unwrap_or_else(|| panic!("task id must be reported; event={event}"))
             .to_string();
         // The viewer leaves while the command is still sleeping.
         drop(client);

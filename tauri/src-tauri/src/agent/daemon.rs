@@ -521,9 +521,10 @@ mod tests {
     fn explicit_data_dir_wins_over_the_environment() {
         let _env = crate::agent::tests::env_guard();
         let previous = std::env::var_os("SRS_DATA_DIR");
-        std::env::set_var("SRS_DATA_DIR", "C:/srs-env-data-dir");
-        let explicit = Path::new("D:/srs-explicit-data-dir");
-        let resolved = resolve_data_dir(Some(explicit)).expect("explicit dir must resolve");
+        let env_dir = std::env::temp_dir().join("srs-env-data-dir");
+        std::env::set_var("SRS_DATA_DIR", &env_dir);
+        let explicit = std::env::temp_dir().join("srs-explicit-data-dir");
+        let resolved = resolve_data_dir(Some(&explicit)).expect("explicit dir must resolve");
         assert_eq!(resolved, explicit);
         match previous {
             Some(value) => std::env::set_var("SRS_DATA_DIR", value),
@@ -535,9 +536,10 @@ mod tests {
     fn environment_overrides_the_platform_default() {
         let _env = crate::agent::tests::env_guard();
         let previous = std::env::var_os("SRS_DATA_DIR");
-        std::env::set_var("SRS_DATA_DIR", "C:/srs-env-data-dir");
+        let env_dir = std::env::temp_dir().join("srs-env-data-dir");
+        std::env::set_var("SRS_DATA_DIR", &env_dir);
         let resolved = resolve_data_dir(None).expect("env dir must resolve");
-        assert_eq!(resolved, Path::new("C:/srs-env-data-dir"));
+        assert_eq!(resolved, env_dir);
         match previous {
             Some(value) => std::env::set_var("SRS_DATA_DIR", value),
             None => std::env::remove_var("SRS_DATA_DIR"),
