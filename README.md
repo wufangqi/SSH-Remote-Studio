@@ -132,8 +132,8 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 98 项（含中转站）
-npm --prefix tauri test                  # renderer 98 + Rust 130 项（1 ignored）
+npm --prefix tauri run test:renderer     # renderer 102 项（含中转站）
+npm --prefix tauri test                  # renderer 102 + Rust 132 项（1 ignored）
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（76 项）
 npm --prefix tauri run smoke:transfer    # 中转站 fetch/send/冲突/取消/断线/清空（12 项）
 # 本机 PTY 真实 smoke（ignored，默认不跑；Windows 发布前手动执行）：
@@ -187,8 +187,8 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 检查 | 结果 |
 |---|---|
 | 契约测试 | 4/4 |
-| renderer 单元测试 | 98/98（含中转站面板/bridge） |
-| Rust 单元测试 | 130/130（staging + pinned MSVC；1 个真实 PTY smoke ignored） |
+| renderer 单元测试 | 102/102（含中转站面板/bridge） |
+| Rust 单元测试 | 132 项：131 passed + 1 ignored（staging + pinned MSVC；ignored 为真实 PTY smoke） |
 | 中转站 smoke | 12/12（fetch SHA、send 字节、冲突、取消、断线、清空） |
 | 真实 SSH/SFTP/PTY smoke | 76/76，`status: pass` |
 | 真实 WebView2 启动验收 | 108/108，`exceptions`/console error/`cdpErrors` 均为 0 |

@@ -179,9 +179,11 @@ fn encode_powershell(script: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Shell selection is local policy, never renderer input.
+/// Shell selection is local policy, never renderer input. The returned name is
+/// derived from the same builder that spawns the shell so follow never trusts
+/// an unrelated environment value.
 #[cfg(windows)]
-fn shell_command() -> CommandBuilder {
+fn shell_command() -> (CommandBuilder, String) {
     let mut command = CommandBuilder::new(powershell_path());
     command.arg("-NoLogo");
     // Load profiles explicitly (below) before installing the hook so a custom
@@ -194,17 +196,35 @@ fn shell_command() -> CommandBuilder {
     if let Some(home) = std::env::var_os("USERPROFILE") {
         command.cwd(home);
     }
-    command
+    (command, "powershell".to_string())
+}
+
+/// BASENAME of a shell path, lowercased and without a login-shell leading dash.
+#[cfg(any(unix, test))]
+fn shell_name_from(value: Option<&std::ffi::OsStr>) -> String {
+    value
+        .and_then(|value| std::path::Path::new(value).file_name())
+        .map(|name| {
+            name.to_string_lossy()
+                .trim_start_matches('-')
+                .to_ascii_lowercase()
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "sh".to_string())
 }
 
 #[cfg(unix)]
-fn shell_command() -> CommandBuilder {
+fn shell_command() -> (CommandBuilder, String) {
     let mut command = CommandBuilder::new_default_prog();
+    // `get_shell` applies portable-pty's own selection (executable $SHELL,
+    // otherwise the passwd entry), exactly like `spawn_command` does.
+    let shell = command.get_shell();
+    let name = shell_name_from(Some(std::ffi::OsStr::new(&shell)));
     if let Some(home) = std::env::var_os("HOME") {
         command.cwd(home);
     }
     command.env("TERM", "xterm-256color");
-    command
+    (command, name)
 }
 
 fn send_closed(handle: &LocalTerminalHandle, reason: &str, message: &str) {
@@ -310,6 +330,7 @@ struct LocalPty {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
+    shell: String,
 }
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -337,9 +358,10 @@ fn create_local_pty(cols: u32, rows: u32) -> Result<LocalPty, String> {
     let pair = pty_system
         .openpty(pty_size(cols, rows))
         .map_err(|error| terminal_error(format!("Could not open a local PTY: {error}")))?;
+    let (command, shell) = shell_command();
     let mut child = pair
         .slave
-        .spawn_command(shell_command())
+        .spawn_command(command)
         .map_err(|error| terminal_error(format!("Could not start the local shell: {error}")))?;
     // The slave must be dropped after spawn or the PTY never reports EOF.
     drop(pair.slave);
@@ -367,6 +389,7 @@ fn create_local_pty(cols: u32, rows: u32) -> Result<LocalPty, String> {
         reader,
         writer,
         child,
+        shell,
     })
 }
 
@@ -543,6 +566,7 @@ pub async fn local_terminal_open(
         reader,
         writer,
         mut child,
+        shell,
     } = match setup {
         Ok(Ok(pty)) => pty,
         Ok(Err(error)) => return Err(error),
@@ -665,6 +689,7 @@ pub async fn local_terminal_open(
         terminal_id,
         cols,
         rows,
+        shell: Some(shell),
     })
 }
 
@@ -812,6 +837,40 @@ mod tests {
 
     fn opening() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(false))
+    }
+
+    #[test]
+    fn shell_name_from_uses_the_shell_basename() {
+        use std::ffi::OsStr;
+        assert_eq!(shell_name_from(Some(OsStr::new("/bin/Zsh"))), "zsh");
+        assert_eq!(shell_name_from(Some(OsStr::new("/usr/local/bin/-bash"))), "bash");
+        assert_eq!(shell_name_from(Some(OsStr::new(""))), "sh");
+        #[cfg(windows)]
+        assert_eq!(shell_command().1, "powershell");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_name_comes_from_the_builder_that_spawns_it() {
+        use std::ffi::OsStr;
+        let (builder, name) = shell_command();
+        assert_eq!(
+            name,
+            shell_name_from(Some(OsStr::new(&builder.get_shell())))
+        );
+
+        let mut forced = CommandBuilder::new_default_prog();
+        forced.env("SHELL", "/bin/sh");
+        assert_eq!(
+            shell_name_from(Some(OsStr::new(&forced.get_shell()))),
+            "sh"
+        );
+
+        let mut fallback = CommandBuilder::new_default_prog();
+        fallback.env("SHELL", "/definitely/not/an/executable");
+        let selected = shell_name_from(Some(OsStr::new(&fallback.get_shell())));
+        assert!(!selected.is_empty());
+        assert_ne!(selected, "executable", "unexecutable $SHELL must not name the shell");
     }
 
     #[test]
@@ -1209,6 +1268,8 @@ mod tests {
             .expect("local terminal opens");
         assert!(open.terminal_id.starts_with(LOCAL_TERMINAL_PREFIX));
         assert_eq!((open.cols, open.rows), (100, 30));
+        #[cfg(windows)]
+        assert_eq!(open.shell.as_deref(), Some("powershell"));
 
         // PowerShell/PSReadLine may drop input written before it starts reading;
         // wait for the first PTY output (the terminal query) before typing.

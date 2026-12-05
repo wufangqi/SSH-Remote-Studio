@@ -81,6 +81,11 @@ pub struct TerminalOpenResult {
     pub terminal_id: String,
     pub cols: u32,
     pub rows: u32,
+    // Local shells expose their fixed backend-selected shell name so the
+    // renderer can decide whether OSC7 integration is available. SSH leaves it
+    // absent (the remote shell is detected through exec).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -558,6 +563,7 @@ pub async fn terminal_open(
         terminal_id,
         cols,
         rows,
+        shell: None,
     })
 }
 

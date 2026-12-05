@@ -200,7 +200,7 @@ App.terminal = {
     this.openActive(host);
     const pane = host.activeId ? this.panes.get(host.activeId) : null;
     if (pane && pane.term) setTimeout(() => this.fit(pane), 0);
-    if (pane && !this.isLocal(connectionId) && App.files && App.files.followTerminal) {
+    if (pane && App.files && App.files.followTerminal) {
       this.ensureIntegration(pane);
     }
     this.render();
@@ -474,6 +474,10 @@ App.terminal = {
       }
       pane.channels = { onData: result.onData, onControl: result.onControl };
       pane.backendId = result.terminalId;
+      pane.shell = result.shell || null;
+      // The Windows backend installs its OSC7 hook before the first prompt;
+      // this also covers reopening an existing local pane.
+      if (this.isLocal(host.connectionId) && pane.shell === 'powershell') pane.integration = true;
       if (pane.status === 'opening') pane.status = 'ready';
       pane.cols = result.cols || pane.cols;
       pane.rows = result.rows || pane.rows;
@@ -481,7 +485,7 @@ App.terminal = {
       this.render();
       this.fit(pane);
       this.focus(pane);
-      if (!this.isLocal(host.connectionId) && App.files && App.files.followTerminal) {
+      if (App.files && App.files.followTerminal) {
         this.ensureIntegration(pane);
       }
     } catch (error) {
@@ -632,17 +636,14 @@ App.terminal = {
     // differs (local supports Windows drive paths). The SSH shell integration
     // probe never runs for the local PTY.
     this.bindOsc7(pane);
-    if (!this.isLocal(pane.hostId)) {
-      this.bindFileLinks(pane);
-      this.bindIntegrationRetry(pane);
-    } else {
-      this.bindFileLinks(pane);
+    this.bindFileLinks(pane);
+    this.bindIntegrationRetry(pane);
+    if (this.isLocal(pane.hostId)) {
       const platform = (App.state.appInfo && App.state.appInfo.platform) || '';
-      if (platform && !/^win/i.test(platform)) {
-        // Unix/macOS local shells have no hook yet: say so instead of probing.
-        pane.followError = t('follow.unsupported');
-      } else {
-        // The backend hook installs integration before the first prompt.
+      if (platform && /^win/i.test(platform)) {
+        // The Windows backend installs its prompt hook before the first prompt.
+        // Unknown platform stays unintegrated until local_terminal_open reports
+        // the actual shell, so Unix is never mistaken for Windows.
         pane.integration = true;
       }
     }
@@ -745,13 +746,21 @@ App.terminal = {
   },
 
   async ensureIntegration(pane) {
-    if (!pane || this.isLocal(pane.hostId)) return;
+    if (!pane) return;
     if (!App.files || !App.files.followTerminal) return;
     if (pane.status !== 'ready' || !pane.backendId) return;
     if (pane.integration || pane.integrationPending) return;
     if (this.panes.get(pane.localId) !== pane) return;
     pane.integrationPending = true;
     try {
+      const local = this.isLocal(pane.hostId);
+      if (!pane.shell && local) {
+        // The backend reports the fixed local shell; never exec a local probe.
+        pane.followError = t('follow.unsupported');
+        pane.followDeferred = '';
+        this.renderFollow();
+        return;
+      }
       if (!pane.shell) pane.shell = await this.detectShell(pane.hostId);
       if (this.panes.get(pane.localId) !== pane || pane.status !== 'ready') return;
       if (pane.shell !== 'bash' && pane.shell !== 'zsh') {
@@ -1051,10 +1060,17 @@ App.terminal = {
     if (local && window.RemotePath.resolveLocal) {
       const platform = (App.state.appInfo && App.state.appInfo.platform) || '';
       const windows = /^win/i.test(platform);
-      const needsHome = value === '~' || value.startsWith('~/') || value.startsWith('~\\')
-        || !pane.remoteCwd;
+      const homeToken = value === '~' || value.startsWith('~/') || value.startsWith('~\\');
+      const absolute = value.startsWith('/')
+        || homeToken
+        || /^[A-Za-z]:[\\/]/.test(value);
+      // Relative local tokens need the shell cwd; never fall back to home.
+      if (!absolute && !pane.remoteCwd) {
+        if (App.toast) App.toast(t('follow.needCwd'), { type: 'warn', timeout: 3200 });
+        return null;
+      }
       let home = null;
-      if (needsHome) {
+      if (homeToken) {
         home = await this.homeFor(this.LOCAL_HOST);
         if (!this.hostActive(pane)) return null;
         if (!home) return null;
