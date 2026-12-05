@@ -9,10 +9,17 @@ const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'srs-tauri-medium-'));
 const stagedTauri = path.join(workspace, 'tauri');
 const excluded = new Set(['node_modules', 'target', 'logs', 'evidence', 'dist']);
 
+// Cargo target dirs staged elsewhere for Low-integrity builds (target-low-*)
+// are build output too; copying them makes the staging unusable.
+function isExcluded(entry) {
+  const name = path.basename(entry);
+  return excluded.has(name) || name.startsWith('target-');
+}
+
 function copyDirectory(source, destination) {
   fs.cpSync(source, destination, {
     recursive: true,
-    filter: (entry) => !excluded.has(path.basename(entry))
+    filter: (entry) => !isExcluded(entry)
       && path.relative(sourceRoot, entry) !== path.join('src-tauri', 'gen', 'schemas'),
   });
 }

@@ -64,6 +64,27 @@ const cargo = path.join(process.env.USERPROFILE, '.rustup', 'toolchains', toolch
 const cli = require.resolve('@tauri-apps/cli/tauri.js', {
   paths: [root],
 });
+// The `srs` sidecar ships inside the installer, so it must be built with the
+// same toolchain/target and staged into src-tauri/binaries before `tauri build`
+// resolves `bundle > externalBin` (release builds fail hard when it is absent).
+const agentCli = spawnSync(
+  process.execPath,
+  [
+    path.join(root, 'scripts', 'build-agent-cli.cjs'),
+    '--target',
+    target,
+    '--cargo',
+    cargo,
+    '--toolchain',
+    toolchain,
+  ],
+  { cwd: root, env: { ...process.env, RUSTUP_TOOLCHAIN: toolchain }, stdio: 'inherit' },
+);
+if (agentCli.error) throw agentCli.error;
+if (agentCli.status !== 0) process.exit(agentCli.status === null ? 1 : agentCli.status);
+const stagedSidecar = path.join(root, 'src-tauri', 'binaries', `srs-${target}.exe`);
+if (!fs.existsSync(stagedSidecar)) throw new Error(`Staged agent CLI not found: ${stagedSidecar}`);
+
 fs.rmSync(path.join(releaseDir, 'smoke.exe'), { force: true });
 const result = spawnSync(process.execPath, [cli, 'build', '--target', target, '--runner', cargo, '--bundles', 'nsis', '--ci'], {
   cwd: path.join(root, 'src-tauri'),
@@ -86,6 +107,21 @@ try {
   if (extracted.status !== 0) throw new Error(extracted.stdout + extracted.stderr);
   const payload = path.join(temp, `${binaryName}.exe`);
   if (!fs.existsSync(payload)) throw new Error(`NSIS payload EXE not found: ${payload}`);
+  // Tauri's Windows bundler rewrites PE metadata (timestamp/manifest), so the
+  // payload sidecar is not byte-identical to the staged input. Verify that it
+  // exists and actually executes instead of comparing bytes.
+  const payloadSidecar = path.join(temp, 'srs.exe');
+  if (!fs.existsSync(payloadSidecar)) throw new Error(`NSIS payload sidecar not found: ${payloadSidecar}`);
+  if (fs.statSync(payloadSidecar).size === 0) throw new Error('NSIS payload srs.exe is empty');
+  const sidecarProbe = spawnSync(payloadSidecar, ['--help'], { encoding: 'utf8' });
+  if (sidecarProbe.error) throw sidecarProbe.error;
+  if (sidecarProbe.status !== 0) {
+    throw new Error(`NSIS payload srs.exe --help failed: ${sidecarProbe.stdout || sidecarProbe.stderr}`);
+  }
+  if (!(sidecarProbe.stdout || '').includes('srs')) {
+    throw new Error('NSIS payload srs.exe does not look like the agent CLI');
+  }
+  const payloadSidecarBytes = fs.readFileSync(payloadSidecar);
   const canonicalBytes = fs.readFileSync(canonical);
   const payloadBytes = fs.readFileSync(payload);
   const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -93,8 +129,10 @@ try {
   const finalBytes = fs.readFileSync(canonical);
   if (!finalBytes.equals(fs.readFileSync(payload))) throw new Error('Canonical EXE still differs from NSIS payload');
   ensureMediumIntegrity(canonical);
+  ensureMediumIntegrity(stagedSidecar);
   ensureMediumIntegrity(installer);
   process.stdout.write(`Canonical EXE equals NSIS payload: ${sha256(finalBytes)}\n`);
+  process.stdout.write(`Sidecar srs.exe in NSIS payload: ${sha256(payloadSidecarBytes)}\n`);
   process.stdout.write(`Installer: ${installer}\n`);
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });

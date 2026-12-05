@@ -58,6 +58,9 @@ verbatim; quote the whole command in your own shell:
 `ssh exec` is tied to this process: exiting srs cancels the remote command.
 `task run` is a persistent task: it keeps running (and keeps writing its log)
 after srs exits, and `srs task status/logs` can still reach it.
+
+The installed app ships srs next to the app binary, and the app's local terminal
+puts that directory first on PATH: from there the command is just `srs`.
 ";
 
 const SSH_EXEC_HELP: &str = "\

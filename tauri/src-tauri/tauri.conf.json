@@ -32,6 +32,7 @@
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
       }
-    }
+    },
+    "externalBin": ["binaries/srs"]
   }
 }
