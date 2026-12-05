@@ -175,6 +175,93 @@
     }
   }
 
+  // Local `<input type=file>` staging for the transfer station. The backend
+  // owns the staging file and quota; this helper only slices the File into
+  // 1 MiB base64 chunks and reports bytes received.
+  async function stageLocalFile(file, options = {}) {
+    if (!file || typeof file.size !== 'number' || !Number.isFinite(file.size) || file.size < 0) {
+      throw coded('EINVAL', 'Staging requires a local file with a numeric size');
+    }
+    if (file.size > MAX_TRANSFER_BYTES) {
+      throw coded('ETOOLARGE', `File is ${file.size} bytes; the staging limit is ${MAX_TRANSFER_BYTES} bytes`, {
+        size: file.size,
+        maxBytes: MAX_TRANSFER_BYTES,
+      });
+    }
+    const { stagingId } = await invoke('transfer_stage_local_begin', {
+      name: file.name,
+      size: file.size,
+    });
+    const report = typeof options.onProgress === 'function' ? options.onProgress : null;
+    try {
+      let sent = 0;
+      while (sent < file.size) {
+        const end = Math.min(sent + UPLOAD_CHUNK_BYTES, file.size);
+        const buffer = await file.slice(sent, end).arrayBuffer();
+        const chunk = encodeBytes(new Uint8Array(buffer));
+        await invoke('transfer_stage_local_chunk', { stagingId, base64: chunk });
+        sent = end;
+        if (report) report(sent, file.size);
+      }
+      return await invoke('transfer_stage_local_finish', { stagingId });
+    } catch (error) {
+      try { await invoke('transfer_stage_local_abort', { stagingId }); } catch { /* best-effort */ }
+      throw error;
+    }
+  }
+
+  // Tauri event bridge. The frontend event API registers a callback and then
+  // asks the event plugin to route raw events to it. Existing renderer calls
+  // consume `event.payload`, so the adapter unwraps that envelope while leaving
+  // a payload-less event as-is.
+  function listenEvent(event, handler) {
+    const internals = window.__TAURI_INTERNALS__;
+    if (!internals || typeof internals.transformCallback !== 'function') return () => {};
+    let cancelled = false;
+    let eventId = null;
+    let callbackId = null;
+    try {
+      callbackId = internals.transformCallback((raw) => {
+        const payload = raw && typeof raw === 'object'
+          && Object.prototype.hasOwnProperty.call(raw, 'payload') ? raw.payload : raw;
+        try {
+          handler(payload);
+        } catch (error) {
+          // A throwing listener must not poison the event plugin callback.
+          setTimeout(() => { throw error; }, 0);
+        }
+      });
+    } catch {
+      return () => {};
+    }
+    invoke('plugin:event|listen', {
+      event,
+      target: { kind: 'Any' },
+      handler: callbackId,
+    }).then((id) => {
+      if (cancelled) {
+        try { internals.unregisterCallback(callbackId); } catch { /* ignore */ }
+        invoke('plugin:event|unlisten', { event, eventId: id }).catch(() => {});
+        return;
+      }
+      eventId = id;
+    }).catch(() => {
+      try { internals.unregisterCallback(callbackId); } catch { /* ignore */ }
+    });
+    return () => {
+      cancelled = true;
+      if (eventId === null) return;
+      try {
+        const plugin = window.__TAURI_EVENT_PLUGIN_INTERNALS__;
+        if (plugin && typeof plugin.unregisterListener === 'function') {
+          plugin.unregisterListener(event, eventId);
+        }
+      } catch { /* ignore */ }
+      invoke('plugin:event|unlisten', { event, eventId }).catch(() => {});
+      eventId = null;
+    };
+  }
+
   // Start one saved definition. forward_start is the single entry point for
   // local (-L), remote (-R) and dynamic (-D): it validates against the saved
   // definition (so an auto-port row keeps its configured 0) and returns the
@@ -400,6 +487,39 @@
         return { localPath: result.localPath, size: result.size, dir: dir.dir };
       },
     },
+    transfer: {
+      snapshot: () => invoke('transfer_snapshot'),
+      subscribe: async (onmessage) => {
+        const channel = new IpcChannel(onmessage);
+        try {
+          await invoke('transfer_subscribe', { channel });
+          return channel;
+        } catch (error) {
+          channel.cleanup();
+          throw error;
+        }
+      },
+      settingsGet: () => invoke('transfer_settings_get'),
+      settingsSet: (stationDir, quotaBytes) => invoke('transfer_settings_set', {
+        stationDir: stationDir ?? null,
+        quotaBytes: quotaBytes ?? null,
+      }),
+      addRemote: (connectionId, paths) => invoke('transfer_add_remote', { connectionId, paths }),
+      addLocalNative: (paths) => invoke('transfer_add_local_native', { paths }),
+      addLocalVirtual: (paths) => invoke('transfer_add_local_virtual', { paths }),
+      stageBegin: (name, size) => invoke('transfer_stage_local_begin', { name, size }),
+      stageChunk: (stagingId, base64) => invoke('transfer_stage_local_chunk', { stagingId, base64 }),
+      stageFinish: (stagingId) => invoke('transfer_stage_local_finish', { stagingId }),
+      stageAbort: (stagingId) => invoke('transfer_stage_local_abort', { stagingId }),
+      stageFile: stageLocalFile,
+      planSend: (connectionId, targetDir, entryIds) => invoke('transfer_plan_send', { connectionId, targetDir, entryIds }),
+      executeSend: (planId, decisions) => invoke('transfer_execute_send', { planId, decisions }),
+      cancelJob: (jobId) => invoke('transfer_cancel_job', { jobId }),
+      cancelBatch: (batchId) => invoke('transfer_cancel_batch', { batchId }),
+      retryFetch: (entryId) => invoke('transfer_retry_fetch', { entryId }),
+      removeEntry: (entryId) => invoke('transfer_remove_entry', { entryId }),
+      clear: (cancelRunning) => invoke('transfer_clear', { cancelRunning: !!cancelRunning }),
+    },
     exec: (id, command, opts = {}) => invoke('exec', { connectionId: id, command, timeoutMs: opts.timeoutMs, maxBytes: opts.maxBytes }),
     terminal: {
       open: openTerminal,
@@ -487,7 +607,7 @@
       setMini: (mini, pinned) => invoke('window_set_mini', { mini, pinned }),
       state: () => invoke('window_state'),
     },
-    on: () => () => {},
+    on: (event, handler) => listenEvent(event, handler),
   };
   window.api = Object.freeze(api);
 })();

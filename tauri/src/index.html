@@ -6,6 +6,7 @@
   <title>SSH Remote Studio</title>
   <link rel="stylesheet" href="vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="transfer.css" />
 </head>
 <body>
   <!-- Icon sprite: crisp inline SVG, themed via currentColor -->
@@ -47,6 +48,10 @@
     <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9 4.5v15" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
     <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.8 12s3.3-6 9.2-6 9.2 6 9.2 6-3.3 6-9.2 6-9.2-6-9.2-6Z" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="12" r="2.7" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M4 13.5 6.2 5A2 2 0 0 1 8.1 3.5h7.8A2 2 0 0 1 17.8 5L20 13.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M4 13.5h4l1.2 2h5.6l1.2-2h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M19.4 13.5a7.7 7.7 0 0 0 0-3l2-1.5-2-3.4-2.3 1a7.6 7.6 0 0 0-2.6-1.5L14.2 2h-4l-.3 3.1A7.6 7.6 0 0 0 7.3 6.6l-2.3-1-2 3.4 2 1.5a7.7 7.7 0 0 0 0 3l-2 1.5 2 3.4 2.3-1a7.6 7.6 0 0 0 2.6 1.5l.3 3.1h4l.3-3.1a7.6 7.6 0 0 0 2.6-1.5l2.3 1 2-3.4-2-1.5Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="18.5" cy="12" r="1.6" fill="currentColor"/></symbol>
+    <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="7" r="1.3" fill="currentColor"/><circle cx="15" cy="7" r="1.3" fill="currentColor"/><circle cx="9" cy="12" r="1.3" fill="currentColor"/><circle cx="15" cy="12" r="1.3" fill="currentColor"/><circle cx="9" cy="17" r="1.3" fill="currentColor"/><circle cx="15" cy="17" r="1.3" fill="currentColor"/></symbol>
   </svg>
 
   <div id="app">
@@ -132,6 +137,11 @@
           <button class="tab" data-tab="files"><svg class="ic"><use href="#i-folder"/></svg><span data-i18n="tab.files">文件</span></button>
           <button class="tab" data-tab="ports"><svg class="ic"><use href="#i-plug"/></svg><span data-i18n="tab.ports">端口转发</span><span id="port-count" class="badge" hidden>0</span></button>
           <div class="tabbar-right">
+            <button id="btn-transfer-toggle" class="ghost small transfer-toggle" aria-controls="transfer-panel" aria-expanded="true" data-i18n-title="transfer.toggleTitle" data-i18n-aria="transfer.toggleTitle">
+              <svg class="ic"><use href="#i-inbox"/></svg>
+              <span data-i18n="transfer.title">中转站</span>
+              <span id="transfer-count" class="badge transfer-count" hidden>0</span>
+            </button>
             <span id="conn-label" class="conn-label"></span>
             <span id="conn-state" class="state-dot"></span>
             <button id="btn-disconnect" class="ghost small"><svg class="ic"><use id="btn-disconnect-icon" href="#i-power"/></svg><span id="btn-disconnect-label" data-i18n="workspace.disconnect">断开</span></button>
@@ -158,6 +168,9 @@
             <button id="btn-download" class="ghost small" data-i18n-title="files.download.title"><svg class="ic"><use href="#i-download"/></svg><span data-i18n="files.download">下载</span></button>
             <button id="btn-rename" class="ghost small" data-i18n-title="files.rename.title"><svg class="ic"><use href="#i-tag"/></svg><span data-i18n="files.rename">改名</span></button>
             <button id="btn-delete" class="ghost small danger" data-i18n-title="files.delete.title"><svg class="ic"><use href="#i-trash"/></svg><span data-i18n="files.delete">删除</span></button>
+            <button id="btn-transfer-add" class="ghost small transfer-add" disabled data-i18n-title="transfer.add.selectedTitle" data-i18n-aria="transfer.add.selectedTitle">
+              <svg class="ic"><use href="#i-inbox"/></svg><span data-i18n="transfer.add.selected">加入中转站</span>
+            </button>
             <span class="follow-group">
               <span id="follow-state" class="follow-state" role="status" hidden></span>
               <label class="switch terminal-follow" data-i18n-title="follow.title">
@@ -262,7 +275,68 @@
         </section>
       </div>
     </main>
+
+    <div id="transfer-resizer" class="pane-resizer" role="separator" aria-orientation="vertical" data-i18n-title="transfer.resize"></div>
+    <aside id="transfer-panel" aria-label="文件中转站" data-i18n-aria="transfer.title">
+      <header class="transfer-head">
+        <div class="transfer-title-row">
+          <span class="transfer-mark"><svg class="ic"><use href="#i-inbox"/></svg></span>
+          <div class="transfer-title-block">
+            <div class="transfer-title" data-i18n="transfer.title">中转站</div>
+            <div class="transfer-title-meta">
+              <span id="transfer-stats" class="transfer-stats"></span>
+              <button id="transfer-add-local" class="link-btn transfer-add-local" type="button" data-i18n="transfer.addLocal">从本机添加</button>
+            </div>
+          </div>
+          <button id="transfer-settings" class="icon-btn" type="button" data-i18n-title="transfer.settings.title" data-i18n-aria="transfer.settings.title"><svg class="ic"><use href="#i-settings"/></svg></button>
+          <button id="transfer-collapse" class="icon-btn" type="button" aria-expanded="true" data-i18n-title="transfer.collapse" data-i18n-aria="transfer.collapse"><svg class="ic transfer-collapse-ic"><use href="#i-chev-r"/></svg></button>
+        </div>
+      </header>
+
+      <div id="transfer-init-warning" class="transfer-init-warning" hidden role="alert">
+        <svg class="ic"><use href="#i-alert"/></svg>
+        <div class="transfer-init-warning-text">
+          <div id="transfer-init-warning-title"></div>
+          <div id="transfer-init-warning-detail"></div>
+        </div>
+        <button id="transfer-init-fix" class="ghost small" type="button" data-i18n="transfer.settings.fix">检查设置</button>
+      </div>
+
+      <div id="transfer-body" class="transfer-body">
+        <div id="transfer-drop" class="transfer-drop" role="group" data-i18n-aria="transfer.drop.title">
+          <span class="transfer-drop-icon"><svg class="ic"><use href="#i-upload"/></svg></span>
+          <p class="transfer-drop-title" data-i18n="transfer.drop.title">把文件拖到这里暂存</p>
+          <p class="transfer-drop-sub" data-i18n="transfer.drop.sub">支持远端文件与本机文件</p>
+          <button id="transfer-add-local-empty" class="ghost small" type="button"><svg class="ic"><use href="#i-plus"/></svg><span data-i18n="transfer.addLocal">从本机添加</span></button>
+        </div>
+        <div id="transfer-compact-drop" class="transfer-compact-drop" role="group" data-i18n-aria="transfer.drop.compact" hidden>
+          <svg class="ic"><use href="#i-upload"/></svg>
+          <span data-i18n="transfer.drop.compact">拖入文件暂存</span>
+          <button id="transfer-add-local-compact" class="link-btn" type="button" data-i18n="transfer.addLocal">从本机添加</button>
+        </div>
+        <div id="transfer-staging" class="transfer-staging" aria-live="polite"></div>
+        <div id="transfer-list" class="transfer-list" role="list" aria-label="中转站条目"></div>
+      </div>
+
+      <footer class="transfer-foot">
+        <span class="transfer-retain"><svg class="ic"><use href="#i-shield"/></svg><span data-i18n="transfer.retain">默认保留 · 手动清空</span></span>
+        <button id="transfer-clear" class="ghost small danger" type="button" data-i18n-title="transfer.clearTitle" data-i18n-aria="transfer.clearTitle"><svg class="ic"><use href="#i-trash"/></svg><span data-i18n="transfer.clear">清空</span></button>
+      </footer>
+      <input id="transfer-file-input" type="file" multiple hidden aria-hidden="true" tabindex="-1" />
+    </aside>
   </div>
+
+  <div id="transfer-scrim" hidden></div>
+  <div id="transfer-drag-ghost" class="transfer-drag-ghost" hidden aria-hidden="true">
+    <svg class="ic"><use href="#i-inbox"/></svg>
+    <span id="transfer-drag-ghost-text"></span>
+    <span id="transfer-drag-ghost-count" class="transfer-drag-count"></span>
+  </div>
+  <div id="transfer-drop-label" class="transfer-drop-label" hidden aria-hidden="true">
+    <svg class="ic"><use href="#i-upload"/></svg>
+    <span id="transfer-drop-label-text"></span>
+  </div>
+  <div id="transfer-menu" class="transfer-menu" role="menu" hidden></div>
 
   <div id="statusbar">
     <span id="status-dot" class="status-dot"></span>
@@ -391,6 +465,8 @@
   <script src="remote-path.js"></script>
   <script src="connections.js"></script>
   <script src="files.js"></script>
+  <script src="transfer.js"></script>
+  <script src="transfer-drag.js"></script>
   <script src="ports.js"></script>
   <script src="terminal.js"></script>
   <script src="mini.js"></script>

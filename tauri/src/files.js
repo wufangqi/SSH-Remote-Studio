@@ -20,6 +20,10 @@ App.files = {
   _targetEpoch: 0,
   _uploadTarget: null,
   _cwdToken: 0,
+  // Multi-select for the transfer station. This is deliberately separate from
+  // App.state.selected (the editor's single open file).
+  _transferSelection: new Set(),
+  _transferAnchor: null,
   _followEpoch: 0,
   join(dir, name) { return dir.endsWith('/') ? dir + name : dir + '/' + name; },
   dirname(p) { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); },
@@ -106,6 +110,7 @@ App.files = {
     App.state.selected = null;
     App.state.selectedEntry = null;
     App.state.cwd = null;
+    this.clearTransferSelection();
     this.closeEditor();
     const tree = $('#tree');
     if (tree) {
@@ -123,6 +128,130 @@ App.files = {
     App.state.selected = null;
     App.state.selectedEntry = null;
     $all('.tree-node.selected').forEach((node) => node.classList.remove('selected'));
+  },
+
+  // ---- transfer-station multi-select ----
+  visibleSelectableRows() {
+    return $all('#tree .tree-node')
+      .filter((row) => row.dataset && row.dataset.kind && row.dataset.kind !== 'dir')
+      .filter((row) => !row.closest || !row.closest('ul[hidden]'));
+  },
+
+  rowToEntry(row) {
+    if (!row || !row.dataset) return null;
+    return {
+      path: row.dataset.path || '',
+      name: row.dataset.name || '',
+      size: Number(row.dataset.size) || 0,
+      type: row.dataset.kind || 'file',
+    };
+  },
+
+  selectedEntries() {
+    const id = this.targetId();
+    if (!this.isTargetAlive(id)) return [];
+    const entries = [];
+    for (const row of $all('#tree .tree-node')) {
+      if (!row.dataset || !this._transferSelection.has(row.dataset.path)) continue;
+      if (row.dataset.kind === 'dir') continue;
+      entries.push(this.rowToEntry(row));
+    }
+    return entries;
+  },
+
+  entriesForDrag(row) {
+    if (!row || !row.dataset) return null;
+    if (row.dataset.kind === 'dir') return { kind: 'dir', entries: [] };
+    const path = row.dataset.path;
+    if (this._transferSelection.has(path) && this._transferSelection.size > 1) {
+      const selected = this.selectedEntries();
+      const byPath = new Map(selected.map((entry) => [entry.path, entry]));
+      const ordered = this.visibleSelectableRows()
+        .filter((r) => this._transferSelection.has(r.dataset.path))
+        .map((r) => byPath.get(r.dataset.path))
+        .filter(Boolean);
+      return { kind: 'file', entries: ordered.length ? ordered : selected };
+    }
+    const one = this.rowToEntry(row);
+    return one ? { kind: 'file', entries: [one] } : null;
+  },
+
+  clearTransferSelection() {
+    this._transferSelection.clear();
+    this._transferAnchor = null;
+    this.syncTransferSelection();
+  },
+
+  setSingleTransferSelection(entry) {
+    if (!entry || entry.type === 'dir') return;
+    this._transferSelection.clear();
+    this._transferSelection.add(entry.path);
+    this._transferAnchor = entry.path;
+    this.syncTransferSelection();
+  },
+
+  toggleTransferSelection(entry) {
+    if (!entry || entry.type === 'dir') return;
+    if (this._transferSelection.has(entry.path)) this._transferSelection.delete(entry.path);
+    else this._transferSelection.add(entry.path);
+    this._transferAnchor = entry.path;
+    this.syncTransferSelection();
+  },
+
+  multiClick(entry, { shift = false, ctrl = false } = {}) {
+    if (!entry || entry.type === 'dir') return;
+    if (shift && this._transferAnchor) {
+      const paths = this.visibleSelectableRows().map((row) => row.dataset.path);
+      const from = paths.indexOf(this._transferAnchor);
+      const to = paths.indexOf(entry.path);
+      if (from >= 0 && to >= 0) {
+        const [start, end] = from < to ? [from, to] : [to, from];
+        for (let index = start; index <= end; index += 1) this._transferSelection.add(paths[index]);
+      } else {
+        this._transferSelection.add(entry.path);
+      }
+    } else if (ctrl) {
+      this.toggleTransferSelection(entry);
+      return;
+    } else {
+      this._transferSelection.clear();
+      this._transferSelection.add(entry.path);
+    }
+    this._transferAnchor = entry.path;
+    this.syncTransferSelection();
+  },
+
+  onTransferCheckbox(entry, checked) {
+    if (!entry || entry.type === 'dir') return;
+    if (checked) this._transferSelection.add(entry.path);
+    else this._transferSelection.delete(entry.path);
+    this._transferAnchor = entry.path;
+    this.syncTransferSelection();
+  },
+
+  syncTransferSelection() {
+    for (const row of $all('#tree .tree-node')) {
+      if (!row.dataset) continue;
+      const on = this._transferSelection.has(row.dataset.path);
+      row.classList.toggle('multi-selected', on);
+      const box = row.querySelector && row.querySelector('.tree-check input');
+      if (box) box.checked = on;
+    }
+    this.updateTransferButton();
+  },
+
+  updateTransferButton() {
+    const button = $('#btn-transfer-add');
+    if (!button) return;
+    const count = this._transferSelection.size;
+    button.disabled = count === 0;
+    const label = button.querySelector && button.querySelector('span');
+    if (label) {
+      label.textContent = count ? t('transfer.add.selectedCount', { n: count })
+        : t('transfer.add.selected');
+    }
+    button.title = t('transfer.add.selectedTitle');
+    if (button.setAttribute) button.setAttribute('aria-label', button.title);
   },
 
   // Snapshot before the first await/picker. All toolbar operations use the
@@ -703,6 +832,7 @@ App.files = {
     // path box pointing at the previous host/directory. The success branch
     // writes it again after the listing lands.
     this._treeTargetId = null;
+    this.clearTransferSelection();
     this.setPathInput(cwd);
     const tree = $('#tree');
     if (!tree) return false;
@@ -740,7 +870,26 @@ App.files = {
     const iconNode = el('span', { class: 'ticon ' + iconCls }, icon(isDir ? 'folder' : entry.type === 'symlink' ? 'link' : 'file'));
     const name = el('span', { class: 'tname', title: this.displayPathFor(id, entry.path) }, entry.name);
     const size = el('span', { class: 'tsize' }, isDir ? '' : fmtBytes(entry.size));
-    const row = el('div', { class: 'tree-node', 'data-path': entry.path }, twisty, iconNode, name, size);
+    const selected = !isDir && this._transferSelection.has(entry.path);
+    const row = el('div', {
+      class: 'tree-node' + (selected ? ' multi-selected' : ''),
+      'data-path': entry.path,
+      'data-kind': entry.type,
+      'data-name': entry.name,
+      'data-size': String(entry.size || 0),
+    }, twisty, iconNode, name, size);
+    if (isDir) {
+      row.insertBefore(el('span', { class: 'tree-check-spacer', 'aria-hidden': 'true' }), twisty);
+    } else {
+      const checkbox = el('input', { type: 'checkbox', 'aria-label': entry.name });
+      checkbox.checked = selected;
+      const label = el('label', { class: 'tree-check' }, checkbox);
+      label.addEventListener('click', (e) => e.stopPropagation());
+      row.insertBefore(label, twisty);
+      checkbox.addEventListener('change', () => {
+        this.onTransferCheckbox(entry, checkbox.checked);
+      });
+    }
     const li = el('li', {}, row);
 
     if (isDir) {
@@ -784,12 +933,21 @@ App.files = {
       row._setExpanded = setExpanded;
       row.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (e.target && e.target.closest && e.target.closest('.tree-check')) return;
+        this.clearTransferSelection();
         this.select(entry, row);
         await setExpanded(!state.expanded);
       });
     } else {
       row.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (e.target && e.target.closest && e.target.closest('.tree-check')) return;
+        if (e.ctrlKey || e.metaKey || e.shiftKey) {
+          e.preventDefault();
+          this.multiClick(entry, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey });
+          return;
+        }
+        this.setSingleTransferSelection(entry);
         this.select(entry, row);
         this.openFile(entry);
       });

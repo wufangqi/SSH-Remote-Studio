@@ -473,6 +473,9 @@ pub struct AppState {
     // Serializes connection/tunnel registration and removal so a tunnel cannot
     // be registered after its connection has been disconnected.
     pub lifecycle: Mutex<()>,
+    // Local transfer station. Optional so unit tests/smoke helpers that build
+    // a bare AppState still work; commands report an error when it is absent.
+    pub transfer: StdMutex<Option<Arc<crate::transfer::TransferManager>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -782,7 +785,7 @@ pub async fn exec(
     })
 }
 
-async fn connection(
+pub(crate) async fn connection(
     state: &AppState,
     id: &str,
 ) -> Result<(Arc<Mutex<client::Handle<ClientHandler>>>, Arc<SftpSession>), String> {
@@ -2065,6 +2068,17 @@ pub async fn ssh_disconnect(state: &AppState, connection_id: String) -> Result<(
         }
         (removed_tunnels, removed_remotes, connection)
     };
+
+    // Fail queued/running transfers that targeted this host without touching
+    // the cached copies. A reconnect never resumes them automatically.
+    let transfer = state
+        .transfer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(manager) = transfer {
+        manager.on_connection_closed(&connection_id);
+    }
 
     // Terminals are closed *after* the connection entry is removed: an open
     // that registered after this point can no longer revalidate the same SSH

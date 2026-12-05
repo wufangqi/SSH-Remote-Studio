@@ -175,7 +175,7 @@ fn normalize_virtual(raw: &str) -> Result<String, String> {
     }
 }
 
-fn virtual_to_native(raw: &str) -> Result<(String, PathBuf), String> {
+pub(crate) fn virtual_to_native(raw: &str) -> Result<(String, PathBuf), String> {
     let normalized = normalize_virtual(raw)?;
     #[cfg(windows)]
     {
@@ -347,7 +347,7 @@ fn mutable_target(raw: &str) -> Result<(String, PathBuf), String> {
 
 // ---------- metadata / links ----------
 
-fn is_link_like(metadata: &Metadata) -> bool {
+pub(crate) fn is_link_like(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

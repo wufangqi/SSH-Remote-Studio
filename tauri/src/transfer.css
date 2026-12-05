@@ -1,0 +1,407 @@
+/* ============================================================
+   File transfer station — panel, cards, drag affordances, dialogs
+   Reuses the midnight theme tokens from styles.css.
+   ============================================================ */
+
+:root { --transfer-w: 320px; }
+#transfer-panel {
+  width: var(--transfer-w);
+  flex: 0 0 var(--transfer-w);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-soft);
+  border-left: 1px solid var(--border);
+  position: relative;
+  z-index: 4;
+}
+#transfer-panel.collapsed { display: none; }
+#transfer-resizer { flex: 0 0 5px; }
+#transfer-resizer[hidden] { display: none; }
+
+.transfer-toggle.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); background: var(--accent-soft); }
+.transfer-toggle .badge { background: var(--surface-3); color: var(--fg-muted); }
+.transfer-toggle.active .badge { background: var(--accent); color: var(--accent-fg); }
+.transfer-count[hidden] { display: none; }
+
+/* ---------- header ---------- */
+.transfer-head {
+  flex: 0 0 auto;
+  padding: 9px 8px 8px 11px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.transfer-title-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.transfer-mark {
+  width: 29px; height: 29px; flex-shrink: 0; border-radius: 9px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--accent); background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.transfer-mark .ic { width: 17px; height: 17px; }
+.transfer-title-block { flex: 1; min-width: 0; }
+.transfer-title { font-size: 12.5px; font-weight: 750; letter-spacing: .2px; white-space: nowrap; }
+.transfer-title-meta { display: flex; align-items: center; gap: 6px; min-width: 0; margin-top: 1px; }
+.transfer-stats {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); font-size: 10px; color: var(--fg-muted);
+}
+.transfer-add-local { flex-shrink: 0; font-size: 10px; padding: 0 1px; }
+.link-btn {
+  border: none; background: transparent; color: var(--accent);
+  font-size: 11.5px; padding: 1px 3px; border-radius: 4px; cursor: pointer;
+}
+.link-btn:hover { text-decoration: underline; }
+.transfer-head .icon-btn { width: 25px; height: 25px; }
+.transfer-head .icon-btn .ic { width: 15px; height: 15px; }
+.transfer-collapse-ic { transition: transform .15s; }
+#transfer-collapse[aria-expanded="false"] .transfer-collapse-ic { transform: rotate(180deg); }
+
+/* ---------- startup fallback warning ---------- */
+.transfer-init-warning {
+  flex: 0 0 auto;
+  display: flex; align-items: flex-start; gap: 7px;
+  margin: 0 8px; padding: 8px 9px;
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--warn) 7%, var(--surface));
+  color: var(--warn);
+  font-size: 10.5px; line-height: 1.45;
+}
+.transfer-init-warning[hidden] { display: none; }
+.transfer-init-warning .ic { width: 14px; height: 14px; flex: 0 0 auto; margin-top: 1px; }
+.transfer-init-warning-text { flex: 1; min-width: 0; }
+.transfer-init-warning-text > div:first-child { font-weight: 700; color: var(--fg); }
+.transfer-init-warning-text > div + div { margin-top: 2px; overflow-wrap: anywhere; }
+.transfer-init-warning .ghost { flex: 0 0 auto; font-size: 10px; padding: 1px 5px; }
+
+/* ---------- body / drop zones ---------- */
+.transfer-body {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 9px; display: flex; flex-direction: column; gap: 8px;
+}
+.transfer-drop {
+  border: 1px dashed var(--border); border-radius: 10px;
+  padding: 22px 11px 17px; text-align: center; color: var(--fg-muted);
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
+  transition: border-color .13s, background .13s, color .13s, box-shadow .13s;
+}
+.transfer-drop:hover { border-color: var(--thumb); }
+.transfer-drop.drag-over {
+  border-color: var(--accent); color: var(--fg); background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.transfer-drop-icon {
+  width: 37px; height: 37px; margin: 0 auto 8px; border-radius: 11px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--surface-3); color: var(--accent);
+}
+.transfer-drop-icon .ic { width: 19px; height: 19px; }
+.transfer-drop-title { margin: 0 0 3px; font-size: 12px; font-weight: 650; color: var(--fg); }
+.transfer-drop-sub { margin: 0 0 11px; font-size: 10.5px; color: var(--fg-dim); }
+.transfer-drop .ghost.small { background: var(--surface-2); }
+.transfer-compact-drop {
+  display: flex; align-items: center; gap: 7px; min-height: 30px;
+  padding: 6px 9px; border: 1px dashed var(--border); border-radius: 8px;
+  color: var(--fg-dim); font-size: 10.5px;
+  background: color-mix(in srgb, var(--surface) 45%, transparent);
+  transition: border-color .13s, background .13s, color .13s;
+}
+.transfer-compact-drop .ic { width: 13px; height: 13px; color: var(--accent); }
+.transfer-compact-drop span { flex: 1; min-width: 0; }
+.transfer-compact-drop.drag-over { border-color: var(--accent); background: var(--accent-soft); color: var(--fg); }
+.transfer-compact-drop[hidden] { display: none; }
+
+/* ---------- staging rows ---------- */
+.transfer-staging { display: flex; flex-direction: column; gap: 5px; }
+.transfer-staging:empty { display: none; }
+.transfer-stage-row {
+  display: flex; align-items: center; gap: 7px;
+  padding: 6px 8px; border: 1px solid var(--border-soft);
+  border-radius: 7px; background: var(--surface); font-size: 10.5px;
+}
+.transfer-stage-row .ic { width: 13px; height: 13px; color: var(--accent); flex-shrink: 0; }
+.transfer-stage-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); }
+.transfer-stage-row progress { flex: 0 0 80px; width: 80px; height: 5px; accent-color: var(--accent); }
+
+/* ---------- entry cards ---------- */
+.transfer-list { display: flex; flex-direction: column; gap: 7px; }
+.transfer-card {
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); padding: 8px 8px 7px;
+  position: relative; transition: border-color .13s, background .13s, box-shadow .13s, opacity .13s;
+}
+.transfer-card:hover { border-color: var(--thumb); }
+.transfer-card.selected {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.transfer-card.failed { border-color: color-mix(in srgb, var(--danger) 48%, var(--border)); }
+.transfer-card.dragging { opacity: .45; }
+.transfer-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.transfer-card-top { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.transfer-check { display: inline-flex; align-items: center; padding-top: 6px; flex-shrink: 0; }
+.transfer-check input,
+.tree-node .tree-check input,
+.transfer-apply-all input { accent-color: var(--accent); width: 13px; height: 13px; margin: 0; }
+.transfer-file-icon {
+  width: 26px; height: 26px; flex-shrink: 0; border-radius: 7px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--surface-3); color: var(--fg-muted); margin-top: 1px;
+}
+.transfer-file-icon .ic { width: 15px; height: 15px; }
+.transfer-card-title { flex: 1; min-width: 0; }
+.transfer-card-name {
+  font-size: 11.8px; font-weight: 650; line-height: 1.4;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.transfer-card-sub {
+  font-family: var(--mono); font-size: 9.3px; color: var(--fg-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px;
+}
+.transfer-card-more { flex-shrink: 0; width: 21px; height: 21px; margin: -2px -3px 0 0; }
+.transfer-card-more .ic { width: 13px; height: 13px; }
+.transfer-card-meta {
+  display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+  margin: 5px 0 0 52px; min-width: 0;
+}
+.transfer-src {
+  font-family: var(--mono); font-size: 9px; font-weight: 700; line-height: 1.5;
+  border-radius: 5px; padding: 0 5px; border: 1px solid transparent;
+  max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.transfer-src.remote { color: var(--info); background: color-mix(in srgb, var(--info) 12%, transparent); border-color: color-mix(in srgb, var(--info) 30%, transparent); }
+.transfer-src.local { color: var(--warn); background: color-mix(in srgb, var(--warn) 11%, transparent); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
+.transfer-src.staged { color: var(--violet); background: color-mix(in srgb, var(--violet) 11%, transparent); border-color: color-mix(in srgb, var(--violet) 30%, transparent); }
+.transfer-meta-text { font-family: var(--mono); font-size: 9.2px; color: var(--fg-dim); white-space: nowrap; }
+.transfer-targets { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; margin-left: auto; }
+.transfer-target {
+  display: inline-flex; align-items: center; gap: 2px;
+  font-family: var(--mono); font-size: 9px; font-weight: 700;
+  border-radius: 5px; padding: 0 5px; border: 1px solid transparent; white-space: nowrap;
+  max-width: 110px; overflow: hidden; text-overflow: ellipsis;
+}
+.transfer-target.done { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); border-color: color-mix(in srgb, var(--ok) 30%, transparent); }
+.transfer-target.busy { color: var(--info); background: color-mix(in srgb, var(--info) 12%, transparent); border-color: color-mix(in srgb, var(--info) 32%, transparent); }
+.transfer-target.fail { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); border-color: color-mix(in srgb, var(--danger) 32%, transparent); }
+.transfer-target.none { color: var(--fg-dim); border-color: var(--border-soft); }
+.transfer-card-status { display: flex; align-items: center; gap: 6px; margin: 4px 0 0 52px; min-height: 16px; }
+.transfer-status-text {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); font-size: 10px; color: var(--fg-muted);
+}
+.transfer-status-text.busy { color: var(--info); }
+.transfer-status-text.ok { color: var(--ok); }
+.transfer-status-text.err { color: var(--danger); }
+.transfer-progress {
+  display: block; width: calc(100% - 52px); height: 5px; margin: 5px 0 2px 52px;
+  accent-color: var(--accent);
+}
+.transfer-progress[hidden] { display: none; }
+.transfer-card-error {
+  display: flex; align-items: flex-start; gap: 5px; margin: 4px 0 0 52px;
+  color: var(--danger); font-size: 10px; line-height: 1.5;
+}
+.transfer-card-error .ic { width: 12px; height: 12px; flex-shrink: 0; margin-top: 1px; }
+.transfer-card-error span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.transfer-card-error[hidden] { display: none; }
+.transfer-card-error .ghost.small { flex-shrink: 0; padding: 2px 6px; font-size: 10px; }
+
+/* ---------- footer ---------- */
+.transfer-foot {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 7px;
+  padding: 6px 9px; border-top: 1px solid var(--border);
+  background: var(--surface); font-size: 10px; color: var(--fg-dim);
+}
+.transfer-retain { flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); }
+.transfer-retain .ic { width: 12px; height: 12px; color: var(--fg-dim); }
+.transfer-foot .ghost.small { padding: 3px 7px; font-size: 10.5px; flex-shrink: 0; }
+.transfer-foot .ghost.small .ic { width: 12px; height: 12px; }
+
+/* ---------- files tree multi-select / drop targets ---------- */
+.tree-node .tree-check { width: 16px; flex: 0 0 16px; display: inline-flex; align-items: center; justify-content: center; }
+.tree-node .tree-check-spacer { width: 16px; flex: 0 0 16px; }
+.tree-node.multi-selected {
+  background: color-mix(in srgb, var(--accent) 12%, var(--active));
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.tree-node.multi-selected .tname { color: var(--fg); }
+.tree-node.transfer-drop-hot {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent), inset 2px 0 0 var(--accent);
+}
+.tree-node.transfer-drop-disabled {
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 55%, transparent);
+}
+#tree-pane.transfer-drop-cwd {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-soft));
+}
+#btn-transfer-add:not(:disabled) { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 36%, var(--border)); }
+#btn-transfer-add:not(:disabled) .ic { color: var(--accent); }
+#btn-transfer-add:not(:disabled):hover { background: var(--accent-soft); }
+
+/* ---------- floating drag affordances / menu ---------- */
+.transfer-drag-ghost,
+.transfer-drop-label {
+  position: fixed; left: 0; top: 0; z-index: 300; pointer-events: none;
+  display: inline-flex; align-items: center; gap: 5px;
+  background: var(--surface-2); border: 1px solid var(--accent);
+  color: var(--fg); font-family: var(--mono); font-size: 10.5px;
+  padding: 4px 9px; border-radius: 20px; box-shadow: var(--shadow-sm);
+  white-space: nowrap; max-width: 340px;
+}
+.transfer-drag-ghost .ic,
+.transfer-drop-label .ic { width: 12px; height: 12px; color: var(--accent); }
+.transfer-drag-ghost .transfer-drag-count {
+  min-width: 15px; text-align: center; border-radius: 8px; padding: 0 4px;
+  background: var(--accent); color: var(--accent-fg); font-weight: 700;
+}
+.transfer-drop-label.warn { border-color: var(--warn); color: var(--warn); }
+.transfer-drop-label.warn .ic { color: var(--warn); }
+.transfer-drop-label span { overflow: hidden; text-overflow: ellipsis; }
+.transfer-menu {
+  position: fixed; z-index: 130; min-width: 178px; max-width: 250px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 9px; box-shadow: var(--shadow); padding: 5px;
+  animation: transfer-pop .13s ease;
+}
+.transfer-menu[hidden] { display: none; }
+.transfer-menu-head {
+  padding: 5px 8px 6px; font-family: var(--mono); font-size: 9.5px;
+  color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.transfer-menu-item {
+  display: flex; align-items: center; gap: 7px; width: 100%;
+  background: transparent; border: none; border-radius: 6px;
+  padding: 7px 8px; color: var(--fg); font-size: 11.5px; text-align: left;
+}
+.transfer-menu-item .ic { width: 14px; height: 14px; color: var(--fg-muted); }
+.transfer-menu-item:hover { background: var(--hover); }
+.transfer-menu-item.danger { color: var(--danger); }
+.transfer-menu-item.danger .ic { color: var(--danger); }
+.transfer-menu-item.danger:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.transfer-menu-sep { height: 1px; background: var(--border-soft); margin: 4px; }
+@keyframes transfer-pop { from { opacity: 0; transform: translateY(-4px) scale(.97); } }
+
+body.transfer-dragging { cursor: grabbing; }
+body.transfer-dragging .tree-node,
+body.transfer-dragging .transfer-card { cursor: grabbing; }
+
+/* ---------- settings / conflict dialogs ---------- */
+.transfer-settings-section { margin-bottom: 14px; }
+.transfer-settings-section:last-child { margin-bottom: 2px; }
+.transfer-settings-title {
+  margin-bottom: 7px; font-size: 10px; font-weight: 700;
+  letter-spacing: 1px; text-transform: uppercase; color: var(--fg-dim);
+}
+.transfer-warn {
+  display: flex; align-items: flex-start; gap: 7px;
+  padding: 8px 10px; border-radius: 8px; line-height: 1.55;
+  font-size: 10.5px; color: var(--warn);
+  border: 1px solid color-mix(in srgb, var(--warn) 30%, var(--border));
+  background: color-mix(in srgb, var(--warn) 7%, var(--surface));
+}
+.transfer-warn .ic { width: 14px; height: 14px; flex-shrink: 0; margin-top: 1px; }
+.transfer-warning-error { color: var(--fg-muted); font-family: var(--mono); font-size: 9.5px; overflow-wrap: anywhere; }
+.transfer-usage { margin-top: 5px; font-family: var(--mono); font-size: 10px; color: var(--fg-dim); }
+.transfer-danger-zone {
+  border: 1px solid color-mix(in srgb, var(--danger) 26%, var(--border));
+  border-radius: 9px; padding: 9px 11px;
+  background: color-mix(in srgb, var(--danger) 4%, var(--surface));
+}
+.transfer-danger-row { display: flex; align-items: center; gap: 8px; }
+.transfer-danger-note { flex: 1; min-width: 0; font-size: 10.5px; color: var(--fg-muted); line-height: 1.5; }
+
+.transfer-conflict-grid {
+  display: grid; grid-template-columns: 54px 1fr; gap: 5px 9px;
+  padding: 9px 11px; margin: 0 0 11px;
+  background: var(--bg); border: 1px solid var(--border-soft); border-radius: 8px;
+  font-size: 10.5px;
+}
+.transfer-conflict-grid dt { color: var(--fg-dim); }
+.transfer-conflict-grid dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+.transfer-note {
+  display: flex; align-items: flex-start; gap: 7px;
+  padding: 7px 9px; margin-bottom: 11px; border-radius: 8px;
+  font-size: 10.5px; line-height: 1.55; color: var(--warn);
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+}
+.transfer-note .ic { width: 13px; height: 13px; flex-shrink: 0; margin-top: 1px; }
+.transfer-choice-list { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+.transfer-choice {
+  display: flex; align-items: flex-start; gap: 7px;
+  padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px;
+  cursor: pointer; transition: border-color .13s, background .13s;
+}
+.transfer-choice:hover { border-color: var(--thumb); }
+.transfer-choice.checked { border-color: var(--accent); background: var(--accent-soft); }
+.transfer-choice.disabled { opacity: .48; cursor: not-allowed; }
+.transfer-choice input { accent-color: var(--accent); margin: 2px 0 0; flex-shrink: 0; }
+.transfer-choice-body { flex: 1; min-width: 0; }
+.transfer-choice-title { font-size: 11.5px; font-weight: 650; color: var(--fg); }
+.transfer-choice-desc { margin-top: 1px; font-size: 10px; color: var(--fg-muted); line-height: 1.45; }
+.transfer-rename-wrap { margin: 6px 0 0 21px; }
+.transfer-rename-wrap input {
+  width: 100%; padding: 5px 8px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+  font-family: var(--mono); font-size: 11px;
+}
+.transfer-rename-wrap input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.transfer-rename-wrap[hidden] { display: none; }
+.transfer-apply-all { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--fg-muted); cursor: pointer; }
+
+/* ---------- narrow drawer ---------- */
+#transfer-scrim {
+  position: fixed; inset: 0 0 var(--statusbar-h);
+  z-index: 70; background: var(--scrim); backdrop-filter: blur(1px);
+  animation: transfer-fade .15s ease;
+}
+#transfer-scrim[hidden] { display: none; }
+@keyframes transfer-fade { from { opacity: 0; } }
+@media (max-width: 1099px) {
+  body.transfer-drawer #transfer-panel {
+    position: fixed; top: 0; bottom: var(--statusbar-h); right: 0;
+    width: min(var(--transfer-w), calc(100vw - 48px));
+    flex-basis: auto; z-index: 80; box-shadow: var(--shadow);
+    transform: translateX(102%); transition: transform .2s cubic-bezier(.2, .8, .3, 1);
+  }
+  body.transfer-drawer #transfer-panel.open { transform: translateX(0); }
+  body.transfer-drawer #transfer-panel.collapsed { display: flex; }
+  #transfer-resizer { display: none; }
+  body.transfer-drawer-open #toasts { right: calc(min(var(--transfer-w), calc(100vw - 48px)) + 16px); }
+  body.transfer-drawer-open .transfer-toast { max-width: 280px; }
+}
+@media (min-width: 1100px) {
+  body.transfer-panel-open #toasts { right: calc(var(--transfer-w) + 16px); }
+}
+@media (max-width: 1800px) {
+  #files-toolbar .transfer-add span { display: none; }
+  #files-toolbar .transfer-add { padding: 4px 7px; }
+}
+@media (max-width: 1280px) {
+  .transfer-toggle span:not(.badge) { display: none; }
+}
+/* The panel consumes 280–520px; at medium widths keep the existing toolbar
+   one row by turning its secondary actions into their titled icon buttons. */
+@media (max-width: 1450px) {
+  body.transfer-panel-open #files-toolbar > .ghost.small span { display: none; }
+  body.transfer-panel-open #files-toolbar > .ghost.small { padding: 4px 7px; }
+}
+#files-toolbar .transfer-add span { white-space: nowrap; }
+@media (max-width: 1100px) {
+  .transfer-toggle { padding: 4px 8px; }
+}
+@media (max-width: 900px) {
+  .transfer-toggle { padding: 4px 7px; }
+}
+/* Mini mode hides the workspace; its drawer/drag layers must not outlive it. */
+body.mini #toasts { right: 16px; }
+body.mini #transfer-scrim,
+body.mini #transfer-menu,
+body.mini #transfer-drag-ghost,
+body.mini #transfer-drop-label { display: none; }

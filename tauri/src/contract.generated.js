@@ -342,6 +342,118 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
+      "name": "transfer_snapshot",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_subscribe",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_settings_get",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_settings_set",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_add_remote",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_add_local_native",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_add_local_virtual",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_stage_local_begin",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": [
+        "base64"
+      ]
+    },
+    {
+      "name": "transfer_stage_local_chunk",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": [
+        "base64"
+      ]
+    },
+    {
+      "name": "transfer_stage_local_finish",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_stage_local_abort",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_plan_send",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_execute_send",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_cancel_job",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_cancel_batch",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_retry_fetch",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_remove_entry",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "transfer_clear",
+      "domain": "transfer",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
       "name": "tunnel_start",
       "domain": "forward",
       "status": "implemented",
@@ -453,13 +565,18 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "EACCES",
       "ENOENT",
       "EINVAL",
+      "ESIZE",
+      "EIO",
       "exec",
       "terminal",
       "ETIMEDOUT",
       "forward",
       "cancelled",
       "internal",
-      "localfs"
+      "localfs",
+      "EQUOTA",
+      "EBUSY",
+      "interrupted"
     ],
     "details": "optional JSON object; must not contain passwords, private keys or credential values"
   },

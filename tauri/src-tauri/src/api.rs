@@ -727,7 +727,9 @@ where
 {
     tokio::task::spawn_blocking(operation)
         .await
-        .map_err(|error| AppError::new("localfs", format!("Local filesystem task failed: {error}")))?
+        .map_err(|error| {
+            AppError::new("localfs", format!("Local filesystem task failed: {error}"))
+        })?
         .map_err(local_fs_error)
 }
 
@@ -845,10 +847,8 @@ pub async fn local_fs_download(
     file_name: String,
     overwrite: Option<bool>,
 ) -> Result<SftpDownload, AppError> {
-    run_local_fs(move || {
-        local_fs::local_fs_download(&path, &file_name, overwrite.unwrap_or(false))
-    })
-    .await
+    run_local_fs(move || local_fs::local_fs_download(&path, &file_name, overwrite.unwrap_or(false)))
+        .await
 }
 
 #[tauri::command]
@@ -1012,7 +1012,11 @@ mod tests {
     fn local_fs_errors_use_localfs_and_never_sftp() {
         let generic = local_fs_error(r"localfs: open failed for C:\x: device error".into());
         assert_eq!(generic.code, "localfs");
-        assert!(generic.message.starts_with("open failed"), "{}", generic.message);
+        assert!(
+            generic.message.starts_with("open failed"),
+            "{}",
+            generic.message
+        );
         assert_eq!(
             local_fs_error("ECONFLICT: local file changed".into()).code,
             commands::CONFLICT_ERROR_CODE
@@ -1209,4 +1213,223 @@ mod tests {
             "exec"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Transfer station commands
+// ---------------------------------------------------------------------------
+
+fn transfer_manager(
+    state: &std::sync::Arc<AppState>,
+) -> Result<std::sync::Arc<crate::transfer::TransferManager>, AppError> {
+    state
+        .transfer
+        .lock()
+        .map_err(|_| AppError::new("internal", "Transfer station lock poisoned"))?
+        .clone()
+        .ok_or_else(|| AppError::new("internal", "Transfer station is not initialized"))
+}
+
+async fn run_transfer_blocking<T, F>(operation: F) -> Result<T, AppError>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| AppError::new("internal", format!("Transfer task failed: {error}")))?
+        .map_err(transfer_error)
+}
+
+fn transfer_error(message: String) -> AppError {
+    if let Some((code, detail)) = commands::split_coded_error(&message) {
+        match code {
+            "EQUOTA" | "EBUSY" | "EEXIST" | "ECONFLICT" | "EACCES" | "ENOENT" | "EINVAL"
+            | "ETOOLARGE" | "EISDIR" | "ESIZE" | "EIO" | "cancelled" | "interrupted" | "sftp"
+            | "localfs" | "not_found" | "validation" => {
+                return AppError::new(code, detail.to_string());
+            }
+            _ => {}
+        }
+    }
+    if message.contains("SSH connection not found") {
+        AppError::new("not_found", message)
+    } else {
+        AppError::new("internal", message)
+    }
+}
+
+#[tauri::command]
+pub fn transfer_snapshot(
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<crate::transfer::TransferSnapshot, AppError> {
+    transfer_manager(state.inner()).map(|manager| manager.snapshot())
+}
+
+#[tauri::command]
+pub fn transfer_subscribe(
+    state: State<'_, std::sync::Arc<AppState>>,
+    channel: Channel<crate::transfer::TransferEvent>,
+) -> Result<(), AppError> {
+    transfer_manager(state.inner())?.subscribe(channel);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn transfer_settings_get(
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<crate::transfer::TransferSettings, AppError> {
+    transfer_manager(state.inner()).map(|manager| manager.settings())
+}
+
+#[tauri::command]
+pub async fn transfer_settings_set(
+    state: State<'_, std::sync::Arc<AppState>>,
+    station_dir: Option<String>,
+    quota_bytes: Option<u64>,
+) -> Result<crate::transfer::TransferSettings, AppError> {
+    let manager = transfer_manager(state.inner())?;
+    run_transfer_blocking(move || manager.set_settings(station_dir, quota_bytes)).await
+}
+
+#[tauri::command]
+pub async fn transfer_add_remote(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    paths: Vec<String>,
+) -> Result<crate::transfer::AddResult, AppError> {
+    transfer_manager(state.inner())?
+        .add_remote(connection_id, paths)
+        .await
+        .map_err(transfer_error)
+}
+
+#[tauri::command]
+pub async fn transfer_add_local_native(
+    state: State<'_, std::sync::Arc<AppState>>,
+    paths: Vec<String>,
+) -> Result<crate::transfer::AddResult, AppError> {
+    transfer_manager(state.inner())?
+        .add_local_native(paths)
+        .map_err(transfer_error)
+}
+
+#[tauri::command]
+pub async fn transfer_add_local_virtual(
+    state: State<'_, std::sync::Arc<AppState>>,
+    paths: Vec<String>,
+) -> Result<crate::transfer::AddResult, AppError> {
+    transfer_manager(state.inner())?
+        .add_local_virtual(paths)
+        .map_err(transfer_error)
+}
+
+#[tauri::command]
+pub fn transfer_stage_local_begin(
+    state: State<'_, std::sync::Arc<AppState>>,
+    name: String,
+    size: u64,
+) -> Result<crate::transfer::StagingBegin, AppError> {
+    transfer_manager(state.inner())?
+        .stage_begin(&name, size)
+        .map_err(transfer_error)
+}
+
+#[tauri::command]
+pub async fn transfer_stage_local_chunk(
+    state: State<'_, std::sync::Arc<AppState>>,
+    staging_id: String,
+    base64: String,
+) -> Result<crate::transfer::StagingChunk, AppError> {
+    let manager = transfer_manager(state.inner())?;
+    run_transfer_blocking(move || manager.stage_chunk(&staging_id, &base64)).await
+}
+
+#[tauri::command]
+pub async fn transfer_stage_local_finish(
+    state: State<'_, std::sync::Arc<AppState>>,
+    staging_id: String,
+) -> Result<crate::transfer::TransferEntry, AppError> {
+    let manager = transfer_manager(state.inner())?;
+    run_transfer_blocking(move || manager.stage_finish(&staging_id)).await
+}
+
+#[tauri::command]
+pub async fn transfer_stage_local_abort(
+    state: State<'_, std::sync::Arc<AppState>>,
+    staging_id: String,
+) -> Result<crate::transfer::StagingAbort, AppError> {
+    let manager = transfer_manager(state.inner())?;
+    run_transfer_blocking(move || Result::<_, String>::Ok(manager.stage_abort(&staging_id))).await
+}
+
+#[tauri::command]
+pub async fn transfer_plan_send(
+    state: State<'_, std::sync::Arc<AppState>>,
+    connection_id: String,
+    target_dir: String,
+    entry_ids: Vec<String>,
+) -> Result<crate::transfer::SendPlan, AppError> {
+    transfer_manager(state.inner())?
+        .plan_send(connection_id, target_dir, entry_ids)
+        .await
+        .map_err(transfer_error)
+}
+
+#[tauri::command]
+pub async fn transfer_execute_send(
+    state: State<'_, std::sync::Arc<AppState>>,
+    plan_id: String,
+    decisions: Vec<crate::transfer::SendDecision>,
+) -> Result<crate::transfer::BatchStarted, AppError> {
+    transfer_manager(state.inner())?
+        .execute_send(&plan_id, decisions)
+        .map_err(transfer_error)
+}
+
+#[tauri::command]
+pub fn transfer_cancel_job(
+    state: State<'_, std::sync::Arc<AppState>>,
+    job_id: String,
+) -> Result<bool, AppError> {
+    transfer_manager(state.inner()).map(|manager| manager.cancel_job(&job_id))
+}
+
+#[tauri::command]
+pub fn transfer_cancel_batch(
+    state: State<'_, std::sync::Arc<AppState>>,
+    batch_id: String,
+) -> Result<usize, AppError> {
+    transfer_manager(state.inner()).map(|manager| manager.cancel_batch(&batch_id))
+}
+
+#[tauri::command]
+pub async fn transfer_retry_fetch(
+    state: State<'_, std::sync::Arc<AppState>>,
+    entry_id: String,
+) -> Result<crate::transfer::JobView, AppError> {
+    transfer_manager(state.inner())?
+        .retry_fetch(&entry_id)
+        .await
+        .map_err(transfer_error)
+}
+
+#[tauri::command]
+pub async fn transfer_remove_entry(
+    state: State<'_, std::sync::Arc<AppState>>,
+    entry_id: String,
+) -> Result<bool, AppError> {
+    let manager = transfer_manager(state.inner())?;
+    run_transfer_blocking(move || manager.remove_entry(&entry_id)).await
+}
+
+#[tauri::command]
+pub async fn transfer_clear(
+    state: State<'_, std::sync::Arc<AppState>>,
+    cancel_running: bool,
+) -> Result<u64, AppError> {
+    transfer_manager(state.inner())?
+        .clear(cancel_running)
+        .await
+        .map_err(transfer_error)
 }

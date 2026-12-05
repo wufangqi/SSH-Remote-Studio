@@ -21,6 +21,19 @@ const { TestSshServer, startEchoServer } = require('./test/test-server');
 
   const target = await startServer('root', 'tester', 'testpass');
   fs.writeFileSync(path.join(target.root, 'hello.txt'), 'hello from test server\n');
+  // Transfer-station fixtures. Deterministic bytes make SHA256 evidence stable.
+  const nineMiB = Buffer.alloc(9 * 1024 * 1024);
+  for (let index = 0; index < nineMiB.length; index++) nineMiB[index] = index % 251;
+  fs.writeFileSync(path.join(target.root, 'transfer-9m.bin'), nineMiB);
+  const sixtyFourMiB = Buffer.alloc(64 * 1024 * 1024);
+  for (let index = 0; index < sixtyFourMiB.length; index++) sixtyFourMiB[index] = (index * 7) % 253;
+  fs.writeFileSync(path.join(target.root, 'transfer-64m.bin'), sixtyFourMiB);
+  fs.writeFileSync(path.join(target.root, 'conflict.txt'), 'source conflict payload\n');
+  fs.mkdirSync(path.join(target.root, 'target2'), { recursive: true });
+  fs.writeFileSync(
+    path.join(target.root, 'target2', 'conflict.txt'),
+    'existing target payload\n',
+  );
   const jumps = [];
   for (let index = 0; index < 2; index++) {
     const number = index + 1;
