@@ -29,6 +29,12 @@ required-features = ["smoke-bin"]
 name = "srs"
 path = "src/bin/srs.rs"
 
+# Local MCP server (M1a). Exposes the same bridge as MCP tools over stdio, so a
+# local agent (Pi, Codex, …) can drive the panel without shelling out to `srs`.
+[[bin]]
+name = "srs-mcp"
+path = "src/bin/srs_mcp.rs"
+
 [build-dependencies]
 tauri-build = { version = "=2.7.6", features = [] }
 

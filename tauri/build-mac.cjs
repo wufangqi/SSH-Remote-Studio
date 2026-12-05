@@ -64,10 +64,21 @@ if (apps.length !== 1) {
   throw new Error(`expected exactly one .app bundle in ${appDir}, found ${apps.length}`);
 }
 const app = path.join(appDir, apps[0].name);
-// Tauri bundles every bin target next to the main binary, so the `srs` bin
-// lands in Contents/MacOS. The local terminal only joins PATH when it is there.
+// Tauri bundles every bin target next to the main binary, so the `srs` and
+// `srs-mcp` bins land in Contents/MacOS. The local terminal only joins PATH
+// when `srs` is there; `srs-mcp` is resolved from the same directory.
 const sidecar = path.join(app, 'Contents', 'MacOS', 'srs');
 if (!fs.existsSync(sidecar)) throw new Error(`agent CLI sidecar not found in .app: ${sidecar}`);
+const mcpSidecar = path.join(app, 'Contents', 'MacOS', 'srs-mcp');
+if (!fs.existsSync(mcpSidecar)) throw new Error(`MCP server sidecar not found in .app: ${mcpSidecar}`);
+const mcpProbe = spawnSync(mcpSidecar, ['--version'], { encoding: 'utf8' });
+if (mcpProbe.error) throw mcpProbe.error;
+if (mcpProbe.status !== 0) {
+  throw new Error(`srs-mcp --version failed: ${mcpProbe.stdout || mcpProbe.stderr}`);
+}
+if (!(mcpProbe.stdout || '').includes('srs-mcp')) {
+  throw new Error('Contents/MacOS/srs-mcp does not look like the MCP server');
+}
 const zip = path.join(appDir, `${config.productName}_${config.version}_${process.arch}.app.zip`);
 run('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', app, zip]);
 
@@ -79,3 +90,4 @@ for (const artifact of artifacts) {
   process.stdout.write(`${sha256(artifact)}  ${path.relative(root, artifact)}\n`);
 }
 process.stdout.write(`Sidecar: ${path.relative(root, sidecar)} (${sha256(sidecar)})\n`);
+process.stdout.write(`Sidecar: ${path.relative(root, mcpSidecar)} (${sha256(mcpSidecar)})\n`);
