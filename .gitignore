@@ -14,7 +14,6 @@ test/.tmp-*/
 src/renderer/vendor/
 tauri/node_modules/
 tauri/src-tauri/target/
-tauri/src-tauri/binaries/
 tauri/logs/
 tauri/evidence/
 tauri/dist/

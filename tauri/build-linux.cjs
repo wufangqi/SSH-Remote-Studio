@@ -34,14 +34,6 @@ const cli = require.resolve('@tauri-apps/cli/tauri.js', {
   paths: [root],
 });
 const cargo = process.env.CARGO || 'cargo';
-// `bundle > externalBin` installs `srs` into the same directory as the app
-// binary (usr/bin inside the AppImage and the deb), so the sidecar has to exist
-// before `tauri build` resolves the bundle config.
-run(process.execPath, [
-  path.join(root, 'scripts', 'build-agent-cli.cjs'),
-  '--cargo',
-  cargo,
-]);
 run(
   process.execPath,
   [cli, 'build', '--runner', cargo, '--config', 'tauri.linux.conf.json', '--bundles', 'appimage,deb,rpm', '--ci'],
@@ -65,7 +57,7 @@ function hasTool(command) {
   return !probe.error;
 }
 
-// Tauri lays external binaries out next to the main binary, i.e. usr/bin/srs.
+// Tauri bundles every bin target next to the main binary, i.e. usr/bin/srs.
 function archiveListsSidecar(listing, artifact) {
   const found = listing
     .split(/\r?\n/)

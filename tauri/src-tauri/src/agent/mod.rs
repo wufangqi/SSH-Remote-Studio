@@ -2189,12 +2189,21 @@ mod tests {
             "an unauthenticated peer must not keep its slot"
         );
 
-        // The slot is free again: a fresh peer receives a hello.
-        let mut next = RawClient::connect(&handle).await;
-        assert!(
-            next.line().await.expect("hello after release").contains("hello"),
-            "the slot must be reusable"
-        );
+        // The slot is free again, but the connection task releases its permit
+        // asynchronously after the client sees EOF. Retry briefly instead of
+        // racing that drop against the accept loop.
+        let mut next = None;
+        for _ in 0..50 {
+            let mut candidate = RawClient::connect(&handle).await;
+            match tokio::time::timeout(Duration::from_secs(2), candidate.line()).await {
+                Ok(Some(line)) if line.contains("hello") => {
+                    next = Some(candidate);
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        assert!(next.is_some(), "the slot must be reusable");
 
         handle.stop();
         let _ = fs::remove_dir_all(&dir);

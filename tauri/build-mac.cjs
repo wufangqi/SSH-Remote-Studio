@@ -36,13 +36,6 @@ const cli = require.resolve('@tauri-apps/cli/tauri.js', {
   paths: [root],
 });
 const cargo = process.env.CARGO || 'cargo';
-// `bundle > externalBin` puts `srs` next to the main binary inside the .app, so
-// the sidecar has to exist before `tauri build` resolves the bundle config.
-run(process.execPath, [
-  path.join(root, 'scripts', 'build-agent-cli.cjs'),
-  '--cargo',
-  cargo,
-]);
 run(
   process.execPath,
   [
@@ -71,8 +64,8 @@ if (apps.length !== 1) {
   throw new Error(`expected exactly one .app bundle in ${appDir}, found ${apps.length}`);
 }
 const app = path.join(appDir, apps[0].name);
-// Tauri copies external binaries to Contents/MacOS alongside the main binary;
-// the local terminal joins that PATH only when `srs` is really there.
+// Tauri bundles every bin target next to the main binary, so the `srs` bin
+// lands in Contents/MacOS. The local terminal only joins PATH when it is there.
 const sidecar = path.join(app, 'Contents', 'MacOS', 'srs');
 if (!fs.existsSync(sidecar)) throw new Error(`agent CLI sidecar not found in .app: ${sidecar}`);
 const zip = path.join(appDir, `${config.productName}_${config.version}_${process.arch}.app.zip`);
