@@ -2413,6 +2413,12 @@ test('local path extraction accepts Windows drives without changing SSH extracti
   assert.equal(RemotePath.resolveLocal('.\\out.txt', { cwd: '/C:/Users/me', windows: true }), '/C:/Users/me/out.txt');
   assert.equal(RemotePath.resolveLocal('/var/log', {}), '/var/log');
   assert.equal(RemotePath.resolveLocal('\\\\server\\share', { windows: true }), null);
+
+  // POSIX local (macOS/Linux) resolution uses windows:false.
+  assert.ok(RemotePath.extractLocal('/Users/u/a.txt').some((hit) => hit.text === '/Users/u/a.txt'));
+  assert.equal(RemotePath.resolveLocal('/Users/u/a.txt', { windows: false }), '/Users/u/a.txt');
+  assert.equal(RemotePath.resolveLocal('~/notes.md', { home: '/Users/u', windows: false }), '/Users/u/notes.md');
+  assert.equal(RemotePath.resolveLocal('notes.md', { cwd: '/Users/u', windows: false }), '/Users/u/notes.md');
 });
 
 test('remote-path parses OSC 7 with a loose host and rejects unsafe payloads', () => {
@@ -3919,4 +3925,178 @@ test('markdown code copy fallback uses Range without inline styles', async () =>
   assert.equal(execCalls, 2);
   assert.equal(appended.length, 2);
   assert.equal(appended[1].parent, null);
+});
+
+test('local POSIX links open absolute and relative paths without activeId', async () => {
+  const sandbox = terminalSandbox();
+  const terminal = sandbox.App.terminal;
+  sandbox.window.RemotePath = require(path.join(SRC, 'remote-path.js'));
+  const calls = [];
+  sandbox.App.state = { localActive: true, activeId: null, appInfo: { platform: 'linux' } };
+  sandbox.App.files = {
+    targetId: () => (sandbox.App.state.localActive ? 'local' : sandbox.App.state.activeId),
+    homePath: async () => '/Users/u',
+    ensureLocal: async () => { calls.push(['ensure']); return true; },
+    suspendFollow: (p) => calls.push(['suspend', p]),
+    setCwd: async (p, options) => { calls.push(['setCwd', p, options]); return true; },
+    focusCwd: () => calls.push(['focus']),
+    isMarkdown: (p) => /\.md$/i.test(p),
+    openFileByPath: async (p, options) => { calls.push(['openFile', p, options]); },
+  };
+  sandbox.App.switchTab = (name) => calls.push(['tab', name]);
+  sandbox.api = {
+    fs: {
+      stat: async (id, p) => {
+        calls.push(['stat', id, p]);
+        return { type: /dir$/i.test(p) ? 'dir' : 'file' };
+      },
+    },
+  };
+  const pane = { hostId: 'local', localId: 'posix', remoteCwd: '/Users/u', statCache: null };
+  terminal.panes = new Map([['posix', pane]]);
+
+  assert.equal(await terminal.resolveRemotePath(pane, '/Users/u/a.txt'), '/Users/u/a.txt');
+  assert.equal(await terminal.resolveRemotePath(pane, 'notes.md'), '/Users/u/notes.md');
+  calls.length = 0;
+  await terminal.openRemotePath(pane, '/Users/u/dir');
+  assert.deepEqual(plain(calls), [
+    ['stat', 'local', '/Users/u/dir'],
+    ['ensure'],
+    ['suspend', '/Users/u/dir'],
+    ['tab', 'files'],
+    ['setCwd', '/Users/u/dir', { follow: false, reveal: false, connId: 'local' }],
+    ['focus'],
+  ]);
+  calls.length = 0;
+  await terminal.openRemotePath(pane, 'notes.md');
+  const opened = calls.find((entry) => entry[0] === 'openFile');
+  assert.ok(opened, 'relative POSIX file opens');
+  assert.equal(opened[1], '/Users/u/notes.md');
+  assert.equal(opened[2].connId, 'local');
+});
+
+test('local relative links without a shell cwd ask for cwd instead of using home', async () => {
+  const sandbox = terminalSandbox();
+  const terminal = sandbox.App.terminal;
+  sandbox.window.RemotePath = require(path.join(SRC, 'remote-path.js'));
+  const homes = [];
+  const toasts = [];
+  sandbox.App.state = { localActive: true, activeId: null, appInfo: { platform: 'linux' } };
+  sandbox.App.files = {
+    targetId: () => (sandbox.App.state.localActive ? 'local' : sandbox.App.state.activeId),
+    homePath: async (id) => { homes.push(id); return '/Users/u'; },
+  };
+  sandbox.App.toast = (message, options) => toasts.push({ message, ...(options || {}) });
+  const pane = { hostId: 'local', localId: 'no-cwd', remoteCwd: null, statCache: null };
+  terminal.panes = new Map([['no-cwd', pane]]);
+
+  assert.equal(await terminal.resolveRemotePath(pane, 'notes.md'), null);
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].message, 'follow.needCwd');
+  assert.deepEqual(homes, [], 'a relative token must not fall back to home');
+
+  assert.equal(await terminal.resolveRemotePath(pane, '/Users/u/notes.md'), '/Users/u/notes.md');
+  assert.deepEqual(homes, [], 'absolute POSIX paths need no home lookup');
+
+  pane.remoteCwd = '/Users/u';
+  assert.equal(await terminal.resolveRemotePath(pane, 'notes.md'), '/Users/u/notes.md');
+
+  pane.remoteCwd = null;
+  sandbox.App.state.appInfo = { platform: 'windows' };
+  assert.equal(await terminal.resolveRemotePath(pane, 'C:\\Temp\\a.txt'), '/C:/Temp/a.txt');
+  assert.deepEqual(homes, [], 'a drive path is absolute and needs no cwd');
+
+  sandbox.App.state.appInfo = { platform: 'linux' };
+  assert.equal(await terminal.resolveRemotePath(pane, '~/notes.md'), '/Users/u/notes.md');
+  assert.deepEqual(homes, ['local']);
+  assert.equal(toasts.length, 1, 'only the missing-cwd case toasts');
+});
+
+test('unknown local platform is not assumed to be Windows', () => {
+  const sandbox = terminalSandbox();
+  const terminal = sandbox.App.terminal;
+  sandbox.App.state = { appInfo: null };
+  class FakeTerminal {
+    constructor() { this.buffer = {}; }
+    loadAddon() {}
+    onData() {}
+    onResize() {}
+    attachCustomKeyEventHandler() {}
+  }
+  sandbox.window.Terminal = FakeTerminal;
+  sandbox.window.FitAddon = { FitAddon: class {} };
+  const makePane = (localId) => {
+    const pane = { localId, hostId: 'local', integration: false };
+    terminal.panes.set(localId, pane);
+    return pane;
+  };
+
+  const unknown = makePane('unknown');
+  terminal.createTerm(unknown);
+  assert.equal(unknown.integration, false, 'no platform must wait for the reported shell');
+
+  const unix = makePane('unix');
+  sandbox.App.state.appInfo = { platform: 'linux' };
+  terminal.createTerm(unix);
+  assert.equal(unix.integration, false, 'a Unix local shell is not Windows');
+
+  const windows = makePane('windows');
+  sandbox.App.state.appInfo = { platform: 'windows' };
+  terminal.createTerm(windows);
+  assert.equal(windows.integration, true, 'Windows keeps its preinstalled prompt hook');
+});
+
+test('local Unix bash/zsh follow injects OSC7 without exec; other shells stay unsupported', async () => {
+  const sandbox = terminalSandbox();
+  const terminal = sandbox.App.terminal;
+  sandbox.$ = () => null;
+  sandbox.App.state = { localActive: true, activeId: null, appInfo: { platform: 'linux' } };
+  const writes = [];
+  let execs = 0;
+  sandbox.api = {
+    terminal: { write: async (...args) => { writes.push(args); } },
+    exec: () => { execs += 1; throw new Error('local must not exec'); },
+  };
+  sandbox.App.files = { followTerminal: true, targetId: () => 'local' };
+  const makePane = (shell) => {
+    const line = { translateToString: (trim, cursorX) => (cursorX !== undefined ? '' : '$ ') };
+    const pane = {
+      hostId: 'local', localId: 'p-' + shell, status: 'ready', backendId: 'local-1',
+      shell, integration: false, integrationPending: false, followError: '', followDeferred: '',
+      term: { buffer: { active: { type: 'normal', baseY: 0, cursorY: 0, cursorX: 2, getLine: () => line } } },
+    };
+    terminal.panes.set(pane.localId, pane);
+    return pane;
+  };
+
+  const bash = makePane('bash');
+  await terminal.ensureIntegration(bash);
+  assert.equal(bash.integration, true);
+  assert.equal(writes.length, 1);
+  assert.match(writes[0][1], /__srs_osc7/);
+  assert.equal(writes[0][0], 'local-1');
+  assert.equal(execs, 0, 'local follow never probes with exec');
+
+  const zsh = makePane('zsh');
+  await terminal.ensureIntegration(zsh);
+  assert.equal(zsh.integration, true);
+  assert.equal(writes.length, 2);
+
+  const fish = makePane('fish');
+  await terminal.ensureIntegration(fish);
+  assert.equal(fish.integration, false);
+  assert.equal(fish.followError, 'follow.unsupported');
+  assert.equal(writes.length, 2);
+
+  // Disabled follow skips injection; enabling it later triggers the local pane.
+  sandbox.App.files.followTerminal = false;
+  const again = makePane('bash');
+  await terminal.ensureIntegration(again);
+  assert.equal(writes.length, 2);
+  sandbox.App.files.followTerminal = true;
+  terminal.hosts.set('local', { connectionId: 'local', ids: [again.localId], activeId: again.localId });
+  terminal.onFollowChanged(true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(writes.length, 3);
+  assert.equal(execs, 0);
 });
