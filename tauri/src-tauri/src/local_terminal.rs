@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use portable_pty::{
     native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize,
@@ -280,13 +280,23 @@ impl Drop for ReaderDone {
 
 fn wait_reader(handle: &LocalTerminalHandle, timeout: Duration) -> bool {
     let (lock, ready) = &*handle.done;
-    let done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *done {
-        return true;
+    let mut done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let deadline = Instant::now() + timeout;
+    // `wait_timeout` may wake spuriously; keep waiting until the reader
+    // signals completion or the deadline actually passes.
+    while !*done {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (guard, result) = ready
+            .wait_timeout(done, deadline - now)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        done = guard;
+        if result.timed_out() {
+            break;
+        }
     }
-    let (done, _) = ready
-        .wait_timeout(done, timeout)
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     *done
 }
 
