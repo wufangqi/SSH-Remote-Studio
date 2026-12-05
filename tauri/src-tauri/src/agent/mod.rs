@@ -1,7 +1,8 @@
 //! Local agent bridge (M0): a loopback-only IPC server that lets a local
 //! terminal agent (Pi, Codex, …) drive the panel through the `srs` CLI.
 //! `srs-mcp` ([`mcp`]) exposes the same requests as MCP tools over stdio; both
-//! front ends share the IPC client in [`client`].
+//! front ends share the IPC client in [`client`]. [`daemon`] is the headless
+//! `srsd` host: it owns the same server without the UI process.
 //!
 //! Boundaries this module deliberately keeps, so the service layer can move
 //! into a standalone `srsd` process later without touching the callers:
@@ -26,6 +27,7 @@
 
 pub mod cli;
 pub mod client;
+pub mod daemon;
 pub mod mcp;
 pub mod protocol;
 pub mod tasks;
@@ -262,7 +264,11 @@ fn start_with(
     };
     let encoded = serde_json::to_string_pretty(&endpoint)
         .map_err(|error| format!("Could not encode the agent endpoint: {error}"))?;
-    write_private_file(&endpoint_path, &encoded)?;
+    // Publish the descriptor only after the token is on disk, and publish it
+    // with an atomic rename: a CLI that reads while a later instance starts must
+    // see either the old complete descriptor or the new one, never half a JSON
+    // document.
+    write_private_file_atomic(&endpoint_path, &encoded)?;
 
     let accept = tauri::async_runtime::spawn(serve(
         listener,
@@ -298,7 +304,7 @@ fn acquire_instance_lock(agent_dir: &Path) -> Result<fs::File, String> {
     match file.try_lock_exclusive() {
         Ok(()) => Ok(file),
         Err(error) => Err(format!(
-            "another SSH Remote Studio instance already serves the agent bridge (lock {} is held: {error}); this instance will not replace its endpoint",
+            "another instance (SSH Remote Studio or srsd) already serves the agent bridge (lock {} is held: {error}); this instance will not replace its endpoint",
             path.display()
         )),
     }
@@ -312,27 +318,45 @@ fn release_lock(lock: &StdMutex<Option<fs::File>>) {
     }
 }
 
-/// `SRS_DATA_DIR` points the bridge at an arbitrary directory. Keeping the
-/// token there is fine as long as that directory is inside the user profile;
-/// outside it (a shared temp dir, a network share) the platform ACL may let
-/// other local users read the token, so say so once at startup.
+/// Warn (never refuse) when the data directory that is actually served sits
+/// outside the user profile: the agent token and configuration there may be
+/// readable by other local users. An explicit `--data-dir` and `SRS_DATA_DIR`
+/// are treated the same way, because the check looks at the resolved directory
+/// instead of re-reading the environment.
 fn warn_if_shared_data_dir(data_dir: &Path) {
-    let Some(raw) = env_value("SRS_DATA_DIR") else {
+    let roots = user_profile_roots();
+    if roots.is_empty() {
+        // HOME/USERPROFILE/LOCALAPPDATA are all unset: there is nothing to
+        // compare against, so stay quiet instead of warning on a guess.
         return;
-    };
-    let custom = PathBuf::from(raw);
-    let private_roots = ["HOME", "LOCALAPPDATA"]
-        .iter()
-        .filter_map(|name| env_value(name))
-        .map(PathBuf::from)
-        .collect::<Vec<_>>();
-    if private_roots.iter().any(|root| data_dir.starts_with(root)) {
+    }
+    if data_dir_is_inside(&roots, data_dir) {
         return;
     }
     eprintln!(
-        "srs agent: warning: SRS_DATA_DIR {} is outside the user profile; other local users may be able to read the agent token there",
-        custom.display()
+        "srs agent: warning: data directory {} is outside the user profile; other local users may be able to read the agent token there",
+        data_dir.display()
     );
+}
+
+/// Directories that count as the current user's private area. Values that are
+/// not absolute (an MSYS-style `HOME` such as `/c/Users/me`, for example) are
+/// ignored instead of producing a bogus prefix match.
+fn user_profile_roots() -> Vec<PathBuf> {
+    ["HOME", "USERPROFILE", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(|name| env_value(name))
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .collect()
+}
+
+/// True when `data_dir` lies under one of `roots`. A relative `data_dir` is
+/// resolved against the working directory first, mirroring how the daemon
+/// resolves `--data-dir`.
+fn data_dir_is_inside(roots: &[PathBuf], data_dir: &Path) -> bool {
+    let absolute = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    roots.iter().any(|root| absolute.starts_with(root))
 }
 
 async fn serve(
@@ -1635,6 +1659,23 @@ fn write_private_file(path: &Path, contents: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Write a file through a sibling temporary file and rename, so a concurrent
+/// reader never observes a truncated or half-written file. `rename` replaces
+/// the destination atomically on Windows and Unix; the destination is never
+/// removed first, because that opens a window with no file at all.
+fn write_private_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    let temp = path.with_extension("tmp");
+    let result = (|| -> Result<(), String> {
+        write_private_file(&temp, contents)?;
+        fs::rename(&temp, path)
+            .map_err(|error| format!("Could not publish {}: {error}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 fn env_value(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -1765,7 +1806,7 @@ pub fn load_endpoint() -> Result<EndpointInfo, String> {
         tried.push(path.display().to_string());
     }
     Err(format!(
-        "No agent endpoint found. Is SSH Remote Studio running?\nLooked in:\n  {}\nSet SRS_AGENT_ENDPOINT to the agent/endpoint.json file (or its data directory).",
+        "No agent endpoint found. Is SSH Remote Studio or the srsd daemon running?\nLooked in:\n  {}\nSet SRS_DATA_DIR to the data directory the host serves, or SRS_AGENT_ENDPOINT to the agent/endpoint.json file (or its data directory).",
         tried.join("\n  ")
     ))
 }
@@ -2556,6 +2597,52 @@ pub(crate) mod tests {
         let handle = start(Arc::clone(&state), &dir).expect("the lock must be released on stop");
         handle.stop();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_endpoint_is_published_atomically() {
+        let dir = test_dir("endpoint-atomic");
+        let state = test_state(&dir);
+        let handle = start(Arc::clone(&state), &dir).expect("the agent must start");
+        let agent_dir = dir.join(AGENT_DIR);
+        assert!(
+            !agent_dir.join("endpoint.tmp").exists(),
+            "the descriptor must be renamed into place, not written in place"
+        );
+        assert!(
+            !agent_dir.join("token.tmp").exists(),
+            "no temporary token file may be left behind"
+        );
+        // A complete descriptor is readable immediately, and it names the port
+        // that is actually served.
+        let info = read_endpoint(handle.endpoint_path()).expect("the descriptor must load");
+        assert_eq!(info.address, handle.address().to_string());
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_shared_data_dir_check_uses_the_served_directory() {
+        let (home, local, outside) = if cfg!(windows) {
+            (
+                PathBuf::from("C:/srs-home"),
+                PathBuf::from("C:/srs-local"),
+                PathBuf::from("D:/srv/shared"),
+            )
+        } else {
+            (
+                PathBuf::from("/home/srs-home"),
+                PathBuf::from("/var/lib/srs-local"),
+                PathBuf::from("/srv/shared"),
+            )
+        };
+        let roots = vec![home.clone(), local.clone()];
+        assert!(data_dir_is_inside(&roots, &home.join("startup-data")));
+        assert!(data_dir_is_inside(&roots, &local.join("data")));
+        assert!(!data_dir_is_inside(&roots, &outside));
+        // A relative directory is resolved before the comparison, so it is
+        // never mistaken for a private location just because it looks short.
+        assert!(!data_dir_is_inside(&roots, Path::new("relative-data")));
     }
 
     // ---------------------------------------------------------------- fixture

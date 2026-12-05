@@ -64,8 +64,9 @@ const cargo = path.join(process.env.USERPROFILE, '.rustup', 'toolchains', toolch
 const cli = require.resolve('@tauri-apps/cli/tauri.js', {
   paths: [root],
 });
-// Tauri builds every bin target and bundles `srs` and `srs-mcp` next to the
-// app binary, so the payload check below is the source of truth for both.
+// Tauri builds every bin target and bundles `srs`, `srs-mcp` and `srsd` next to
+// the app binary, so the payload check below is the source of truth for all of
+// them.
 fs.rmSync(path.join(releaseDir, 'smoke.exe'), { force: true });
 const result = spawnSync(process.execPath, [cli, 'build', '--target', target, '--runner', cargo, '--bundles', 'nsis', '--ci'], {
   cwd: path.join(root, 'src-tauri'),
@@ -115,8 +116,22 @@ try {
   if (!(mcpProbe.stdout || '').includes('srs-mcp')) {
     throw new Error('NSIS payload srs-mcp.exe does not look like the MCP server');
   }
+  // The headless bridge host is the third bundled sidecar (M1b). It has to be
+  // present and runnable: `srsd` is what keeps tasks alive after the UI exits.
+  const daemonSidecar = path.join(temp, 'srsd.exe');
+  if (!fs.existsSync(daemonSidecar)) throw new Error(`NSIS payload daemon sidecar not found: ${daemonSidecar}`);
+  if (fs.statSync(daemonSidecar).size === 0) throw new Error('NSIS payload srsd.exe is empty');
+  const daemonProbe = spawnSync(daemonSidecar, ['--version'], { encoding: 'utf8' });
+  if (daemonProbe.error) throw daemonProbe.error;
+  if (daemonProbe.status !== 0) {
+    throw new Error(`NSIS payload srsd.exe --version failed: ${daemonProbe.stdout || daemonProbe.stderr}`);
+  }
+  if (!(daemonProbe.stdout || '').includes('srsd')) {
+    throw new Error('NSIS payload srsd.exe does not look like the headless bridge host');
+  }
   const payloadSidecarBytes = fs.readFileSync(payloadSidecar);
   const payloadMcpBytes = fs.readFileSync(mcpSidecar);
+  const payloadDaemonBytes = fs.readFileSync(daemonSidecar);
   const canonicalBytes = fs.readFileSync(canonical);
   const payloadBytes = fs.readFileSync(payload);
   const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -128,6 +143,7 @@ try {
   process.stdout.write(`Canonical EXE equals NSIS payload: ${sha256(finalBytes)}\n`);
   process.stdout.write(`Sidecar srs.exe in NSIS payload: ${sha256(payloadSidecarBytes)}\n`);
   process.stdout.write(`Sidecar srs-mcp.exe in NSIS payload: ${sha256(payloadMcpBytes)}\n`);
+  process.stdout.write(`Sidecar srsd.exe in NSIS payload: ${sha256(payloadDaemonBytes)}\n`);
   process.stdout.write(`Installer: ${installer}\n`);
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });

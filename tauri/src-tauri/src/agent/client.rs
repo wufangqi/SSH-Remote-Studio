@@ -35,7 +35,7 @@ impl AgentClient {
         let endpoint = agent::load_endpoint()?;
         let stream = TcpStream::connect(&endpoint.address).map_err(|error| {
             format!(
-                "cannot reach the SSH Remote Studio agent at {} ({error}); start the app or set SRS_AGENT_ENDPOINT",
+                "cannot reach the SSH Remote Studio agent at {} ({error}); start SSH Remote Studio or srsd, or set SRS_AGENT_ENDPOINT",
                 endpoint.address
             )
         })?;

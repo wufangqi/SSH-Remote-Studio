@@ -64,9 +64,10 @@ if (apps.length !== 1) {
   throw new Error(`expected exactly one .app bundle in ${appDir}, found ${apps.length}`);
 }
 const app = path.join(appDir, apps[0].name);
-// Tauri bundles every bin target next to the main binary, so the `srs` and
-// `srs-mcp` bins land in Contents/MacOS. The local terminal only joins PATH
-// when `srs` is there; `srs-mcp` is resolved from the same directory.
+// Tauri bundles every bin target next to the main binary, so the `srs`,
+// `srs-mcp` and `srsd` bins land in Contents/MacOS. The local terminal only
+// joins PATH when `srs` is there; `srs-mcp` and `srsd` are resolved from the
+// same directory.
 const sidecar = path.join(app, 'Contents', 'MacOS', 'srs');
 if (!fs.existsSync(sidecar)) throw new Error(`agent CLI sidecar not found in .app: ${sidecar}`);
 const mcpSidecar = path.join(app, 'Contents', 'MacOS', 'srs-mcp');
@@ -78,6 +79,18 @@ if (mcpProbe.status !== 0) {
 }
 if (!(mcpProbe.stdout || '').includes('srs-mcp')) {
   throw new Error('Contents/MacOS/srs-mcp does not look like the MCP server');
+}
+// The headless bridge host (M1b) must ship and run too: it is what keeps tasks
+// alive after the UI exits.
+const daemonSidecar = path.join(app, 'Contents', 'MacOS', 'srsd');
+if (!fs.existsSync(daemonSidecar)) throw new Error(`headless bridge sidecar not found in .app: ${daemonSidecar}`);
+const daemonProbe = spawnSync(daemonSidecar, ['--version'], { encoding: 'utf8' });
+if (daemonProbe.error) throw daemonProbe.error;
+if (daemonProbe.status !== 0) {
+  throw new Error(`srsd --version failed: ${daemonProbe.stdout || daemonProbe.stderr}`);
+}
+if (!(daemonProbe.stdout || '').includes('srsd')) {
+  throw new Error('Contents/MacOS/srsd does not look like the headless bridge host');
 }
 const zip = path.join(appDir, `${config.productName}_${config.version}_${process.arch}.app.zip`);
 run('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', app, zip]);
@@ -91,3 +104,4 @@ for (const artifact of artifacts) {
 }
 process.stdout.write(`Sidecar: ${path.relative(root, sidecar)} (${sha256(sidecar)})\n`);
 process.stdout.write(`Sidecar: ${path.relative(root, mcpSidecar)} (${sha256(mcpSidecar)})\n`);
+process.stdout.write(`Sidecar: ${path.relative(root, daemonSidecar)} (${sha256(daemonSidecar)})\n`);
