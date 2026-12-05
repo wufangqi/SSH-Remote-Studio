@@ -461,6 +461,9 @@ pub struct AppState {
     // download cleans up after itself; this registry exists so a disconnect can
     // also clear a transfer whose IPC caller vanished mid-flight.
     pub download_temps: Mutex<HashMap<String, Vec<PathBuf>>>,
+    // Readers resolve the store through `store()` below, which refreshes the
+    // snapshot from config.json first; code that clones the Arc directly
+    // bypasses that refresh and can serve a stale configuration.
     pub store: StdMutex<Option<Arc<Store>>>,
     pub mini: AtomicBool,
     pub mini_pinned: AtomicBool,
@@ -1221,12 +1224,20 @@ async fn authenticate(
 }
 
 pub(crate) fn store(state: &AppState) -> Result<Arc<Store>, String> {
-    state
+    // Clone the Arc and drop the registry lock before refreshing: the reload
+    // takes the store's own locks, and holding `AppState.store` across it would
+    // serialize every reader (and could deadlock a re-entrant caller).
+    let store = state
         .store
         .lock()
         .map_err(|_| "Store lock poisoned".to_string())?
         .clone()
-        .ok_or_else(|| "Configuration store is not initialized".to_string())
+        .ok_or_else(|| "Configuration store is not initialized".to_string())?;
+    // The app UI and the long-running agent share one `config.json`. Refresh
+    // through this single entry point so a host edited or deleted in the UI is
+    // never served to `srsd` from the snapshot it read at startup.
+    store.reload_if_changed()?;
+    Ok(store)
 }
 
 /// Transport liveness settings applied to every SSH connection: keepalives keep
@@ -4218,6 +4229,54 @@ mod tests {
         assert!(!connection_delete(&state, profile.id.clone())
             .await
             .expect("repeated delete"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// `store()` is the single refresh point shared by the UI and a
+    /// long-running `srsd`: a profile another process writes, edits or deletes
+    /// must be visible on the next lookup instead of the startup snapshot.
+    #[test]
+    fn store_lookup_refreshes_profiles_written_by_another_store() {
+        let (state, dir) = delete_test_state("reload");
+        let writer = Store::new(&dir).expect("second store");
+        let profile = || ConnectionInput {
+            id: "conn-refresh".into(),
+            name: "Written elsewhere".into(),
+            host: "old.example.com".into(),
+            username: "deploy".into(),
+            auth_type: "agent".into(),
+            ..Default::default()
+        };
+        writer.save_connection(profile()).expect("profile save");
+        assert_eq!(
+            store(&state)
+                .expect("lookup must refresh")
+                .get_profile("conn-refresh")
+                .unwrap()
+                .host,
+            "old.example.com"
+        );
+
+        writer
+            .save_connection(ConnectionInput {
+                host: "new.example.com".into(),
+                ..profile()
+            })
+            .expect("edit save");
+        assert_eq!(
+            store(&state)
+                .expect("lookup must refresh after an edit")
+                .get_profile("conn-refresh")
+                .unwrap()
+                .host,
+            "new.example.com"
+        );
+
+        assert!(writer.delete_connection("conn-refresh").expect("delete"));
+        assert!(store(&state)
+            .expect("lookup must refresh after a delete")
+            .get_profile("conn-refresh")
+            .is_err());
         let _ = fs::remove_dir_all(dir);
     }
 

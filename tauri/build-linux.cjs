@@ -56,9 +56,10 @@ function hasTool(command) {
   return !probe.error;
 }
 
-// Tauri bundles every bin target next to the main binary, i.e. usr/bin/srs and
-// usr/bin/srs-mcp (the M1a MCP server). Both have to be in every payload.
-const SIDECARS = ['srs', 'srs-mcp'];
+// Tauri bundles every bin target next to the main binary, i.e. usr/bin/srs,
+// usr/bin/srs-mcp (the M1a MCP server) and usr/bin/srsd (the M1b headless
+// bridge host). All of them have to be in every payload.
+const SIDECARS = ['srs', 'srs-mcp', 'srsd'];
 
 function archiveListsSidecars(listing, artifact) {
   const entries = listing
@@ -108,7 +109,9 @@ if (debs.length > 0 && hasTool('dpkg-deb')) {
       if (extracted.status !== 0) {
         throw new Error(`dpkg-deb -x failed for ${deb}: ${extracted.stdout || extracted.stderr}`);
       }
-      probeSidecar(path.join(temp, 'usr', 'bin', 'srs-mcp'), deb, 'srs-mcp');
+      for (const name of SIDECARS) {
+        probeSidecar(path.join(temp, 'usr', 'bin', name), deb, name);
+      }
     } finally {
       fs.rmSync(temp, { recursive: true, force: true });
     }
@@ -128,14 +131,12 @@ if (appImages.length > 0) {
       if (extract.error) throw extract.error;
       if (extract.status !== 0) throw new Error(`AppImage extraction failed for ${appImage}: ${extract.stderr}`);
       for (const name of SIDECARS) {
-        const sidecar = path.join(temp, 'squashfs-root', 'usr', 'bin', name);
-        if (!fs.existsSync(sidecar)) throw new Error(`${path.basename(appImage)} does not contain usr/bin/${name}`);
+        probeSidecar(
+          path.join(temp, 'squashfs-root', 'usr', 'bin', name),
+          appImage,
+          name,
+        );
       }
-      probeSidecar(
-        path.join(temp, 'squashfs-root', 'usr', 'bin', 'srs-mcp'),
-        appImage,
-        'srs-mcp',
-      );
       process.stdout.write(
         `Sidecars ${SIDECARS.map((name) => `usr/bin/${name}`).join(', ')} present: ${path.relative(root, appImage)}\n`,
       );
@@ -159,7 +160,7 @@ if (rpms.length > 0 && hasTool('rpm')) {
 }
 if (verified.length === 0) {
   throw new Error(
-    'cannot verify the srs and srs-mcp sidecars in the Linux bundles: install dpkg-deb (deb) or the AppImage runtime',
+    'cannot verify the srs, srs-mcp and srsd sidecars in the Linux bundles: install dpkg-deb (deb) or the AppImage runtime',
   );
 }
 
