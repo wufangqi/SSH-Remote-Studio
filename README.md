@@ -4,7 +4,7 @@
 
 跨平台桌面应用（**Windows 优先；macOS / Linux 为 beta**）。当前产品线基于 **Tauri 2（Rust 后端 + WebView2 / WKWebView / WebKitGTK 前端）**，前端为原生 HTML/CSS/JS（无打包器），终端使用本地打包的 `xterm.js`。本机终端依赖 Windows ConPTY，因此 **Windows 最低版本为 10 1809**（更早系统会在打开本机终端时返回明确错误）。
 
-> **当前发布**：[`tauri-v0.4.0` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.4.0)。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
+> **当前发布**：[`tauri-v0.5.0` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.0)。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
 
 ## 产品定位
 
@@ -165,6 +165,8 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | B6 macOS / Linux 适配、签名与发布门 | beta / 部分完成（CI 原生构建并通过 dmg/deb 安装启动冒烟；未签名、未做 Windows 等价人工 UI 验收） |
 
 多标签终端（每主机 8 个、重连恢复、拒绝处理与 0 标签语义）已合并并以 `tauri-v0.4.0` prerelease 发布。
+
+多主机文件中转站（远端/本机 → 本地持久缓存 → 任意远端、批量拖拽、冲突跳过/覆盖/重命名、手动清空）已合并并以 `tauri-v0.5.0` prerelease 发布。
 
 ## 已知限制
 
