@@ -34,6 +34,7 @@ Usage:
   srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>]
   srs task status <task-id> [--json]
   srs task logs <task-id>
+  srs --version
 
 Options:
   --timeout <seconds>   Wall-clock limit; 0 means no limit (default 300).
@@ -127,6 +128,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<
     match command.as_str() {
         "-h" | "--help" | "help" => {
             emit(out, USAGE.as_bytes())?;
+            Ok(0)
+        }
+        "-V" | "--version" | "version" => {
+            emit_line(out, &format!("srs {}", env!("CARGO_PKG_VERSION")))?;
             Ok(0)
         }
         "hosts" => hosts(&args[1..], out),

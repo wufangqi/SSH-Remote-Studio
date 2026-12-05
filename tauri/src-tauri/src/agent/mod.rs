@@ -3519,4 +3519,17 @@ mod tests {
         .expect_err("trailing positional arguments must be a usage error");
         assert!(error.contains("positional"), "{error}");
     }
+
+    #[test]
+    fn cli_prints_the_crate_version() {
+        let _env = env_guard();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(&args(&["--version"]), &mut out, &mut err)
+            .expect("--version must succeed");
+        assert_eq!(code, 0);
+        let text = String::from_utf8(out).expect("version output must be UTF-8");
+        assert_eq!(text.trim(), format!("srs {}", env!("CARGO_PKG_VERSION")));
+        assert!(err.is_empty(), "version must not write to stderr");
+    }
 }
