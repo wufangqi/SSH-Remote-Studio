@@ -64,6 +64,10 @@ if (apps.length !== 1) {
   throw new Error(`expected exactly one .app bundle in ${appDir}, found ${apps.length}`);
 }
 const app = path.join(appDir, apps[0].name);
+// Tauri bundles every bin target next to the main binary, so the `srs` bin
+// lands in Contents/MacOS. The local terminal only joins PATH when it is there.
+const sidecar = path.join(app, 'Contents', 'MacOS', 'srs');
+if (!fs.existsSync(sidecar)) throw new Error(`agent CLI sidecar not found in .app: ${sidecar}`);
 const zip = path.join(appDir, `${config.productName}_${config.version}_${process.arch}.app.zip`);
 run('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', app, zip]);
 
@@ -74,3 +78,4 @@ const artifacts = [
 for (const artifact of artifacts) {
   process.stdout.write(`${sha256(artifact)}  ${path.relative(root, artifact)}\n`);
 }
+process.stdout.write(`Sidecar: ${path.relative(root, sidecar)} (${sha256(sidecar)})\n`);

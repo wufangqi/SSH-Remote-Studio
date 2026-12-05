@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
@@ -39,14 +40,79 @@ run(
   { cwd: path.join(root, 'src-tauri'), env: process.env },
 );
 
+const appImages = filesIn(path.join(targetDir, 'bundle', 'appimage'), '.AppImage');
+const debs = filesIn(path.join(targetDir, 'bundle', 'deb'), '.deb');
+const rpms = filesIn(path.join(targetDir, 'bundle', 'rpm'), '.rpm');
 const artifacts = [
-  ...filesIn(path.join(targetDir, 'bundle', 'appimage'), '.AppImage'),
-  ...filesIn(path.join(targetDir, 'bundle', 'deb'), '.deb'),
-  ...filesIn(path.join(targetDir, 'bundle', 'rpm'), '.rpm'),
+  ...appImages,
+  ...debs,
+  ...rpms,
 ];
 if (artifacts.length === 0) {
   throw new Error(`no Linux bundles were produced under ${path.join(targetDir, 'bundle')}`);
 }
+
+function hasTool(command) {
+  const probe = spawnSync(command, ['--version'], { stdio: 'ignore' });
+  return !probe.error;
+}
+
+// Tauri bundles every bin target next to the main binary, i.e. usr/bin/srs.
+function archiveListsSidecar(listing, artifact) {
+  const found = listing
+    .split(/\r?\n/)
+    .map((line) => line.trim().split(/\s+/).pop() || '')
+    .some((entry) => /(^|\/)usr\/bin\/srs$/.test(entry));
+  if (!found) throw new Error(`${path.basename(artifact)} does not contain usr/bin/srs`);
+  process.stdout.write(`Sidecar usr/bin/srs present: ${path.relative(root, artifact)}\n`);
+}
+
+const verified = [];
+if (debs.length > 0 && hasTool('dpkg-deb')) {
+  for (const deb of debs) {
+    const listing = spawnSync('dpkg-deb', ['-c', deb], { encoding: 'utf8' });
+    if (listing.error) throw listing.error;
+    if (listing.status !== 0) throw new Error(`dpkg-deb -c failed for ${deb}: ${listing.stderr}`);
+    archiveListsSidecar(listing.stdout || '', deb);
+    verified.push(`deb:${path.basename(deb)}`);
+  }
+}
+if (appImages.length > 0) {
+  for (const appImage of appImages) {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'srs-appimage-'));
+    try {
+      // `unsquashfs` cannot read the squashfs payload embedded at a non-zero
+      // offset in an AppImage; let the AppImage unpack itself instead.
+      try {
+        fs.chmodSync(appImage, 0o755);
+      } catch {}
+      const extract = spawnSync(appImage, ['--appimage-extract'], { cwd: temp, encoding: 'utf8' });
+      if (extract.error) throw extract.error;
+      if (extract.status !== 0) throw new Error(`AppImage extraction failed for ${appImage}: ${extract.stderr}`);
+      const sidecar = path.join(temp, 'squashfs-root', 'usr', 'bin', 'srs');
+      if (!fs.existsSync(sidecar)) throw new Error(`${path.basename(appImage)} does not contain usr/bin/srs`);
+      process.stdout.write(`Sidecar usr/bin/srs present: ${path.relative(root, appImage)}\n`);
+      verified.push(`appimage:${path.basename(appImage)}`);
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  }
+}
+if (rpms.length > 0 && hasTool('rpm')) {
+  for (const rpm of rpms) {
+    const listing = spawnSync('rpm', ['-qlp', rpm], { encoding: 'utf8' });
+    if (listing.error) throw listing.error;
+    if (listing.status !== 0) throw new Error(`rpm -qlp failed for ${rpm}: ${listing.stderr}`);
+    archiveListsSidecar(listing.stdout || '', rpm);
+    verified.push(`rpm:${path.basename(rpm)}`);
+  }
+}
+if (verified.length === 0) {
+  throw new Error(
+    'cannot verify the srs sidecar in the Linux bundles: install dpkg-deb (deb) or unsquashfs/AppImage runtime',
+  );
+}
+
 for (const artifact of artifacts) {
   process.stdout.write(`${sha256(artifact)}  ${path.relative(root, artifact)}\n`);
 }

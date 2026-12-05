@@ -662,29 +662,64 @@ pub(crate) fn signal_label(signal: &russh::Sig) -> String {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ExecOutcome {
     code: Option<u32>,
     signal: Option<String>,
     rejected: bool,
     timed_out: bool,
+    /// Set when the caller's output budget ran out: reading stopped early and
+    /// the channel must be closed so the remote command stops too.
+    limit_exceeded: bool,
+}
+
+/// Hand one chunk to the sink, honouring an optional byte budget. Returns
+/// false once the budget is exhausted (the caller then stops reading, which
+/// applies backpressure instead of letting a command flood the caller).
+fn deliver_exec_chunk<S>(
+    chunk: &[u8],
+    to_stderr: bool,
+    sink: &mut S,
+    budget: &mut Option<&mut u64>,
+    outcome: &mut ExecOutcome,
+) -> bool
+where
+    S: FnMut(&[u8], bool),
+{
+    let Some(remaining) = budget.as_deref_mut() else {
+        sink(chunk, to_stderr);
+        return true;
+    };
+    let room = (*remaining).min(chunk.len() as u64) as usize;
+    if room > 0 {
+        sink(&chunk[..room], to_stderr);
+        *remaining -= room as u64;
+    }
+    if room < chunk.len() {
+        outcome.limit_exceeded = true;
+        return false;
+    }
+    true
 }
 
 /// Read one exec channel until exit/eof/close or the deadline. stdout data,
 /// stderr extended data, exit status and eof are all multiplexed over the same
 /// channel receiver, so a single select over `wait()` and the deadline covers
 /// every message class without holding the SSH handle.
-async fn collect_exec(
+///
+/// Output is handed to `sink` as it arrives (`true` for stderr), so the
+/// collecting `exec` and the streaming agent bridge share one protocol loop.
+/// A `budget` (remaining bytes) stops the loop as soon as it is exhausted.
+async fn collect_exec<S>(
     read_half: &mut russh::ChannelReadHalf,
-    output: &mut ExecOutput,
+    sink: &mut S,
     mut deadline: tokio::time::Instant,
-) -> ExecOutcome {
-    let mut outcome = ExecOutcome {
-        code: None,
-        signal: None,
-        rejected: false,
-        timed_out: false,
-    };
+    mut budget: Option<&mut u64>,
+) -> ExecOutcome
+where
+    S: FnMut(&[u8], bool),
+{
+    let mut outcome = ExecOutcome::default();
     let mut eof_seen = false;
     loop {
         let message = tokio::select! {
@@ -698,8 +733,16 @@ async fn collect_exec(
         };
         match message {
             None => break,
-            Some(ChannelMsg::Data { data }) => output.push(&data, false),
-            Some(ChannelMsg::ExtendedData { data, ext }) => output.push(&data, ext == 1),
+            Some(ChannelMsg::Data { data }) => {
+                if !deliver_exec_chunk(&data, false, sink, &mut budget, &mut outcome) {
+                    break;
+                }
+            }
+            Some(ChannelMsg::ExtendedData { data, ext }) => {
+                if !deliver_exec_chunk(&data, ext == 1, sink, &mut budget, &mut outcome) {
+                    break;
+                }
+            }
             Some(ChannelMsg::ExitStatus { exit_status }) => outcome.code = Some(exit_status),
             Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
                 outcome.signal = Some(signal_label(&signal_name));
@@ -752,22 +795,25 @@ pub async fn exec(
             .await
             .map_err(|error| format!("Could not open SSH channel: {error}"))?;
         channel
-            .exec(true, command.into_bytes())
+            .exec(true, command.as_bytes().to_vec())
             .await
             .map_err(|error| format!("Remote command execution failed: {error}"))?;
         channel.split()
     };
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout);
     let mut output = ExecOutput::new(limit);
-    let outcome = collect_exec(&mut read_half, &mut output, deadline).await;
+    let outcome = {
+        let mut sink = |chunk: &[u8], to_stderr: bool| output.push(chunk, to_stderr);
+        collect_exec(&mut read_half, &mut sink, deadline, None).await
+    };
     if outcome.timed_out {
         // Close our side and drain whatever is already in flight, then report a
         // timeout. Both steps are bounded so a wedged transport cannot hold the
         // request open; the connection itself stays usable for the next command.
         let _ = tokio::time::timeout(EXEC_DRAIN_TIMEOUT, write_half.close()).await;
-        let mut drained = ExecOutput::new(0);
         let drain_deadline = tokio::time::Instant::now() + EXEC_DRAIN_TIMEOUT;
-        let _ = collect_exec(&mut read_half, &mut drained, drain_deadline).await;
+        let mut sink = |_: &[u8], _: bool| {};
+        let _ = collect_exec(&mut read_half, &mut sink, drain_deadline, None).await;
         return Err(format!(
             "{EXEC_TIMEOUT_CODE}: command timed out after {timeout} ms"
         ));
@@ -782,6 +828,114 @@ pub async fn exec(
         stderr: output.stderr_text(),
         truncated: output.truncated,
         duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Outcome of [`exec_streaming`]. A timeout ends the stream with `timed_out`
+/// and no exit code (a timeout is not a result the remote command produced);
+/// `code` then stays whatever the server had reported before the deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecStreamResult {
+    pub code: Option<u32>,
+    pub signal: Option<String>,
+    pub timed_out: bool,
+    /// The caller cancelled (its IPC peer disconnected). The channel was
+    /// closed, which stops the remote command.
+    pub cancelled: bool,
+    /// The output budget ran out. The channel was closed for the same reason,
+    /// so a runaway command cannot fill memory or disk.
+    pub limit_exceeded: bool,
+    /// Bytes handed to the sink before the stream ended.
+    pub output_bytes: u64,
+}
+
+/// Stream one exec channel into `sink` instead of capturing it.
+///
+/// Used by the local agent bridge, which forwards every chunk to its IPC peer
+/// and (for tasks) appends it to the task log. The channel setup, the deadline
+/// handling and the exit-status rules are the same ones [`exec`] uses, so a
+/// bridged command behaves exactly like one the UI runs.
+///
+/// `max_output_bytes` caps everything the sink may receive. Exceeding it stops
+/// reading and closes the channel (the remote command is cancelled), which is
+/// what keeps a bridged command's memory and log files bounded.
+///
+/// `cancel` resolves when the caller is gone; dropping the read loop and
+/// closing the channel then cancels the remote command instead of running it
+/// for a peer that can no longer read the output.
+pub async fn exec_streaming<S, C>(
+    state: &AppState,
+    connection_id: &str,
+    command: &str,
+    timeout: Option<Duration>,
+    max_output_bytes: Option<u64>,
+    cancel: C,
+    mut sink: S,
+) -> Result<ExecStreamResult, String>
+where
+    S: FnMut(&[u8], bool),
+    C: std::future::Future<Output = ()>,
+{
+    if command.trim().is_empty() {
+        return Err("Command must not be empty".into());
+    }
+    let ssh = {
+        let connections = state.connections.lock().await;
+        connections
+            .get(connection_id)
+            .map(|connection| connection.ssh.clone())
+            .ok_or_else(|| SESSION_NOT_FOUND.to_string())?
+    };
+    let (mut read_half, write_half) = {
+        let ssh = ssh.lock().await;
+        let channel = ssh
+            .channel_open_session()
+            .await
+            .map_err(|error| format!("Could not open SSH channel: {error}"))?;
+        channel
+            .exec(true, command.as_bytes().to_vec())
+            .await
+            .map_err(|error| format!("Remote command execution failed: {error}"))?;
+        channel.split()
+    };
+    // "No timeout" still needs a deadline instant for the shared collect loop;
+    // a year is effectively unbounded for a single command.
+    let deadline = tokio::time::Instant::now()
+        + timeout.unwrap_or_else(|| Duration::from_secs(365 * 24 * 60 * 60));
+    let total = max_output_bytes.unwrap_or(u64::MAX);
+    let mut remaining = total;
+    let mut cancelled = false;
+    let outcome = tokio::select! {
+        outcome = collect_exec(&mut read_half, &mut sink, deadline, Some(&mut remaining)) => outcome,
+        _ = cancel => {
+            cancelled = true;
+            // The peer is gone: close the channel so the server stops the
+            // command instead of running it to completion for nobody.
+            let _ = tokio::time::timeout(EXEC_DRAIN_TIMEOUT, write_half.close()).await;
+            ExecOutcome::default()
+        }
+    };
+    let output_bytes = total.saturating_sub(remaining);
+    if outcome.timed_out {
+        // Close our side so the server stops the command; draining is pointless
+        // because nothing would read the output.
+        let _ = tokio::time::timeout(EXEC_DRAIN_TIMEOUT, write_half.close()).await;
+    }
+    if outcome.limit_exceeded {
+        // Same reasoning as a timeout: stop the producer rather than let it run
+        // against a channel nobody reads any more.
+        let _ = tokio::time::timeout(EXEC_DRAIN_TIMEOUT, write_half.close()).await;
+    }
+    if outcome.rejected {
+        return Err("Remote command execution was rejected by the server".into());
+    }
+    Ok(ExecStreamResult {
+        code: outcome.code,
+        signal: outcome.signal,
+        timed_out: outcome.timed_out,
+        cancelled,
+        limit_exceeded: outcome.limit_exceeded,
+        output_bytes,
     })
 }
 
@@ -1066,7 +1220,7 @@ async fn authenticate(
     Ok(())
 }
 
-fn store(state: &AppState) -> Result<Arc<Store>, String> {
+pub(crate) fn store(state: &AppState) -> Result<Arc<Store>, String> {
     state
         .store
         .lock()
@@ -1308,7 +1462,28 @@ async fn teardown_jumps(jumps: Vec<client::Handle<ClientHandler>>) {
 
 pub async fn session_connect(
     state: &AppState,
+    request: ConnectRequest,
+) -> Result<String, String> {
+    session_connect_inner(state, request, true).await
+}
+
+/// Connect without adding the host to the persisted `activeSessions` list.
+///
+/// The local agent bridge uses this: an agent command must not make the next
+/// app start reconnect (and auto-restore forwards for) a host the user never
+/// opened. A host that was already active stays active because it was recorded
+/// by the UI path, and this call is a no-op for it.
+pub async fn session_connect_transient(
+    state: &AppState,
+    request: ConnectRequest,
+) -> Result<String, String> {
+    session_connect_inner(state, request, false).await
+}
+
+async fn session_connect_inner(
+    state: &AppState,
     mut request: ConnectRequest,
+    persist_active: bool,
 ) -> Result<String, String> {
     if !request.connection_id.trim().is_empty() {
         request = store(state)?.connect_request(request.connection_id.trim())?;
@@ -1333,6 +1508,13 @@ pub async fn session_connect(
         // saved profile, so tear the dead session down and authenticate again
         // with the (already reloaded) request instead of returning the stale id.
         if !session_transport_closed(state, &id).await {
+            // An agent-created transient session may already be registered when
+            // the user explicitly connects the same host. The UI path must still
+            // persist the active session, otherwise the next start would not
+            // restore a host the user really opened.
+            if persist_active {
+                record_active_session(state, &id, true)?;
+            }
             return Ok(id);
         }
         let _ = ssh_disconnect(state, id.clone()).await;
@@ -1370,7 +1552,11 @@ pub async fn session_connect(
             remote_router,
         },
     );
-    record_active_session(state, &id, true)?;
+    // An agent-driven (transient) session is deliberately not persisted: only
+    // the UI connect path may schedule a restart-time reconnect.
+    if persist_active {
+        record_active_session(state, &id, true)?;
+    }
     Ok(id)
 }
 

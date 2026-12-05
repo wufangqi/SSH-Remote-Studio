@@ -8,7 +8,9 @@
 //!
 //! Security boundary: the renderer only supplies dimensions and channels. The
 //! program, working directory and environment are chosen here (PowerShell on
-//! Windows, `$SHELL` on Unix).
+//! Windows, `$SHELL` on Unix). The directory holding the bundled `srs` sidecar
+//! is prepended to the shell's PATH when the installed app really has it, so a
+//! local terminal agent can call `srs` without an absolute path.
 //!
 //! Registry invariants mirror the SSH registry:
 //! * an `Opening` entry exists before the PTY is spawned, so `close` /
@@ -17,7 +19,9 @@
 //! * every end path removes its own entry and emits at most one `closed`.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
@@ -117,6 +121,50 @@ fn powershell_path() -> std::ffi::OsString {
     std::ffi::OsString::from("powershell.exe")
 }
 
+/// File name of the bundled `srs` sidecar for this platform.
+fn sidecar_name() -> &'static str {
+    if cfg!(windows) {
+        "srs.exe"
+    } else {
+        "srs"
+    }
+}
+
+/// The directory to expose on PATH, and only when `srs` really sits next to
+/// this executable. Windows NSIS, the macOS `.app` and the Linux AppImage/deb
+/// all install the sidecar in the executable's own directory; anything else
+/// (a dev build, `tauri dev`, an unpacked layout without the sidecar) means no
+/// PATH change at all.
+fn sidecar_dir_from(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    dir.join(sidecar_name())
+        .is_file()
+        .then(|| dir.to_path_buf())
+}
+
+fn sidecar_dir() -> Option<PathBuf> {
+    sidecar_dir_from(&std::env::current_exe().ok()?)
+}
+
+/// Prepend `dir` to a PATH value without rewriting the rest of it: the user's
+/// entries stay in order and an empty value simply becomes `dir`.
+fn path_with_sidecar(original: Option<OsString>, dir: &Path) -> OsString {
+    let mut value = dir.as_os_str().to_os_string();
+    if let Some(original) = original.filter(|value| !value.is_empty()) {
+        value.push(if cfg!(windows) { ";" } else { ":" });
+        value.push(original);
+    }
+    value
+}
+
+/// Let the local shell resolve `srs` as a bare command. Never overwrites the
+/// user's PATH and never injects a directory that does not hold the sidecar.
+fn expose_sidecar_on_path(command: &mut CommandBuilder) {
+    if let Some(dir) = sidecar_dir() {
+        command.env("PATH", path_with_sidecar(std::env::var_os("PATH"), &dir));
+    }
+}
+
 /// portable-pty panics in its lazy loader when kernel32 lacks the ConPTY
 /// exports. Probe first so an unsupported Windows gets a normal command error.
 #[cfg(windows)]
@@ -196,6 +244,7 @@ fn shell_command() -> (CommandBuilder, String) {
     if let Some(home) = std::env::var_os("USERPROFILE") {
         command.cwd(home);
     }
+    expose_sidecar_on_path(&mut command);
     (command, "powershell".to_string())
 }
 
@@ -224,6 +273,9 @@ fn shell_command() -> (CommandBuilder, String) {
         command.cwd(home);
     }
     command.env("TERM", "xterm-256color");
+    // Only PATH is touched, so the shell resolved above (and reported to follow)
+    // is unaffected.
+    expose_sidecar_on_path(&mut command);
     (command, name)
 }
 
@@ -837,6 +889,82 @@ mod tests {
 
     fn opening() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(false))
+    }
+
+    /// Isolated directory per test; nothing here depends on a real install.
+    struct TempDir(PathBuf);
+
+    /// `std::env::temp_dir()` follows `GetTempPath2W`, which restricted
+    /// sandboxes point at an admin-only `SystemTemp`; the user's TMP/TEMP is
+    /// writable there, so prefer it when present.
+    fn temp_base() -> PathBuf {
+        ["TEMP", "TMP"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .find(|path| path.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = temp_base().join(format!(
+                "srs-local-terminal-{tag}-{}-{:?}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or_default()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sidecar_dir_is_exposed_only_when_srs_sits_next_to_the_exe() {
+        let temp = TempDir::new("sidecar");
+        let exe = temp.0.join("ssh-remote-studio");
+        std::fs::write(&exe, b"").expect("write exe");
+        assert_eq!(sidecar_dir_from(&exe), None);
+
+        let srs = temp.0.join(sidecar_name());
+        std::fs::write(&srs, b"").expect("write sidecar");
+        assert_eq!(sidecar_dir_from(&exe), Some(temp.0.clone()));
+
+        // A directory named like the sidecar is not executable; it must not
+        // put the app directory on PATH either.
+        std::fs::remove_file(&srs).expect("remove sidecar");
+        std::fs::create_dir(&srs).expect("create sidecar dir");
+        assert_eq!(sidecar_dir_from(&exe), None);
+    }
+
+    #[test]
+    fn path_with_sidecar_keeps_the_existing_entries() {
+        let temp = TempDir::new("path");
+        let dir = temp.0.as_path();
+        let separator = if cfg!(windows) { ';' } else { ':' };
+
+        assert_eq!(path_with_sidecar(None, dir), dir.as_os_str().to_os_string());
+        assert_eq!(
+            path_with_sidecar(Some(OsString::new()), dir),
+            dir.as_os_str().to_os_string()
+        );
+        assert_eq!(
+            path_with_sidecar(Some(OsString::from(format!("a{separator}b"))), dir),
+            OsString::from(format!("{}{separator}a{separator}b", dir.display()))
+        );
+        // An empty entry means "current directory" to a shell and must survive.
+        assert_eq!(
+            path_with_sidecar(Some(OsString::from(format!("{separator}"))), dir),
+            OsString::from(format!("{}{separator}{separator}", dir.display()))
+        );
     }
 
     #[test]
