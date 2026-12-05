@@ -195,7 +195,8 @@ pub(crate) fn virtual_to_native(raw: &str) -> Result<(String, PathBuf), String> 
     }
     #[cfg(not(windows))]
     {
-        Ok((normalized, PathBuf::from(normalized)))
+        let native = PathBuf::from(&normalized);
+        Ok((normalized, native))
     }
 }
 
@@ -556,6 +557,7 @@ pub fn local_fs_home() -> Result<String, String> {
 }
 
 pub fn local_fs_list(path: &str) -> Result<Vec<SftpEntry>, String> {
+    #[cfg(windows)]
     let normalized = normalize_virtual(path)?;
     #[cfg(windows)]
     if normalized == "/" {
