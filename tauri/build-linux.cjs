@@ -77,18 +77,15 @@ if (debs.length > 0 && hasTool('dpkg-deb')) {
     verified.push(`deb:${path.basename(deb)}`);
   }
 }
-if (appImages.length > 0 && hasTool('unsquashfs')) {
-  for (const appImage of appImages) {
-    const listing = spawnSync('unsquashfs', ['-l', appImage], { encoding: 'utf8' });
-    if (listing.error) throw listing.error;
-    if (listing.status !== 0) throw new Error(`unsquashfs -l failed for ${appImage}: ${listing.stderr}`);
-    archiveListsSidecar(listing.stdout || '', appImage);
-    verified.push(`appimage:${path.basename(appImage)}`);
-  }
-} else if (appImages.length > 0) {
+if (appImages.length > 0) {
   for (const appImage of appImages) {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'srs-appimage-'));
     try {
+      // `unsquashfs` cannot read the squashfs payload embedded at a non-zero
+      // offset in an AppImage; let the AppImage unpack itself instead.
+      try {
+        fs.chmodSync(appImage, 0o755);
+      } catch {}
       const extract = spawnSync(appImage, ['--appimage-extract'], { cwd: temp, encoding: 'utf8' });
       if (extract.error) throw extract.error;
       if (extract.status !== 0) throw new Error(`AppImage extraction failed for ${appImage}: ${extract.stderr}`);
