@@ -15,14 +15,12 @@
 //! usage error. `run` returns `Err` for those failures; the wrapper prints
 //! `srs: <message>` to stderr.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::io::Write;
 
-use base64::Engine;
 use serde_json::{json, Value};
 
-use crate::agent::protocol::{self, Envelope, Event, Request};
-use crate::agent::{self, EndpointInfo};
+use crate::agent::client::{self, AgentClient};
+use crate::agent::protocol::{self, Event};
 
 pub const USAGE: &str = "\
 srs — local agent bridge for SSH Remote Studio
@@ -475,9 +473,7 @@ fn emit_line(writer: &mut dyn Write, line: &str) -> Result<(), String> {
 }
 
 fn write_stream(writer: &mut dyn Write, data: &str) -> Result<(), String> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|error| format!("the agent sent invalid base64 output: {error}"))?;
+    let bytes = client::decode_output(data)?;
     emit(writer, &bytes)
 }
 
@@ -611,97 +607,4 @@ fn parse_duration(raw: &str) -> Result<u64, String> {
         return Err("--ttl must be greater than zero".into());
     }
     Ok(value.saturating_mul(multiplier))
-}
-
-// -------------------------------------------------------------------- client
-
-struct AgentClient {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
-    endpoint: EndpointInfo,
-    next_id: u64,
-}
-
-impl AgentClient {
-    fn connect() -> Result<Self, String> {
-        let endpoint = agent::load_endpoint()?;
-        let stream = TcpStream::connect(&endpoint.address).map_err(|error| {
-            format!(
-                "cannot reach the SSH Remote Studio agent at {} ({error}); start the app or set SRS_AGENT_ENDPOINT",
-                endpoint.address
-            )
-        })?;
-        let _ = stream.set_nodelay(true);
-        let reader = BufReader::new(
-            stream
-                .try_clone()
-                .map_err(|error| format!("could not open the agent connection: {error}"))?,
-        );
-        let mut client = Self {
-            reader,
-            writer: stream,
-            endpoint,
-            next_id: 1,
-        };
-        match client.read()?.event {
-            Event::Hello {
-                protocol, transport, ..
-            } => {
-                if protocol != protocol::PROTOCOL_VERSION {
-                    return Err(format!(
-                        "the app speaks agent protocol {protocol}, this CLI speaks {}; update both",
-                        protocol::PROTOCOL_VERSION
-                    ));
-                }
-                if transport != "tcp" {
-                    return Err(format!("unsupported agent transport `{transport}`"));
-                }
-            }
-            other => return Err(format!("unexpected agent greeting: {other:?}")),
-        }
-        Ok(client)
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Result<String, String> {
-        let id = format!("srs-{}", self.next_id);
-        self.next_id += 1;
-        let request = Request {
-            id: id.clone(),
-            method: method.to_string(),
-            params,
-            token: self.endpoint.token.clone(),
-        };
-        let mut line = serde_json::to_vec(&request)
-            .map_err(|error| format!("could not encode the request: {error}"))?;
-        line.push(b'\n');
-        self.writer
-            .write_all(&line)
-            .and_then(|_| self.writer.flush())
-            .map_err(|error| format!("could not send the request: {error}"))?;
-        Ok(id)
-    }
-
-    fn read(&mut self) -> Result<Envelope, String> {
-        let mut line = String::new();
-        let read = self
-            .reader
-            .read_line(&mut line)
-            .map_err(|error| format!("the agent connection failed: {error}"))?;
-        if read == 0 {
-            return Err("the app closed the agent connection".into());
-        }
-        serde_json::from_str(line.trim_end())
-            .map_err(|error| format!("the agent sent an unreadable message: {error}"))
-    }
-
-    /// Read until the event belongs to `id`. Events for other ids cannot
-    /// appear on a single-request connection, so this only skips noise.
-    fn read_for(&mut self, id: &str) -> Result<Envelope, String> {
-        loop {
-            let envelope = self.read()?;
-            if envelope.id == id {
-                return Ok(envelope);
-            }
-        }
-    }
 }

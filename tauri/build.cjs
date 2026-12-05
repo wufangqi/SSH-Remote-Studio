@@ -64,8 +64,8 @@ const cargo = path.join(process.env.USERPROFILE, '.rustup', 'toolchains', toolch
 const cli = require.resolve('@tauri-apps/cli/tauri.js', {
   paths: [root],
 });
-// Tauri builds every bin target and bundles `srs` next to the app binary, so
-// the payload check below is the source of truth for the agent CLI.
+// Tauri builds every bin target and bundles `srs` and `srs-mcp` next to the
+// app binary, so the payload check below is the source of truth for both.
 fs.rmSync(path.join(releaseDir, 'smoke.exe'), { force: true });
 const result = spawnSync(process.execPath, [cli, 'build', '--target', target, '--runner', cargo, '--bundles', 'nsis', '--ci'], {
   cwd: path.join(root, 'src-tauri'),
@@ -102,7 +102,21 @@ try {
   if (!(sidecarProbe.stdout || '').includes('srs')) {
     throw new Error('NSIS payload srs.exe does not look like the agent CLI');
   }
+  // The MCP server is the second bundled sidecar (M1a). Its PE metadata is
+  // rewritten too, so probe the binary instead of comparing bytes.
+  const mcpSidecar = path.join(temp, 'srs-mcp.exe');
+  if (!fs.existsSync(mcpSidecar)) throw new Error(`NSIS payload MCP sidecar not found: ${mcpSidecar}`);
+  if (fs.statSync(mcpSidecar).size === 0) throw new Error('NSIS payload srs-mcp.exe is empty');
+  const mcpProbe = spawnSync(mcpSidecar, ['--version'], { encoding: 'utf8' });
+  if (mcpProbe.error) throw mcpProbe.error;
+  if (mcpProbe.status !== 0) {
+    throw new Error(`NSIS payload srs-mcp.exe --version failed: ${mcpProbe.stdout || mcpProbe.stderr}`);
+  }
+  if (!(mcpProbe.stdout || '').includes('srs-mcp')) {
+    throw new Error('NSIS payload srs-mcp.exe does not look like the MCP server');
+  }
   const payloadSidecarBytes = fs.readFileSync(payloadSidecar);
+  const payloadMcpBytes = fs.readFileSync(mcpSidecar);
   const canonicalBytes = fs.readFileSync(canonical);
   const payloadBytes = fs.readFileSync(payload);
   const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -113,6 +127,7 @@ try {
   ensureMediumIntegrity(installer);
   process.stdout.write(`Canonical EXE equals NSIS payload: ${sha256(finalBytes)}\n`);
   process.stdout.write(`Sidecar srs.exe in NSIS payload: ${sha256(payloadSidecarBytes)}\n`);
+  process.stdout.write(`Sidecar srs-mcp.exe in NSIS payload: ${sha256(payloadMcpBytes)}\n`);
   process.stdout.write(`Installer: ${installer}\n`);
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });

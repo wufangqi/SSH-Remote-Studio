@@ -1,5 +1,7 @@
 //! Local agent bridge (M0): a loopback-only IPC server that lets a local
 //! terminal agent (Pi, Codex, …) drive the panel through the `srs` CLI.
+//! `srs-mcp` ([`mcp`]) exposes the same requests as MCP tools over stdio; both
+//! front ends share the IPC client in [`client`].
 //!
 //! Boundaries this module deliberately keeps, so the service layer can move
 //! into a standalone `srsd` process later without touching the callers:
@@ -23,6 +25,8 @@
 //! channel producer.
 
 pub mod cli;
+pub mod client;
+pub mod mcp;
 pub mod protocol;
 pub mod tasks;
 
@@ -1883,13 +1887,13 @@ fn read_endpoint(path: &Path) -> Result<EndpointInfo, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::ConnectionInput;
     use serde_json::Value;
     use std::process::{Child, Command, Stdio};
 
-    fn test_dir(label: &str) -> PathBuf {
+    pub(crate) fn test_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "srs-agent-test-{label}-{}-{}",
             std::process::id(),
@@ -2380,7 +2384,7 @@ mod tests {
 
     static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
-    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2562,13 +2566,13 @@ mod tests {
     // skip instead of failing when it is missing so a Rust-only machine still
     // gets the unit coverage above.
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         child: Child,
-        host: String,
-        port: u16,
+        pub(crate) host: String,
+        pub(crate) port: u16,
         username: String,
         private_key: String,
-        echo_port: u16,
+        pub(crate) echo_port: u16,
         root: PathBuf,
     }
 
@@ -2869,9 +2873,9 @@ mod tests {
         }
     }
 
-    /// Shared setup for the agent-side behaviour tests: a fixture SSH server, a
-    /// saved profile and a started bridge.
-    async fn start_fixture_bridge(label: &str) -> Option<(Fixture, PathBuf, Arc<AppState>, AgentHandle, String)> {
+    /// Shared setup for the agent-side behaviour tests and the `srs-mcp` tests:
+    /// a fixture SSH server, a saved profile and a started bridge.
+    pub(crate) async fn start_fixture_bridge(label: &str) -> Option<(Fixture, PathBuf, Arc<AppState>, AgentHandle, String)> {
         let fixture = start_fixture()?;
         let dir = test_dir(label);
         let state = test_state(&dir);
@@ -2895,7 +2899,7 @@ mod tests {
         Some((fixture, dir, state, handle, token))
     }
 
-    fn cleanup_fixture(fixture: &Fixture, dir: &Path, handle: AgentHandle) {
+    pub(crate) fn cleanup_fixture(fixture: &Fixture, dir: &Path, handle: AgentHandle) {
         handle.stop();
         let _ = fs::remove_dir_all(dir);
         if let Ok(name) = crate::hostkeys::credential_name(&fixture.host, fixture.port) {
@@ -3135,12 +3139,12 @@ mod tests {
     // function `src/bin/srs.rs` calls, so this covers argument parsing, the
     // endpoint/token lookup and every command end to end.
 
-    struct EnvGuard {
+    pub(crate) struct EnvGuard {
         name: &'static str,
     }
 
     impl EnvGuard {
-        fn set(name: &'static str, value: &str) -> Self {
+        pub(crate) fn set(name: &'static str, value: &str) -> Self {
             std::env::set_var(name, value);
             Self { name }
         }
