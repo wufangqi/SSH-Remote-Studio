@@ -11,6 +11,7 @@ mod sshconfig;
 mod store;
 mod system;
 pub mod terminal;
+pub mod transfer;
 pub use model::ConnectRequest;
 
 #[cfg(feature = "smoke-bin")]
@@ -39,6 +40,28 @@ pub fn smoke_configure_store(
     Ok(())
 }
 
+/// Smoke-only: initialize the transfer station against an explicit temporary
+/// directory and attach it to the given state.
+#[cfg(feature = "smoke-bin")]
+pub fn smoke_configure_transfer(
+    state: &std::sync::Arc<commands::AppState>,
+    app_data: impl AsRef<std::path::Path>,
+    station: impl AsRef<std::path::Path>,
+    quota_bytes: u64,
+) -> Result<std::sync::Arc<transfer::TransferManager>, String> {
+    let manager = transfer::TransferManager::new(app_data.as_ref())?;
+    manager.set_settings(
+        Some(station.as_ref().to_string_lossy().into_owned()),
+        Some(quota_bytes),
+    )?;
+    manager.attach_state(std::sync::Arc::downgrade(state));
+    *state
+        .transfer
+        .lock()
+        .map_err(|_| "Transfer lock poisoned".to_string())? = Some(manager.clone());
+    Ok(manager)
+}
+
 /// Smoke-only: read the connect request the restart path would build for a
 /// saved profile, so Persisted ProxyJump credentials can be asserted without
 /// reconnecting (and without exporting the store).
@@ -65,10 +88,19 @@ pub fn run() {
                 std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
             })?;
             let store = std::sync::Arc::new(
-                store::Store::new(data_dir)
+                store::Store::new(&data_dir)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?,
             );
             let state = std::sync::Arc::new(commands::AppState::default());
+            let transfer = transfer::TransferManager::new(&data_dir)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
+            transfer.attach_state(std::sync::Arc::downgrade(&state));
+            *state
+                .transfer
+                .lock()
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::Other, "Transfer lock poisoned")
+                })? = Some(transfer);
             let mini_pinned = store
                 .get_setting("miniPinned", serde_json::Value::Bool(true))?
                 .as_bool()
@@ -108,6 +140,24 @@ pub fn run() {
             api::exec,
             api::terminal_open,
             api::local_terminal_open,
+            api::transfer_snapshot,
+            api::transfer_subscribe,
+            api::transfer_settings_get,
+            api::transfer_settings_set,
+            api::transfer_add_remote,
+            api::transfer_add_local_native,
+            api::transfer_add_local_virtual,
+            api::transfer_stage_local_begin,
+            api::transfer_stage_local_chunk,
+            api::transfer_stage_local_finish,
+            api::transfer_stage_local_abort,
+            api::transfer_plan_send,
+            api::transfer_execute_send,
+            api::transfer_cancel_job,
+            api::transfer_cancel_batch,
+            api::transfer_retry_fetch,
+            api::transfer_remove_entry,
+            api::transfer_clear,
             api::terminal_write,
             api::terminal_resize,
             api::terminal_close,
@@ -168,6 +218,11 @@ pub fn run() {
             if let Some(state) = app_handle.try_state::<std::sync::Arc<commands::AppState>>() {
                 local_terminal::local_terminal_close_all_blocking(state.inner());
                 local_fs::local_fs_cleanup_uploads(state.inner());
+                if let Ok(transfer) = state.transfer.lock() {
+                    if let Some(manager) = transfer.as_ref() {
+                        manager.shutdown_blocking();
+                    }
+                }
             }
         });
 }

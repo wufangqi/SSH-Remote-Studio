@@ -18,6 +18,11 @@ name = "smoke"
 path = "src/bin/smoke.rs"
 required-features = ["smoke-bin"]
 
+[[bin]]
+name = "transfer-smoke"
+path = "src/bin/transfer_smoke.rs"
+required-features = ["smoke-bin"]
+
 [build-dependencies]
 tauri-build = { version = "=2.7.6", features = [] }
 

@@ -128,6 +128,7 @@ App.connections = {
     if (App.setStatusRight) App.setStatusRight('');
     if (App.terminal) App.terminal.onConnection('local');
     this.render();
+    if (App.transfer && App.transfer.onWorkspaceChanged) App.transfer.onWorkspaceChanged();
     return true;
   },
 
@@ -231,6 +232,7 @@ App.connections = {
     }
     if (App.renderReconnect) App.renderReconnect();
     if (App.ui.mini && App.mini) App.mini.render();
+    if (App.transfer && App.transfer.onSessionState) App.transfer.onSessionState(id, state);
   },
 
   setReconnect(id, reconnect) {
@@ -290,6 +292,7 @@ App.connections = {
     if (App.state.activeId === id && !App.state.localActive && App.terminal) {
       App.terminal.onConnection(id);
     }
+    if (App.transfer && App.transfer.onWorkspaceChanged) App.transfer.onWorkspaceChanged();
   },
 
   async connect(id, { force = false } = {}) {
@@ -354,6 +357,7 @@ App.connections = {
     }
     // A background SSH disconnect must not overwrite the local shell status.
     if (!App.state.localActive) App.setStatus(t('status.disconnected'));
+    if (App.transfer && App.transfer.onWorkspaceChanged) App.transfer.onWorkspaceChanged();
   },
 
   async remove(id) {

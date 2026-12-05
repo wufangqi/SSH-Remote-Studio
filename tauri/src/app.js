@@ -434,6 +434,7 @@
   App.setLang = async (l) => {
     setLang(l);
     applyI18n();
+    if (App.transfer && App.transfer.onLocaleChanged) App.transfer.onLocaleChanged();
     if (App.files && App.files.syncTargetChrome) App.files.syncTargetChrome();
     renderLangSeg();
     renderThemeButton();
@@ -623,6 +624,13 @@
       await App.files.ensureRecent();
       App.files.renderRecent();
       await App.connections.refresh();
+
+      if (App.transfer && typeof App.transfer.init === 'function') {
+        try { await App.transfer.init(); }
+        catch (error) {
+          App.toast(App.errMsg(error), { type: 'error', title: t('transfer.init.failed'), timeout: 6000 });
+        }
+      }
 
       // Restore mini state if the window was reloaded while compact.
       try {
