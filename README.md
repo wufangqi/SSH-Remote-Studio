@@ -1,5 +1,7 @@
 # ⚡ SSH Remote Studio
 
+**简体中文** | [English](README.en.md)
+
 **SSH 工作台，不止隧道**：在一个桌面应用里管理 SSH 连接、`-L/-R/-D` 端口转发、交互式终端、远端文件与 Markdown 预览，并在多台主机之间通过「文件中转站」搬运文件——**无需在远端安装任何 agent**。
 
 跨平台桌面应用（**Windows 优先；macOS / Linux 为 beta**）。当前产品线基于 **Tauri 2（Rust 后端 + WebView2 / WKWebView / WebKitGTK 前端）**，前端为原生 HTML/CSS/JS（无打包器），终端使用本地打包的 `xterm.js`。本机终端依赖 Windows ConPTY，因此 **Windows 最低版本为 10 1809**（更早系统会在打开本机终端时返回明确错误）。
