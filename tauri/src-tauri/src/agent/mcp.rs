@@ -8,9 +8,9 @@
 //!
 //! Read-only tools (`srs_hosts_list`, `srs_task_status`, `srs_task_logs`) work
 //! out of the box. Tools that change a remote host (`srs_ssh_exec`,
-//! `srs_net_open`, `srs_task_run`) require the server to be started with
-//! `--allow-exec`; without it they stay listed (so a client can explain why)
-//! but every call returns an MCP tool error.
+//! `srs_net_open`, `srs_task_run`, `srs_agent_run`) require the server to be
+//! started with `--allow-exec`; without it they stay listed (so a client can
+//! explain why) but every call returns an MCP tool error.
 //!
 //! A policy in mode `"ask"` parks a call until a human answers it in the app.
 //! That wait is not silent: the bridge's `notice` events (the approval request,
@@ -19,11 +19,12 @@
 //! audit trail, never a security sandbox, and this server offers no way to
 //! approve its own call.
 //!
-//! `srs_task_run` does not wait for the command: it answers as soon as the app
-//! has created the task record, because the task keeps running in the app after
-//! the MCP call (and even after `srs-mcp` exits). Progress and output are read
-//! back through `srs_task_status` and `srs_task_logs`, so one long task never
-//! blocks the single stdio loop that has to answer `ping` and those polls.
+//! `srs_task_run` and `srs_agent_run` do not wait for the command: they answer
+//! as soon as the app has created the task record, because the task keeps
+//! running in the app after the MCP call (and even after `srs-mcp` exits).
+//! Progress and output are read back through `srs_task_status` and
+//! `srs_task_logs`, so one long task never blocks the single stdio loop that
+//! has to answer `ping` and those polls.
 //!
 //! Resource limits: one request line is capped at [`MAX_LINE_BYTES`], a tool
 //! result buffers at most [`OUTPUT_CAP_BYTES`] of remote output per stream
@@ -31,7 +32,12 @@
 //! most [`MAX_ACTIVE_FORWARDS`] port forwards, and a forward whose caller did
 //! not name a TTL gets the bridge default (600 seconds, or the policy's
 //! `maxTtlSec`). The default deliberately lives on the bridge side: sending a
-//! number from here would fight a smaller policy maximum.
+//! number from here would fight a smaller policy maximum. An agent prompt is
+//! capped at [`MAX_AGENT_PROMPT_BYTES`], the same bound `srs agent run`
+//! enforces, and at [`MAX_AGENT_PROMPT_ESCAPED_BYTES`] once JSON-escaped: the
+//! wire line is capped at 64 KiB, so an escape-heavy prompt is refused here
+//! instead of being sent as a line the bridge answers with `bad_request` before
+//! closing the connection.
 
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,6 +45,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::agent::cli::{json_escaped_len, MAX_AGENT_PROMPT_BYTES, MAX_AGENT_PROMPT_ESCAPED_BYTES};
 use crate::agent::client::{self, AgentClient};
 use crate::agent::protocol::{self, Event};
 
@@ -57,6 +64,15 @@ pub const OUTPUT_CAP_BYTES: usize = 1024 * 1024;
 /// connection (and a loopback listener in the app) alive, so the count is
 /// bounded instead of growing with the conversation.
 pub const MAX_ACTIVE_FORWARDS: usize = 4;
+/// `srs_agent_run` raw prompt bound as a JSON schema can state it. `maxLength`
+/// counts Unicode characters, while the bridge enforces
+/// [`MAX_AGENT_PROMPT_BYTES`] UTF-8 bytes and then [`MAX_AGENT_PROMPT_ESCAPED_BYTES`]
+/// after JSON escaping. 48 KiB / 4 bytes per character is the largest raw
+/// character count that cannot exceed the byte budget, so a client honouring the
+/// schema never builds a prompt the bridge refuses for its raw size; an
+/// escape-heavy prompt is still checked at runtime, because a client is free to
+/// ignore `maxLength`.
+pub const MAX_AGENT_PROMPT_CHARS: usize = MAX_AGENT_PROMPT_BYTES / 4;
 pub const SERVER_NAME: &str = "srs-mcp";
 
 const PARSE_ERROR: i64 = -32700;
@@ -65,7 +81,12 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 /// Tools that change a remote host and therefore need `--allow-exec`.
-const GATED_TOOLS: [&str; 3] = ["srs_ssh_exec", "srs_net_open", "srs_task_run"];
+const GATED_TOOLS: [&str; 4] = [
+    "srs_ssh_exec",
+    "srs_net_open",
+    "srs_task_run",
+    "srs_agent_run",
+];
 
 pub const USAGE: &str = "\
 srs-mcp — MCP server for SSH Remote Studio (stdio)
@@ -75,10 +96,10 @@ Usage:
 
 Options:
   --allow-exec   Enable the tools that change a remote host: srs_ssh_exec,
-                 srs_net_open and srs_task_run. Without it they are still
-                 listed by tools/list but every tools/call fails with an MCP
-                 tool error. srs_hosts_list, srs_task_status and srs_task_logs
-                 are always available.
+                 srs_net_open, srs_task_run and srs_agent_run. Without it they
+                 are still listed by tools/list but every tools/call fails with
+                 an MCP tool error. srs_hosts_list, srs_task_status and
+                 srs_task_logs are always available.
   --help         Print this help.
   --version      Print the version.
 
@@ -89,10 +110,10 @@ diagnostics go to stderr.
 
 Policy:
   The target app's agent-policy.json is enforced on the bridge. mode
-  \"read-only\" refuses srs_ssh_exec, srs_net_open and srs_task_run; the
-  read-only methods (srs_hosts_list, srs_task_status, srs_task_logs) and the
-  bridge's own ping stay available. mode \"ask\" runs the same host, command and
-  destination rules and then parks a write call in
+  \"read-only\" refuses srs_ssh_exec, srs_net_open, srs_task_run and
+  srs_agent_run; the read-only methods (srs_hosts_list, srs_task_status,
+  srs_task_logs) and the bridge's own ping stay available. mode \"ask\" runs the
+  same host, command and destination rules and then parks a write call in
   agent/approvals/pending/ until a human answers it in the app's Approvals
   panel (approvalTimeoutSec, default 300 seconds): the call can block until
   then, fails with approval_timeout when nobody answers, and a refusal arrives
@@ -114,9 +135,27 @@ Policy:
   isolation has to happen on the remote host.
 
 srs_task_run returns as soon as the task starts; poll srs_task_status and
-srs_task_logs for progress and output. srs_net_open keeps at most 4 forwards per
-process; when ttlSec is omitted the bridge applies its default (600 seconds, or
-the policy's maxTtlSec, which may also refuse a TTL that is too long).
+srs_task_logs for progress and output. srs_agent_run dispatches an Agent task
+(pi, codex or a custom command) the same way: the answer carries the task id
+only, stdout/stderr stay in the task log, and an ask-mode dispatch waits for a
+person before the task exists. That policy gates only the start: the remote
+agent's own behaviour is outside it, and for agent custom, customCommand is a
+command line the remote host runs as given and reads the uploaded prompt from
+SRS_AGENT_PROMPT_FILE ($SRS_AGENT_PROMPT_FILE for shell posix,
+$env:SRS_AGENT_PROMPT_FILE for powershell, \"%SRS_AGENT_PROMPT_FILE%\" for cmd,
+where the path is substituted into the command that runs; a wrapper .bat also
+sees the variable but needs `call wrapper.bat` or `cmd /c wrapper.bat` to
+return). With a cwd, shell cmd runs
+`cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script
+before the command runs and the command is never wrapped in a `( ... )` group;
+an unquoted `(` or `)` in it is ordinary text. In ask mode the person answering
+sees the agent, host, a bounded prompt preview, then cwd, model and sandbox,
+because the bridge writes that summary into the pending request's display text;
+the prompt itself is capped at 49152 UTF-8 bytes, which the schema states as
+12288 characters (JSON Schema counts characters, the bridge validates bytes and
+JSON-escapes the text). srs_net_open keeps at most 4 forwards per process;
+when ttlSec is omitted the bridge applies its default (600 seconds, or the
+policy's maxTtlSec, which may also refuse a TTL that is too long).
 ";
 
 /// Run one `srs-mcp` invocation. `input` is stdin, `out` is stdout (protocol
@@ -362,7 +401,7 @@ fn initialize_result() -> Value {
         "protocolVersion": DEFAULT_PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Tools drive the running SSH Remote Studio app. srs_hosts_list, srs_task_status and srs_task_logs are read-only; srs_ssh_exec, srs_net_open and srs_task_run change a remote host and only work when srs-mcp was started with --allow-exec. The app's agent-policy.json can refuse any of these calls (mode \"read-only\" refuses the three changing tools but keeps srs_hosts_list, srs_task_status, srs_task_logs and ping available); a refusal is reported as a tool error naming the rule. mode \"ask\" instead parks a changing call until a human answers it in the app's Approvals panel (approvalTimeoutSec, default 300s): the call can block until then, a refusal arrives as code policy_denied with reason approval_denied, and an unanswered call fails with approval_timeout. Give the host's tool timeout enough room for that wait. An approval is a guard against accidental writes and an audit trail, not a security sandbox: the queue is plain files the local user can write, and srs-mcp cannot approve its own call. The policy is advisory string matching inside the app, not a sandbox. srs_task_run returns as soon as the task starts; poll srs_task_status/srs_task_logs for its output. srs_net_open uses 600 seconds when ttlSec is omitted, unless the policy caps it with maxTtlSec."
+        "instructions": "Tools drive the running SSH Remote Studio app. srs_hosts_list, srs_task_status and srs_task_logs are read-only; srs_ssh_exec, srs_net_open, srs_task_run and srs_agent_run change a remote host and only work when srs-mcp was started with --allow-exec. The app's agent-policy.json can refuse any of these calls (mode \"read-only\" refuses the changing tools but keeps srs_hosts_list, srs_task_status, srs_task_logs and ping available); a refusal is reported as a tool error naming the rule. mode \"ask\" instead parks a changing call until a human answers it in the app's Approvals panel (approvalTimeoutSec, default 300s): the call can block until then, a refusal arrives as code policy_denied with reason approval_denied, and an unanswered call fails with approval_timeout. Give the host's tool timeout enough room for that wait. An approval is a guard against accidental writes and an audit trail, not a security sandbox: the queue is plain files the local user can write, and srs-mcp cannot approve its own call. The policy is advisory string matching inside the app, not a sandbox. srs_task_run returns as soon as the task starts; poll srs_task_status/srs_task_logs for its output. srs_agent_run dispatches an Agent task to a remote host (agent pi, codex or custom): it likewise returns the task id and status at once, its stdout/stderr are read back with srs_task_logs, and in ask mode the dispatch waits for a human before the remote agent starts. The policy gates only that start: what the remote agent does afterwards on that host is outside the app's policy, and with agent custom, customCommand is exactly a command line the remote host runs as given and reads the uploaded prompt from SRS_AGENT_PROMPT_FILE ($SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, \"%SRS_AGENT_PROMPT_FILE%\" for cmd, where the path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call wrapper.bat` or `cmd /c wrapper.bat` to return). With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group. A parked srs_agent_run shows the approver the agent, host, a bounded prompt preview, then cwd, model and sandbox, because the bridge writes that summary into the pending request's display text. The prompt is capped at 49152 UTF-8 bytes, and at 49152 bytes again once JSON-escaped (the request line is capped at 64 KiB); the schema states the raw bound as 12288 characters because JSON Schema counts characters while the bridge validates bytes. srs_net_open uses 600 seconds when ttlSec is omitted, unless the policy caps it with maxTtlSec."
     })
 }
 
@@ -512,6 +551,64 @@ fn call_tool(
                 err,
             )))
         }
+        "srs_agent_run" => {
+            let host = required_string(args, "host")?;
+            let agent = required_agent(args)?;
+            let prompt = required_string(args, "prompt")?;
+            // The schema says maxLength, but a client is free to ignore it: the
+            // bound is enforced here so an oversized prompt never reaches the
+            // bridge.
+            if prompt.len() > MAX_AGENT_PROMPT_BYTES {
+                return Err(invalid(format!(
+                    "`prompt` is {} bytes; an agent prompt accepts at most {MAX_AGENT_PROMPT_BYTES} bytes (48 KiB)",
+                    prompt.len()
+                )));
+            }
+            // The request line carries the JSON-escaped prompt and is capped at
+            // 64 KiB. A prompt of quotes/backslashes can pass the raw bound and
+            // still overflow that line, which the bridge answers with
+            // `bad_request` before closing the connection; refuse it here
+            // instead.
+            let escaped = json_escaped_len(prompt)
+                .ok_or_else(|| invalid("`prompt` could not be JSON-encoded"))?;
+            if escaped > MAX_AGENT_PROMPT_ESCAPED_BYTES {
+                return Err(invalid(format!(
+                    "`prompt` needs {escaped} bytes once JSON-escaped; an agent prompt accepts at most {MAX_AGENT_PROMPT_ESCAPED_BYTES} bytes (remove quotes, backslashes or control characters)"
+                )));
+            }
+            let cwd = optional_string(args, "cwd")?;
+            let model = optional_string(args, "model")?;
+            let sandbox = optional_sandbox(args)?;
+            let shell = optional_shell(args)?;
+            let custom_command = optional_string(args, "customCommand")?;
+            match (agent, custom_command.is_some()) {
+                ("custom", false) => {
+                    return Err(invalid(
+                        "`customCommand` is required when `agent` is custom",
+                    ))
+                }
+                ("custom", true) => {}
+                (_, true) => {
+                    return Err(invalid(
+                        "`customCommand` is only valid when `agent` is custom; pi and codex run their own command",
+                    ))
+                }
+                (_, false) => {}
+            }
+            let timeout = optional_u64(args, "timeoutSec")?;
+            Ok(finish(agent_run(
+                host,
+                agent,
+                prompt,
+                cwd.as_deref(),
+                model.as_deref(),
+                sandbox.as_deref(),
+                shell.as_deref(),
+                custom_command.as_deref(),
+                timeout,
+                err,
+            )))
+        }
         "srs_task_status" => {
             let task_id = required_string(args, "taskId")?;
             Ok(finish(task_status(task_id)))
@@ -577,6 +674,31 @@ fn optional_shell(args: &Value) -> Result<Option<String>, ToolError> {
     }
 }
 
+fn optional_sandbox(args: &Value) -> Result<Option<String>, ToolError> {
+    match args.get("sandbox") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
+        Some(Value::String(value)) if matches!(value.as_str(), "read-only" | "workspace-write") => {
+            Ok(Some(value.clone()))
+        }
+        Some(Value::String(value)) => Err(invalid(format!(
+            "`sandbox` must be read-only or workspace-write, got `{value}`"
+        ))),
+        Some(_) => Err(invalid("`sandbox` must be a string")),
+    }
+}
+
+fn required_agent(args: &Value) -> Result<&str, ToolError> {
+    match args.get("agent").and_then(Value::as_str) {
+        Some(value @ ("pi" | "codex" | "custom")) => Ok(value),
+        Some(value) if !value.trim().is_empty() => Err(invalid(format!(
+            "`agent` must be pi, codex or custom, got `{value}`"
+        ))),
+        Some(_) => Err(invalid("`agent` must not be empty")),
+        None => Err(invalid("missing required string argument `agent`")),
+    }
+}
+
 // ------------------------------------------------------------- tool schemas
 
 fn tools_json() -> Value {
@@ -630,6 +752,27 @@ fn tools_json() -> Value {
                     "timeoutSec": { "type": "integer", "minimum": 0, "description": "Wall-clock limit in seconds; 0 means no limit, omitted uses the app default (300)." }
                 },
                 "required": ["host", "command"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true }
+        },
+        {
+            "name": "srs_agent_run",
+            "description": "Dispatch an Agent task to a saved host and return immediately with its task id and status. The prompt is handed to the remote agent there: agent pi or codex run their own command, agent custom runs the command given in customCommand (required for custom, refused for pi/codex). This is remote dispatch, not a local agent: a local Pi/Codex session uses this tool to hand work to a remote host. Poll srs_task_status for progress and srs_task_logs for the output; this call does not wait for the run and does not return its stdout/stderr. A policy in ask mode parks the dispatch until a human answers it in the app's Approvals panel (approvalTimeoutSec, default 300s), so the call can block before the task exists; srs-mcp has no command to approve its own request, and the approver sees the agent, host, a bounded prompt preview, then cwd, model and sandbox because the bridge writes that summary as the pending request's display text. The prompt is at most 49152 UTF-8 bytes, and at most 49152 bytes once JSON-escaped: the schema states the raw bound as 12288 characters because JSON Schema counts characters while the bridge validates bytes, and an escape-heavy prompt is refused locally instead of being sent as a request line the bridge answers with bad_request and closes. pi reads a message whose first token starts with `@` as a file reference, so avoid a leading `@` in the prompt or prefix it with a space. The policy gates only whether the dispatch may start: the remote agent's own behaviour on that host is outside it, and customCommand is exactly a command line run on the remote host as given; it reads the uploaded prompt from SRS_AGENT_PROMPT_FILE ($SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, \"%SRS_AGENT_PROMPT_FILE%\" for cmd, where the path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call` or `cmd /c` to return). With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group. Sandbox read-only or workspace-write, forwarded to agents that support a level; codex always runs `codex exec --sandbox <level> --skip-git-repo-check`, where that flag only skips codex's trusted-directory/git-repo check (so a plain home directory works) and does not weaken the sandbox. A policy may also refuse the dispatch. Requires srs-mcp to be started with --allow-exec.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Saved host id or name the agent runs on." },
+                    "agent": { "type": "string", "enum": ["pi", "codex", "custom"], "description": "Agent to dispatch: pi, codex or custom (a command you name)." },
+                    "prompt": { "type": "string", "maxLength": MAX_AGENT_PROMPT_CHARS, "description": "Prompt handed to the remote agent, at most 12288 characters. The bridge validates UTF-8 bytes (49152) and JSON-escapes the text on the wire, so a prompt made of multi-byte characters may be refused below that character count; a prompt whose escaped form would exceed 49152 bytes is refused too." },
+                    "cwd": { "type": "string", "description": "Remote directory the agent runs from." },
+                    "model": { "type": "string", "description": "Optional model name for the remote agent." },
+                    "sandbox": { "type": "string", "enum": ["read-only", "workspace-write"], "description": "Sandbox level forwarded to the agent; omitted uses the bridge default (workspace-write), as `srs agent run` does." },
+                    "shell": { "type": "string", "enum": ["posix", "cmd", "powershell"], "description": "Shell that runs the cwd prefix: posix (default), cmd or powershell for a Windows remote." },
+                    "customCommand": { "type": "string", "description": "Command the remote host runs for agent custom; required with custom, refused for pi and codex. It reads the uploaded prompt from SRS_AGENT_PROMPT_FILE: $SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, and \"%SRS_AGENT_PROMPT_FILE%\" for cmd, whose path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call` or `cmd /c` to return. With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group." },
+                    "timeoutSec": { "type": "integer", "minimum": 0, "description": "Wall-clock limit in seconds; 0 means no limit, omitted uses the app default (300)." }
+                },
+                "required": ["host", "agent", "prompt"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true }
@@ -942,6 +1085,64 @@ fn task_run(
     }
 }
 
+/// Dispatch an `agent.run`. Like [`task_run`], it answers with the task record
+/// as soon as the app has created it: the run continues in the app, and its
+/// stdout/stderr belong to the task log rather than to this tool result. In ask
+/// mode the bridge parks the request before the task exists, so the call can
+/// block on a human; the wait is relayed through `notice` lines on stderr.
+///
+/// The optional fields are passed through as the caller gave them — omitted
+/// stays omitted (null), so the bridge, not this server, decides a default it
+/// owns, exactly as `net.open` leaves its TTL to the bridge.
+fn agent_run(
+    host: &str,
+    agent: &str,
+    prompt: &str,
+    cwd: Option<&str>,
+    model: Option<&str>,
+    sandbox: Option<&str>,
+    shell: Option<&str>,
+    custom_command: Option<&str>,
+    timeout_sec: Option<u64>,
+    err: &mut dyn Write,
+) -> Result<ToolResult, String> {
+    let mut client = AgentClient::connect()?;
+    let id = client.request(
+        protocol::METHOD_AGENT_RUN,
+        json!({
+            "host": host,
+            "agent": agent,
+            "prompt": prompt,
+            "cwd": cwd,
+            "model": model,
+            "sandbox": sandbox,
+            "shell": shell,
+            "customCommand": custom_command,
+            "timeoutSec": timeout_sec,
+        }),
+    )?;
+    // Answer at the first `task` event and drop the connection: the run keeps
+    // going in the app, and waiting here would freeze the single stdio loop
+    // that has to answer the `srs_task_status`/`srs_task_logs` polls.
+    loop {
+        match client.read_for(&id)?.event {
+            Event::Task { task } => {
+                return Ok(ToolResult::json(&json!({
+                    "taskId": task.id,
+                    "status": task.status,
+                    "note": "started; poll srs_task_status/srs_task_logs",
+                })))
+            }
+            Event::Notice { message } => relay_notice(err, &message),
+            Event::Error { code, message } => return Err(format!("{message} ({code})")),
+            Event::Closed { reason } => {
+                return Err(format!("the agent closed the request ({reason})"))
+            }
+            _ => {}
+        }
+    }
+}
+
 fn task_status(task_id: &str) -> Result<ToolResult, String> {
     let mut client = AgentClient::connect()?;
     let id = client.request(protocol::METHOD_TASK_STATUS, json!({ "id": task_id }))?;
@@ -1154,6 +1355,7 @@ mod tests {
                 "srs_ssh_exec",
                 "srs_net_open",
                 "srs_task_run",
+                "srs_agent_run",
                 "srs_task_status",
                 "srs_task_logs"
             ]
@@ -1199,6 +1401,65 @@ mod tests {
         assert!(task_run.contains("Poll srs_task_status"), "{task_run}");
         assert!(task_run.contains("srs_task_logs"), "{task_run}");
         assert!(task_run.contains("does not wait"), "{task_run}");
+
+        // The agent tool carries the shared contract: enum values, the prompt
+        // bound (chars in the schema, bytes enforced at runtime), the
+        // non-blocking answer and the approval wait.
+        let agent_run = find_tool(tools, "srs_agent_run");
+        let schema = &agent_run["inputSchema"];
+        assert_eq!(
+            schema["properties"]["agent"]["enum"],
+            json!(["pi", "codex", "custom"])
+        );
+        assert_eq!(
+            schema["properties"]["sandbox"]["enum"],
+            json!(["read-only", "workspace-write"])
+        );
+        assert_eq!(
+            schema["properties"]["shell"]["enum"],
+            json!(["posix", "cmd", "powershell"])
+        );
+        // `maxLength` counts characters; it must not admit a prompt the
+        // byte-validating bridge would refuse.
+        assert_eq!(
+            schema["properties"]["prompt"]["maxLength"],
+            json!(MAX_AGENT_PROMPT_CHARS)
+        );
+        assert!(MAX_AGENT_PROMPT_CHARS * 4 <= MAX_AGENT_PROMPT_BYTES);
+        assert_eq!(
+            schema["required"],
+            json!(["host", "agent", "prompt"]),
+            "only the three positional facts are required"
+        );
+        // A custom caller must know how its command reaches the prompt.
+        let custom = schema["properties"]["customCommand"]["description"]
+            .as_str()
+            .expect("customCommand description");
+        assert!(custom.contains("$SRS_AGENT_PROMPT_FILE"), "{custom}");
+        assert!(custom.contains("$env:SRS_AGENT_PROMPT_FILE"), "{custom}");
+        assert!(custom.contains("\"%SRS_AGENT_PROMPT_FILE%\""), "{custom}");
+        assert!(custom.contains("wrapper .bat"), "{custom}");
+        let description = agent_run["description"]
+            .as_str()
+            .expect("agent run description");
+        assert!(description.contains("--allow-exec"), "{description}");
+        assert!(description.contains("49152"), "{description}");
+        assert!(description.contains("srs_task_logs"), "{description}");
+        assert!(description.contains("does not wait"), "{description}");
+        assert!(description.contains("Approvals panel"), "{description}");
+        assert!(description.contains("--skip-git-repo-check"), "{description}");
+        assert!(
+            description.contains("does not weaken the sandbox"),
+            "{description}"
+        );
+        assert!(description.contains("starts with `@`"), "{description}");
+        assert!(description.contains("once JSON-escaped"), "{description}");
+        assert!(
+            description.contains("a bounded prompt preview, then cwd"),
+            "{description}"
+        );
+        assert!(!description.contains("srs approvals"), "{description}");
+        assert_eq!(agent_run["annotations"]["readOnlyHint"], false);
     }
 
     #[test]
@@ -1257,6 +1518,9 @@ mod tests {
             let arguments = match name {
                 "srs_ssh_exec" => json!({ "host": "Fixture", "command": "echo ok" }),
                 "srs_net_open" => json!({ "host": "Fixture", "dest": "127.0.0.1:1" }),
+                "srs_agent_run" => {
+                    json!({ "host": "Fixture", "agent": "pi", "prompt": "echo ok" })
+                }
                 _ => json!({ "host": "Fixture", "command": "echo ok" }),
             };
             let replies = serve_calls(&[tool_call(6, name, arguments)], false);
@@ -1590,8 +1854,9 @@ mod tests {
     /// A scripted stand-in for the bridge: every accepted connection first sees
     /// the greeting, then the client's request, whose id it echoes on each
     /// scripted event. This is the only way to prove a `notice` reaches stderr
-    /// without a live approval (which would depend on the app).
-    fn fake_bridge(scripts: Vec<Vec<Value>>) -> (String, std::thread::JoinHandle<()>) {
+    /// without a live approval (which would depend on the app). The thread also
+    /// returns the requests it received, so a test can lock the wire contract.
+    fn fake_bridge(scripts: Vec<Vec<Value>>) -> (String, std::thread::JoinHandle<Vec<Value>>) {
         use std::io::{BufRead as _, Write as _};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener must bind");
@@ -1600,6 +1865,7 @@ mod tests {
             .expect("loopback address")
             .to_string();
         let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
             for script in scripts {
                 let (mut stream, _) = listener.accept().expect("client must connect");
                 stream
@@ -1611,6 +1877,7 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).expect("request must arrive");
                 let request: Value = serde_json::from_str(line.trim_end()).expect("request JSON");
+                requests.push(request.clone());
                 for mut event in script {
                     event["id"] = request["id"].clone();
                     let mut encoded = serde_json::to_vec(&event).expect("event must encode");
@@ -1620,6 +1887,7 @@ mod tests {
                 }
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             }
+            requests
         });
         (address, handle)
     }
@@ -1661,6 +1929,23 @@ mod tests {
                 }),
                 json!({ "event": "closed", "reason": "ttl" }),
             ],
+            vec![
+                notice.clone(),
+                json!({
+                    "event": "task",
+                    "task": {
+                        "id": "task-2",
+                        "hostId": "conn-1",
+                        "host": "Fixture",
+                        "command": "codex exec",
+                        "status": "running",
+                        "startedAt": 1,
+                        "stdoutPath": "a",
+                        "stderrPath": "b",
+                        "logPath": "c"
+                    }
+                }),
+            ],
         ]);
         let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
         let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
@@ -1678,19 +1963,24 @@ mod tests {
                     "srs_net_open",
                     json!({ "host": "Fixture", "dest": "db:1" }),
                 ),
+                tool_call(
+                    4,
+                    "srs_agent_run",
+                    json!({ "host": "Fixture", "agent": "pi", "prompt": "fix it" }),
+                ),
             ],
             true,
         );
         server.join().expect("fake bridge thread must end");
 
-        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(replies.len(), 4, "{replies:?}");
         for reply in &replies {
             assert!(!tool_is_error(reply), "{reply}");
         }
         // One diagnostic line per parked call, prefixed so the host log shows
         // where it came from. stdout carries protocol JSON only.
         let lines: Vec<&str> = diagnostics.lines().collect();
-        assert_eq!(lines.len(), 3, "{diagnostics}");
+        assert_eq!(lines.len(), 4, "{diagnostics}");
         for line in lines {
             assert!(line.starts_with("srs-mcp: "), "{diagnostics}");
             assert!(line.contains("Approval required"), "{diagnostics}");
@@ -1845,5 +2135,241 @@ mod tests {
                 .expect("the test forward must stop");
         }
         cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    // ------------------------------------------------------------- agent run
+
+    /// The record the app sends once `agent.run` created its task.
+    fn agent_task(id: &str) -> Value {
+        json!({
+            "id": id,
+            "hostId": "conn-1",
+            "host": "Fixture",
+            "command": "codex exec",
+            "status": "running",
+            "startedAt": 1,
+            "stdoutPath": "a",
+            "stderrPath": "b",
+            "logPath": "c"
+        })
+    }
+
+    #[test]
+    fn srs_agent_run_sends_the_shared_contract_and_answers_at_once() {
+        let _env = env_guard();
+        let (address, server) = fake_bridge(vec![vec![json!({
+            "event": "task",
+            "task": agent_task("task-9")
+        })]]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let replies = serve_calls(
+            &[
+                tool_call(
+                    60,
+                    "srs_agent_run",
+                    json!({
+                        "host": "conn-fixture",
+                        "agent": "custom",
+                        "prompt": "fix the failing test\n",
+                        "cwd": "/srv/app",
+                        "model": "gpt-5",
+                        "sandbox": "read-only",
+                        "shell": "powershell",
+                        "customCommand": "my-agent --print",
+                        "timeoutSec": 120
+                    }),
+                ),
+                rpc(json!(61), "ping", json!({})),
+            ],
+            true,
+        );
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert!(!tool_is_error(&replies[0]), "{replies:?}");
+        let result: Value = serde_json::from_str(&tool_text(&replies[0])).expect("agent run JSON");
+        assert_eq!(result["taskId"], "task-9", "{result}");
+        assert_eq!(result["status"], "running", "{result}");
+        assert!(
+            result["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("srs_task_status")),
+            "{result}"
+        );
+        // Output belongs to the task log, not to this answer.
+        assert!(result.get("stdout").is_none(), "{result}");
+        assert!(result.get("stderr").is_none(), "{result}");
+        // The single stdio loop answered the next message: the tool did not
+        // wait for the run.
+        assert_eq!(replies[1]["id"], 61, "{replies:?}");
+        assert_eq!(replies[1]["result"], json!({}));
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0]["method"], protocol::METHOD_AGENT_RUN);
+        assert_eq!(requests[0]["method"], "agent.run");
+        let params = &requests[0]["params"];
+        assert_eq!(params["host"], "conn-fixture");
+        assert_eq!(params["agent"], "custom");
+        assert_eq!(params["prompt"], "fix the failing test\n");
+        assert_eq!(params["cwd"], "/srv/app");
+        assert_eq!(params["model"], "gpt-5");
+        assert_eq!(params["sandbox"], "read-only");
+        assert_eq!(params["shell"], "powershell");
+        assert_eq!(params["customCommand"], "my-agent --print");
+        assert_eq!(params["timeoutSec"], 120);
+    }
+
+    #[test]
+    fn srs_agent_run_leaves_omitted_options_to_the_bridge() {
+        let _env = env_guard();
+        let (address, server) = fake_bridge(vec![vec![json!({
+            "event": "task",
+            "task": agent_task("task-10")
+        })]]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        // Every option omitted: the tool sends nulls instead of inventing a
+        // sandbox level, cwd or timeout the bridge owns.
+        let replies = serve_calls(
+            &[tool_call(
+                62,
+                "srs_agent_run",
+                json!({ "host": "Fixture", "agent": "pi", "prompt": "look around" }),
+            )],
+            true,
+        );
+        assert!(!tool_is_error(&replies[0]), "{replies:?}");
+        let result: Value = serde_json::from_str(&tool_text(&replies[0])).expect("agent run JSON");
+        assert_eq!(result["taskId"], "task-10", "{result}");
+
+        let requests = server.join().expect("fake bridge must end");
+        let params = &requests[0]["params"];
+        for key in ["cwd", "model", "sandbox", "shell", "customCommand", "timeoutSec"] {
+            assert!(params[key].is_null(), "{key}: {params}");
+        }
+        assert_eq!(params["agent"], "pi");
+    }
+
+    #[test]
+    fn agent_run_arguments_are_validated_as_invalid_params() {
+        // Argument problems never reach the bridge: they are JSON-RPC invalid
+        // params, exactly like the other tools, so the session stays usable.
+        let long_prompt = "x".repeat(MAX_AGENT_PROMPT_BYTES + 1);
+        let cases = vec![
+            (
+                json!({ "agent": "pi", "prompt": "p" }),
+                "missing required string argument `host`",
+            ),
+            (
+                json!({ "host": "h", "prompt": "p" }),
+                "missing required string argument `agent`",
+            ),
+            (
+                json!({ "host": "h", "agent": "claude", "prompt": "p" }),
+                "`agent` must be pi, codex or custom",
+            ),
+            (
+                json!({ "host": "h", "agent": "pi" }),
+                "missing required string argument `prompt`",
+            ),
+            (
+                json!({ "host": "h", "agent": "pi", "prompt": "   " }),
+                "`prompt` must not be empty",
+            ),
+            (
+                json!({ "host": "h", "agent": "pi", "prompt": long_prompt }),
+                "an agent prompt accepts at most 49152 bytes",
+            ),
+            (
+                // 32700 quotes are under the raw bound but escape to 65400
+                // bytes, which would overflow the bridge's 64 KiB request line.
+                // Refused as invalid params here, so the bridge is never sent a
+                // line it would answer by closing the connection.
+                json!({ "host": "h", "agent": "pi", "prompt": "\"".repeat(32700) }),
+                "once JSON-escaped",
+            ),
+            (
+                json!({ "host": "h", "agent": "custom", "prompt": "p" }),
+                "`customCommand` is required when `agent` is custom",
+            ),
+            (
+                json!({
+                    "host": "h",
+                    "agent": "codex",
+                    "prompt": "p",
+                    "customCommand": "do-it"
+                }),
+                "`customCommand` is only valid when `agent` is custom",
+            ),
+            (
+                json!({
+                    "host": "h",
+                    "agent": "pi",
+                    "prompt": "p",
+                    "sandbox": "danger-full-access"
+                }),
+                "`sandbox` must be read-only or workspace-write",
+            ),
+            (
+                json!({ "host": "h", "agent": "pi", "prompt": "p", "shell": "bash" }),
+                "`shell` must be posix, cmd or powershell",
+            ),
+            (
+                json!({
+                    "host": "h",
+                    "agent": "pi",
+                    "prompt": "p",
+                    "timeoutSec": -1
+                }),
+                "`timeoutSec` must be a non-negative integer",
+            ),
+        ];
+        let calls: Vec<Value> = cases
+            .iter()
+            .enumerate()
+            .map(|(index, (arguments, _))| {
+                tool_call(70 + index as i64, "srs_agent_run", arguments.clone())
+            })
+            .collect();
+        let replies = serve_calls(&calls, true);
+        assert_eq!(replies.len(), cases.len(), "{replies:?}");
+        for (reply, (arguments, needle)) in replies.iter().zip(&cases) {
+            assert_eq!(reply["error"]["code"], INVALID_PARAMS, "{arguments}: {reply}");
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(needle)),
+                "{arguments}: {reply}"
+            );
+            assert!(
+                reply.get("result").is_none(),
+                "an invalid call must not become a tool result: {reply}"
+            );
+        }
+
+        // At the bound the prompt is accepted (the bridge lookup then fails
+        // because no app is running here).
+        let missing = std::env::temp_dir().join("srs-mcp-no-such-app/agent/endpoint.json");
+        let _endpoint = EnvGuard::set(
+            "SRS_AGENT_ENDPOINT",
+            missing.to_str().expect("probe path must be UTF-8"),
+        );
+        let at_bound = "x".repeat(MAX_AGENT_PROMPT_BYTES);
+        let replies = serve_calls(
+            &[tool_call(
+                90,
+                "srs_agent_run",
+                json!({ "host": "h", "agent": "custom", "prompt": at_bound, "customCommand": "sh" }),
+            )],
+            true,
+        );
+        assert!(tool_is_error(&replies[0]), "{replies:?}");
+        assert!(
+            !tool_text(&replies[0]).contains("must be"),
+            "the prompt at the bound must reach the bridge: {}",
+            tool_text(&replies[0])
+        );
     }
 }

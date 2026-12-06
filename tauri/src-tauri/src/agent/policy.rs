@@ -138,7 +138,8 @@ pub enum Mode {
     /// Everything the bridge implements is reachable (host/command/network
     /// rules still apply).
     Allow,
-    /// Only read-only methods; the three write methods are refused.
+    /// Only read-only methods; every write method (including `agent.run`) is
+    /// refused.
     ReadOnly,
     /// Write methods run only after a human approved them; the static rules
     /// still run first.
@@ -295,7 +296,10 @@ impl Policy {
     pub fn is_write_method(method: &str) -> bool {
         matches!(
             method,
-            protocol::METHOD_SSH_EXEC | protocol::METHOD_NET_OPEN | protocol::METHOD_TASK_RUN
+            protocol::METHOD_SSH_EXEC
+                | protocol::METHOD_NET_OPEN
+                | protocol::METHOD_TASK_RUN
+                | protocol::METHOD_AGENT_RUN
         )
     }
 
@@ -655,6 +659,15 @@ pub struct AuditEntry {
     /// distinguishable in the trail; the path is not a secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// `agent.run` adapter (`pi`/`codex`/`custom`). Not secret; recorded so an
+    /// admission line says which remote CLI the prompt was handed to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Hex SHA-256 of the `agent.run` prompt bytes. The prompt itself is never
+    /// logged (it can contain source code or secrets); its digest ties a task
+    /// and its approval lines to the exact text that was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -679,6 +692,8 @@ impl AuditEntry {
             approval_id: None,
             decided_by: None,
             cwd: None,
+            agent: None,
+            prompt_sha256: None,
             exit_code: None,
             timed_out: None,
         }
@@ -702,6 +717,8 @@ impl AuditEntry {
             approval_id: None,
             decided_by: None,
             cwd: of.cwd.clone(),
+            agent: of.agent.clone(),
+            prompt_sha256: of.prompt_sha256.clone(),
             exit_code: None,
             timed_out: None,
         }
@@ -728,6 +745,24 @@ impl AuditEntry {
         if let Some(cwd) = cwd.map(str::trim).filter(|value| !value.is_empty()) {
             self.cwd = Some(cwd.to_string());
         }
+        self
+    }
+
+    /// Records the `agent.run` adapter (pi/codex/custom). An empty value stays
+    /// absent.
+    pub fn with_agent(mut self, agent: &str) -> Self {
+        let agent = agent.trim();
+        if !agent.is_empty() {
+            self.agent = Some(agent.to_string());
+        }
+        self
+    }
+
+    /// Records the prompt digest, never the prompt. Uses the same hex SHA-256
+    /// as [`command_digest`], so a task and its approval lines can be paired
+    /// with the exact prompt text without logging it.
+    pub fn with_prompt(mut self, prompt: &str) -> Self {
+        self.prompt_sha256 = Some(command_digest(prompt));
         self
     }
 
@@ -966,6 +1001,7 @@ mod tests {
             protocol::METHOD_SSH_EXEC,
             protocol::METHOD_NET_OPEN,
             protocol::METHOD_TASK_RUN,
+            protocol::METHOD_AGENT_RUN,
         ] {
             let denial = policy
                 .check_method(method)
@@ -1112,6 +1148,7 @@ mod tests {
             protocol::METHOD_SSH_EXEC,
             protocol::METHOD_NET_OPEN,
             protocol::METHOD_TASK_RUN,
+            protocol::METHOD_AGENT_RUN,
         ] {
             assert!(policy.requires_approval(method), "{method} must ask");
             // Ask mode is not a refusal by itself: the static checks and the
@@ -1332,6 +1369,31 @@ mod tests {
         assert!(text.contains("\"exitCode\":0"), "{text}");
         assert!(text.contains("\"timedOut\":false"), "{text}");
         assert!(!text.contains("commandSha256"), "{text}");
+    }
+
+    #[test]
+    fn agent_lines_record_the_adapter_and_prompt_digest_without_the_prompt() {
+        let prompt = "a prompt that must never reach the log";
+        let entry = AuditEntry::request(protocol::METHOD_AGENT_RUN, "req-9")
+            .with_host("conn-1")
+            .with_agent("codex")
+            .with_prompt(prompt)
+            .with_command(
+                "codex exec --sandbox workspace-write --skip-git-repo-check < '/home/u/.srs-agent/p.md'",
+            )
+            .allowed(REASON_ALLOWED);
+        let text = serde_json::to_string(&entry).expect("entry must encode");
+        assert!(text.contains("\"agent\":\"codex\""), "{text}");
+        assert!(
+            text.contains(&format!("\"promptSha256\":\"{}\"", command_digest(prompt))),
+            "{text}"
+        );
+        assert!(!text.contains("must never reach the log"), "{text}");
+        // The completion line keeps the adapter and prompt correlation.
+        let completion = AuditEntry::completion(&entry).with_exit(Some(0), false);
+        let text = serde_json::to_string(&completion).expect("entry must encode");
+        assert!(text.contains("\"agent\":\"codex\""), "{text}");
+        assert!(text.contains("promptSha256"), "{text}");
     }
 
     #[test]

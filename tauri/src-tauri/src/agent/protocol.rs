@@ -30,6 +30,9 @@ pub const METHOD_NET_OPEN: &str = "net.open";
 pub const METHOD_TASK_RUN: &str = "task.run";
 pub const METHOD_TASK_STATUS: &str = "task.status";
 pub const METHOD_TASK_LOGS: &str = "task.logs";
+/// Run one prompt through a `codex`/`pi`/custom CLI on a saved remote host
+/// (M1b-5a). Streams the same `task`/stdout/stderr/exit events as `task.run`.
+pub const METHOD_AGENT_RUN: &str = "agent.run";
 
 /// Error codes the server reports. They mirror the renderer's error vocabulary
 /// where it exists (`not_found`, `validation`, `authentication`, `ETIMEDOUT`).
@@ -45,6 +48,12 @@ pub const CODE_TIMEOUT: &str = "ETIMEDOUT";
 /// remote command was stopped so neither memory nor the task log can grow
 /// without bound.
 pub const CODE_OUTPUT_LIMIT: &str = "output_limit";
+/// `agent.run`: the CLI the caller named is not on the remote host. Separate
+/// from `validation` so a front end can suggest installing it; the message
+/// names the binary and the precheck.
+pub const CODE_AGENT_NOT_INSTALLED: &str = "agent_not_installed";
+/// `agent.run`: the remote codex is installed but `codex login status` failed.
+pub const CODE_AGENT_NOT_LOGGED_IN: &str = "agent_not_logged_in";
 pub const CODE_INTERNAL: &str = "internal";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +181,34 @@ pub struct TaskIdParams {
     pub id: String,
 }
 
+/// One `agent.run` request (M1b-5a). Validation happens in
+/// [`super::adapters`]: `agent` is one of `pi`/`codex`/`custom`, `custom`
+/// requires `customCommand` and pi/codex refuse it, `sandbox` is
+/// `read-only`/`workspace-write` (default `workspace-write`), and the prompt is
+/// capped at 48 KiB raw and at 48 KiB after JSON escaping by the service layer
+/// (the request line itself is 64 KiB).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunParams {
+    pub host: String,
+    pub agent: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub sandbox: Option<String>,
+    #[serde(default)]
+    pub custom_command: Option<String>,
+    /// `posix` (default), `cmd` or `powershell`. pi/codex accept only `posix`;
+    /// `custom` uses it for the prompt-file environment assignment.
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+}
+
 /// One persisted task. `status` is one of `running`, `succeeded`, `failed`,
 /// `timeout`, `error` or `interrupted` (the app stopped before the task
 /// finished; the record is closed out at the next start). Timestamps are Unix
@@ -280,6 +317,45 @@ mod tests {
             );
         }
         assert!(text.contains("\"hasPrivateKey\":true"));
+    }
+
+    #[test]
+    fn agent_run_params_parse_the_documented_camel_case_shape() {
+        let params: AgentRunParams = serde_json::from_str(
+            r#"{
+                "host": "conn-1",
+                "agent": "custom",
+                "prompt": "fix it",
+                "cwd": "/srv/app",
+                "model": "gpt-5",
+                "sandbox": "read-only",
+                "customCommand": "sh -c 'cat \"$SRS_AGENT_PROMPT_FILE\"'",
+                "shell": "posix",
+                "timeoutSec": 120
+            }"#,
+        )
+        .expect("agent.run params must parse");
+        assert_eq!(params.host, "conn-1");
+        assert_eq!(params.agent, "custom");
+        assert_eq!(params.prompt, "fix it");
+        assert_eq!(params.cwd.as_deref(), Some("/srv/app"));
+        assert_eq!(params.model.as_deref(), Some("gpt-5"));
+        assert_eq!(params.sandbox.as_deref(), Some("read-only"));
+        assert_eq!(
+            params.custom_command.as_deref(),
+            Some("sh -c 'cat \"$SRS_AGENT_PROMPT_FILE\"'")
+        );
+        assert_eq!(params.shell.as_deref(), Some("posix"));
+        assert_eq!(params.timeout_sec, Some(120));
+
+        // Only host/agent/prompt are required; every option can be omitted.
+        let minimal: AgentRunParams =
+            serde_json::from_str(r#"{"host":"h","agent":"pi","prompt":"p"}"#)
+                .expect("minimal params must parse");
+        assert_eq!(minimal.cwd, None);
+        assert_eq!(minimal.sandbox, None);
+        assert_eq!(minimal.custom_command, None);
+        assert_eq!(minimal.timeout_sec, None);
     }
 
     #[test]
