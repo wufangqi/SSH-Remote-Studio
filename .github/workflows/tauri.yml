@@ -56,14 +56,14 @@ jobs:
       - name: Cargo tests (native keyring)
         if: runner.os != 'Linux'
         working-directory: tauri
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1
 
       - name: Cargo tests (mock keyring, no Secret Service in CI)
         if: runner.os == 'Linux'
         working-directory: tauri
         env:
           SRS_TAURI_TEST_MOCK_KEYRING: '1'
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1
 
       - name: SSH/SFTP smoke (Linux, mock keyring)
         if: runner.os == 'Linux'

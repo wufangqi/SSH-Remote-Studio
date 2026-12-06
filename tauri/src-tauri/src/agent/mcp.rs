@@ -22,7 +22,9 @@
 //! result buffers at most [`OUTPUT_CAP_BYTES`] of remote output per stream
 //! (`truncated: true` instead of growing without bound), one process holds at
 //! most [`MAX_ACTIVE_FORWARDS`] port forwards, and a forward whose caller did
-//! not name a TTL expires after [`DEFAULT_NET_TTL_SEC`] seconds.
+//! not name a TTL gets the bridge default (600 seconds, or the policy's
+//! `maxTtlSec`). The default deliberately lives on the bridge side: sending a
+//! number from here would fight a smaller policy maximum.
 
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,9 +46,6 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Remote output kept per stream (stdout, stderr, task log). Everything after
 /// this is discarded and reported as truncated.
 pub const OUTPUT_CAP_BYTES: usize = 1024 * 1024;
-/// TTL applied to `srs_net_open` when the caller omits `ttlSec` (or passes 0):
-/// a forward must never outlive its usefulness silently for the whole process.
-pub const DEFAULT_NET_TTL_SEC: u64 = 600;
 /// Forwards one `srs-mcp` process may hold at once. Each one keeps a bridge
 /// connection (and a loopback listener in the app) alive, so the count is
 /// bounded instead of growing with the conversation.
@@ -81,9 +80,24 @@ running SSH Remote Studio app through the same loopback agent bridge as `srs`
 (SRS_AGENT_ENDPOINT and SRS_DATA_DIR apply). stdout carries protocol JSON only;
 diagnostics go to stderr.
 
+Policy:
+  The target app's agent-policy.json is enforced on the bridge. mode
+  \"read-only\" refuses srs_ssh_exec, srs_net_open and srs_task_run; the
+  read-only methods (srs_hosts_list, srs_task_status, srs_task_logs) and the
+  bridge's own ping stay available. Host, command and destination rules can
+  refuse a call, and each decision is appended to logs/agent-audit.jsonl unless
+  the policy sets \"audit\": false (the rules still apply, only the trail stops).
+  An empty allow list means no restriction.
+
+  This is an advisory guard, not a sandbox: the policy matches host, command and
+  destination strings (case-insensitive substrings) inside the app's own
+  process, so a call it permits can still do something nobody intended. Real
+  isolation has to happen on the remote host.
+
 srs_task_run returns as soon as the task starts; poll srs_task_status and
 srs_task_logs for progress and output. srs_net_open keeps at most 4 forwards per
-process, each expiring after 600 seconds unless a TTL is given.
+process; when ttlSec is omitted the bridge applies its default (600 seconds, or
+the policy's maxTtlSec, which may also refuse a TTL that is too long).
 ";
 
 /// Run one `srs-mcp` invocation. `input` is stdin, `out` is stdout (protocol
@@ -304,7 +318,7 @@ fn initialize_result() -> Value {
         "protocolVersion": DEFAULT_PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Tools drive the running SSH Remote Studio app. srs_hosts_list, srs_task_status and srs_task_logs are read-only; srs_ssh_exec, srs_net_open and srs_task_run change a remote host and only work when srs-mcp was started with --allow-exec. srs_task_run returns as soon as the task starts; poll srs_task_status/srs_task_logs for its output."
+        "instructions": "Tools drive the running SSH Remote Studio app. srs_hosts_list, srs_task_status and srs_task_logs are read-only; srs_ssh_exec, srs_net_open and srs_task_run change a remote host and only work when srs-mcp was started with --allow-exec. The app's agent-policy.json can refuse any of these calls (mode \"read-only\" refuses the three changing tools but keeps srs_hosts_list, srs_task_status, srs_task_logs and ping available); a refusal is reported as a tool error naming the rule. The policy is advisory string matching inside the app, not a sandbox. srs_task_run returns as soon as the task starts; poll srs_task_status/srs_task_logs for its output. srs_net_open uses 600 seconds when ttlSec is omitted, unless the policy caps it with maxTtlSec."
     })
 }
 
@@ -539,13 +553,13 @@ fn tools_json() -> Value {
         },
         {
             "name": "srs_net_open",
-            "description": "Open a loopback -L forward through a saved host and return its 127.0.0.1 endpoint. The forward lives in the app (and stays open) until its TTL expires, the SSH session or the forward row is closed, or srs-mcp exits; the TTL defaults to 600 seconds. This srs-mcp process holds at most 4 forwards at once, so let one expire (or restart srs-mcp) before opening more. Requires srs-mcp to be started with --allow-exec.",
+            "description": "Open a loopback -L forward through a saved host and return its 127.0.0.1 endpoint. The forward lives in the app (and stays open) until its TTL expires, the SSH session or the forward row is closed, or srs-mcp exits. When ttlSec is omitted (or 0) the bridge applies its default of 600 seconds, or the policy's maxTtlSec when that is set; a policy may also refuse an explicit TTL that is longer than its maximum. This srs-mcp process holds at most 4 forwards at once, so let one expire (or restart srs-mcp) before opening more. Requires srs-mcp to be started with --allow-exec.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "host": { "type": "string", "description": "Saved host id or name." },
                     "dest": { "type": "string", "description": "host:port reached from the remote side of the connection." },
-                    "ttlSec": { "type": "integer", "minimum": 0, "description": "Close the forward after this many seconds; 0 or omitted uses the default of 600." }
+                    "ttlSec": { "type": "integer", "minimum": 0, "description": "Close the forward after this many seconds. Omitted or 0 leaves the default to the bridge (600s, or the policy's maxTtlSec); a TTL above the policy maximum is refused." }
                 },
                 "required": ["host", "dest"],
                 "additionalProperties": false
@@ -752,31 +766,27 @@ impl Drop for ForwardSlot {
     }
 }
 
-/// Resolve the forward TTL: an omitted or zero TTL becomes the default instead
-/// of "forever", so a forgotten forward cannot hold an app listener (and this
-/// process's forward budget) for the whole session. A positive value is kept.
-fn net_ttl(ttl_sec: Option<u64>) -> u64 {
-    ttl_sec
-        .filter(|seconds| *seconds > 0)
-        .unwrap_or(DEFAULT_NET_TTL_SEC)
-}
-
+/// Open a forward. The TTL is passed through as the caller gave it — omitted
+/// stays omitted and an explicit `0` stays `0` — because the default and the
+/// policy maximum are decided by the bridge (`Policy::check_network`). Sending a
+/// hard-coded 600 here would fight a policy `maxTtlSec` and turn a call the
+/// policy allows into a `policy_denied`.
 fn net_open(
     host: &str,
     dest: &str,
     ttl_sec: Option<u64>,
     context: &Context,
 ) -> Result<ToolResult, String> {
-    let ttl_sec = net_ttl(ttl_sec);
     let slot = match ForwardSlot::acquire(&context.active_forwards) {
         Ok(slot) => slot,
         Err(message) => return Ok(ToolResult::error(message)),
     };
+    let mut params = json!({ "host": host, "dest": dest });
+    if let Some(ttl_sec) = ttl_sec {
+        params["ttlSec"] = json!(ttl_sec);
+    }
     let mut client = AgentClient::connect()?;
-    let id = client.request(
-        protocol::METHOD_NET_OPEN,
-        json!({ "host": host, "dest": dest, "ttlSec": ttl_sec }),
-    )?;
+    let id = client.request(protocol::METHOD_NET_OPEN, params)?;
     loop {
         match client.read_for(&id)?.event {
             Event::Result { data } => {
@@ -934,6 +944,7 @@ fn write_error(out: &mut dyn Write, id: &Value, code: i64, message: &str) -> Res
 mod tests {
     use super::*;
     use crate::agent::tests::{cleanup_fixture, env_guard, start_fixture_bridge, EnvGuard};
+    use std::fs;
     use std::io::Cursor;
 
     fn rpc(id: Value, method: &str, params: Value) -> Value {
@@ -1447,19 +1458,100 @@ mod tests {
     }
 
     #[test]
-    fn net_open_ttl_defaults_to_ten_minutes() {
-        assert_eq!(net_ttl(None), DEFAULT_NET_TTL_SEC);
-        assert_eq!(net_ttl(Some(0)), DEFAULT_NET_TTL_SEC);
-        assert_eq!(DEFAULT_NET_TTL_SEC, 600);
-        // An explicit positive TTL is honoured, not replaced by the default.
-        assert_eq!(net_ttl(Some(1)), 1);
-        assert_eq!(net_ttl(Some(3600)), 3600);
+    fn the_instructions_say_the_policy_is_advisory_not_a_sandbox() {
+        let instructions = initialize_result()["instructions"]
+            .as_str()
+            .expect("initialize must carry instructions")
+            .to_string();
+        assert!(instructions.contains("not a sandbox"), "{instructions}");
+        assert!(instructions.contains("ping"), "{instructions}");
+        assert!(instructions.contains("read-only"), "{instructions}");
+        // USAGE is the other place an operator reads the contract.
+        assert!(USAGE.contains("not a sandbox"), "{USAGE}");
+        assert!(USAGE.contains("ping"), "{USAGE}");
+        assert!(USAGE.contains("audit\": false"), "{USAGE}");
+        assert!(USAGE.contains("empty allow list"), "{USAGE}");
+    }
+
+    #[test]
+    fn net_open_leaves_the_ttl_default_to_the_bridge() {
+        let _env = env_guard();
+        let Some((fixture, dir, state, handle, _token)) =
+            tauri::async_runtime::block_on(start_fixture_bridge("mcp-ttl"))
+        else {
+            eprintln!("skipping srs-mcp TTL test: node fixture unavailable");
+            return;
+        };
+        let _endpoint = EnvGuard::set(
+            "SRS_AGENT_ENDPOINT",
+            handle
+                .endpoint_path()
+                .to_str()
+                .expect("endpoint path must be UTF-8"),
+        );
+        let dest = format!("127.0.0.1:{}", fixture.echo_port);
+
+        // Without a policy maximum an omitted TTL must reach the caller as the
+        // bridge default (600), not as a number this process invented.
+        for (ttl, expected) in [(Value::Null, 600u64), (json!(0), 600), (json!(90), 90)] {
+            let mut arguments = json!({ "host": "Fixture", "dest": dest });
+            if !ttl.is_null() {
+                arguments["ttlSec"] = ttl.clone();
+            }
+            let replies = serve_calls(&[tool_call(30, "srs_net_open", arguments)], true);
+            assert!(!tool_is_error(&replies[0]), "{ttl}: {replies:?}");
+            let forward: Value =
+                serde_json::from_str(&tool_text(&replies[0])).expect("forward JSON");
+            assert_eq!(forward["ttlSec"], expected, "{ttl}: {forward}");
+            let forward_id = forward["forwardId"]
+                .as_str()
+                .expect("forward id must be reported")
+                .to_string();
+            tauri::async_runtime::block_on(crate::commands::tunnel_stop(&state, forward_id))
+                .expect("the test forward must stop");
+        }
+
+        // A policy maximum replaces the default and refuses a longer TTL. The
+        // omitted-TTL call must not be refused with the 600 this server used to
+        // send on its own.
+        fs::write(
+            dir.join(crate::agent::policy::POLICY_FILE),
+            r#"{"network": {"maxTtlSec": 60}}"#,
+        )
+        .expect("policy file");
+        let replies = serve_calls(
+            &[
+                tool_call(31, "srs_net_open", json!({ "host": "Fixture", "dest": dest })),
+                tool_call(
+                    32,
+                    "srs_net_open",
+                    json!({ "host": "Fixture", "dest": dest, "ttlSec": 90 }),
+                ),
+            ],
+            true,
+        );
+        assert!(!tool_is_error(&replies[0]), "{replies:?}");
+        let forward: Value = serde_json::from_str(&tool_text(&replies[0])).expect("forward JSON");
+        assert_eq!(forward["ttlSec"], 60, "{forward}");
+        let forward_id = forward["forwardId"]
+            .as_str()
+            .expect("forward id must be reported")
+            .to_string();
+        tauri::async_runtime::block_on(crate::commands::tunnel_stop(&state, forward_id))
+            .expect("the test forward must stop");
+
+        assert!(tool_is_error(&replies[1]), "{replies:?}");
+        let message = tool_text(&replies[1]);
+        assert!(message.contains("policy_denied"), "{message}");
+        assert!(message.contains("maxTtlSec"), "{message}");
+
+        cleanup_fixture(&fixture, &dir, handle);
     }
 
     #[test]
     fn one_session_holds_at_most_four_forwards() {
         let _env = env_guard();
-        let Some((fixture, dir, _state, handle, _token)) =
+        let Some((fixture, dir, state, handle, _token)) =
             tauri::async_runtime::block_on(start_fixture_bridge("mcp-forwards"))
         else {
             eprintln!("skipping srs-mcp forward-budget test: node fixture unavailable");
@@ -1473,9 +1565,8 @@ mod tests {
                 .expect("endpoint path must be UTF-8"),
         );
 
-        // Five opens in one serve session with a 1 s TTL: the first four take a
-        // slot (and free it when the app closes them at the TTL), the fifth is
-        // refused with the per-process limit instead of opening a fifth forward.
+        // Five opens in one serve session. Keep the first four alive long enough
+        // that TTL expiry cannot free a slot mid-test; the fifth is refused.
         let calls: Vec<Value> = (0..5)
             .map(|index| {
                 tool_call(
@@ -1484,7 +1575,7 @@ mod tests {
                     json!({
                         "host": "Fixture",
                         "dest": format!("127.0.0.1:{}", fixture.echo_port),
-                        "ttlSec": 1,
+                        "ttlSec": 60,
                     }),
                 )
             })
@@ -1492,6 +1583,7 @@ mod tests {
         let replies = serve_calls(&calls, true);
         assert_eq!(replies.len(), 5, "{replies:?}");
 
+        let mut forward_ids = Vec::new();
         for reply in &replies[..4] {
             assert!(!tool_is_error(reply), "{reply}");
             let forward: Value = serde_json::from_str(&tool_text(reply)).expect("forward JSON");
@@ -1501,7 +1593,13 @@ mod tests {
                     .is_some_and(|endpoint| endpoint.starts_with("127.0.0.1:")),
                 "{forward}"
             );
-            assert_eq!(forward["ttlSec"], 1, "{forward}");
+            assert_eq!(forward["ttlSec"], 60, "{forward}");
+            forward_ids.push(
+                forward["forwardId"]
+                    .as_str()
+                    .expect("forward id must be reported")
+                    .to_string(),
+            );
         }
 
         let last = &replies[4];
@@ -1512,6 +1610,12 @@ mod tests {
             "the refusal must name the limit: {message}"
         );
 
+        // Release the four forwards explicitly: their MCP keep-alive threads
+        // hold one app connection each until the app closes the tunnel.
+        for forward_id in forward_ids {
+            tauri::async_runtime::block_on(crate::commands::tunnel_stop(&state, forward_id))
+                .expect("the test forward must stop");
+        }
         cleanup_fixture(&fixture, &dir, handle);
     }
 }
