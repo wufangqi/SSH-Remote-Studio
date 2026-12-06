@@ -214,6 +214,9 @@ pub fn run() {
             api::credential_exists,
             api::approvals_list,
             api::approvals_decide,
+            api::agent_start,
+            api::agent_tasks_list,
+            api::agent_task_log,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build SSH Remote Studio")

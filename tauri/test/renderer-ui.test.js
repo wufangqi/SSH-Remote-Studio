@@ -3036,10 +3036,15 @@ test('connections render rail avatars, tones and accessible names', () => {
 test('terminal is the first and default tab, and activation lands there', async () => {
   const html = read('index.html');
   const order = [...html.matchAll(/data-tab="([a-z]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(order, ['terminal', 'files', 'ports']);
+  assert.deepEqual(order, ['terminal', 'files', 'ports', 'agents']);
   assert.match(html, /class="tab active" data-tab="terminal"/);
   assert.match(html, /<section id="view-terminal" class="view">/);
   assert.match(html, /<section id="view-files" class="view" hidden>/);
+  // M1b-5b: the Agents page loads after approvals (it never decides) and
+  // before the bootstrap that wires tab switching.
+  assert.match(html, /<section id="view-agents" class="view" hidden>/);
+  assert.ok(html.indexOf('src="agents.js"') > html.indexOf('src="approvals.js"'));
+  assert.ok(html.indexOf('src="agents.js"') < html.indexOf('src="app.js"'));
 
   const r = createRenderer();
   const terminalView = r.node('view-terminal');

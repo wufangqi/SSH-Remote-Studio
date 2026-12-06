@@ -1714,6 +1714,8 @@ async fn run_task(
         params.host.trim(),
         params.command,
         params.cwd,
+        // A plain `task.run` is not an agent task; the record says so.
+        None,
         &remote_command,
         timeout_of(params.timeout_sec),
         &entry,
@@ -1737,6 +1739,8 @@ async fn run_task_stream(
     host_text: &str,
     command: String,
     cwd: Option<String>,
+    // `pi`/`codex`/`custom` for an `agent.run` task; `None` for `task.run`.
+    agent: Option<&str>,
     remote_command: &str,
     timeout: Option<Duration>,
     entry: &AuditEntry,
@@ -1746,6 +1750,7 @@ async fn run_task_stream(
         host: host_text.to_string(),
         command,
         cwd,
+        agent: agent.map(str::to_string),
     };
     let mut record = match repository.create(draft) {
         Ok(record) => record,
@@ -2093,6 +2098,9 @@ async fn run_agent(
         params.host.trim(),
         body,
         request.cwd,
+        // The record names the adapter so the Agents page can tell its own
+        // tasks from the ordinary ones.
+        Some(request.kind.as_str()),
         &remote_command,
         timeout_of(request.timeout_sec),
         &entry,
@@ -2817,7 +2825,7 @@ fn resolve_token_file(endpoint_path: &Path, token_file: &str) -> Result<PathBuf,
     Ok(resolved)
 }
 
-fn read_endpoint(path: &Path) -> Result<EndpointInfo, String> {
+pub(crate) fn read_endpoint(path: &Path) -> Result<EndpointInfo, String> {
     let bytes = fs::read(path)
         .map_err(|error| format!("Could not read agent endpoint {}: {error}", path.display()))?;
     let descriptor: protocol::EndpointFile = serde_json::from_slice(&bytes)
@@ -3295,6 +3303,7 @@ pub(crate) mod tests {
                 host: "Fixture".into(),
                 command: "echo done".into(),
                 cwd: None,
+                agent: None,
             })
             .expect("task record");
         fs::write(&record.log_path, "done from a task\n").expect("log file");
@@ -3528,6 +3537,7 @@ pub(crate) mod tests {
                 host: "Beta".into(),
                 command: "echo beta".into(),
                 cwd: None,
+                agent: None,
             })
             .expect("task record");
         fs::write(&from_beta.log_path, "beta secret output\n").expect("log file");
@@ -3541,6 +3551,7 @@ pub(crate) mod tests {
                 host: "Alpha".into(),
                 command: "echo alpha".into(),
                 cwd: None,
+                agent: None,
             })
             .expect("task record");
         fs::write(&from_alpha.log_path, "alpha output\n").expect("log file");
@@ -4506,6 +4517,12 @@ pub(crate) mod tests {
                 "task" => {
                     if task_id.is_none() {
                         assert_eq!(event["task"]["status"], "running");
+                        // A plain `task.run` is not an agent task: no adapter
+                        // is recorded and the key is absent, not null.
+                        assert!(
+                            event["task"].get("agent").is_none(),
+                            "task.run must not name an agent: {event}"
+                        );
                         task_id = event["task"]["id"].as_str().map(str::to_string);
                     }
                 }
@@ -4538,6 +4555,10 @@ pub(crate) mod tests {
         assert_eq!(event["data"]["status"], "succeeded");
         assert_eq!(event["data"]["exitCode"], 0);
         assert_eq!(event["data"]["hostId"], "conn-fixture");
+        assert!(
+            event["data"].get("agent").is_none(),
+            "the persisted task.run record must stay an ordinary task: {event}"
+        );
         let log_path = event["data"]["logPath"].as_str().expect("log path").to_string();
         assert_eq!(fs::read_to_string(&log_path).expect("log file"), "task-ok\n");
 
@@ -5190,6 +5211,9 @@ pub(crate) mod tests {
         assert!(stderr.is_empty(), "{stderr}");
         assert_eq!(task["status"], "succeeded", "{task}");
         assert_eq!(task["exitCode"], 0, "{task}");
+        // The record names the adapter so the Agents page can list its tasks
+        // without showing ordinary `task.run` ones.
+        assert_eq!(task["agent"], "custom", "{task}");
         let task_id = task["id"].as_str().expect("task id").to_string();
 
         // The record is an ordinary task record; its command names the prompt
@@ -5214,6 +5238,11 @@ pub(crate) mod tests {
         );
         assert!(!record.command.contains("line one"), "{}", record.command);
         assert_eq!(record.cwd, None);
+        assert_eq!(
+            record.agent.as_deref(),
+            Some("custom"),
+            "the persisted task must name its adapter"
+        );
         assert!(Path::new(&record.log_path).is_file());
 
         // The prompt file was uploaded below the remote home and removed after

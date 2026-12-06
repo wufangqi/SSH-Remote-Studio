@@ -83,7 +83,10 @@
     { "name": "credential_delete", "domain": "credential", "status": "implemented", "sensitiveInputs": [] },
     { "name": "credential_exists", "domain": "credential", "status": "implemented", "sensitiveInputs": [] },
     { "name": "approvals_list", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
-    { "name": "approvals_decide", "domain": "agent", "status": "implemented", "sensitiveInputs": [] }
+    { "name": "approvals_decide", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_start", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_tasks_list", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_task_log", "domain": "agent", "status": "implemented", "sensitiveInputs": [] }
   ],
   "events": [
     { "name": "session:state", "status": "reserved" },
@@ -105,7 +108,7 @@
   },
   "error": {
     "fields": ["code", "message", "details"],
-    "codes": ["validation", "not_found", "authentication", "host_key", "credential", "sftp", "ECONFLICT", "EEXIST", "ENOTEMPTY", "EISDIR", "ETOOLARGE", "ETREELIMIT", "EACCES", "ENOENT", "EINVAL", "ESIZE", "EIO", "exec", "terminal", "ETIMEDOUT", "forward", "cancelled", "internal", "localfs", "EQUOTA", "EBUSY", "interrupted"],
+    "codes": ["validation", "not_found", "authentication", "host_key", "credential", "sftp", "ECONFLICT", "EEXIST", "ENOTEMPTY", "EISDIR", "ETOOLARGE", "ETREELIMIT", "EACCES", "ENOENT", "EINVAL", "ESIZE", "EIO", "exec", "terminal", "ETIMEDOUT", "forward", "cancelled", "internal", "localfs", "EQUOTA", "EBUSY", "interrupted", "agent"],
     "details": "optional JSON object; must not contain passwords, private keys or credential values"
   },
   "credentialBoundary": {

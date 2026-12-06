@@ -1370,6 +1370,124 @@ body.mini #mini {
 .sshconfig-sub { color: var(--fg-muted); font-size: 11.5px; margin-top: 2px; line-height: 1.5; }
 .field-hint.warn { color: var(--warn); }
 
+/* ---------- Agents (M1b-5b) ---------- */
+/* Two columns: the launch form on the left, the task monitor on the right.
+   Everything reuses the existing surface/border/mono variables so all four
+   themes keep working; narrow windows stack the columns instead of widening
+   the minimum window size. */
+#view-agents { background: var(--bg); }
+#agents-body { flex: 1; display: flex; min-height: 0; min-width: 0; }
+.agents-form {
+  width: 380px; flex: 0 0 auto; display: flex; flex-direction: column;
+  padding: 14px 16px; overflow-y: auto;
+  background: var(--bg-soft); border-right: 1px solid var(--border);
+}
+.agents-form-head { margin-bottom: 14px; }
+.agents-title { margin: 0 0 4px; font-size: 15px; font-weight: 700; }
+.agents-sub { margin: 0; font-size: 11.5px; line-height: 1.55; }
+.agents-form textarea {
+  width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--fg);
+  padding: 8px 11px; border-radius: 7px; font-family: var(--mono); font-size: 12px;
+  line-height: 1.55; resize: vertical; min-height: 120px;
+  transition: border-color .14s, box-shadow .14s;
+}
+.agents-form textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.agents-form textarea[aria-invalid="true"] { border-color: var(--danger); }
+#agents-prompt-count.warn { color: var(--warn); }
+.agents-actions { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; }
+.agents-status { margin: 0 0 6px; min-height: 15px; color: var(--ok); font-size: 11.5px; }
+.agents-error {
+  margin: 0 0 8px; color: var(--danger); font-size: 11.5px; line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.agents-error[hidden] { display: none; }
+.agents-ask { margin: 0; }
+#agents-no-host { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#agents-no-host[hidden] { display: none; }
+
+.agents-monitor { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.agents-monitor-head {
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  border-bottom: 1px solid var(--border); background: var(--surface);
+  font-size: 11px; font-weight: 700; letter-spacing: .4px; color: var(--fg-muted);
+}
+.agents-monitor-head .ic { width: 14px; height: 14px; color: var(--accent); }
+.agents-list { flex: 1 1 40%; min-height: 0; overflow-y: auto; }
+.agents-empty {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; padding: 28px; text-align: center; color: var(--fg-muted);
+}
+.agents-empty[hidden] { display: none; }
+.agents-empty .empty-ic { color: var(--fg-dim); }
+.agent-task { border-bottom: 1px solid var(--border-soft); }
+.agent-task.selected { background: var(--active); box-shadow: inset 2px 0 0 var(--accent); }
+.agent-task-btn {
+  display: block; width: 100%; padding: 8px 12px; text-align: left;
+  background: none; border: 0; color: var(--fg); cursor: pointer;
+}
+.agent-task-btn:hover { background: var(--hover); }
+.agent-task-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.agent-task-agent { flex: 0 0 auto; font-family: var(--mono); font-size: 10.5px; color: var(--accent); }
+.agent-task-host {
+  font-family: var(--mono); font-size: 11px; color: var(--fg-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.agent-task-command {
+  margin-top: 3px; font-family: var(--mono); font-size: 11.5px; color: var(--fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.agent-task-meta { margin-top: 3px; font-family: var(--mono); font-size: 10.5px; color: var(--fg-dim); }
+.agent-status {
+  flex: 0 0 auto; padding: 1px 7px; border-radius: 10px;
+  border: 1px solid var(--border); font-size: 10.5px; font-weight: 700;
+  color: var(--fg-muted); white-space: nowrap;
+}
+.agent-status[data-status="running"] { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+.agent-status[data-status="succeeded"] { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
+.agent-status[data-status="failed"],
+.agent-status[data-status="timeout"],
+.agent-status[data-status="error"] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
+.agent-status[data-status="interrupted"] { color: var(--fg-muted); }
+
+.agents-detail {
+  flex: 1 1 55%; min-height: 0; display: flex; flex-direction: column;
+  border-top: 1px solid var(--border); background: var(--bg-soft);
+}
+.agents-detail[hidden] { display: none; }
+.agents-detail-head {
+  padding: 7px 12px; border-bottom: 1px solid var(--border-soft);
+  font-size: 11px; font-weight: 700; letter-spacing: .4px; color: var(--fg-muted);
+}
+.agents-detail-meta { padding: 8px 12px; font-family: var(--mono); font-size: 11px; }
+.agent-meta-row { display: flex; align-items: baseline; gap: 10px; margin-bottom: 2px; }
+.agent-meta-label { flex: 0 0 96px; color: var(--fg-dim); }
+.agent-meta-value { flex: 1; min-width: 0; color: var(--fg); overflow-wrap: anywhere; user-select: text; }
+.agents-log-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 0 12px 10px; }
+.agents-log {
+  flex: 1; min-height: 80px; margin: 0; padding: 8px 10px; overflow: auto;
+  background: var(--bg); border: 1px solid var(--border-soft); border-radius: 7px;
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg); user-select: text;
+}
+.agents-log-empty { margin: 4px 0 0; font-size: 11px; }
+.agents-log-note { margin: 4px 0 0; font-size: 11px; color: var(--fg-dim); }
+.agents-log-note.warn { color: var(--warn); }
+.agents-log-note.danger { color: var(--danger); }
+.agents-log-note[hidden] { display: none; }
+
+@media (max-width: 900px) {
+  #agents-body { flex-direction: column; }
+  .agents-form {
+    width: auto; max-height: 55%;
+    border-right: 0; border-bottom: 1px solid var(--border);
+  }
+  .agents-monitor { min-height: 45%; }
+  .agents-list { flex: 0 1 45%; }
+  .agents-detail-meta { padding: 6px 10px; }
+  .agent-meta-row { flex-direction: column; gap: 0; }
+  .agent-meta-label { flex: 0 0 auto; }
+}
+
 /* ---------- Motion preferences ---------- */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
