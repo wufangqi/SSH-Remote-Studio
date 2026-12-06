@@ -10,10 +10,10 @@
 //! (connections, credentials, forwards, tasks) stays inside the app; the CLI
 //! never touches keyring entries or `config.json`.
 //!
-//! Exit codes: the remote command's exit status for `ssh exec` / `task run`
-//! (124 when the bridge timed the command out), 0 on success, 1 for a bridge or
-//! usage error. `run` returns `Err` for those failures; the wrapper prints
-//! `srs: <message>` to stderr.
+//! Exit codes: the remote command's exit status for `ssh exec` / `task run` /
+//! `agent run` (124 when the bridge timed the command out), 0 on success, 1 for
+//! a bridge or usage error. `run` returns `Err` for those failures; the wrapper
+//! prints `srs: <message>` to stderr.
 
 use std::io::Write;
 
@@ -21,7 +21,32 @@ use serde_json::{json, Value};
 
 use crate::agent::approvals;
 use crate::agent::client::{self, AgentClient};
-use crate::agent::protocol::{self, Event};
+use crate::agent::protocol::{self, Event, TaskRecord};
+
+/// Prompt bound the bridge accepts (48 KiB). It mirrors the bridge's own
+/// `agent::adapters::MAX_PROMPT_BYTES`; `srs-mcp` reads this one so both front
+/// ends refuse an over-long prompt before anything reaches the wire, and a
+/// prompt that passes here is never turned into a remote validation error.
+pub const MAX_AGENT_PROMPT_BYTES: usize = 48 * 1024;
+/// Bound on the prompt *after JSON escaping*, mirroring the bridge's
+/// `agent::adapters::MAX_PROMPT_ESCAPED_BYTES`. The request line carries the
+/// escaped form, so a prompt of quotes or control characters can exceed the
+/// bridge's 64 KiB line cap even though the raw text is under 48 KiB. Checking
+/// it here keeps that case a local error instead of a `bad_request` that closes
+/// the connection.
+pub const MAX_AGENT_PROMPT_ESCAPED_BYTES: usize = 48 * 1024;
+
+/// Bytes `text` occupies inside one JSON string, without the surrounding quotes.
+/// `None` only if the text cannot be encoded at all, which a `&str` cannot
+/// normally cause.
+pub fn json_escaped_len(text: &str) -> Option<usize> {
+    serde_json::to_string(text)
+        .ok()
+        .map(|encoded| encoded.len().saturating_sub(2))
+}
+
+/// Sandbox level `agent run` sends when the caller names none.
+pub const DEFAULT_AGENT_SANDBOX: &str = "workspace-write";
 
 pub const USAGE: &str = "\
 srs — local agent bridge for SSH Remote Studio
@@ -31,6 +56,7 @@ Usage:
   srs ssh exec --host <id|name> [--timeout <seconds>] -- <command>
   srs net open --host <id|name> --dest <host:port> [--ttl <duration>]
   srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>]
+  srs agent run --host <id|name> --agent pi|codex|custom --prompt-file <file> [--cwd <dir>] [--model <model>] [--sandbox read-only|workspace-write] [--shell posix|cmd|powershell] [--timeout <seconds>] [--custom-command <cmd>] [--json]
   srs task status <task-id> [--json]
   srs task logs <task-id>
   srs approvals list [--json]
@@ -43,10 +69,32 @@ Options:
   --ttl <duration>      Stop the forward after 30, 30s, 5m or 1h. Without
                         --ttl the bridge applies its default (600s, or the
                         policy's network.maxTtlSec).
-  --shell <name>        Shell that runs the --cwd prefix for `task run`:
-                        posix (default), cmd or powershell. A Windows remote
-                        needs `--shell cmd` or `--shell powershell`.
-  --json                Print the raw JSON result instead of a table.
+  --shell <name>        Shell that runs the --cwd prefix for `task run` and
+                        `agent run`: posix (default), cmd or powershell. A
+                        Windows remote needs `--shell cmd` or
+                        `--shell powershell`.
+  --agent <name>        Agent an `agent run` dispatches on the remote host:
+                        pi, codex or custom.
+  --prompt-file <path>  Local UTF-8 file holding the prompt (at most 48 KiB,
+                        not empty). The prompt reaches the bridge byte for
+                        byte; the bound is 49152 bytes, not characters. pi
+                        reads it with `$(cat ...)`, so trailing newlines are
+                        dropped on the remote side.
+  --model <model>       Optional model name passed to the remote agent.
+  --sandbox <mode>      read-only or workspace-write (default
+                        workspace-write) for `agent run`.
+  --custom-command <cmd>  Command `agent run --agent custom` runs remotely;
+                        required for that agent, refused for pi and codex. It
+                        runs on the remote host as given and reads the prompt
+                        from SRS_AGENT_PROMPT_FILE: $SRS_AGENT_PROMPT_FILE for
+                        --shell posix, $env:SRS_AGENT_PROMPT_FILE for
+                        powershell, and \"%SRS_AGENT_PROMPT_FILE%\" for cmd
+                        (the path is substituted into the command that runs).
+                        A wrapper .bat also sees the variable, but needs
+                        `call wrapper.bat` or `cmd /c wrapper.bat` to return.
+  --json                Print the raw JSON result instead of a table. For
+                        `agent run` it replaces the streamed output with the
+                        final task record.
   --by <label>          Self-declared label recorded as the decision maker in
                         the decision file (default cli). It is not verified.
   --reason <text>       Why a pending request is denied (at most 4096 bytes).
@@ -60,10 +108,11 @@ Environment:
 
 Policy:
   The host app reads agent-policy.json from its data directory (next to
-  config.json) on every request. mode \"read-only\" refuses ssh exec, net open
-  and task run while hosts list, task status, task logs and ping stay available;
-  mode \"ask\" runs the same host/command/network rules and then parks an
-  allowed write request in agent/approvals/pending/ until a human answers it
+  config.json) on every request. mode \"read-only\" refuses ssh exec, net open,
+  task run and agent run while hosts list, task status, task logs and ping
+  stay available; mode \"ask\" runs the same host/command/network rules and
+  then parks an allowed write request in agent/approvals/pending/ until a
+  human answers it
   (approvalTimeoutSec, default 300, then approval_timeout). `srs approvals`
   reads and answers that queue without a running bridge; the app UI shows the
   same files. An approval is a guard against mistakes and an audit trail, not a
@@ -84,8 +133,15 @@ verbatim; quote the whole command in your own shell:
   srs ssh exec --host web -- \"uptime && df -h /\"
 
 `ssh exec` is tied to this process: exiting srs cancels the remote command.
-`task run` is a persistent task: it keeps running (and keeps writing its log)
-after srs exits, and `srs task status/logs` can still reach it.
+`task run` and `agent run` are persistent tasks: they keep running (and keep
+writing their log) after srs exits, and `srs task status/logs` can still reach
+them.
+
+`agent run` dispatches an Agent task to the remote host (pi, codex or a custom
+command) and streams its output. It is remote dispatch, not a local agent: a
+local Pi or Codex terminal hands work to a remote host through srs-mcp
+(srs_agent_run) or through this command, and nothing here starts a local agent.
+A policy in mode \"ask\" may park the dispatch until a human approves it.
 
 The installed app ships srs next to the app binary, and the app's local terminal
 puts that directory first on PATH: from there the command is just `srs`.
@@ -146,6 +202,91 @@ Windows path before srs sees it. Quote it or set MSYS2_ARG_CONV_EXCL='*' when
 passing --cwd, or invoke srs from cmd/PowerShell.
 ";
 
+const AGENT_HELP: &str = "\
+srs agent run --host <id|name> --agent pi|codex|custom --prompt-file <local file>
+              [--cwd <dir>] [--model <model>] [--sandbox read-only|workspace-write]
+              [--shell posix|cmd|powershell] [--timeout <seconds>]
+              [--custom-command <cmd>] [--json]
+
+Dispatches an Agent task to a saved host: the app starts the agent there with
+the prompt as its input, prints `task: <id>` on stderr and streams the task's
+output until it ends. The exit status is the task's exit status (124 when the
+bridge timed it out), exactly like `srs task run`.
+
+This is remote dispatch. The agent runs on the remote host through the app's
+already saved connection and credentials; nothing here starts a local Pi or
+Codex terminal. A local Pi/Codex session drives the same bridge through
+`srs-mcp` (its srs_agent_run tool) or through this command, so it can hand work
+to a remote host without a second SSH stack of its own.
+
+--prompt-file is required and read on this machine: UTF-8, at most 48 KiB and
+not empty. The prompt is sent to the bridge byte for byte (no trimming,
+splitting or re-quoting), so keep its formatting. The remote reader still has
+its own behaviour: pi reads the file with `$(cat ...)`, which drops trailing
+newlines, so a prompt ending in blank lines reaches pi without them.
+
+The bound is bytes, not characters: 49152 UTF-8 bytes, checked here and again
+by the bridge, which also JSON-escapes the prompt on the wire. A prompt whose
+escaped form exceeds 49152 bytes (quotes, backslashes, control characters) is
+refused here too, because the request line is capped at 64 KiB. The srs-mcp
+schema advertises 12288 characters instead — the largest character count that
+cannot exceed the byte budget — so a multi-byte prompt can legitimately need
+fewer characters than that.
+
+--agent pi and --agent codex run that agent's own command on the remote host;
+--custom-command is refused for them and required for --agent custom. The
+custom command reads the uploaded prompt from an environment variable:
+$SRS_AGENT_PROMPT_FILE for --shell posix, $env:SRS_AGENT_PROMPT_FILE for
+--shell powershell, and \"%SRS_AGENT_PROMPT_FILE%\" for --shell cmd. cmd expands
+a whole line before running it, so srs substitutes the path into the command
+that actually runs instead of relying on the set on the same line; the same
+variable is also set for a wrapper script, which cmd only returns from with
+`call wrapper.bat` or `cmd /c wrapper.bat`. With --cwd, --shell cmd runs
+`cd /d <dir> || exit /b 1 & set ... & <command>`: a failed cd ends the script
+before the command runs, and the command is not wrapped in a `( ... )` group,
+so an unquoted `(` or `)` in it is ordinary text. pi reads a message whose first
+token starts with `@` as a file reference, so a prompt that begins with `@`
+should be reworded or prefixed with a space.
+
+The policy gates the dispatch, not the agent: it decides whether this call may
+start, while what the remote agent does afterwards is outside the app's policy
+(which matches host and command text before dispatch). --custom-command is
+exactly a command line for the remote host, run there as given, so it can do
+anything your SSH user can.
+
+In mode \"ask\" the waiting request carries a prompt preview: the bridge writes
+the agent, host, the beginning of the prompt, then cwd, model and sandbox as
+the request's `display` text, so the Approvals panel and `srs approvals list`
+show what the agent was asked instead of only the command template that names
+the prompt file.
+
+--sandbox is read-only or workspace-write (default workspace-write) and is
+forwarded to the agents that support a sandbox level. codex always runs as
+`codex exec --sandbox <level> --skip-git-repo-check`: that flag only skips
+codex's trusted-directory/git-repo check, so a remote directory outside a git
+checkout (a plain home directory) works, and it does not weaken the sandbox.
+--model is optional.
+
+--cwd runs the agent from that remote directory, exactly like `srs task run`,
+and the same --shell (posix, cmd, powershell) selects the `cd` syntax; a
+Windows remote needs --shell cmd or --shell powershell. On Git Bash/MSYS2 quote
+a POSIX --cwd or set MSYS2_ARG_CONV_EXCL='*', as for `task run`.
+
+--json does not stream the task's output; it prints the final task record as
+JSON on stdout once the task ends. The task id still goes to stderr, so a
+script can poll `srs task status`/`srs task logs` instead.
+
+A policy in mode \"ask\" parks the dispatch in the app's Approvals queue until a
+human answers it (approvalTimeoutSec, default 300 seconds), so this command can
+wait before the task starts; an unanswered request fails with approval_timeout
+and a refusal with policy_denied. The request carries the bridge's `display`
+text (agent, host, a prompt preview, then cwd/model/sandbox), so the panel and
+`srs approvals list` show what the agent was asked. The policy only decides
+whether the dispatch may start: the remote agent's own behaviour is not
+controlled by it. The task keeps running after srs exits, and `srs task
+status`/`srs task logs` still reach it.
+";
+
 const APPROVALS_HELP: &str = "\
 srs approvals list [--json]
 srs approvals approve <id> [--by <label>]
@@ -162,13 +303,23 @@ app window shows the same requests. The bridge (not this command) deletes a
 pending request once it has read the decision; a repeated approve/deny is
 therefore safe while the request is still pending, and fails once it is gone.
 
-`list` prints id, method, host, a one-line command summary and the creation
-time; `--json` prints the complete pending documents. `approve` allows the
-waiting request, `deny` refuses it (an optional --reason is shown to the agent
-and kept in the decision, at most 4096 bytes). --by labels who decided (default
-cli; the app writes ui). The label is self-declared: it is recorded for the
-audit trail, not verified. An answer is written through a temporary file and
-renamed into place, so the bridge never reads half a decision.
+`list` prints id, method, host, a one-line summary and the creation time. The
+summary is the request's `display` text when the bridge wrote one (`agent.run`
+stores the agent, host, a prompt preview, then cwd/model/sandbox there, because
+the command only names the prompt file), plus the command itself when there is
+one (`display | cmd: <command>`, which for agent=custom is the customCommand
+that actually runs). Either source alone is shown on its own. The text loses
+ANSI escapes, control characters and bidi controls (the U+202A–U+202E and
+U+2066–U+2069 ranges, U+200E/U+200F), is collapsed to one line and is bounded,
+so a file this user did not write cannot move the cursor, reorder the row
+around it or forge one. `--json`
+prints the complete pending documents, including the full multi-line `display`
+text. `approve` allows the waiting request, `deny` refuses
+it (an optional --reason is shown to the agent and kept in the decision, at most
+4096 bytes). --by labels who decided (default cli; the app writes ui). The label
+is self-declared: it is recorded for the audit trail, not verified. An answer is
+written through a temporary file and renamed into place, so the bridge never
+reads half a decision.
 
 This command is the human front end for the queue, and it is not a security
 boundary: the pending and decision files are plain, user-writable files, so
@@ -206,6 +357,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<
         "ssh" => ssh(&args[1..], out, err),
         "net" => net(&args[1..], out, err),
         "task" => task(&args[1..], out, err),
+        "agent" => agent(&args[1..], out, err),
         "approvals" => approvals(&args[1..], out),
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }
@@ -410,15 +562,7 @@ fn task_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
     let host = flags.required("host")?.to_string();
     let command = flags.required("command")?.to_string();
     let cwd = flags.value("cwd").map(str::to_string);
-    let shell = match flags.value("shell").map(str::trim) {
-        None | Some("") => None,
-        Some(value @ ("posix" | "cmd" | "powershell")) => Some(value.to_string()),
-        Some(other) => {
-            return Err(format!(
-                "--shell must be posix, cmd or powershell, got `{other}`"
-            ))
-        }
-    };
+    let shell = parse_shell(flags.value("shell"))?;
     let timeout = match flags.value("timeout") {
         Some(raw) => Some(parse_seconds(raw, "--timeout")?),
         None => None,
@@ -531,6 +675,206 @@ fn task_logs(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
             _ => {}
         }
     }
+}
+
+// ------------------------------------------------------------------- agent
+
+fn agent(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
+    // `srs agent --help` (and `-h`) asks about the group, not a subcommand.
+    if wants_help(args) {
+        emit(out, AGENT_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    let Some(sub) = args.first() else {
+        return Err(
+            "usage: srs agent run --host <id|name> --agent pi|codex|custom --prompt-file <file>"
+                .into(),
+        );
+    };
+    match sub.as_str() {
+        "run" => agent_run(&args[1..], out, err),
+        other => Err(format!(
+            "unknown command `agent {other}`; expected `agent run`"
+        )),
+    }
+}
+
+fn agent_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
+    if wants_help(args) {
+        emit(out, AGENT_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    let flags = parse_flags(
+        args,
+        &[
+            "host",
+            "agent",
+            "prompt-file",
+            "cwd",
+            "model",
+            "sandbox",
+            "shell",
+            "timeout",
+            "custom-command",
+        ],
+        &["json"],
+    )?;
+    if !flags.rest.is_empty() {
+        return Err(
+            "unexpected positional arguments; pass the prompt through --prompt-file <path>"
+                .into(),
+        );
+    }
+    let host = flags.required("host")?.to_string();
+    let agent = parse_agent(flags.required("agent")?)?;
+    let prompt_file = flags.required("prompt-file")?.to_string();
+    let sandbox = parse_sandbox(flags.value("sandbox"))?;
+    let shell = parse_shell(flags.value("shell"))?;
+    let timeout = match flags.value("timeout") {
+        Some(raw) => Some(parse_seconds(raw, "--timeout")?),
+        None => None,
+    };
+    let model = non_empty(flags.value("model"));
+    let custom_command = non_empty(flags.value("custom-command"));
+    // Which agents accept a custom command is part of the shared contract, so a
+    // mismatch is refused before the prompt file is read or the bridge is
+    // contacted: reporting it later would look like a remote failure.
+    match (agent, custom_command.is_some()) {
+        ("custom", false) => {
+            return Err(
+                "--agent custom requires --custom-command <cmd>: the remote host runs the command you name"
+                    .into(),
+            )
+        }
+        ("custom", true) => {}
+        (_, true) => {
+            return Err(
+                "--custom-command is only valid with --agent custom; pi and codex run their own command on the remote host"
+                    .into(),
+            )
+        }
+        (_, false) => {}
+    }
+    let prompt = read_prompt_file(&prompt_file)?;
+    let mut client = AgentClient::connect()?;
+    let id = client.request(
+        protocol::METHOD_AGENT_RUN,
+        json!({
+            "host": host,
+            "agent": agent,
+            "prompt": prompt,
+            "cwd": flags.value("cwd"),
+            "model": model,
+            "sandbox": sandbox,
+            "shell": shell,
+            "customCommand": custom_command,
+            "timeoutSec": timeout,
+        }),
+    )?;
+    stream_agent_run(&mut client, &id, out, err, flags.switch("json"))
+}
+
+/// Follow an `agent.run` stream to its end, exactly like `task run`: announce
+/// the task once on stderr, stream stdout/stderr, map the terminal event to the
+/// exit code. The task record is kept so `--json` can print the final state
+/// instead of the output; a run whose record never arrived is reported rather
+/// than answered with empty stdout.
+fn stream_agent_run(
+    client: &mut AgentClient,
+    id: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    json: bool,
+) -> Result<u8, String> {
+    let mut announced = false;
+    let mut record: Option<TaskRecord> = None;
+    loop {
+        let envelope = client.read_for(id)?;
+        match envelope.event {
+            Event::Task { task } => {
+                if !announced {
+                    emit_line(err, &format!("task: {}", task.id))?;
+                    announced = true;
+                }
+                record = Some(task);
+            }
+            Event::Stdout { data } => {
+                if !json {
+                    write_stream(out, &data)?;
+                }
+            }
+            Event::Stderr { data } => {
+                if !json {
+                    write_stream(err, &data)?;
+                }
+            }
+            Event::Notice { message } => emit_line(err, &format!("srs: {message}"))?,
+            Event::Exit {
+                code,
+                signal,
+                timed_out,
+            } => {
+                if let Some(signal) = signal {
+                    emit_line(err, &format!("srs: remote command terminated by signal {signal}"))?;
+                }
+                if timed_out {
+                    emit_line(err, "srs: command timed out")?;
+                }
+                if json {
+                    let record = record.ok_or_else(|| {
+                        "the agent finished without sending a task record; drop --json to stream the output instead".to_string()
+                    })?;
+                    emit_line(
+                        out,
+                        &serde_json::to_string_pretty(&record)
+                            .map_err(|error| format!("could not encode the task record: {error}"))?,
+                    )?;
+                }
+                return Ok(exit_code_of(code, timed_out));
+            }
+            Event::Error { code, message } => return Err(format!("{message} ({code})")),
+            _ => {}
+        }
+    }
+}
+
+/// Read the prompt the caller staged on this machine. It is read once and sent
+/// byte for byte: the shared 48 KiB bound, the JSON-escaped bound and the UTF-8
+/// requirement are checked here so nothing over budget ever reaches the wire,
+/// and a bad file is a local error instead of a bridge round trip.
+///
+/// Only `MAX+1` bytes are read, so a huge file cannot be pulled into memory just
+/// to be refused.
+fn read_prompt_file(path: &str) -> Result<String, String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("could not read --prompt-file `{path}`: {error}"))?;
+    let mut bytes = Vec::with_capacity(MAX_AGENT_PROMPT_BYTES.min(8 * 1024));
+    file.take((MAX_AGENT_PROMPT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read --prompt-file `{path}`: {error}"))?;
+    if bytes.len() > MAX_AGENT_PROMPT_BYTES {
+        return Err(format!(
+            "--prompt-file `{path}` is larger than {MAX_AGENT_PROMPT_BYTES} bytes; an agent prompt accepts at most {MAX_AGENT_PROMPT_BYTES} bytes (48 KiB)"
+        ));
+    }
+    let prompt = String::from_utf8(bytes).map_err(|_| {
+        format!("--prompt-file `{path}` is not valid UTF-8; save the prompt as UTF-8 text")
+    })?;
+    if prompt.trim().is_empty() {
+        return Err(format!(
+            "--prompt-file `{path}` is empty; an agent task needs a prompt"
+        ));
+    }
+    let escaped = json_escaped_len(&prompt)
+        .ok_or_else(|| format!("--prompt-file `{path}` could not be JSON-encoded"))?;
+    if escaped > MAX_AGENT_PROMPT_ESCAPED_BYTES {
+        return Err(format!(
+            "--prompt-file `{path}` needs {escaped} bytes once JSON-escaped; an agent prompt accepts at most {MAX_AGENT_PROMPT_ESCAPED_BYTES} bytes (remove quotes, backslashes or control characters)"
+        ));
+    }
+    Ok(prompt)
 }
 
 fn approvals(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
@@ -689,22 +1033,50 @@ fn checked_reason(raw: Option<&str>) -> Result<Option<&str>, String> {
 }
 
 /// What a pending request would do, on one bounded table line.
+///
+/// An `agent.run` request names its prompt *file* in the command, so its
+/// `display` text (agent, host, a prompt preview, then cwd/model/sandbox
+/// written by the bridge) is the informative summary — but the command is what
+/// actually runs (for `agent=custom` it is the caller's `customCommand`, which
+/// no display field repeats). When both exist they are shown together as
+/// `"<display> | cmd: <command>"`. Every piece is cleaned the same way — ANSI
+/// escapes, control characters and bidi overrides stripped, whitespace
+/// collapsed, width bounded — so a pending document the user did not write
+/// cannot move the cursor, reorder the row or forge a table row. `--json` keeps
+/// the full multi-line text.
 fn request_summary(item: &approvals::PendingApproval) -> String {
-    if let Some(command) = item.command.as_deref() {
-        return summarise(command);
+    let display = item
+        .display
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let command = item
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match (display, command) {
+        (Some(display), Some(command)) => {
+            format!("{} | cmd: {}", summarise(display), summarise(command))
+        }
+        (Some(display), None) => summarise(display),
+        (None, Some(command)) => summarise(command),
+        (None, None) => item
+            .dest
+            .as_deref()
+            .map(|dest| format!("connect {}", clean(dest)))
+            .unwrap_or_else(|| "-".to_string()),
     }
-    if let Some(dest) = item.dest.as_deref() {
-        return format!("connect {}", clean(dest));
-    }
-    "-".to_string()
 }
 
 /// Strip terminal control material from text a request wrote: ANSI escape
-/// sequences (CSI `ESC [ …`, OSC `ESC ] …`) and every other control character.
-/// A pending document is user-writable, so a command such as
-/// `echo -e "\e[2J"` must not clear the reader's screen or forge table rows.
-/// Tab/newline/carriage return collapse to a space instead of vanishing, so
-/// words on either side do not fuse.
+/// sequences (CSI `ESC [ …`, OSC `ESC ] …`), every other control character, and
+/// the Unicode bidi controls that are not `char::is_control` (U+202A–U+202E,
+/// U+2066–U+2069, U+200E/U+200F) but can reorder the row around them. A pending
+/// document is user-writable, so a command such as `echo -e "\e[2J"` must not
+/// clear the reader's screen or forge table rows. Tab/newline/carriage return and
+/// bidi controls collapse to a space instead of vanishing, so words on either
+/// side do not fuse.
 fn clean(text: &str) -> String {
     let mut cleaned = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -737,6 +1109,10 @@ fn clean(text: &str) -> String {
                 }
                 None => {}
             }
+            continue;
+        }
+        if crate::agent::adapters::is_bidi_control(character) {
+            cleaned.push(' ');
             continue;
         }
         if character.is_control() {
@@ -948,6 +1324,53 @@ fn parse_seconds(raw: &str, option: &str) -> Result<u64, String> {
         .map_err(|_| format!("{option} must be a number of seconds, got `{raw}`"))
 }
 
+/// A trimmed option value, or `None` when it is absent or only whitespace.
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// `--agent` is one of the three shared protocol values. The bridge refuses
+/// anything else, so a typo fails here instead of as a remote error.
+fn parse_agent(raw: &str) -> Result<&'static str, String> {
+    match raw.trim() {
+        "pi" => Ok("pi"),
+        "codex" => Ok("codex"),
+        "custom" => Ok("custom"),
+        other => Err(format!(
+            "--agent must be pi, codex or custom, got `{other}`"
+        )),
+    }
+}
+
+/// `--sandbox` narrows what the remote agent may touch. An omitted value sends
+/// the documented default ([`DEFAULT_AGENT_SANDBOX`]) instead of leaving the
+/// choice to the bridge, so `srs` and `srs-mcp` callers do not differ silently.
+fn parse_sandbox(raw: Option<&str>) -> Result<&'static str, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_AGENT_SANDBOX),
+        Some("read-only") => Ok("read-only"),
+        Some("workspace-write") => Ok("workspace-write"),
+        Some(other) => Err(format!(
+            "--sandbox must be read-only or workspace-write, got `{other}`"
+        )),
+    }
+}
+
+/// Shell that runs the `cwd` prefix. `posix` is the default for `task run` and
+/// `agent run`; a Windows remote needs `cmd` or `powershell`.
+fn parse_shell(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value @ ("posix" | "cmd" | "powershell")) => Ok(Some(value.to_string())),
+        Some(other) => Err(format!(
+            "--shell must be posix, cmd or powershell, got `{other}`"
+        )),
+    }
+}
+
 /// `30`, `30s`, `5m`, `1h` → seconds.
 fn parse_duration(raw: &str) -> Result<u64, String> {
     let raw = raw.trim();
@@ -1027,6 +1450,87 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_run_request_shows_the_display_and_the_command_that_runs() {
+        // `agent.run` stores a prompt-bearing display *and* a command template.
+        // For agent=custom the customCommand exists only in the command, so the
+        // table line must show both instead of dropping the executable text.
+        let item = approvals::PendingApproval {
+            id: "apr-5-1".into(),
+            method: protocol::METHOD_AGENT_RUN.into(),
+            request_id: "srs-5".into(),
+            host_id: "conn-1".into(),
+            host: "Prod".into(),
+            command: Some(
+                "export SRS_AGENT_PROMPT_FILE='/home/u/.srs-agent/p.md'; \u{1b}[31mmy-agent --print\u{1b}[0m"
+                    .into(),
+            ),
+            cwd: Some("/srv/app".into()),
+            dest: None,
+            ttl_sec: Some(300),
+            display: Some("Remote agent `custom` on Prod\ncwd: /srv/app".into()),
+            created_at: 1,
+        };
+        let summary = request_summary(&item);
+        assert!(
+            summary.contains("Remote agent `custom` on Prod cwd: /srv/app"),
+            "{summary}"
+        );
+        assert!(summary.contains(" | cmd: "), "{summary}");
+        assert!(summary.contains("my-agent --print"), "{summary}");
+        assert!(!summary.contains('\u{1b}'), "{summary}");
+        assert_eq!(summary.matches("cmd:").count(), 1, "{summary}");
+
+        // Without a display the command is still shown on its own.
+        let mut command_only = item.clone();
+        command_only.display = None;
+        assert!(request_summary(&command_only).contains("my-agent --print"));
+        // Without any of the three, the row is the neutral placeholder.
+        let mut empty = item;
+        empty.display = None;
+        empty.command = None;
+        empty.dest = None;
+        assert_eq!(request_summary(&empty), "-");
+    }
+
+    #[test]
+    fn an_agent_run_row_shows_the_prompt_head_before_the_metadata() {
+        // The bridge puts the prompt preview directly after the agent/host
+        // line; with an 80-column row, a prompt after cwd/model would never be
+        // visible in `srs approvals list`.
+        let raw = crate::agent::protocol::AgentRunParams {
+            host: "Prod".into(),
+            agent: "custom".into(),
+            prompt: "Fix the failing parser test and report the result".into(),
+            cwd: Some("/srv/a/very/long/directory/name/that/would/fill/the/row".into()),
+            model: None,
+            sandbox: None,
+            custom_command: Some("my-agent --print".into()),
+            shell: None,
+            timeout_sec: None,
+        };
+        let display = crate::agent::adapters::AgentRequest::parse(&raw)
+            .expect("parameters must validate")
+            .approval_display("Prod");
+        let item = approvals::PendingApproval {
+            id: "apr-6-1".into(),
+            method: protocol::METHOD_AGENT_RUN.into(),
+            request_id: "srs-6".into(),
+            host_id: "conn-1".into(),
+            host: "Prod".into(),
+            command: Some("my-agent --print".into()),
+            cwd: None,
+            dest: None,
+            ttl_sec: Some(300),
+            display: Some(display),
+            created_at: 1,
+        };
+        let summary = request_summary(&item);
+        assert!(summary.contains("Fix the failing parser"), "{summary}");
+        assert!(summary.contains("cmd: my-agent --print"), "{summary}");
+        assert!(summary.contains("Remote agent `custom` on Prod"), "{summary}");
+    }
+
+    #[test]
     fn a_net_open_request_is_summarised_by_its_destination() {
         let item = approvals::PendingApproval {
             id: "apr-1-1".into(),
@@ -1038,6 +1542,7 @@ mod tests {
             cwd: None,
             dest: Some("db.internal:5432".into()),
             ttl_sec: Some(600),
+            display: None,
             created_at: 1,
         };
         assert_eq!(request_summary(&item), "connect db.internal:5432");
@@ -1054,6 +1559,18 @@ mod tests {
         assert_eq!(summarise("\u{1b}[2Jecho \u{1b}[1mok\u{1b}[0m"), "echo ok");
         // Escape sequences do not eat the text that follows them.
         assert_eq!(clean("ls \u{1b}[1;31m-l"), "ls -l");
+        // Bidi controls are not `char::is_control`, but they can reorder the
+        // row around them; they become spaces like the other controls.
+        assert_eq!(clean("abc\u{202e}def"), "abc def");
+        assert_eq!(summarise("a\u{2067}b\tc"), "a b c");
+        for bidi in [
+            '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
+            '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            let text = format!("a{bidi}b");
+            assert!(!clean(&text).contains(bidi), "{bidi:?}: {}", clean(&text));
+            assert_eq!(summarise(&text), "a b", "{bidi:?}");
+        }
     }
 
     #[test]
@@ -1145,6 +1662,7 @@ mod tests {
                 cwd: Some("/srv/app".into()),
                 dest: None,
                 ttl_sec: Some(600),
+                display: None,
             })
             .expect("pending request");
 
@@ -1167,6 +1685,549 @@ mod tests {
         assert!(table.contains("600s"), "{table}");
         assert!(table.contains("Prod"), "{table}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ----------------------------------------------------------------- agent
+
+    /// A scripted stand-in for the bridge: greeting, then the request's echoed
+    /// id on every scripted event. Returns the address and the requests it
+    /// received, so a test can lock the exact wire contract (`agent.run` and its
+    /// camelCase arguments) without the bridge implementation.
+    fn fake_bridge(scripts: Vec<Vec<Value>>) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+        use std::io::{BufRead as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener must bind");
+        let address = listener
+            .local_addr()
+            .expect("loopback address")
+            .to_string();
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for script in scripts {
+                let (mut stream, _) = listener.accept().expect("client must connect");
+                stream
+                    .write_all(
+                        b"{\"id\":\"\",\"event\":\"hello\",\"protocol\":1,\"app\":\"test\",\"transport\":\"tcp\"}\n",
+                    )
+                    .expect("hello must be written");
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("request must arrive");
+                let request: Value = serde_json::from_str(line.trim_end()).expect("request JSON");
+                requests.push(request.clone());
+                for mut event in script {
+                    event["id"] = request["id"].clone();
+                    let mut encoded = serde_json::to_vec(&event).expect("event must encode");
+                    encoded.push(b'\n');
+                    stream.write_all(&encoded).expect("event must be written");
+                    stream.flush().expect("event must be flushed");
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            requests
+        });
+        (address, handle)
+    }
+
+    fn agent_task(status: &str, exit_code: Option<i32>) -> Value {
+        json!({
+            "id": "task-7",
+            "hostId": "conn-fixture",
+            "host": "Fixture",
+            "command": "pi --print",
+            "status": status,
+            "exitCode": exit_code,
+            "signal": null,
+            "startedAt": 1,
+            "finishedAt": if exit_code.is_some() { json!(2) } else { Value::Null },
+            "stdoutPath": "a",
+            "stderrPath": "b",
+            "logPath": "c",
+        })
+    }
+
+    fn encoded(text: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(text)
+    }
+
+    #[test]
+    fn agent_help_documents_remote_dispatch_and_the_approval_wait() {
+        for argv in [vec!["agent", "--help"], vec!["agent", "run", "--help"]] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(&args(&argv), &mut out, &mut err).expect("help must be reachable");
+            assert_eq!(code, 0);
+            let help = String::from_utf8(out).expect("help output must be UTF-8");
+            let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(help.contains("srs agent run --host"), "{help}");
+            // Remote dispatch, not a local agent: a local Pi/Codex session hands
+            // work over through the same bridge.
+            assert!(flat.contains("This is remote dispatch"), "{help}");
+            assert!(flat.contains("srs-mcp"), "{help}");
+            assert!(flat.contains("srs_agent_run"), "{help}");
+            // The prompt bound and the agent/custom-command rule.
+            assert!(flat.contains("48 KiB"), "{help}");
+            assert!(flat.contains("--custom-command is refused"), "{help}");
+            // A custom caller is told how its command reaches the prompt.
+            assert!(flat.contains("$SRS_AGENT_PROMPT_FILE"), "{help}");
+            assert!(flat.contains("$env:SRS_AGENT_PROMPT_FILE"), "{help}");
+            assert!(flat.contains("\"%SRS_AGENT_PROMPT_FILE%\""), "{help}");
+            assert!(flat.contains("call wrapper.bat"), "{help}");
+            // The prompt preview leads the `display` text, ahead of cwd/model.
+            assert!(
+                flat.contains("the beginning of the prompt, then cwd, model and sandbox"),
+                "{help}"
+            );
+            assert!(flat.contains("workspace-write"), "{help}");
+            // A parked dispatch is a documented wait, not a hang.
+            assert!(flat.contains("Approvals queue"), "{help}");
+            assert!(flat.contains("approvalTimeoutSec"), "{help}");
+            assert!(flat.contains("approval_timeout"), "{help}");
+            // --json replaces the stream with the record.
+            assert!(flat.contains("does not stream"), "{help}");
+        }
+
+        // `srs --help` lists the command next to the policy that can refuse it.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(&args(&["--help"]), &mut out, &mut err).expect("help");
+        let usage = String::from_utf8(out).expect("usage must be UTF-8");
+        let flat = usage.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(usage.contains("srs agent run"), "{usage}");
+        assert!(flat.contains("task run and agent run"), "{usage}");
+        assert!(flat.contains("srs_agent_run"), "{usage}");
+    }
+
+    #[test]
+    fn agent_run_rejects_bad_arguments_before_anything_runs() {
+        let _env = env_guard();
+        // No endpoint is configured here, so every case must be decided before
+        // the bridge is contacted; reaching it would fail with a different
+        // message and hide the validation under test.
+        for (argv, needle) in [
+            (
+                vec!["agent", "run", "--agent", "pi", "--prompt-file", "p.md"],
+                "--host is required",
+            ),
+            (
+                vec!["agent", "run", "--host", "web", "--prompt-file", "p.md"],
+                "--agent is required",
+            ),
+            (
+                vec![
+                    "agent",
+                    "run",
+                    "--host",
+                    "web",
+                    "--agent",
+                    "claude",
+                    "--prompt-file",
+                    "p.md",
+                ],
+                "--agent must be pi, codex or custom, got `claude`",
+            ),
+            (
+                vec![
+                    "agent",
+                    "run",
+                    "--host",
+                    "web",
+                    "--agent",
+                    "pi",
+                ],
+                "--prompt-file is required",
+            ),
+            (
+                vec![
+                    "agent",
+                    "run",
+                    "--host",
+                    "web",
+                    "--agent",
+                    "custom",
+                    "--prompt-file",
+                    "p.md",
+                ],
+                "--agent custom requires --custom-command",
+            ),
+            (
+                vec![
+                    "agent",
+                    "run",
+                    "--host",
+                    "web",
+                    "--agent",
+                    "codex",
+                    "--custom-command",
+                    "do-it",
+                    "--prompt-file",
+                    "p.md",
+                ],
+                "--custom-command is only valid with --agent custom",
+            ),
+            (
+                vec![
+                    "agent",
+                    "run",
+                    "--host",
+                    "web",
+                    "--agent",
+                    "pi",
+                    "--prompt-file",
+                    "p.md",
+                    "--sandbox",
+                    "danger-full-access",
+                ],
+                "--sandbox must be read-only or workspace-write",
+            ),
+            (
+                vec![
+                    "agent",
+                    "run",
+                    "--host",
+                    "web",
+                    "--agent",
+                    "pi",
+                    "--prompt-file",
+                    "p.md",
+                    "--shell",
+                    "bash",
+                ],
+                "--shell must be posix, cmd or powershell",
+            ),
+            (
+                vec![
+                    "agent",
+                    "run",
+                    "--host",
+                    "web",
+                    "--agent",
+                    "pi",
+                    "--prompt-file",
+                    "p.md",
+                    "--timeout",
+                    "soon",
+                ],
+                "--timeout must be a number of seconds",
+            ),
+            (
+                vec![
+                    "agent",
+                    "run",
+                    "--host",
+                    "web",
+                    "--agent",
+                    "pi",
+                    "--prompt-file",
+                    "p.md",
+                    "--prompt",
+                    "x",
+                ],
+                "unknown option --prompt",
+            ),
+            (
+                vec![
+                    "agent",
+                    "run",
+                    "--host",
+                    "web",
+                    "--agent",
+                    "pi",
+                    "--prompt-file",
+                    "p.md",
+                    "extra",
+                ],
+                "unexpected positional arguments",
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let error = run(&args(&argv), &mut out, &mut err).expect_err("must be a usage error");
+            assert!(error.contains(needle), "{argv:?}: {error}");
+            assert!(
+                out.is_empty(),
+                "{argv:?}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+
+        // The group names the command it needs.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["agent"]), &mut out, &mut err).expect_err("subcommand required");
+        assert!(error.contains("agent run"), "{error}");
+        let error = run(&args(&["agent", "spawn"]), &mut out, &mut err)
+            .expect_err("unknown subcommand");
+        assert!(error.contains("agent spawn"), "{error}");
+    }
+
+    #[test]
+    fn agent_prompts_are_read_locally_and_bounded() {
+        use std::fs;
+
+        let _env = env_guard();
+        let dir = test_dir("agent-prompt");
+        let missing_endpoint = dir.join("missing").join("agent").join("endpoint.json");
+        let _endpoint = EnvGuard::set(
+            "SRS_AGENT_ENDPOINT",
+            missing_endpoint.to_str().expect("path must be UTF-8"),
+        );
+
+        let agent_run = |prompt: &std::path::Path, json: bool| {
+            let mut argv = vec![
+                "agent".to_string(),
+                "run".to_string(),
+                "--host".to_string(),
+                "web".to_string(),
+                "--agent".to_string(),
+                "pi".to_string(),
+                "--prompt-file".to_string(),
+                prompt.to_string_lossy().into_owned(),
+            ];
+            if json {
+                argv.push("--json".to_string());
+            }
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let result = run(&argv, &mut out, &mut err);
+            (result, out)
+        };
+
+        for (name, contents, needle) in [
+            ("empty", Vec::new(), "is empty"),
+            ("blank", b"  \n\t\n".to_vec(), "is empty"),
+            (
+                "too-large",
+                vec![b'x'; MAX_AGENT_PROMPT_BYTES + 1],
+                "accepts at most 49152 bytes (48 KiB)",
+            ),
+            (
+                // 32700 quotes stay under the raw cap but need 65400 bytes once
+                // JSON-escaped, which would exceed the bridge's 64 KiB request
+                // line. It is refused here, before any connection is opened.
+                "escape-heavy",
+                "\"".repeat(32700).into_bytes(),
+                "once JSON-escaped",
+            ),
+            (
+                "not-utf8",
+                vec![0xff, 0xfe, 0x00],
+                "is not valid UTF-8",
+            ),
+        ] {
+            let path = dir.join(format!("{name}.md"));
+            fs::write(&path, contents).expect("prompt file");
+            let (result, out) = agent_run(&path, false);
+            let error = result.expect_err("an unusable prompt must be refused");
+            assert!(error.contains(needle), "{name}: {error}");
+            assert!(out.is_empty(), "{name}: {:?}", String::from_utf8_lossy(&out));
+        }
+
+        // A missing file names the option so the typo is visible.
+        let missing = dir.join("absent.md");
+        let (result, _) = agent_run(&missing, false);
+        let error = result.expect_err("a missing prompt file must be refused");
+        assert!(error.contains("could not read --prompt-file"), "{error}");
+
+        // Exactly at the bound is accepted: the run then fails at the bridge
+        // lookup, which is how this test knows validation passed.
+        let at_bound = dir.join("bound.md");
+        fs::write(&at_bound, vec![b'x'; MAX_AGENT_PROMPT_BYTES]).expect("prompt file");
+        let (result, _) = agent_run(&at_bound, true);
+        let error = result.expect_err("no bridge is configured here");
+        assert!(error.contains("Could not read agent endpoint"), "{error}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_run_dispatches_the_shared_contract_and_streams_the_task() {
+        use std::fs;
+
+        let _env = env_guard();
+        let dir = test_dir("agent-run");
+        let prompt_path = dir.join("prompt.md");
+        fs::write(&prompt_path, "Summarise the failing tests.\n").expect("prompt file");
+        let prompt_arg = prompt_path.to_string_lossy().into_owned();
+
+        let (address, server) = fake_bridge(vec![
+            vec![
+                json!({ "event": "task", "task": agent_task("running", None) }),
+                json!({ "event": "stdout", "data": encoded("hello\n") }),
+                json!({ "event": "stderr", "data": encoded("warn\n") }),
+                json!({ "event": "task", "task": agent_task("succeeded", Some(0)) }),
+                json!({ "event": "exit", "code": 0, "signal": null, "timedOut": false }),
+            ],
+            vec![
+                json!({ "event": "task", "task": agent_task("running", None) }),
+                json!({ "event": "stdout", "data": encoded("hidden\n") }),
+                json!({ "event": "task", "task": agent_task("succeeded", Some(0)) }),
+                json!({ "event": "exit", "code": 0, "signal": null, "timedOut": false }),
+            ],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "agent",
+                "run",
+                "--host",
+                "conn-fixture",
+                "--agent",
+                "codex",
+                "--prompt-file",
+                &prompt_arg,
+                "--cwd",
+                "/srv/app",
+                "--model",
+                "gpt-5",
+                "--sandbox",
+                "read-only",
+                "--shell",
+                "posix",
+                "--timeout",
+                "90",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("agent run must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8_lossy(&out), "hello\n");
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        assert!(stderr.contains("task: task-7"), "{stderr}");
+        assert!(stderr.contains("warn"), "{stderr}");
+
+        // `--json` keeps stdout for the final record; a custom command is the
+        // only agent that may carry one and the default sandbox is sent.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "agent",
+                "run",
+                "--host",
+                "Fixture",
+                "--agent",
+                "custom",
+                "--custom-command",
+                "/usr/local/bin/my-agent --print",
+                "--prompt-file",
+                &prompt_arg,
+                "--json",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("agent run --json must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let record: Value = serde_json::from_slice(&out).expect("--json prints the task record");
+        assert_eq!(record["id"], "task-7");
+        assert_eq!(record["status"], "succeeded");
+        assert_eq!(record["exitCode"], 0);
+        assert!(
+            !String::from_utf8_lossy(&out).contains("hidden"),
+            "--json must not mix the stream into the record"
+        );
+        assert!(String::from_utf8_lossy(&err).contains("task: task-7"));
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0]["method"], protocol::METHOD_AGENT_RUN);
+        let params = &requests[0]["params"];
+        assert_eq!(params["host"], "conn-fixture");
+        assert_eq!(params["agent"], "codex");
+        assert_eq!(params["prompt"], "Summarise the failing tests.\n");
+        assert_eq!(params["cwd"], "/srv/app");
+        assert_eq!(params["model"], "gpt-5");
+        assert_eq!(params["sandbox"], "read-only");
+        assert_eq!(params["shell"], "posix");
+        assert!(params["customCommand"].is_null(), "{params}");
+        assert_eq!(params["timeoutSec"], 90);
+
+        assert_eq!(requests[1]["method"], protocol::METHOD_AGENT_RUN);
+        let custom = &requests[1]["params"];
+        assert_eq!(custom["agent"], "custom");
+        assert_eq!(custom["customCommand"], "/usr/local/bin/my-agent --print");
+        assert_eq!(custom["sandbox"], DEFAULT_AGENT_SANDBOX);
+        assert!(custom["cwd"].is_null(), "{custom}");
+        assert!(custom["model"].is_null(), "{custom}");
+        assert!(custom["shell"].is_null(), "{custom}");
+        assert!(custom["timeoutSec"].is_null(), "{custom}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_run_maps_the_exit_status_and_reports_a_missing_record() {
+        use std::fs;
+
+        let _env = env_guard();
+        let dir = test_dir("agent-exit");
+        let prompt_path = dir.join("prompt.md");
+        fs::write(&prompt_path, "do the thing\n").expect("prompt file");
+        let prompt_arg = prompt_path.to_string_lossy().into_owned();
+
+        let (address, server) = fake_bridge(vec![
+            // A non-zero remote status is the process exit code, as for task run.
+            vec![
+                json!({ "event": "task", "task": agent_task("running", None) }),
+                json!({ "event": "task", "task": agent_task("failed", Some(3)) }),
+                json!({ "event": "exit", "code": 3, "signal": null, "timedOut": false }),
+            ],
+            // `--json` promises a record; a stream without one is an error
+            // instead of an empty stdout that parses to nothing.
+            vec![json!({ "event": "exit", "code": 0, "signal": null, "timedOut": false })],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "agent",
+                "run",
+                "--host",
+                "web",
+                "--agent",
+                "pi",
+                "--prompt-file",
+                &prompt_arg,
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a failing agent task still answers");
+        assert_eq!(code, 3, "stderr: {}", String::from_utf8_lossy(&err));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(
+            &args(&[
+                "agent",
+                "run",
+                "--host",
+                "web",
+                "--agent",
+                "pi",
+                "--prompt-file",
+                &prompt_arg,
+                "--json",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("--json needs a task record");
+        assert!(error.contains("without sending a task record"), "{error}");
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 2, "{requests:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

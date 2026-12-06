@@ -29,6 +29,14 @@
 //! a malicious agent, and the requester is never handed a way to answer its own
 //! request.
 //!
+//! Remote agents (M1b-5a): `agent.run` hands one prompt to a remote
+//! `codex`/`pi`/custom CLI. [`adapters`] validates the parameters, builds the
+//! quoted command around a placeholder prompt path, and uploads the prompt to
+//! the remote home only after the static rules and an `ask` approval passed; the
+//! task itself runs through the same persistence and audit path as `task.run`.
+//! A prompt file is removed best-effort once the task ends, and eagerly when a
+//! failure between upload and execution would otherwise leave it behind.
+//!
 //! Resource posture: one request line is capped at [`MAX_REQUEST_BYTES`], at
 //! most [`MAX_CONNECTIONS`] peers are served at once, the first request (the
 //! one carrying the token) has a deadline, a bridged command's output is
@@ -37,6 +45,7 @@
 //! channel producer.
 
 pub mod approvals;
+mod adapters;
 pub mod cli;
 pub mod client;
 pub mod daemon;
@@ -63,7 +72,8 @@ use crate::model::{ConnectRequest, ConnectionProfile};
 use crate::store::Store;
 use policy::{AuditEntry, Policy, PolicyContext};
 use protocol::{
-    Envelope, Event, ExecParams, HostSummary, NetOpenParams, Request, TaskIdParams, TaskRunParams,
+    AgentRunParams, Envelope, Event, ExecParams, HostSummary, NetOpenParams, Request, TaskIdParams,
+    TaskRunParams,
 };
 use tasks::{JsonTaskRepository, TaskDraft, TaskRepository};
 
@@ -714,6 +724,14 @@ async fn dispatch(
             run_task(state, repository, context, &policy, tx, &id, reader, limits, params).await;
             Flow::Continue
         }
+        protocol::METHOD_AGENT_RUN => {
+            let params: AgentRunParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            run_agent(state, repository, context, &policy, tx, &id, reader, limits, params).await;
+            Flow::Continue
+        }
         protocol::METHOD_TASK_STATUS => {
             let params: TaskIdParams = match parse_params(&request, tx, &id) {
                 Some(params) => params,
@@ -887,7 +905,10 @@ enum Approval {
 ///
 /// The static host/command/network rules must already have passed: a statically
 /// denied request never reaches the queue, so "ask" cannot turn a rule the user
-/// wrote into a prompt that a hurried click overrides.
+/// wrote into a prompt that a hurried click overrides. `display` is optional
+/// human-readable admission text (`agent.run` passes the agent, host, a bounded
+/// prompt preview, then cwd/model/sandbox), stored next to the command in the pending
+/// file so the decider can see what the command template alone would hide.
 #[allow(clippy::too_many_arguments)]
 async fn request_approval<F>(
     context: &PolicyContext,
@@ -899,6 +920,7 @@ async fn request_approval<F>(
     cwd: Option<&str>,
     dest: Option<&str>,
     ttl_sec: Option<u64>,
+    display: Option<&str>,
     cancel: F,
 ) -> Approval
 where
@@ -918,6 +940,7 @@ where
         cwd: cwd.map(str::to_string),
         dest: dest.map(str::to_string),
         ttl_sec,
+        display: display.map(str::to_string),
     }) {
         Ok(pending) => pending,
         Err(message) => {
@@ -1277,6 +1300,7 @@ async fn run_exec(
         None,
         None,
         None,
+        None,
         wait_for_disconnect(reader, limits.max_request_bytes),
     )
     .await;
@@ -1466,6 +1490,7 @@ async fn run_net_open(
         None,
         Some(&params.dest),
         Some(ttl_sec),
+        None,
         wait_for_disconnect(reader, limits.max_request_bytes),
     )
     .await;
@@ -1657,6 +1682,7 @@ async fn run_task(
         params.cwd.as_deref(),
         None,
         None,
+        None,
         wait_for_disconnect(reader, limits.max_request_bytes),
     )
     .await;
@@ -1677,11 +1703,49 @@ async fn run_task(
         send_error(tx, id, classify(&message), message);
         return;
     }
+    run_task_stream(
+        state,
+        repository,
+        context,
+        policy,
+        tx,
+        id,
+        &profile.id,
+        params.host.trim(),
+        params.command,
+        params.cwd,
+        &remote_command,
+        timeout_of(params.timeout_sec),
+        &entry,
+    )
+    .await;
+}
+
+/// The shared task body (M1b-5a): persist a `running` record, stream the remote
+/// command into the task logs and the caller's events, close the record out and
+/// write the completion audit line. `task.run` and `agent.run` both end here, so
+/// a bridged agent task is inspectable exactly like any other task.
+#[allow(clippy::too_many_arguments)]
+async fn run_task_stream(
+    state: &Arc<AppState>,
+    repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    policy: &Policy,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    profile_id: &str,
+    host_text: &str,
+    command: String,
+    cwd: Option<String>,
+    remote_command: &str,
+    timeout: Option<Duration>,
+    entry: &AuditEntry,
+) {
     let draft = TaskDraft {
-        host_id: profile.id.clone(),
-        host: params.host.trim().to_string(),
-        command: params.command.clone(),
-        cwd: params.cwd.clone(),
+        host_id: profile_id.to_string(),
+        host: host_text.to_string(),
+        command,
+        cwd,
     };
     let mut record = match repository.create(draft) {
         Ok(record) => record,
@@ -1730,9 +1794,9 @@ async fn run_task(
     // grow without bound.
     let result = commands::exec_streaming(
         state,
-        &profile.id,
-        &remote_command,
-        timeout_of(params.timeout_sec),
+        profile_id,
+        remote_command,
+        timeout,
         Some(TASK_OUTPUT_BUDGET),
         std::future::pending::<()>(),
         |chunk, is_stderr| {
@@ -1812,7 +1876,7 @@ async fn run_task(
     audit(
         context,
         policy,
-        &AuditEntry::completion(&entry).with_exit(
+        &AuditEntry::completion(entry).with_exit(
             record.exit_code,
             record.status == "timeout",
         ),
@@ -1853,6 +1917,257 @@ async fn run_task(
         },
         Err(message) => send_error(tx, id, classify(message), message.clone()),
     }
+}
+
+/// Wall-clock limit for one agent precheck. `command -v` and
+/// `codex login status` are local checks on the remote host; a silent or hung
+/// one must not hold the request (and a connection slot) forever.
+const AGENT_PRECHECK_TIMEOUT_MS: u64 = 15_000;
+/// The prechecks only print a path or a short status line. Anything larger is
+/// not a diagnostic worth quoting into an error.
+const AGENT_PRECHECK_MAX_BYTES: usize = 64 * 1024;
+
+/// `agent.run` (M1b-5a): hand one prompt to a remote `codex`, `pi` or custom
+/// command and stream it through the task machinery.
+///
+/// Order: validate (no SSH side effect) → resolve host → build the command with
+/// a placeholder prompt path → static host/command rules → `mode: "ask"`
+/// approval → reconnect → precheck → upload the prompt → rebuild the command
+/// with the real path → task. The static rules and the human decision therefore
+/// happen before *any* remote side effect: a denied or unapproved request never
+/// connects, uploads or lists the remote home. Once a human approved, the
+/// command is not re-checked: the remaining differences from the approved
+/// template are the app-generated prompt path and the shell's directory guard,
+/// never caller-controlled text.
+///
+/// The remote prompt file is removed best-effort once the task finished, and
+/// eagerly after a failure between the upload and the task start, so a denied
+/// or failed request does not leave the prompt behind in the remote home.
+async fn run_agent(
+    state: &Arc<AppState>,
+    repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    policy: &Policy,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    reader: &mut RequestReader,
+    limits: Limits,
+    params: AgentRunParams,
+) {
+    let request = match adapters::AgentRequest::parse(&params) {
+        Ok(request) => request,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    let profile = match resolve_host(state, &params.host, tx, id) {
+        Some(profile) => profile,
+        None => return,
+    };
+    // The real path only exists after the upload, but the policy and the human
+    // must see a complete command first. The placeholder is one plain path
+    // segment, so the template is the real command with only the path swapped.
+    let body_template = match request.command_body(adapters::PROMPT_PLACEHOLDER) {
+        Ok(command) => command,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    let entry = AuditEntry::request(protocol::METHOD_AGENT_RUN, id)
+        .with_host(&profile.id)
+        .with_agent(request.kind.as_str())
+        .with_prompt(&request.prompt)
+        .with_command(&body_template)
+        .with_cwd(request.cwd.as_deref());
+    if let Err(denial) = policy.check_host(&profile.id, &profile.name) {
+        audit(context, policy, &entry.clone().denied(denial.reason()));
+        send_denial(tx, id, &denial);
+        return;
+    }
+    if let Err(denial) = policy.check_command(&body_template) {
+        audit(context, policy, &entry.clone().denied(denial.reason()));
+        send_denial(tx, id, &denial);
+        return;
+    }
+    let display = request.approval_display(&profile.name);
+    let approval = request_approval(
+        context,
+        policy,
+        tx,
+        &entry,
+        &profile,
+        Some(&body_template),
+        request.cwd.as_deref(),
+        None,
+        None,
+        Some(&display),
+        wait_for_disconnect(reader, limits.max_request_bytes),
+    )
+    .await;
+    if approval != Approval::Approved {
+        // Nothing was connected or uploaded yet: the refusal is the whole
+        // outcome.
+        return;
+    }
+    // The approval may have parked the request for a while, so the session is
+    // re-established here instead of being opened before the wait.
+    if let Err(message) = ensure_connected(state, &profile.id).await {
+        audit(
+            context,
+            policy,
+            &AuditEntry::completion(&entry).with_reason(classify(&message)),
+        );
+        send_error(tx, id, classify(&message), message);
+        return;
+    }
+    if let Err((code, message)) = precheck_remote_agent(state, &profile.id, request.kind).await {
+        audit(
+            context,
+            policy,
+            &AuditEntry::completion(&entry).with_reason(code),
+        );
+        send_error(tx, id, code, message);
+        return;
+    }
+    let prompt_path = match adapters::upload_prompt(state, &profile.id, &request.prompt).await {
+        Ok(path) => path,
+        Err(message) => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry).with_reason("prompt_upload_failed"),
+            );
+            send_error(tx, id, protocol::CODE_INTERNAL, message);
+            return;
+        }
+    };
+    let body = match request.command_body(&prompt_path) {
+        Ok(body) => body,
+        Err(message) => {
+            // Uploaded but not run: remove the file now, before answering.
+            adapters::remove_prompt(state, &profile.id, &prompt_path).await;
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry).with_reason("prompt_command_failed"),
+            );
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    let remote_command = match request.remote_command(&prompt_path) {
+        Ok(command) => command,
+        Err(message) => {
+            adapters::remove_prompt(state, &profile.id, &prompt_path).await;
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry).with_reason("prompt_command_failed"),
+            );
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    // The admission line names the command that *actually* runs, now that the
+    // real prompt path is known. The approval lines above name the template,
+    // which is what the human decided on.
+    let entry = entry.with_command(&body);
+    audit(
+        context,
+        policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
+    // The prompt path is part of the recorded command, so `task status`/`task
+    // logs` show which file the CLI read; the prompt text stays out of the
+    // record and the log.
+    run_task_stream(
+        state,
+        repository,
+        context,
+        policy,
+        tx,
+        id,
+        &profile.id,
+        params.host.trim(),
+        body,
+        request.cwd,
+        &remote_command,
+        timeout_of(request.timeout_sec),
+        &entry,
+    )
+    .await;
+    adapters::spawn_prompt_cleanup(Arc::clone(state), profile.id.clone(), prompt_path);
+}
+
+/// Check that the remote CLI exists and, for codex, is logged in. Returns the
+/// protocol error code and the message to send, so the caller only has to audit
+/// and answer.
+async fn precheck_remote_agent(
+    state: &AppState,
+    connection_id: &str,
+    kind: adapters::AgentKind,
+) -> Result<(), (&'static str, String)> {
+    let Some(binary) = kind.precheck_binary() else {
+        // `custom` is not prechecked: the caller owns that command and the
+        // remote shell reports its own failure.
+        return Ok(());
+    };
+    let result = commands::exec(
+        state,
+        connection_id.to_string(),
+        adapters::command_v_command(binary),
+        Some(AGENT_PRECHECK_TIMEOUT_MS),
+        Some(AGENT_PRECHECK_MAX_BYTES),
+    )
+    .await
+    .map_err(|message| {
+        (
+            classify(&message),
+            format!("The remote agent precheck (`command -v {binary}`) could not run: {message}"),
+        )
+    })?;
+    if result.code != Some(0) {
+        return Err((
+            protocol::CODE_AGENT_NOT_INSTALLED,
+            format!(
+                "agent_not_installed: the `{binary}` CLI is not available on the remote host (precheck `command -v {binary}` exited with {}). Install it there or use agent=custom",
+                describe_exit_code(result.code)
+            ),
+        ));
+    }
+    if kind == adapters::AgentKind::Codex {
+        let status = commands::exec(
+            state,
+            connection_id.to_string(),
+            adapters::CODEX_LOGIN_STATUS_COMMAND.to_string(),
+            Some(AGENT_PRECHECK_TIMEOUT_MS),
+            Some(AGENT_PRECHECK_MAX_BYTES),
+        )
+        .await
+        .map_err(|message| {
+            (
+                classify(&message),
+                format!("The remote `codex login status` precheck could not run: {message}"),
+            )
+        })?;
+        if status.code != Some(0) {
+            return Err((
+                protocol::CODE_AGENT_NOT_LOGGED_IN,
+                format!(
+                    "agent_not_logged_in: `codex login status` exited with {} on the remote host ({}). Run `codex login` there first",
+                    describe_exit_code(status.code),
+                    adapters::precheck_diagnostic(&status.stdout, &status.stderr)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn describe_exit_code(code: Option<u32>) -> String {
+    code.map_or_else(|| "no status".to_string(), |code| format!("status {code}"))
 }
 
 /// One task log file with a hard byte budget.
@@ -1923,7 +2238,7 @@ impl LogFile {
 /// Remote shell that interprets the `--cwd` prefix. The command text itself is
 /// always handed over verbatim; only the directory is quoted, per shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RemoteShell {
+pub(crate) enum RemoteShell {
     Posix,
     Cmd,
     PowerShell,
@@ -1973,7 +2288,7 @@ fn shell_quote(value: &str) -> String {
 /// Quote a directory for `cmd.exe`. A `"` cannot be escaped inside a quoted
 /// `cd` argument, and `%NAME%` would be expanded, so both are rejected instead
 /// of silently running the command in the wrong directory.
-fn cmd_quote(value: &str) -> Result<String, String> {
+pub(crate) fn cmd_quote(value: &str) -> Result<String, String> {
     if value.contains('"') || value.contains('%') || value.contains(['\r', '\n']) {
         return Err(
             "--cwd must not contain `\"`, `%` or newlines for --shell cmd".into(),
@@ -4636,6 +4951,497 @@ pub(crate) mod tests {
         cleanup_fixture(&fixture, &dir, handle);
     }
 
+    // ------------------------------------------------------- agent.run (M1b-5a)
+
+    /// Read one `task.run`-shaped stream to its end and return
+    /// (stdout, stderr, final task record).
+    async fn collect_task_stream(client: &mut Client, id: &str) -> (String, String, Value) {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut task = Value::Null;
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(60), client.next())
+                .await
+                .expect("the task stream must not hang")
+                .expect("the task stream must not end early");
+            if event["id"] != id {
+                continue;
+            }
+            match event["event"].as_str().unwrap_or_default() {
+                "task" => {
+                    if event["task"]["status"] != "running" {
+                        task = event["task"].clone();
+                    }
+                }
+                "stdout" => {
+                    let data = event["data"].as_str().unwrap_or_default();
+                    stdout.extend(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .expect("stdout must be base64"),
+                    );
+                }
+                "stderr" => {
+                    let data = event["data"].as_str().unwrap_or_default();
+                    stderr.extend(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .expect("stderr must be base64"),
+                    );
+                }
+                "notice" => {}
+                "exit" => break,
+                "error" => panic!("agent.run failed: {event}"),
+                other => panic!("unexpected agent.run event {other}: {event}"),
+            }
+        }
+        (
+            String::from_utf8(stdout).expect("stdout must be UTF-8"),
+            String::from_utf8(stderr).expect("stderr must be UTF-8"),
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn agent_run_validates_its_parameters_before_any_connection() {
+        let dir = test_dir("agent-params");
+        let state = test_state(&dir);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let oversized = "x".repeat(adapters::MAX_PROMPT_BYTES + 1);
+        let cases = [
+            (
+                serde_json::json!({"host": "missing", "agent": "gpt", "prompt": "hi"}),
+                "agent must be",
+            ),
+            (
+                serde_json::json!({"host": "missing", "agent": "pi", "prompt": "   "}),
+                "prompt",
+            ),
+            (
+                serde_json::json!({"host": "missing", "agent": "custom", "prompt": "hi"}),
+                "customCommand",
+            ),
+            // pi/codex run their own command: a customCommand is refused here,
+            // the same contract `srs agent run`/`srs_agent_run` enforce.
+            (
+                serde_json::json!({
+                    "host": "missing",
+                    "agent": "pi",
+                    "prompt": "hi",
+                    "customCommand": "do-it",
+                }),
+                "customCommand is only valid for agent=custom",
+            ),
+            (
+                serde_json::json!({
+                    "host": "missing",
+                    "agent": "pi",
+                    "prompt": "hi",
+                    "sandbox": "danger-full-access",
+                }),
+                "sandbox",
+            ),
+            (
+                serde_json::json!({
+                    "host": "missing",
+                    "agent": "codex",
+                    "prompt": "hi",
+                    "shell": "cmd",
+                }),
+                "posix",
+            ),
+            (
+                serde_json::json!({
+                    "host": "missing",
+                    "agent": "pi",
+                    "prompt": oversized,
+                }),
+                "48",
+            ),
+        ];
+        for (params, needle) in cases {
+            let id = client
+                .send(protocol::METHOD_AGENT_RUN, params, &token)
+                .await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+            assert!(
+                event["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "expected {needle:?} in {event}"
+            );
+        }
+
+        // A prompt exactly at the 48 KiB cap passes validation; the missing
+        // host is then the error, which proves no early size refusal.
+        let at_cap = "x".repeat(adapters::MAX_PROMPT_BYTES);
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "missing-host",
+                    "agent": "custom",
+                    "prompt": at_cap,
+                    "customCommand": "true",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+        assert!(
+            !dir.join(TASKS_DIR)
+                .read_dir()
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false),
+            "a refused request must not create a task"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_run_reports_missing_or_logged_out_remote_clis() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("agent-precheck").await
+        else {
+            eprintln!("skipping agent precheck test: node fixture unavailable");
+            return;
+        };
+        let mut client = Client::connect(&handle).await;
+
+        // The fixture's `pi` is missing and its `codex` is installed but logged
+        // out, so both documented precheck failures are reachable.
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({"host": "Fixture", "agent": "pi", "prompt": "hi", "timeoutSec": 30}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_AGENT_NOT_INSTALLED, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("`pi`"), "{message}");
+        assert!(message.contains("command -v"), "{message}");
+
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({"host": "Fixture", "agent": "codex", "prompt": "hi", "timeoutSec": 30}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_AGENT_NOT_LOGGED_IN, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("codex login status"), "{message}");
+        assert!(message.contains("not logged in"), "{message}");
+
+        // A precheck failure never becomes a task.
+        assert!(
+            !dir.join(TASKS_DIR)
+                .read_dir()
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false),
+            "a failed precheck must not create a task"
+        );
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_run_custom_reads_the_uploaded_prompt_end_to_end() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("agent-custom").await
+        else {
+            eprintln!("skipping agent custom test: node fixture unavailable");
+            return;
+        };
+        let prompt = "line one\nline two 'quoted' $HOME `cmd`\n";
+
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "agent": "custom",
+                    "prompt": prompt,
+                    "customCommand": "sh -c 'cat \"$SRS_AGENT_PROMPT_FILE\"'",
+                    "timeoutSec": 30,
+                }),
+                &token,
+            )
+            .await;
+        let (stdout, stderr, task) = collect_task_stream(&mut client, &id).await;
+        assert_eq!(
+            stdout, prompt,
+            "the remote CLI must read the uploaded prompt"
+        );
+        assert!(stderr.is_empty(), "{stderr}");
+        assert_eq!(task["status"], "succeeded", "{task}");
+        assert_eq!(task["exitCode"], 0, "{task}");
+        let task_id = task["id"].as_str().expect("task id").to_string();
+
+        // The record is an ordinary task record; its command names the prompt
+        // file (never its text) so `task status`/`task logs` stay inspectable.
+        let record = JsonTaskRepository::new(dir.join(TASKS_DIR))
+            .expect("repository")
+            .get(&task_id)
+            .expect("the task record must be readable");
+        assert_eq!(record.status, "succeeded");
+        assert_eq!(record.exit_code, Some(0));
+        assert!(
+            record
+                .command
+                .starts_with("export SRS_AGENT_PROMPT_FILE='/"),
+            "the POSIX custom template must export the prompt file: {}",
+            record.command
+        );
+        assert!(
+            record.command.contains(".srs-agent/prompt-"),
+            "{}",
+            record.command
+        );
+        assert!(!record.command.contains("line one"), "{}", record.command);
+        assert_eq!(record.cwd, None);
+        assert!(Path::new(&record.log_path).is_file());
+
+        // The prompt file was uploaded below the remote home and removed after
+        // the task (best effort, so poll instead of asserting immediately).
+        let mut removed = false;
+        for _ in 0..100 {
+            let empty = fs::read_dir(fixture.root.join(".srs-agent"))
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true);
+            if empty {
+                removed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            removed,
+            "the agent prompt must be cleaned up after the task"
+        );
+
+        // Audit: adapter and prompt digest, plus the command digest of the
+        // template that actually ran.
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_AGENT_RUN
+                && entry["phase"] == "request"
+                && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["host"], "conn-fixture");
+        assert_eq!(entry["agent"], "custom");
+        assert_eq!(entry["promptSha256"], policy::command_digest(prompt));
+        assert_eq!(
+            entry["commandSha256"],
+            policy::command_digest(&record.command)
+        );
+        let completion = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_AGENT_RUN && entry["phase"] == "completion"
+        })
+        .await;
+        assert_eq!(completion["exitCode"], 0);
+        assert_eq!(completion["agent"], "custom");
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_run_ask_mode_parks_the_prompt_for_a_human() {
+        let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("agent-ask").await
+        else {
+            eprintln!("skipping agent approval test: node fixture unavailable");
+            return;
+        };
+        write_policy(&dir, r#"{"mode": "ask", "approvalTimeoutSec": 30}"#);
+        let prompt = "please inspect the deploy script";
+
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "agent": "custom",
+                    "prompt": prompt,
+                    "customCommand": "sh -c 'cat \"$SRS_AGENT_PROMPT_FILE\"'",
+                    "timeoutSec": 30,
+                }),
+                &token,
+            )
+            .await;
+        let notice = client.next_for(&id).await;
+        assert_eq!(notice["event"], "notice", "{notice}");
+
+        let queue = approvals::Queue::new(&dir);
+        let pending = pending_request(&dir).await;
+        assert_eq!(pending.method, protocol::METHOD_AGENT_RUN);
+        assert_eq!(pending.host_id, "conn-fixture");
+        // The human sees what the agent is about to run *and* the prompt text,
+        // which the command template alone would hide behind a file path.
+        let display = pending
+            .display
+            .as_deref()
+            .expect("agent.run must store a display preview");
+        assert!(display.contains("`custom`"), "{display}");
+        assert!(display.contains("Fixture"), "{display}");
+        assert!(display.contains(prompt), "{display}");
+        assert!(
+            pending
+                .command
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SRS_AGENT_PROMPT_FILE="),
+            "{:?}",
+            pending.command
+        );
+
+        queue
+            .decide(&pending.id, true, None, approvals::DECIDED_BY_UI)
+            .expect("the approval must be accepted");
+        let (stdout, _, task) = collect_task_stream(&mut client, &id).await;
+        assert_eq!(stdout, prompt);
+        assert_eq!(task["status"], "succeeded", "{task}");
+
+        let requested = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_REQUESTED
+        })
+        .await;
+        assert_eq!(requested["method"], protocol::METHOD_AGENT_RUN);
+        assert_eq!(requested["agent"], "custom");
+        assert_eq!(requested["promptSha256"], policy::command_digest(prompt));
+        assert_eq!(requested["approvalId"], pending.id.as_str());
+        let granted = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_GRANTED
+        })
+        .await;
+        assert_eq!(granted["agent"], "custom");
+        assert_eq!(granted["promptSha256"], policy::command_digest(prompt));
+        assert_eq!(granted["decidedBy"], approvals::DECIDED_BY_UI);
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// True when nothing was dialled and no prompt artifact exists: the shape a
+    /// statically denied or unapproved `agent.run` must leave behind.
+    async fn agent_run_left_no_trace(state: &AppState, fixture: &Fixture) -> bool {
+        let connected = !state.connections.lock().await.is_empty();
+        let uploaded = fixture.root.join(adapters::PROMPT_DIR).exists();
+        !connected && !uploaded
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_run_static_denial_never_connects_or_uploads() {
+        let Some((fixture, dir, state, handle, token)) =
+            start_fixture_bridge("agent-deny").await
+        else {
+            eprintln!("skipping agent deny test: node fixture unavailable");
+            return;
+        };
+        // Deny by matching the command *template*, which exists before any
+        // remote side effect. The prompt is never uploaded under a denied
+        // command, so the rule cannot be bypassed by approving later.
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "commands": {"denyContains": ["sh -c"]}}"#,
+        );
+
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "agent": "custom",
+                    "prompt": "do not run this",
+                    "customCommand": "sh -c 'cat \"$SRS_AGENT_PROMPT_FILE\"'",
+                    "timeoutSec": 30,
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert!(
+            agent_run_left_no_trace(&state, &fixture).await,
+            "a static denial must not connect or upload"
+        );
+        assert!(
+            !dir.join(TASKS_DIR)
+                .read_dir()
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false),
+            "a static denial must not create a task"
+        );
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_run_ask_parks_before_connecting_or_uploading() {
+        let Some((fixture, dir, state, handle, token)) =
+            start_fixture_bridge("agent-ask-order").await
+        else {
+            eprintln!("skipping agent ask-order test: node fixture unavailable");
+            return;
+        };
+        write_policy(&dir, r#"{"mode": "ask", "approvalTimeoutSec": 30}"#);
+
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "agent": "custom",
+                    "prompt": "wait for a human",
+                    "customCommand": "sh -c 'cat \"$SRS_AGENT_PROMPT_FILE\"'",
+                    "timeoutSec": 30,
+                }),
+                &token,
+            )
+            .await;
+        let notice = client.next_for(&id).await;
+        assert_eq!(notice["event"], "notice", "{notice}");
+
+        // The human is asked *before* the bridge dials the host or writes the
+        // prompt: a refusal must not leave a remote artifact behind.
+        let pending = pending_request(&dir).await;
+        assert!(
+            agent_run_left_no_trace(&state, &fixture).await,
+            "an unanswered agent.run must not connect or upload"
+        );
+
+        approvals::Queue::new(&dir)
+            .decide(&pending.id, false, Some("not now"), approvals::DECIDED_BY_UI)
+            .expect("the denial must be accepted");
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert!(
+            agent_run_left_no_trace(&state, &fixture).await,
+            "a denied agent.run must not connect or upload"
+        );
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn ui_connect_after_a_transient_session_records_active_session() {
         let Some((fixture, dir, state, handle, _token)) =
@@ -5570,6 +6376,7 @@ pub(crate) mod tests {
                 cwd: Some("/srv/app".into()),
                 dest: None,
                 ttl_sec: None,
+                display: None,
             })
             .expect("pending request");
 

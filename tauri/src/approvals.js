@@ -1,6 +1,13 @@
 'use strict';
 // M1b-4b: in-app approvals for the local agent bridge.
 //
+// M1b-5a: a pending request may also carry `display`, the bridge's
+// human-readable admission text (agent.run puts the agent, host, a prompt
+// preview, then cwd/model/sandbox there, because its command only names the
+// prompt file).
+// The row shows it below the command, as text with its line breaks, truncated
+// with an explicit notice; requests without it keep the command-only view.
+//
 // The bridge/CLI writes one pending file per request and waits for a decision
 // file; this module only lists what is pending and answers one after an
 // explicit click. It never approves on its own, exposes no shortcut that could
@@ -13,6 +20,9 @@
   // A decision the bridge has not observed yet must not reappear on the next
   // poll: remember it until the bridge removes the pending file.
   const DECIDED_GRACE_MS = 10 * 60 * 1000;
+  // The bridge caps its own preview, but `display` comes from a user-writable
+  // file: bound what the panel lays out and say when the text was cut.
+  const DISPLAY_PREVIEW_CHARS = 4000;
   const approvalsApi = () => (window.api && window.api.approvals) || null;
   // A hidden window has nothing to show; skip the IPC round-trip until the
   // document is visible again (visibilitychange triggers an immediate refresh).
@@ -46,6 +56,12 @@
         hostId: entry.hostId || null,
         host: entry.host || null,
         command: entry.command || null,
+        // Human-readable admission text the bridge wrote (agent.run: agent,
+        // host, a prompt preview, then cwd/model/sandbox). Optional: an older or
+        // non-agent request carries only the command. Anything that is not a
+        // non-empty string is treated as absent, so the row never renders
+        // "undefined" or a number.
+        display: typeof entry.display === 'string' && entry.display.trim() ? entry.display : null,
         cwd: entry.cwd || null,
         dest: entry.dest || null,
         ttlSec: typeof entry.ttlSec === 'number' ? entry.ttlSec : null,
@@ -53,6 +69,19 @@
       });
     }
     return items;
+  }
+
+  // Keep the first DISPLAY_PREVIEW_CHARS code points and report whether anything
+  // was dropped. Counting code points (not UTF-16 units) never splits an emoji or
+  // other surrogate pair in half.
+  function previewOf(text) {
+    if (typeof text !== 'string' || !text.trim()) return null;
+    const characters = Array.from(text);
+    if (characters.length <= DISPLAY_PREVIEW_CHARS) return { text, truncated: false };
+    return {
+      text: characters.slice(0, DISPLAY_PREVIEW_CHARS).join(''),
+      truncated: true,
+    };
   }
 
   const approvals = {
@@ -250,6 +279,7 @@
     renderRow(item) {
       const busy = this.pendingIds.has(item.id);
       const host = item.host || item.hostId || t('approvals.noHost');
+      const preview = previewOf(item.display);
       const head = el('div', { class: 'approval-head' },
         el('span', { class: 'approval-method' }, item.method),
         el('span', { class: 'approval-host' }, host),
@@ -285,6 +315,22 @@
           // The command can be long: one scrolling line, with the full text as
           // the tooltip so it can always be read without widening the panel.
           ? el('code', { class: 'approval-command', title: item.command }, item.command)
+          : null,
+        // The bridge's own admission text (agent.run: agent, host, a prompt
+        // preview, then cwd/model/sandbox) sits below the command it explains. It is set as
+        // text only — never as markup — because it is read from a user-writable
+        // file, and the scrolling code box keeps its line breaks readable
+        // without new CSS.
+        preview
+          ? el('div', { class: 'approval-display' },
+            el('div', { class: 'approval-meta' },
+              el('span', { class: 'approval-meta-item' }, t('approvals.display'))),
+            el('code', { class: 'approval-command approval-display-text' }, preview.text),
+            preview.truncated
+              ? el('div', { class: 'approval-meta' },
+                el('span', { class: 'approval-meta-item' },
+                  t('approvals.displayTruncated', { limit: DISPLAY_PREVIEW_CHARS })))
+              : null)
           : null,
         meta.length ? el('div', { class: 'approval-meta' }, meta) : null,
         this.rowErrors[item.id]

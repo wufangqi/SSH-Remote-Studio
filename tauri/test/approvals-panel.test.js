@@ -43,6 +43,8 @@ const TEXTS = {
   'approvals.request': 'request {id}',
   'approvals.createdAt': 'created {time}',
   'approvals.noHost': 'Unknown host',
+  'approvals.display': 'Request details',
+  'approvals.displayTruncated': 'Preview truncated: the first {limit} characters are shown; the full text stays in the pending approval file.',
 };
 
 function createNode(id = '') {
@@ -323,6 +325,113 @@ test('pending approvals render in the bar, with full command and details', async
   assert.equal(within(first, 'approval-deny')[0].disabled, false);
   // Nothing is decided without an explicit click.
   assert.deepEqual(r.calls, []);
+});
+
+// M1b-5a: the bridge writes an agent prompt preview into `display`, because an
+// agent.run command only names the prompt file.
+test('a request with display shows the prompt preview as text with its line breaks', async () => {
+  const display = 'Remote agent `codex` on Prod\ncwd: /srv/app\nmodel: gpt-5\nprompt (18 bytes):\nreview the diff';
+  const r = createRenderer([pending('apr-1-1', 1000, {
+    method: 'agent.run',
+    command: 'SRS_AGENT_PROMPT_FILE=/tmp/p.md codex exec /tmp/p.md',
+    display,
+  })]);
+  await r.approvals.tick();
+  r.node('approvals-toggle').listeners.click[0]();
+  const row = within(r.node('approvals-list'), 'approval-row')[0];
+
+  // The decision still shows method/host/command/cwd/dest/ttl.
+  assert.equal(within(row, 'approval-method')[0].textContent, 'agent.run');
+  assert.equal(within(row, 'approval-host')[0].textContent, 'Prod');
+  assert.equal(within(row, 'approval-command')[0].textContent, 'SRS_AGENT_PROMPT_FILE=/tmp/p.md codex exec /tmp/p.md');
+  // The meta line still carries cwd/dest/ttl (the preview label is its own
+  // block, so every meta block on the row is joined here).
+  const meta = within(row, 'approval-meta').map((node) => node.textContent).join(' | ');
+  assert.match(meta, /cwd \/srv\/app/);
+  assert.match(meta, /dest db:5432/);
+  assert.match(meta, /ttl 600s/);
+
+  // The preview is one text node with the exact display text (newlines kept),
+  // labelled instead of being mistaken for the command.
+  const block = within(row, 'approval-display');
+  assert.equal(block.length, 1);
+  assert.equal(within(block[0], 'approval-meta')[0].textContent, 'Request details');
+  const preview = within(block[0], 'approval-display-text');
+  assert.equal(preview.length, 1);
+  assert.equal(preview[0].textContent, display);
+  // Only the text node the shim created: no element was built from it.
+  assert.deepEqual(preview[0].children, [display]);
+  assert.equal(preview[0].innerHTML, '');
+  // A short display is not announced as truncated.
+  assert.equal(
+    within(row, 'approval-meta-item').some((node) => node.textContent.startsWith('Preview truncated')),
+    false,
+  );
+
+  // Approve/Deny are untouched by the extra text.
+  await within(row, 'approval-approve')[0].listeners.click[0]();
+  assert.deepEqual(r.calls, [['apr-1-1', true, null]]);
+  assert.equal(r.node('approvals-bar').hidden, true);
+});
+
+test('display text is inert: markup stays text and never becomes nodes', async () => {
+  const hostile = 'prompt:\n<img src=x onerror="globalThis.__pwned = 1">\n<script>alert(1)</script>';
+  const r = createRenderer([pending('apr-3-1', 3000, { display: hostile })]);
+  await r.approvals.tick();
+  r.node('approvals-toggle').listeners.click[0]();
+  const row = within(r.node('approvals-list'), 'approval-row')[0];
+  const preview = within(row, 'approval-display-text')[0];
+  assert.equal(preview.textContent, hostile);
+  // The shim keeps appended strings in `children`: only text, never elements.
+  assert.equal(preview.children.every((child) => typeof child === 'string'), true,
+    'no element may be built from the display text');
+  assert.equal(preview.innerHTML, '', 'innerHTML is never used for the display text');
+  assert.equal(r.node('approvals-list').innerHTML, '');
+});
+
+test('a display past 4000 characters is truncated with an explicit notice', async () => {
+  const long = 'x'.repeat(4100);
+  const r = createRenderer([pending('apr-4-1', 4000, { display: long })]);
+  await r.approvals.tick();
+  r.node('approvals-toggle').listeners.click[0]();
+  const row = within(r.node('approvals-list'), 'approval-row')[0];
+  const preview = within(row, 'approval-display-text')[0];
+  assert.equal(preview.textContent, long.slice(0, 4000));
+  const note = within(row, 'approval-meta-item').find((node) => node.textContent.startsWith('Preview truncated'));
+  assert.ok(note, 'a truncated preview must say so');
+  assert.match(note.textContent, /4000/);
+  // The dropped tail never reaches the DOM.
+  assert.equal(row.textContent.includes(long), false);
+  assert.equal(within(row, 'approval-approve')[0].disabled, false);
+});
+
+test('truncation counts characters, so a multi-byte preview is never split', async () => {
+  const wide = '😀'.repeat(4001);
+  const r = createRenderer([pending('apr-6-1', 6000, { display: wide })]);
+  await r.approvals.tick();
+  r.node('approvals-toggle').listeners.click[0]();
+  const row = within(r.node('approvals-list'), 'approval-row')[0];
+  const preview = within(row, 'approval-display-text')[0];
+  assert.equal(Array.from(preview.textContent).length, 4000);
+  assert.equal(preview.textContent.endsWith('😀'), true, 'a surrogate pair must not be cut in half');
+});
+
+test('a request without a usable display keeps the command-only row', async () => {
+  const r = createRenderer([
+    pending('apr-5-1', 5000),
+    // A malformed document must not render "undefined" or a number.
+    pending('apr-5-2', 5001, { display: 42 }),
+  ]);
+  await r.approvals.tick();
+  r.node('approvals-toggle').listeners.click[0]();
+  const rows = within(r.node('approvals-list'), 'approval-row');
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.equal(within(row, 'approval-display').length, 0);
+    assert.equal(within(row, 'approval-command').length, 1);
+    assert.equal(within(row, 'approval-command')[0].textContent, 'rm -rf /tmp/x');
+    assert.equal(row.textContent.includes('undefined'), false);
+  }
 });
 
 test('Approve and Deny call approvalsDecide and drop the row', async () => {

@@ -68,6 +68,13 @@ pub struct PendingApproval {
     pub dest: Option<String>,
     #[serde(default)]
     pub ttl_sec: Option<u64>,
+    /// Optional human-readable admission text the bridge wrote for the decider.
+    /// `agent.run` puts the agent, host, a bounded prompt preview, then
+    /// cwd/model/sandbox here, because its command only names the prompt *file*.
+    /// Older documents and the other methods do not carry it, so the renderer
+    /// falls back to the command.
+    #[serde(default)]
+    pub display: Option<String>,
     pub created_at: u64,
 }
 
@@ -403,6 +410,50 @@ mod tests {
         assert_eq!(items[0].ttl_sec, Some(600));
         assert_eq!(items[0].request_id.as_deref(), Some("srs-12"));
         assert_eq!(items[0].dest, None);
+        // A document written before `display` existed still parses.
+        assert_eq!(items[0].display, None);
+    }
+
+    #[test]
+    fn a_pending_request_may_carry_a_display_text_for_the_decider() {
+        let dir = test_dir("display");
+        let display =
+            "Remote agent `codex` on Prod\ncwd: /srv/app\nprompt (24 bytes):\nreview the diff";
+        let body = serde_json::json!({
+            "id": "apr-100-1",
+            "method": "agent.run",
+            "requestId": "srs-13",
+            "hostId": "conn-prod",
+            "host": "Prod",
+            "command": "SRS_AGENT_PROMPT_FILE=/tmp/p.md codex exec /tmp/p.md",
+            "display": display,
+            "createdAt": 100,
+        })
+        .to_string();
+        pending_file(&dir, "apr-100-1.json", &body);
+
+        let items = list_pending(&dir).expect("list");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].display.as_deref(), Some(display));
+
+        // The list is serialized straight to the renderer, so the field must
+        // keep the shared camelCase spelling and survive untouched (newlines
+        // included) instead of being normalized here.
+        let encoded = serde_json::to_value(&items[0]).expect("serialize");
+        assert_eq!(encoded["display"], display);
+        assert_eq!(
+            encoded["command"],
+            "SRS_AGENT_PROMPT_FILE=/tmp/p.md codex exec /tmp/p.md"
+        );
+
+        // No display is `null`, never an empty string the UI would render.
+        let plain = serde_json::to_value(
+            serde_json::from_str::<PendingApproval>(&pending_json("apr-200-1", 200))
+                .expect("older document"),
+        )
+        .expect("serialize");
+        assert_eq!(plain["display"], serde_json::Value::Null);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

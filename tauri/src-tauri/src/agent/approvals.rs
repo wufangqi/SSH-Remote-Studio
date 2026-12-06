@@ -11,9 +11,12 @@
 //! ```
 //!
 //! * A pending document is camelCase JSON: `id`, `method`, `requestId`,
-//!   `hostId`, `host`, `command`, `cwd`, `dest`, `ttlSec`, `createdAt`. The
-//!   command text is stored in full because a human has to read it before
-//!   deciding; the file is therefore `0600` inside a `0700` directory on Unix.
+//!   `hostId`, `host`, `command`, `cwd`, `dest`, `ttlSec`, `display`,
+//!   `createdAt`. The command text is stored in full because a human has to
+//!   read it before deciding; the file is therefore `0600` inside a `0700`
+//!   directory on Unix. `display` is an optional human-readable summary (used
+//!   by `agent.run` for a bounded prompt preview); older documents without it
+//!   still parse.
 //! * A decision document is `{ "allow": bool, "reason": null|string,
 //!   "decidedBy": "ui"|"cli"|<label>, "decidedAt": <ms> }`. A reason is bounded
 //!   by bytes ([`MAX_REASON_BYTES`]) and the encoded document must stay below
@@ -112,6 +115,13 @@ pub struct PendingApproval {
     pub dest: Option<String>,
     #[serde(default)]
     pub ttl_sec: Option<u64>,
+    /// Human-readable admission text a method wants the decider to see. Today
+    /// `agent.run` uses it for the agent/host/cwd/model and a bounded prompt
+    /// preview: the command template names the prompt *file*, so the prompt
+    /// itself would otherwise be invisible in the queue. Absent (`null`) for
+    /// the other methods.
+    #[serde(default)]
+    pub display: Option<String>,
     /// Unix milliseconds (UTC).
     pub created_at: u64,
 }
@@ -127,6 +137,7 @@ pub struct PendingDraft {
     pub cwd: Option<String>,
     pub dest: Option<String>,
     pub ttl_sec: Option<u64>,
+    pub display: Option<String>,
 }
 
 /// A decision as read back. Only `allow` is mandatory: an answer without it is
@@ -277,6 +288,7 @@ impl Queue {
                 cwd: draft.cwd.clone(),
                 dest: draft.dest.clone(),
                 ttl_sec: draft.ttl_sec,
+                display: draft.display.clone(),
                 created_at: now_millis(),
             };
             let json = serde_json::to_vec(&pending)
@@ -817,6 +829,7 @@ mod tests {
             cwd: Some("/srv/app".into()),
             dest: None,
             ttl_sec: None,
+            display: None,
         }
     }
 
@@ -863,6 +876,7 @@ mod tests {
             "cwd",
             "dest",
             "ttlSec",
+            "display",
             "createdAt",
         ] {
             assert!(value.get(key).is_some(), "{key} is missing: {value}");
@@ -870,6 +884,7 @@ mod tests {
         assert_eq!(value["method"], "ssh.exec");
         assert_eq!(value["command"], "rm -rf /tmp/x");
         assert!(value["dest"].is_null());
+        assert!(value["display"].is_null());
         assert!(value["createdAt"].as_u64().unwrap_or(0) > 0);
 
         #[cfg(unix)]
@@ -885,6 +900,43 @@ mod tests {
                 & 0o777;
             assert_eq!(dir_mode, 0o700);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pending_request_can_carry_a_display_text() {
+        // M1b-5a: `agent.run` keeps the prompt *file* in `command`, so the
+        // decider needs the separate, bounded `display` to see the prompt.
+        let dir = test_dir("display");
+        let queue = Queue::new(&dir);
+        let mut draft = draft("agent.run");
+        draft.command = Some("SRS_AGENT_PROMPT_FILE='/home/u/.srs-agent/p.md' deploy".into());
+        draft.display = Some(
+            "Remote agent `codex` on Prod\ncwd: /srv/app\nprompt (9 bytes):\nfix it now".into(),
+        );
+        let pending = queue.create(draft).expect("create");
+        let value: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(queue.pending_path(&pending.id)).expect("pending file"),
+        )
+        .expect("json");
+        assert_eq!(
+            value["display"],
+            "Remote agent `codex` on Prod\ncwd: /srv/app\nprompt (9 bytes):\nfix it now"
+        );
+        assert!(value["command"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("SRS_AGENT_PROMPT_FILE"));
+        assert_eq!(
+            queue.list().expect("list")[0].display.as_deref(),
+            value["display"].as_str()
+        );
+
+        // A document written before `display` existed still parses.
+        let old: PendingApproval =
+            serde_json::from_str(r#"{"id":"apr-1-1","method":"ssh.exec","createdAt":1}"#)
+                .expect("older documents must still parse");
+        assert_eq!(old.display, None);
         let _ = fs::remove_dir_all(&dir);
     }
 
