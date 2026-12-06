@@ -31,10 +31,17 @@
 //! writes that file and waits for the descriptor/token to disappear. A request
 //! found while starting belongs to a previous run and is discarded once this
 //! process owns the bridge, so it cannot stop the new daemon.
+//!
+//! `--stop` first checks that the published descriptor still has a listener
+//! behind it: a crash (or a `kill -9`) leaves `endpoint.json` pointing at a dead
+//! port, and waiting for a stop request that nobody reads would always run into
+//! the timeout — an installer hook would then stall for 15 s on every upgrade.
+//! A refused probe means "stale descriptor", so the descriptor, token and a
+//! leftover request are removed and the command reports `not running`.
 
 use std::fs;
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -51,6 +58,12 @@ pub const STOP_FILE: &str = "srsd.stop";
 /// How long `--stop` waits for the serving process to withdraw its descriptor
 /// and token before reporting that the daemon did not respond.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long `--stop` waits for a TCP handshake against the address a published
+/// descriptor names before deciding that nothing serves it. A loopback connect
+/// to a dead port is refused immediately, so this only bounds a hung listener;
+/// it is deliberately far below [`STOP_TIMEOUT`] because it runs before the
+/// stop request is even written.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 /// How often a serving process looks for a stop request.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How often `--stop` re-checks the endpoint and refreshes its request.
@@ -80,9 +93,12 @@ Options:
   --stop              Ask the srsd serving the data directory to stop and wait
                       (up to 15 s) for agent/endpoint.json and agent/token to be
                       removed. Idempotent: prints `not running` and exits 0 when
-                      no endpoint is published there. Exits 1 when the endpoint
-                      is still present after the wait; another host (the app)
-                      may own it, or the daemon is unresponsive.
+                      no endpoint is published there, and also when the published
+                      endpoint has no listener (a stale descriptor left by a
+                      crash), in which case the descriptor, token and a leftover
+                      stop request are removed instead of waiting. Exits 1 when
+                      the endpoint is still present after the wait; another host
+                      (the app) may own it, or the daemon is unresponsive.
   --help              Print this help.
   --version           Print the version.
 
@@ -305,12 +321,22 @@ fn stop_path(data_dir: &Path) -> PathBuf {
 /// Create the stop request and wait for the serving process to withdraw its
 /// descriptor and token. Returns 0 both when the daemon stops and when nothing
 /// was running (idempotent), so a repeated stop during an upgrade succeeds.
+///
+/// A published descriptor is probed first (see [`PROBE_TIMEOUT`]): a descriptor
+/// nobody listens on is stale, and removing it is both correct (no client can
+/// use it) and what keeps an upgrade from stalling for [`STOP_TIMEOUT`].
 fn request_stop(data_dir: &Path, out: &mut dyn Write) -> Result<u8, String> {
     let agent_dir = data_dir.join(super::AGENT_DIR);
     let endpoint = agent_dir.join(super::ENDPOINT_FILE);
     let token = agent_dir.join(super::TOKEN_FILE);
     let stop = stop_path(data_dir);
-    if !endpoint.is_file() && !token.is_file() {
+    if !endpoint.is_file() {
+        // No descriptor, so nothing can be serving this directory. A leftover
+        // token or request file is left alone on purpose: a starting host
+        // writes the token before the descriptor, so removing it here could
+        // break a bridge that is one step away from being published. Waiting
+        // would not help either, because a serving process discards every
+        // request found before it owned the bridge.
         writeln!(
             out,
             "{SERVER_NAME}: not running (no endpoint at {})",
@@ -319,6 +345,27 @@ fn request_stop(data_dir: &Path, out: &mut dyn Write) -> Result<u8, String> {
         .and_then(|_| out.flush())
         .map_err(|error| format!("could not write output: {error}"))?;
         return Ok(0);
+    }
+
+    // The descriptor is attacker-reachable and may be stale, so liveness is
+    // decided by an actual connect instead of by trusting the file. The bytes
+    // are compared again before deleting: a host that republished the
+    // descriptor between the probe and now must not lose it to this cleanup.
+    match fs::read(&endpoint) {
+        Ok(published)
+            if !descriptor_is_live(&published)
+                && fs::read(&endpoint).ok().as_deref() == Some(published.as_slice()) =>
+        {
+            remove_stale_agent_state(&endpoint, &token, &stop)?;
+            writeln!(out, "{SERVER_NAME}: not running (stale descriptor removed)")
+                .and_then(|_| out.flush())
+                .map_err(|error| format!("could not write output: {error}"))?;
+            return Ok(0);
+        }
+        // Unreadable, live, or republished meanwhile: fall through to the
+        // request/wait path, which is the only place that can tell what is
+        // actually wrong.
+        _ => {}
     }
 
     let deadline = Instant::now() + STOP_TIMEOUT;
@@ -370,6 +417,53 @@ fn request_stop(data_dir: &Path, out: &mut dyn Write) -> Result<u8, String> {
         .and_then(|_| out.flush())
         .map_err(|error| format!("could not write output: {error}"))?;
     Ok(0)
+}
+
+/// True when a descriptor's address still accepts a loopback connection, i.e.
+/// the app or a daemon is listening there.
+///
+/// Only the `address` field is read: the rest of the document belongs to the
+/// protocol module, and a descriptor from another protocol version must still
+/// be recognised as live (removing it would strip a working host of its
+/// discovery file). A document that cannot be read as JSON, an address that is
+/// not `IP:port` and an address that is not loopback are all "not live": no
+/// client can use such a descriptor, so there is nothing to stop either.
+fn descriptor_is_live(published: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct AddressOnly {
+        address: String,
+    }
+
+    let Ok(descriptor) = serde_json::from_slice::<AddressOnly>(published) else {
+        return false;
+    };
+    let Ok(address) = descriptor.address.trim().parse::<SocketAddr>() else {
+        return false;
+    };
+    if !address.ip().is_loopback() {
+        return false;
+    }
+    TcpStream::connect_timeout(&address, PROBE_TIMEOUT).is_ok()
+}
+
+/// Remove the files a crashed host left behind, so the next start (or the next
+/// `srsd --stop`) begins from a clean state. A missing file is success; a file
+/// that cannot be removed is reported, because silently keeping a descriptor
+/// that points at a dead port would make every later stop look broken.
+fn remove_stale_agent_state(endpoint: &Path, token: &Path, stop: &Path) -> Result<(), String> {
+    for path in [endpoint, token, stop] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "a stale agent endpoint was found but {} could not be removed: {error}",
+                    path.display()
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Block until a termination signal or a stop request arrives.
@@ -484,6 +578,116 @@ mod tests {
             !dir.join(crate::agent::AGENT_DIR).exists(),
             "a stop request must not create the data directory"
         );
+    }
+
+    #[test]
+    fn a_stop_on_a_stale_descriptor_cleans_up_instead_of_waiting() {
+        let dir = crate::agent::tests::test_dir("srsd-stop-stale-descriptor");
+        let agent_dir = dir.join(crate::agent::AGENT_DIR);
+        fs::create_dir_all(&agent_dir).expect("the agent directory must be creatable");
+        // A port that was bound and released: nothing listens on it now, which
+        // is exactly the state a crashed daemon leaves behind.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a probe port must be available")
+            .port();
+        let endpoint = agent_dir.join(crate::agent::ENDPOINT_FILE);
+        let token = agent_dir.join(crate::agent::TOKEN_FILE);
+        let stop = stop_path(&dir);
+        fs::write(
+            &endpoint,
+            format!(
+                r#"{{"transport":"tcp","address":"127.0.0.1:{port}","protocol":1,"pid":0,"tokenFile":"token"}}"#
+            ),
+        )
+        .expect("the descriptor must be writable");
+        fs::write(&token, b"0123456789abcdef").expect("the token must be writable");
+        fs::write(&stop, b"stop\n").expect("the request must be writable");
+
+        let started = Instant::now();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "--stop",
+                "--data-dir",
+                dir.to_str().expect("temporary path is UTF-8"),
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a stop on a stale descriptor must succeed");
+        let stdout = String::from_utf8_lossy(&out).to_string();
+        assert_eq!(code, 0, "{stdout}");
+        assert!(
+            stdout.contains("not running (stale descriptor removed)"),
+            "{stdout}"
+        );
+        assert!(err.is_empty(), "a status line is not a diagnostic");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a stale descriptor must not be waited out ({} ms)",
+            started.elapsed().as_millis()
+        );
+        assert!(!endpoint.exists(), "the stale descriptor must be removed");
+        assert!(!token.exists(), "the stale token must be removed");
+        assert!(!stop.exists(), "the leftover request must be removed");
+
+        // Idempotent: the second stop finds nothing at all.
+        let mut out = Vec::new();
+        let code = run(
+            &args(&[
+                "--stop",
+                "--data-dir",
+                dir.to_str().expect("temporary path is UTF-8"),
+            ]),
+            &mut out,
+            &mut Vec::new(),
+        )
+        .expect("a repeated stop must succeed");
+        assert_eq!(code, 0);
+        assert!(
+            String::from_utf8_lossy(&out).contains("not running"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_token_without_a_descriptor_is_not_waited_for() {
+        let dir = crate::agent::tests::test_dir("srsd-stop-orphan-token");
+        let agent_dir = dir.join(crate::agent::AGENT_DIR);
+        fs::create_dir_all(&agent_dir).expect("the agent directory must be creatable");
+        fs::write(
+            agent_dir.join(crate::agent::TOKEN_FILE),
+            b"0123456789abcdef",
+        )
+        .expect("the token must be writable");
+
+        let started = Instant::now();
+        let mut out = Vec::new();
+        let code = run(
+            &args(&[
+                "--stop",
+                "--data-dir",
+                dir.to_str().expect("temporary path is UTF-8"),
+            ]),
+            &mut out,
+            &mut Vec::new(),
+        )
+        .expect("a stop without a descriptor must succeed");
+        assert_eq!(code, 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a token alone must not be waited out ({} ms)",
+            started.elapsed().as_millis()
+        );
+        assert!(
+            agent_dir.join(crate::agent::TOKEN_FILE).is_file(),
+            "a host that is about to publish its descriptor must not lose its token"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

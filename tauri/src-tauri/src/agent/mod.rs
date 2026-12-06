@@ -2,7 +2,8 @@
 //! terminal agent (Pi, Codex, …) drive the panel through the `srs` CLI.
 //! `srs-mcp` ([`mcp`]) exposes the same requests as MCP tools over stdio; both
 //! front ends share the IPC client in [`client`]. [`daemon`] is the headless
-//! `srsd` host: it owns the same server without the UI process.
+//! `srsd` host: it owns the same server without the UI process, and [`host`] is
+//! the app's side of it — adopt, spawn or fall back to an in-process bridge.
 //!
 //! Boundaries this module deliberately keeps, so the service layer can move
 //! into a standalone `srsd` process later without touching the callers:
@@ -28,6 +29,7 @@
 pub mod cli;
 pub mod client;
 pub mod daemon;
+pub mod host;
 pub mod mcp;
 pub mod protocol;
 pub mod tasks;

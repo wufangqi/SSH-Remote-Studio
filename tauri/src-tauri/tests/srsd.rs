@@ -405,6 +405,63 @@ fn srsd_stop_cleans_up_a_running_daemon_cross_platform() {
 }
 
 #[test]
+fn srsd_stop_on_a_stale_endpoint_cleans_up_without_waiting() {
+    let dir = TempDataDir::new("stop-stale-endpoint");
+    fs::create_dir_all(dir.agent_dir()).expect("the agent directory must be creatable");
+    // A descriptor nothing listens on is what a crashed daemon leaves behind:
+    // take a port, release it, and publish it as the endpoint address.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a probe port must be available")
+        .port();
+    fs::write(
+        dir.endpoint(),
+        format!(
+            r#"{{"transport":"tcp","address":"127.0.0.1:{port}","protocol":1,"pid":0,"tokenFile":"token"}}"#
+        ),
+    )
+    .expect("the descriptor must be writable");
+    fs::write(dir.token(), b"0123456789abcdef").expect("the token must be writable");
+    fs::write(stop_file(dir.path()), b"stop\n").expect("the request must be writable");
+
+    let started = Instant::now();
+    let stop = run_srsd_stop(dir.path());
+    let elapsed = started.elapsed();
+    let stdout = String::from_utf8_lossy(&stop.stdout).to_string();
+    assert!(
+        stop.status.success(),
+        "a stale descriptor must not fail the stop: {stdout}{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(
+        stdout.contains("not running (stale descriptor removed)"),
+        "{stdout}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "a stale descriptor must not be waited out: {elapsed:?}"
+    );
+    assert!(
+        !dir.endpoint().exists(),
+        "the stale descriptor must be removed"
+    );
+    assert!(!dir.token().exists(), "the stale token must be removed");
+    assert!(
+        !stop_file(dir.path()).exists(),
+        "the leftover request must be removed"
+    );
+
+    // The next stop (and the installer hook that runs it) finds a clean state.
+    let again = run_srsd_stop(dir.path());
+    assert!(again.status.success(), "a repeated stop must be idempotent");
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("not running"),
+        "{}",
+        String::from_utf8_lossy(&again.stdout)
+    );
+}
+
+#[test]
 fn srsd_stop_without_a_running_daemon_is_idempotent() {
     let dir = TempDataDir::new("stop-idle");
     let stop = run_srsd_stop(dir.path());
