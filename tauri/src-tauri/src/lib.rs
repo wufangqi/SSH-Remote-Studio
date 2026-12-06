@@ -118,13 +118,18 @@ pub fn run() {
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Store lock poisoned"))?
                 .replace(store);
             app.manage(state.clone());
-            // Local agent bridge: loopback-only, token authenticated. A failure
-            // (for example a blocked port) must not keep the UI from starting,
-            // so it is reported and the app continues without it.
-            match agent::start(state.clone(), &data_dir) {
-                Ok(handle) => agent::install(handle),
-                Err(error) => eprintln!("srs agent bridge unavailable: {error}"),
-            }
+            // Local agent bridge: loopback-only, token authenticated. The app
+            // adopts or starts the headless `srsd` so tasks outlive the UI, and
+            // only serves the bridge itself when that is not possible. A
+            // failure (a blocked port, a broken sidecar) must not keep the UI
+            // from starting, so it is logged and the app continues without it.
+            //
+            // The bundled `srsd` is spawned in release builds; a debug build
+            // (`cargo run`, `tauri dev`) only with `SRSD_SPAWN_IN_DEV=1`, so a
+            // `target/debug/srsd` left by an earlier build is not adopted and
+            // does not keep serving the real data directory.
+            let spawn = agent::host::spawn_allowed_in_this_build();
+            let _launch = agent::host::start_with_spawn(state.clone(), &data_dir, spawn);
             tauri::async_runtime::spawn(async move { commands::restore_sessions(state).await });
             Ok(())
         })
@@ -228,8 +233,9 @@ pub fn run() {
             use tauri::Manager;
             // Remove the agent descriptor first so a CLI started while the app is
             // shutting down reports "not running" instead of dialing a dying
-            // listener.
-            agent::shutdown();
+            // listener. A bridge hosted by `srsd` is not ours: it keeps serving
+            // (and keeps its descriptor/token) after the app exits.
+            agent::host::shutdown();
             if let Some(state) = app_handle.try_state::<std::sync::Arc<commands::AppState>>() {
                 local_terminal::local_terminal_close_all_blocking(state.inner());
                 local_fs::local_fs_cleanup_uploads(state.inner());

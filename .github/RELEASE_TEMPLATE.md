@@ -32,5 +32,6 @@
 
 ## 升级提示
 
+- 后台 `srsd`（headless agent bridge）会长期占用安装目录中的 `srsd.exe`：Windows 安装包与卸载程序已自动执行 `srsd --stop`，无需手动处理。macOS / Linux 升级前请先停止旧版本：macOS 运行旧 `.app` 内的 `Contents/MacOS/srsd --stop`，Linux 从旧 AppImage 或已安装位置运行 `srsd --stop`（该命令幂等，未运行时会直接退出 0）。
 - 转发定义随连接保存；升级后如遇异常，可在「端口转发」页手动停止并重新启动隧道。
 - 反馈与问题：https://github.com/wufangqi/SSH-Remote-Studio/issues
