@@ -12,6 +12,13 @@
 //! `--allow-exec`; without it they stay listed (so a client can explain why)
 //! but every call returns an MCP tool error.
 //!
+//! A policy in mode `"ask"` parks a call until a human answers it in the app.
+//! That wait is not silent: the bridge's `notice` events (the approval request,
+//! output-limit warnings) are written to stderr as `srs-mcp: …` while the tool
+//! is still running. Approval is a guard against accidental writes plus an
+//! audit trail, never a security sandbox, and this server offers no way to
+//! approve its own call.
+//!
 //! `srs_task_run` does not wait for the command: it answers as soon as the app
 //! has created the task record, because the task keeps running in the app after
 //! the MCP call (and even after `srs-mcp` exits). Progress and output are read
@@ -84,10 +91,22 @@ Policy:
   The target app's agent-policy.json is enforced on the bridge. mode
   \"read-only\" refuses srs_ssh_exec, srs_net_open and srs_task_run; the
   read-only methods (srs_hosts_list, srs_task_status, srs_task_logs) and the
-  bridge's own ping stay available. Host, command and destination rules can
-  refuse a call, and each decision is appended to logs/agent-audit.jsonl unless
-  the policy sets \"audit\": false (the rules still apply, only the trail stops).
-  An empty allow list means no restriction.
+  bridge's own ping stay available. mode \"ask\" runs the same host, command and
+  destination rules and then parks a write call in
+  agent/approvals/pending/ until a human answers it in the app's Approvals
+  panel (approvalTimeoutSec, default 300 seconds): the call can block until
+  then, fails with approval_timeout when nobody answers, and a refusal arrives
+  as code policy_denied with reason approval_denied. Host, command and
+  destination rules can refuse a call, and each decision is appended to
+  logs/agent-audit.jsonl unless the policy sets \"audit\": false (the rules
+  still apply, only the trail stops). An empty allow list means no restriction.
+
+  An approval is a guard against accidental writes and an audit trail, not a
+  security sandbox: pending and decision files are plain files the local user
+  (or anything acting as that user) can write, and srs-mcp never approves its
+  own call. A tool call in ask mode can wait up to approvalTimeoutSec, so the
+  MCP host must allow a call to block that long instead of failing it as a
+  hung call; srs-mcp reports the wait on stderr as \"srs-mcp: …\".
 
   This is an advisory guard, not a sandbox: the policy matches host, command and
   destination strings (case-insensitive substrings) inside the app's own
@@ -142,7 +161,7 @@ pub fn run(
         "{SERVER_NAME} {} on stdio; {state}",
         env!("CARGO_PKG_VERSION")
     );
-    serve(input, out, allow_exec)?;
+    serve_with(input, out, err, allow_exec)?;
     Ok(0)
 }
 
@@ -151,7 +170,22 @@ pub fn run(
 ///
 /// Each call gets its own [`Context`]: the forward budget is per served session
 /// (one process serves exactly one), so tests and callers never share state.
+/// Diagnostics (a bridge `notice`, for example an approval request) go to the
+/// process stderr; this variant exists for callers that already own that stream.
 pub fn serve(input: &mut dyn BufRead, out: &mut dyn Write, allow_exec: bool) -> Result<(), String> {
+    let mut err = std::io::stderr();
+    serve_with(input, out, &mut err, allow_exec)
+}
+
+/// [`serve`] with an explicit diagnostics stream. stdout carries protocol JSON
+/// only, so anything a human or host log should see — above all the "waiting
+/// for approval" notice — is written to `err` instead of being dropped.
+pub fn serve_with(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    allow_exec: bool,
+) -> Result<(), String> {
     let context = Context {
         allow_exec,
         active_forwards: Arc::new(AtomicUsize::new(0)),
@@ -175,7 +209,7 @@ pub fn serve(input: &mut dyn BufRead, out: &mut dyn Write, allow_exec: bool) -> 
                 if line.iter().all(|byte| byte.is_ascii_whitespace()) {
                     continue;
                 }
-                handle_line(&line, out, &context)?;
+                handle_line(&line, out, err, &context)?;
             }
         }
     }
@@ -244,10 +278,15 @@ fn read_line(input: &mut dyn BufRead) -> Result<Option<Incoming>, String> {
 
 // --------------------------------------------------------------- dispatching
 
-fn handle_line(raw: &[u8], out: &mut dyn Write, context: &Context) -> Result<(), String> {
+fn handle_line(
+    raw: &[u8],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    context: &Context,
+) -> Result<(), String> {
     let trimmed = raw.trim_ascii_end();
     match serde_json::from_slice::<Value>(trimmed) {
-        Ok(message) => handle_message(message, out, context),
+        Ok(message) => handle_message(message, out, err, context),
         Err(error) => write_error(
             out,
             &Value::Null,
@@ -257,7 +296,12 @@ fn handle_line(raw: &[u8], out: &mut dyn Write, context: &Context) -> Result<(),
     }
 }
 
-fn handle_message(message: Value, out: &mut dyn Write, context: &Context) -> Result<(), String> {
+fn handle_message(
+    message: Value,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    context: &Context,
+) -> Result<(), String> {
     let Value::Object(object) = message else {
         return write_error(
             out,
@@ -300,7 +344,7 @@ fn handle_message(message: Value, out: &mut dyn Write, context: &Context) -> Res
         "initialize" => write_result(out, &id, initialize_result()),
         "ping" => write_result(out, &id, json!({})),
         "tools/list" => write_result(out, &id, json!({ "tools": tools_json() })),
-        "tools/call" => call_tools(&id, &params, out, context),
+        "tools/call" => call_tools(&id, &params, out, err, context),
         other => write_error(
             out,
             &id,
@@ -318,7 +362,7 @@ fn initialize_result() -> Value {
         "protocolVersion": DEFAULT_PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Tools drive the running SSH Remote Studio app. srs_hosts_list, srs_task_status and srs_task_logs are read-only; srs_ssh_exec, srs_net_open and srs_task_run change a remote host and only work when srs-mcp was started with --allow-exec. The app's agent-policy.json can refuse any of these calls (mode \"read-only\" refuses the three changing tools but keeps srs_hosts_list, srs_task_status, srs_task_logs and ping available); a refusal is reported as a tool error naming the rule. The policy is advisory string matching inside the app, not a sandbox. srs_task_run returns as soon as the task starts; poll srs_task_status/srs_task_logs for its output. srs_net_open uses 600 seconds when ttlSec is omitted, unless the policy caps it with maxTtlSec."
+        "instructions": "Tools drive the running SSH Remote Studio app. srs_hosts_list, srs_task_status and srs_task_logs are read-only; srs_ssh_exec, srs_net_open and srs_task_run change a remote host and only work when srs-mcp was started with --allow-exec. The app's agent-policy.json can refuse any of these calls (mode \"read-only\" refuses the three changing tools but keeps srs_hosts_list, srs_task_status, srs_task_logs and ping available); a refusal is reported as a tool error naming the rule. mode \"ask\" instead parks a changing call until a human answers it in the app's Approvals panel (approvalTimeoutSec, default 300s): the call can block until then, a refusal arrives as code policy_denied with reason approval_denied, and an unanswered call fails with approval_timeout. Give the host's tool timeout enough room for that wait. An approval is a guard against accidental writes and an audit trail, not a security sandbox: the queue is plain files the local user can write, and srs-mcp cannot approve its own call. The policy is advisory string matching inside the app, not a sandbox. srs_task_run returns as soon as the task starts; poll srs_task_status/srs_task_logs for its output. srs_net_open uses 600 seconds when ttlSec is omitted, unless the policy caps it with maxTtlSec."
     })
 }
 
@@ -326,6 +370,7 @@ fn call_tools(
     id: &Value,
     params: &Value,
     out: &mut dyn Write,
+    err: &mut dyn Write,
     context: &Context,
 ) -> Result<(), String> {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
@@ -348,7 +393,7 @@ fn call_tools(
             )
         }
     };
-    match call_tool(name, &arguments, context) {
+    match call_tool(name, &arguments, err, context) {
         Ok(result) => write_result(out, id, result.to_json()),
         Err(ToolError::UnknownTool) => write_error(
             out,
@@ -425,8 +470,13 @@ fn invalid(message: impl Into<String>) -> ToolError {
 
 /// Run one tool. Argument problems are protocol-level invalid params; anything
 /// the bridge reports is a tool result with `isError: true`, so one failing
-/// call never takes the server down.
-fn call_tool(name: &str, args: &Value, context: &Context) -> Result<ToolResult, ToolError> {
+/// call never takes the server down. `err` carries diagnostics only.
+fn call_tool(
+    name: &str,
+    args: &Value,
+    err: &mut dyn Write,
+    context: &Context,
+) -> Result<ToolResult, ToolError> {
     if GATED_TOOLS.contains(&name) && !context.allow_exec {
         return Ok(ToolResult::error(format!(
             "{SERVER_NAME}: `{name}` is disabled because the server was started without --allow-exec. \
@@ -439,13 +489,13 @@ fn call_tool(name: &str, args: &Value, context: &Context) -> Result<ToolResult, 
             let host = required_string(args, "host")?;
             let command = required_string(args, "command")?;
             let timeout = optional_u64(args, "timeoutSec")?;
-            Ok(finish(ssh_exec(host, command, timeout)))
+            Ok(finish(ssh_exec(host, command, timeout, err)))
         }
         "srs_net_open" => {
             let host = required_string(args, "host")?;
             let dest = required_string(args, "dest")?;
             let ttl = optional_u64(args, "ttlSec")?;
-            Ok(finish(net_open(host, dest, ttl, context)))
+            Ok(finish(net_open(host, dest, ttl, context, err)))
         }
         "srs_task_run" => {
             let host = required_string(args, "host")?;
@@ -459,6 +509,7 @@ fn call_tool(name: &str, args: &Value, context: &Context) -> Result<ToolResult, 
                 cwd.as_deref(),
                 shell.as_deref(),
                 timeout,
+                err,
             )))
         }
         "srs_task_status" => {
@@ -670,7 +721,24 @@ fn hosts_list() -> Result<ToolResult, String> {
     }
 }
 
-fn ssh_exec(host: &str, command: &str, timeout_sec: Option<u64>) -> Result<ToolResult, String> {
+/// Relay a bridge `notice` (approval request, output-limit warning) to stderr.
+///
+/// A tool call in `ask` mode can be parked for minutes while a human decides;
+/// the client only sees the final tool result, so without this line the wait
+/// looks like a hung server. stderr is the only stream that is not protocol
+/// JSON, so it is the one that may carry the message. A write failure is
+/// ignored: a diagnostics line must never fail the tool call itself.
+fn relay_notice(err: &mut dyn Write, message: &str) {
+    let _ = writeln!(err, "{SERVER_NAME}: {message}");
+    let _ = err.flush();
+}
+
+fn ssh_exec(
+    host: &str,
+    command: &str,
+    timeout_sec: Option<u64>,
+    err: &mut dyn Write,
+) -> Result<ToolResult, String> {
     let mut client = AgentClient::connect()?;
     let id = client.request(
         protocol::METHOD_SSH_EXEC,
@@ -682,7 +750,7 @@ fn ssh_exec(host: &str, command: &str, timeout_sec: Option<u64>) -> Result<ToolR
         match client.read_for(&id)?.event {
             Event::Stdout { data } => stdout.push_base64(&data)?,
             Event::Stderr { data } => stderr.push_base64(&data)?,
-            Event::Notice { .. } => {}
+            Event::Notice { message } => relay_notice(err, &message),
             Event::Exit {
                 code,
                 signal,
@@ -776,6 +844,7 @@ fn net_open(
     dest: &str,
     ttl_sec: Option<u64>,
     context: &Context,
+    err: &mut dyn Write,
 ) -> Result<ToolResult, String> {
     let slot = match ForwardSlot::acquire(&context.active_forwards) {
         Ok(slot) => slot,
@@ -797,7 +866,7 @@ fn net_open(
                 keep_forward_open(client, id.clone(), slot)?;
                 return Ok(ToolResult::json(&data));
             }
-            Event::Notice { .. } => {}
+            Event::Notice { message } => relay_notice(err, &message),
             Event::Error { code, message } => return Err(format!("{message} ({code})")),
             Event::Closed { reason } => {
                 return Err(format!("the forward closed before it was ready ({reason})"))
@@ -836,6 +905,7 @@ fn task_run(
     cwd: Option<&str>,
     shell: Option<&str>,
     timeout_sec: Option<u64>,
+    err: &mut dyn Write,
 ) -> Result<ToolResult, String> {
     let mut client = AgentClient::connect()?;
     let id = client.request(
@@ -862,7 +932,7 @@ fn task_run(
                     "note": "started; poll srs_task_status/srs_task_logs",
                 })))
             }
-            Event::Notice { .. } => {}
+            Event::Notice { message } => relay_notice(err, &message),
             Event::Error { code, message } => return Err(format!("{message} ({code})")),
             Event::Closed { reason } => {
                 return Err(format!("the agent closed the request ({reason})"))
@@ -953,22 +1023,36 @@ mod tests {
 
     /// Feed raw bytes to `serve` and collect the protocol lines it wrote.
     fn serve_raw(raw: &[u8], allow_exec: bool) -> Vec<Value> {
-        let mut input = Cursor::new(raw.to_vec());
-        let mut out = Vec::new();
-        serve(&mut input, &mut out, allow_exec).expect("the server must stop at EOF");
-        let text = String::from_utf8(out).expect("stdout must be UTF-8");
-        text.lines()
-            .map(|line| serde_json::from_str(line).expect("every stdout line must be JSON"))
-            .collect()
+        serve_raw_with_err(raw, allow_exec).0
     }
 
-    fn serve_calls(calls: &[Value], allow_exec: bool) -> Vec<Value> {
+    /// As [`serve_raw`], but also return everything the server wrote to its
+    /// diagnostics stream (stderr in the real process).
+    fn serve_raw_with_err(raw: &[u8], allow_exec: bool) -> (Vec<Value>, String) {
+        let mut input = Cursor::new(raw.to_vec());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        serve_with(&mut input, &mut out, &mut err, allow_exec)
+            .expect("the server must stop at EOF");
+        let text = String::from_utf8(out).expect("stdout must be UTF-8");
+        let replies = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("every stdout line must be JSON"))
+            .collect();
+        (replies, String::from_utf8(err).expect("stderr must be UTF-8"))
+    }
+
+    fn serve_calls_with_err(calls: &[Value], allow_exec: bool) -> (Vec<Value>, String) {
         let mut raw = Vec::new();
         for call in calls {
             raw.extend_from_slice(&serde_json::to_vec(call).expect("request must encode"));
             raw.push(b'\n');
         }
-        serve_raw(&raw, allow_exec)
+        serve_raw_with_err(&raw, allow_exec)
+    }
+
+    fn serve_calls(calls: &[Value], allow_exec: bool) -> Vec<Value> {
+        serve_calls_with_err(calls, allow_exec).0
     }
 
     fn tool_text(reply: &Value) -> String {
@@ -1471,6 +1555,150 @@ mod tests {
         assert!(USAGE.contains("ping"), "{USAGE}");
         assert!(USAGE.contains("audit\": false"), "{USAGE}");
         assert!(USAGE.contains("empty allow list"), "{USAGE}");
+    }
+
+    #[test]
+    fn ask_mode_text_is_human_bound_and_never_advertises_self_approval() {
+        let instructions = initialize_result()["instructions"]
+            .as_str()
+            .expect("initialize must carry instructions")
+            .to_string();
+        let usage = USAGE.to_string();
+        // The help is wrapped, so assertions run on the flattened text.
+        let flat_usage = usage.split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [&instructions, &flat_usage] {
+            // The human front end answers in the app; a tool caller must not be
+            // told to run the approval command itself.
+            assert!(text.contains("Approvals panel"), "{text}");
+            assert!(
+                !text.contains("srs approvals"),
+                "the MCP contract must not hand out the approval command: {text}"
+            );
+            // The denial vocabulary stays precise: policy_denied is the code,
+            // approval_denied only a reason.
+            assert!(text.contains("policy_denied"), "{text}");
+            assert!(text.contains("approval_denied"), "{text}");
+            assert!(!text.contains("code=approval_denied"), "{text}");
+            // Waiting on a person is a mistake guard and an audit trail.
+            assert!(text.contains("not a security sandbox"), "{text}");
+            // A host that treats a parked call as hung would break ask mode.
+            assert!(text.contains("approvalTimeoutSec"), "{text}");
+        }
+        assert!(flat_usage.contains("can block"), "{flat_usage}");
+    }
+
+    /// A scripted stand-in for the bridge: every accepted connection first sees
+    /// the greeting, then the client's request, whose id it echoes on each
+    /// scripted event. This is the only way to prove a `notice` reaches stderr
+    /// without a live approval (which would depend on the app).
+    fn fake_bridge(scripts: Vec<Vec<Value>>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener must bind");
+        let address = listener
+            .local_addr()
+            .expect("loopback address")
+            .to_string();
+        let handle = std::thread::spawn(move || {
+            for script in scripts {
+                let (mut stream, _) = listener.accept().expect("client must connect");
+                stream
+                    .write_all(
+                        b"{\"id\":\"\",\"event\":\"hello\",\"protocol\":1,\"app\":\"test\",\"transport\":\"tcp\"}\n",
+                    )
+                    .expect("hello must be written");
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("request must arrive");
+                let request: Value = serde_json::from_str(line.trim_end()).expect("request JSON");
+                for mut event in script {
+                    event["id"] = request["id"].clone();
+                    let mut encoded = serde_json::to_vec(&event).expect("event must encode");
+                    encoded.push(b'\n');
+                    stream.write_all(&encoded).expect("event must be written");
+                    stream.flush().expect("event must be flushed");
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        (address, handle)
+    }
+
+    #[test]
+    fn a_parked_approval_is_not_silent_on_stderr() {
+        let _env = env_guard();
+        let notice = json!({
+            "event": "notice",
+            "message": "Approval required: ssh.exec on Fixture is waiting as apr-1-1",
+        });
+        let (address, server) = fake_bridge(vec![
+            vec![
+                notice.clone(),
+                json!({ "event": "exit", "code": 0, "signal": null, "timedOut": false }),
+            ],
+            vec![
+                notice.clone(),
+                json!({
+                    "event": "task",
+                    "task": {
+                        "id": "task-1",
+                        "hostId": "conn-1",
+                        "host": "Fixture",
+                        "command": "echo ok",
+                        "status": "running",
+                        "startedAt": 1,
+                        "stdoutPath": "a",
+                        "stderrPath": "b",
+                        "logPath": "c"
+                    }
+                }),
+            ],
+            vec![
+                notice.clone(),
+                json!({
+                    "event": "result",
+                    "data": { "endpoint": "127.0.0.1:5000", "dest": "db:1", "forwardId": "fwd-1", "ttlSec": 600 },
+                }),
+                json!({ "event": "closed", "reason": "ttl" }),
+            ],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let (replies, diagnostics) = serve_calls_with_err(
+            &[
+                tool_call(1, "srs_ssh_exec", json!({ "host": "Fixture", "command": "echo ok" })),
+                tool_call(
+                    2,
+                    "srs_task_run",
+                    json!({ "host": "Fixture", "command": "echo ok" }),
+                ),
+                tool_call(
+                    3,
+                    "srs_net_open",
+                    json!({ "host": "Fixture", "dest": "db:1" }),
+                ),
+            ],
+            true,
+        );
+        server.join().expect("fake bridge thread must end");
+
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        for reply in &replies {
+            assert!(!tool_is_error(reply), "{reply}");
+        }
+        // One diagnostic line per parked call, prefixed so the host log shows
+        // where it came from. stdout carries protocol JSON only.
+        let lines: Vec<&str> = diagnostics.lines().collect();
+        assert_eq!(lines.len(), 3, "{diagnostics}");
+        for line in lines {
+            assert!(line.starts_with("srs-mcp: "), "{diagnostics}");
+            assert!(line.contains("Approval required"), "{diagnostics}");
+        }
+        assert!(
+            !replies.iter().any(|reply| reply.to_string().contains("Approval required")),
+            "the notice belongs on stderr, not inside a tool result: {replies:?}"
+        );
     }
 
     #[test]

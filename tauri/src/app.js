@@ -435,6 +435,7 @@
     setLang(l);
     applyI18n();
     if (App.transfer && App.transfer.onLocaleChanged) App.transfer.onLocaleChanged();
+    if (App.approvals && App.approvals.onLocaleChanged) App.approvals.onLocaleChanged();
     if (App.files && App.files.syncTargetChrome) App.files.syncTargetChrome();
     renderLangSeg();
     renderThemeButton();
@@ -647,6 +648,10 @@
       } catch { /* window API unavailable — stay full */ }
 
       App.monitor.start();
+
+      // M1b-4b: poll the bridge's pending approvals once a second. No-op when
+      // the bridge exposes no approvals API (older backend / browser harness).
+      if (App.approvals) App.approvals.start();
 
       // Restore the SSH workspace first. Only when no SSH session claims the
       // workspace do we open the local shell, so recovery cannot steal focus

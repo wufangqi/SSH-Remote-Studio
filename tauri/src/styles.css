@@ -572,6 +572,77 @@ kbd {
 #reconnect-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* ---------- Agent approvals (M1b-4b) ---------- */
+/* A slim bar above the workspace, so it never covers terminal input. The list
+   opens on an explicit click and stays in flow for the same reason. */
+.approvals-bar {
+  display: flex; align-items: center; gap: 8px; padding: 7px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  font-size: 12px;
+}
+.approvals-bar[hidden] { display: none; }
+.approvals-bar .ic { width: 14px; height: 14px; flex: 0 0 auto; color: var(--accent); }
+.approvals-bar[data-state="error"] {
+  color: var(--danger);
+  border-bottom-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+.approvals-bar[data-state="error"] .ic { color: var(--danger); }
+.approvals-label { font-weight: 600; white-space: nowrap; }
+.approvals-count {
+  min-width: 18px; text-align: center; padding: 1px 6px; border-radius: 10px;
+  background: var(--accent); color: var(--accent-fg);
+  font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+}
+.approvals-bar[data-state="error"] .approvals-count { background: var(--danger); color: var(--bg); }
+.approvals-hint {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--fg-muted);
+}
+.approvals-bar[data-state="error"] .approvals-hint { color: var(--danger); }
+
+.approvals-panel {
+  display: flex; flex-direction: column; gap: 8px;
+  max-height: 45vh; overflow: auto;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.approvals-panel[hidden] { display: none; }
+.approvals-list { display: flex; flex-direction: column; gap: 8px; }
+.approval-row {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg-soft);
+}
+.approval-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.approval-method {
+  flex: 0 0 auto; padding: 1px 6px; border-radius: 5px;
+  background: var(--accent-soft); color: var(--accent);
+  font-family: var(--mono); font-size: 11px;
+}
+.approval-host {
+  min-width: 0; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.approval-request { flex: 0 0 auto; color: var(--fg-muted); font-family: var(--mono); font-size: 10.5px; }
+.approval-time { flex: 0 0 auto; color: var(--fg-muted); font-family: var(--mono); font-size: 10.5px; }
+.approval-command {
+  display: block; overflow-x: auto; white-space: pre;
+  padding: 5px 8px; border: 1px solid var(--border-soft); border-radius: 6px;
+  background: var(--bg); color: var(--fg);
+  font-family: var(--mono); font-size: 11.5px;
+}
+.approval-meta {
+  display: flex; flex-wrap: wrap; gap: 4px 12px;
+  color: var(--fg-muted); font-family: var(--mono); font-size: 11px;
+}
+.approval-meta-item { min-width: 0; overflow-wrap: anywhere; }
+.approval-row-error { color: var(--danger); font-size: 11px; }
+.approval-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.approval-actions .ic { width: 13px; height: 13px; }
+
 .view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 
 /* ---------- Files ---------- */

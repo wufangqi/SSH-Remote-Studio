@@ -2,6 +2,7 @@ use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 
+use crate::approvals::{ApprovalDecision, PendingApproval};
 use crate::commands::{
     self, AppState, DownloadDir, ExecResult, SftpContent, SftpDownload, SftpEntry, SftpMetadata,
     SftpPathResult, SftpRemoveResult, SftpRenameResult, SftpUploadAbort, SftpUploadBegin,
@@ -988,6 +989,62 @@ pub fn credential_exists(name: String) -> Result<bool, AppError> {
     commands::credential_exists(&name).map_err(|message| AppError::new("credential", message))
 }
 
+// ---------------------------------------------------------------------------
+// Agent approvals (M1b-4b)
+// ---------------------------------------------------------------------------
+
+/// Resolve the same data directory the bridge/CLI use: the app data directory
+/// from `lib.rs` setup, honouring the `SRS_DATA_DIR` override.
+fn agent_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, AppError> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| AppError::new("internal", error.to_string()))?;
+    Ok(crate::agent::apply_data_dir_override(data_dir))
+}
+
+/// The approval files live outside the renderer's reach; failures are either a
+/// malformed/missing request (validation/not_found) or an I/O problem.
+fn approvals_error(message: String) -> AppError {
+    if let Some((code, detail)) = commands::split_coded_error(&message) {
+        match code {
+            commands::INVALID_INPUT_ERROR_CODE | "validation" => {
+                return AppError::new("validation", detail.to_string());
+            }
+            commands::NOT_FOUND_ERROR_CODE | "not_found" => {
+                return AppError::new("not_found", detail.to_string());
+            }
+            _ => {}
+        }
+    }
+    if message.contains("ENOENT") {
+        AppError::new("not_found", message)
+    } else {
+        AppError::new("internal", message)
+    }
+}
+
+/// Pending approvals the bridge wrote, oldest first. The bridge owns the
+/// request lifecycle: this never mutates a pending file.
+#[tauri::command]
+pub fn approvals_list(app: AppHandle) -> Result<Vec<PendingApproval>, AppError> {
+    let data_dir = agent_data_dir(&app)?;
+    crate::approvals::list_pending(&data_dir).map_err(approvals_error)
+}
+
+/// Write one decision. The pending file stays in place for the bridge to
+/// remove, and the decision is committed atomically.
+#[tauri::command]
+pub fn approvals_decide(
+    app: AppHandle,
+    id: String,
+    allow: bool,
+    reason: Option<String>,
+) -> Result<ApprovalDecision, AppError> {
+    let data_dir = agent_data_dir(&app)?;
+    crate::approvals::decide(&data_dir, &id, allow, reason.as_deref()).map_err(approvals_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1186,6 +1243,21 @@ mod tests {
         let prose = forward_error("something unexpected happened".into());
         assert_eq!(prose.code, commands::FORWARD_ERROR_CODE);
         assert_eq!(prose.message, "something unexpected happened");
+    }
+
+    #[test]
+    fn approval_errors_map_to_validation_and_not_found() {
+        let invalid =
+            approvals_error("EINVAL: Invalid approval id (expected the apr-… file name)".into());
+        assert_eq!(invalid.code, "validation");
+        assert!(!invalid.message.contains("EINVAL"));
+
+        let missing = approvals_error("ENOENT: Approval apr-1 is no longer pending".into());
+        assert_eq!(missing.code, "not_found");
+        assert!(!missing.message.contains("ENOENT"));
+
+        let io = approvals_error("Could not read approvals approvals/pending: denied".into());
+        assert_eq!(io.code, "internal");
     }
 
     #[test]

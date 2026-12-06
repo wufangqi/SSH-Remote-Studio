@@ -1,5 +1,6 @@
 mod api;
 pub mod agent;
+mod approvals;
 pub mod commands;
 mod contract;
 mod credential_store;
@@ -211,6 +212,8 @@ pub fn run() {
             api::credential_set,
             api::credential_delete,
             api::credential_exists,
+            api::approvals_list,
+            api::approvals_decide,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build SSH Remote Studio")
