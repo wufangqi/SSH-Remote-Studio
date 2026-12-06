@@ -81,7 +81,9 @@
     { "name": "tunnel_stop", "domain": "forward", "status": "implemented", "sensitiveInputs": [] },
     { "name": "credential_set", "domain": "credential", "status": "implemented", "sensitiveInputs": ["value"] },
     { "name": "credential_delete", "domain": "credential", "status": "implemented", "sensitiveInputs": [] },
-    { "name": "credential_exists", "domain": "credential", "status": "implemented", "sensitiveInputs": [] }
+    { "name": "credential_exists", "domain": "credential", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "approvals_list", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "approvals_decide", "domain": "agent", "status": "implemented", "sensitiveInputs": [] }
   ],
   "events": [
     { "name": "session:state", "status": "reserved" },

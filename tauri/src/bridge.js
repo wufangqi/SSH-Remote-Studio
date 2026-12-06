@@ -521,6 +521,17 @@
       clear: (cancelRunning) => invoke('transfer_clear', { cancelRunning: !!cancelRunning }),
     },
     exec: (id, command, opts = {}) => invoke('exec', { connectionId: id, command, timeoutMs: opts.timeoutMs, maxBytes: opts.maxBytes }),
+    // M1b-4b: the bridge/CLI owns the approval files; the renderer only lists
+    // what is pending and answers one. A decision never deletes the pending
+    // request — the bridge does that after it observes the decision.
+    approvals: {
+      list: () => invoke('approvals_list'),
+      decide: (id, allow, reason) => invoke('approvals_decide', {
+        id,
+        allow: !!allow,
+        reason: reason == null ? null : String(reason),
+      }),
+    },
     terminal: {
       open: openTerminal,
       write: (terminalId, data) => invoke('terminal_write', { terminalId, data }),

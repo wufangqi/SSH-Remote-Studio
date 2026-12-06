@@ -234,6 +234,8 @@ mod tests {
                 "credential_set",
                 "credential_delete",
                 "credential_exists",
+                "approvals_list",
+                "approvals_decide",
             ]
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));

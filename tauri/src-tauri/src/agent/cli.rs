@@ -19,6 +19,7 @@ use std::io::Write;
 
 use serde_json::{json, Value};
 
+use crate::agent::approvals;
 use crate::agent::client::{self, AgentClient};
 use crate::agent::protocol::{self, Event};
 
@@ -32,6 +33,9 @@ Usage:
   srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>]
   srs task status <task-id> [--json]
   srs task logs <task-id>
+  srs approvals list [--json]
+  srs approvals approve <id> [--by <label>]
+  srs approvals deny <id> [--reason <text>] [--by <label>]
   srs --version
 
 Options:
@@ -43,17 +47,29 @@ Options:
                         posix (default), cmd or powershell. A Windows remote
                         needs `--shell cmd` or `--shell powershell`.
   --json                Print the raw JSON result instead of a table.
+  --by <label>          Self-declared label recorded as the decision maker in
+                        the decision file (default cli). It is not verified.
+  --reason <text>       Why a pending request is denied (at most 4096 bytes).
 
 Environment:
   SRS_AGENT_ENDPOINT    agent/endpoint.json path, its data directory, or an
                         IP:port (127.0.0.1 only)
   SRS_AGENT_TOKEN       Token override (required with an IP:port endpoint)
   SRS_DATA_DIR          Data directory to probe for the endpoint descriptor
+                        and the approval queue
 
 Policy:
   The host app reads agent-policy.json from its data directory (next to
   config.json) on every request. mode \"read-only\" refuses ssh exec, net open
   and task run while hosts list, task status, task logs and ping stay available;
+  mode \"ask\" runs the same host/command/network rules and then parks an
+  allowed write request in agent/approvals/pending/ until a human answers it
+  (approvalTimeoutSec, default 300, then approval_timeout). `srs approvals`
+  reads and answers that queue without a running bridge; the app UI shows the
+  same files. An approval is a guard against mistakes and an audit trail, not a
+  security sandbox: the queue is plain files the local user can write, and the
+  decisions name who answered without verifying it. MCP/agent callers wait for
+  a person; they are never handed these approval commands.
   hosts/commands/network rules narrow what is allowed, and each decision is
   appended to logs/agent-audit.jsonl unless the policy sets \"audit\": false
   (the rules still apply, only the trail stops). An empty allow list means no
@@ -130,6 +146,45 @@ Windows path before srs sees it. Quote it or set MSYS2_ARG_CONV_EXCL='*' when
 passing --cwd, or invoke srs from cmd/PowerShell.
 ";
 
+const APPROVALS_HELP: &str = "\
+srs approvals list [--json]
+srs approvals approve <id> [--by <label>]
+srs approvals deny <id> [--reason <text>] [--by <label>]
+
+Reads and answers the approval queue of agent-policy.json mode \"ask\":
+
+  <data dir>/agent/approvals/pending/<id>.json     a request waiting for you
+  <data dir>/agent/approvals/decisions/<id>.json   your answer
+
+Nothing here needs the bridge to be running: the queue is a pair of
+directories, so `srs approvals` works while the app or srsd is down, and the
+app window shows the same requests. The bridge (not this command) deletes a
+pending request once it has read the decision; a repeated approve/deny is
+therefore safe while the request is still pending, and fails once it is gone.
+
+`list` prints id, method, host, a one-line command summary and the creation
+time; `--json` prints the complete pending documents. `approve` allows the
+waiting request, `deny` refuses it (an optional --reason is shown to the agent
+and kept in the decision, at most 4096 bytes). --by labels who decided (default
+cli; the app writes ui). The label is self-declared: it is recorded for the
+audit trail, not verified. An answer is written through a temporary file and
+renamed into place, so the bridge never reads half a decision.
+
+This command is the human front end for the queue, and it is not a security
+boundary: the pending and decision files are plain, user-writable files, so
+anything that can act as this user can answer a request (or rewrite the
+policy). Approving is a guard against mistakes and an audit trail; it does not
+turn an MCP/agent caller into an approved identity, and those callers are
+expected to wait for a person rather than run this command themselves.
+
+Timeout: the bridge refuses an unanswered request after the policy's
+approvalTimeoutSec (default 300 seconds) with the approval_timeout error.
+
+Data directory: SRS_DATA_DIR, otherwise the directory named by
+SRS_AGENT_ENDPOINT (its data directory or the agent/endpoint.json file), and
+otherwise the platform default the app uses.
+";
+
 /// Run one CLI invocation. `out`/`err` receive exactly what the process would
 /// write to stdout/stderr; the returned value is the process exit code.
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
@@ -151,6 +206,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<
         "ssh" => ssh(&args[1..], out, err),
         "net" => net(&args[1..], out, err),
         "task" => task(&args[1..], out, err),
+        "approvals" => approvals(&args[1..], out),
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }
 }
@@ -477,6 +533,290 @@ fn task_logs(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
     }
 }
 
+fn approvals(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
+    // `srs approvals --help` (and `-h`) asks about the group, not a subcommand.
+    if wants_help(args) {
+        emit(out, APPROVALS_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    let Some(sub) = args.first() else {
+        return Err(
+            "usage: srs approvals list [--json] | approve <id> | deny <id> [--reason <text>]"
+                .into(),
+        );
+    };
+    match sub.as_str() {
+        "list" => approvals_list(&args[1..], out),
+        "approve" => approvals_decide(&args[1..], true, out),
+        "deny" => approvals_decide(&args[1..], false, out),
+        other => Err(format!(
+            "unknown command `approvals {other}`; expected `approvals list`, `approvals approve <id>` or `approvals deny <id>`"
+        )),
+    }
+}
+
+/// The queue is a pair of directories, so listing never needs the bridge (or its
+/// token): it works while the app is down, which is exactly when a waiting
+/// agent needs an answer.
+fn approvals_list(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
+    if wants_help(args) {
+        emit(out, APPROVALS_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    let flags = parse_flags(args, &[], &["json"])?;
+    if !flags.rest.is_empty() {
+        return Err("usage: srs approvals list [--json]".into());
+    }
+    let queue = approvals::Queue::new(approvals::resolve_data_dir()?);
+    let pending = queue.list()?;
+    if flags.switch("json") {
+        emit_line(
+            out,
+            &serde_json::to_string_pretty(&pending)
+                .map_err(|error| format!("could not encode the approval list: {error}"))?,
+        )?;
+        return Ok(0);
+    }
+    if pending.is_empty() {
+        emit_line(
+            out,
+            &format!("No pending approvals in {}", queue.pending_dir().display()),
+        )?;
+        return Ok(0);
+    }
+    emit_line(out, "ID\tMETHOD\tHOST\tREQUEST\tCWD\tTTL\tCREATED")?;
+    for item in &pending {
+        let host = clean(item.host.trim());
+        let host = if host.is_empty() { "-".to_string() } else { host };
+        let cwd = item
+            .cwd
+            .as_deref()
+            .map(summarise)
+            .unwrap_or_else(|| "-".to_string());
+        let ttl = item
+            .ttl_sec
+            .map(|seconds| format!("{seconds}s"))
+            .unwrap_or_else(|| "-".to_string());
+        emit_line(
+            out,
+            &format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                item.id,
+                clean(&item.method),
+                host,
+                request_summary(item),
+                cwd,
+                ttl,
+                format_timestamp(item.created_at)
+            ),
+        )?;
+    }
+    Ok(0)
+}
+
+fn approvals_decide(args: &[String], allow: bool, out: &mut dyn Write) -> Result<u8, String> {
+    if wants_help(args) {
+        emit(out, APPROVALS_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    let usage = if allow {
+        "usage: srs approvals approve <id> [--by <label>]"
+    } else {
+        "usage: srs approvals deny <id> [--reason <text>] [--by <label>]"
+    };
+    // `--reason` is a denial argument; `approve --reason` is a typo worth
+    // refusing instead of silently ignoring the text.
+    let options: &[&str] = if allow { &["by"] } else { &["by", "reason"] };
+    let flags = parse_flags(args, options, &[])?;
+    let id = match flags.rest.as_slice() {
+        [id] => id.trim().to_string(),
+        [] => return Err(format!("missing approval id; {usage}")),
+        _ => return Err(format!("expected exactly one approval id; {usage}")),
+    };
+    if !approvals::is_safe_id(&id) {
+        return Err(format!(
+            "invalid approval id `{id}`: expected the apr-… file name of a pending request"
+        ));
+    }
+    let by = flags
+        .value("by")
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or(approvals::DECIDED_BY_CLI);
+    // The bridge reads a decision only while it stays small (8 KiB), so a
+    // reason past the shared budget would be written and then ignored — the
+    // request would time out with the real cause hidden. Refuse it up front.
+    let reason = checked_reason(flags.value("reason"))?;
+    let queue = approvals::Queue::new(approvals::resolve_data_dir()?);
+    let decision = queue.decide(&id, allow, reason, by)?;
+    let mut line = format!("{} {}", if allow { "approved" } else { "denied" }, id);
+    if let Some(reason) = decision.reason.as_deref() {
+        line.push_str(&format!(": {reason}"));
+    }
+    emit_line(out, &line)?;
+    Ok(0)
+}
+
+/// Bound of a denial reason in the shared decision format (bytes, before JSON
+/// escaping). It is the bridge's own constant: the bridge reads a whole
+/// decision only up to 8 KiB, so this is where a reason stops being readable
+/// instead of merely long.
+const MAX_REASON_BYTES: usize = approvals::MAX_REASON_BYTES;
+
+/// Validate `--reason` against the shared decision budget.
+fn checked_reason(raw: Option<&str>) -> Result<Option<&str>, String> {
+    let Some(reason) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if reason.len() > MAX_REASON_BYTES {
+        return Err(format!(
+            "--reason is {} bytes; a decision accepts at most {MAX_REASON_BYTES} bytes",
+            reason.len()
+        ));
+    }
+    // JSON escaping can grow a character (`"` and `\` double, other control
+    // characters expand sixfold). Keeping the escaped form inside the same
+    // budget keeps the decision document under the 8 KiB the bridge reads.
+    let escaped = serde_json::to_string(reason)
+        .map(|text| text.len().saturating_sub(2))
+        .unwrap_or(reason.len());
+    if escaped > MAX_REASON_BYTES {
+        return Err(format!(
+            "--reason needs {escaped} bytes once JSON-escaped; a decision accepts at most {MAX_REASON_BYTES} bytes (remove quotes, backslashes or control characters)"
+        ));
+    }
+    Ok(Some(reason))
+}
+
+/// What a pending request would do, on one bounded table line.
+fn request_summary(item: &approvals::PendingApproval) -> String {
+    if let Some(command) = item.command.as_deref() {
+        return summarise(command);
+    }
+    if let Some(dest) = item.dest.as_deref() {
+        return format!("connect {}", clean(dest));
+    }
+    "-".to_string()
+}
+
+/// Strip terminal control material from text a request wrote: ANSI escape
+/// sequences (CSI `ESC [ …`, OSC `ESC ] …`) and every other control character.
+/// A pending document is user-writable, so a command such as
+/// `echo -e "\e[2J"` must not clear the reader's screen or forge table rows.
+/// Tab/newline/carriage return collapse to a space instead of vanishing, so
+/// words on either side do not fuse.
+fn clean(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\u{1b}' {
+            match chars.peek() {
+                // CSI: parameters/intermediates up to a final byte 0x40..=0x7e.
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: text up to BEL or ST (ESC \).
+                Some(']') => {
+                    chars.next();
+                    let mut previous = '\0';
+                    for next in chars.by_ref() {
+                        if next == '\u{7}' || (previous == '\u{1b}' && next == '\\') {
+                            break;
+                        }
+                        previous = next;
+                    }
+                }
+                // Any other escape introduces a two-character sequence.
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if character.is_control() {
+            if matches!(character, '\n' | '\r' | '\t') {
+                cleaned.push(' ');
+            }
+            continue;
+        }
+        cleaned.push(character);
+    }
+    cleaned
+}
+
+/// Collapse whitespace (a command may be several lines) and bound the width so
+/// one request cannot push the table apart.
+fn summarise(text: &str) -> String {
+    let text = clean(text);
+    let mut summary = String::with_capacity(text.len().min(80));
+    let mut width = 0usize;
+    let mut last_was_space = false;
+    for character in text.chars() {
+        let character = if character.is_whitespace() { ' ' } else { character };
+        if character == ' ' {
+            if last_was_space || summary.is_empty() {
+                continue;
+            }
+            last_was_space = true;
+        } else {
+            last_was_space = false;
+        }
+        if width >= 80 {
+            summary.push_str("...");
+            break;
+        }
+        width += 1;
+        summary.push(character);
+    }
+    let summary = summary.trim_end().to_string();
+    if summary.is_empty() {
+        "-".to_string()
+    } else {
+        summary
+    }
+}
+
+/// Unix milliseconds as `YYYY-MM-DD HH:MM:SSZ` without pulling in a date crate.
+/// The queue only needs a readable stamp; anything timezone- or locale-aware is
+/// the UI's job.
+fn format_timestamp(millis: u64) -> String {
+    let seconds = (millis / 1000) as i64;
+    let days = seconds.div_euclid(86_400);
+    let second_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
+        second_of_day / 3600,
+        (second_of_day % 3600) / 60,
+        second_of_day % 60
+    )
+}
+
+/// Days since 1970-01-01 → (year, month, day), Howard Hinnant's `civil_from_days`.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097; // [0, 146096]
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 // -------------------------------------------------------------------- output
 
 fn emit(writer: &mut dyn Write, bytes: &[u8]) -> Result<(), String> {
@@ -625,4 +965,208 @@ fn parse_duration(raw: &str) -> Result<u64, String> {
         return Err("--ttl must be greater than zero".into());
     }
     Ok(value.saturating_mul(multiplier))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tests::{env_guard, EnvGuard};
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    /// A scratch directory inside the cargo target directory: restricted
+    /// Windows sandboxes can point `std::env::temp_dir()` at an admin-only
+    /// SystemTemp, while the target directory is always writable.
+    fn test_dir(label: &str) -> std::path::PathBuf {
+        let base = match std::env::var_os("CARGO_TARGET_DIR") {
+            Some(dir) => {
+                let dir = std::path::PathBuf::from(dir);
+                if dir.is_absolute() {
+                    dir
+                } else {
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)
+                }
+            }
+            None => std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target"),
+        }
+        .join("srs-cli-tests");
+        let dir = base.join(format!(
+            "{label}-{}-{}",
+            std::process::id(),
+            crate::agent::tasks::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        dir
+    }
+
+    #[test]
+    fn timestamps_are_utc_iso_8601() {
+        assert_eq!(format_timestamp(0), "1970-01-01 00:00:00Z");
+        assert_eq!(format_timestamp(1_000_000_000_000), "2001-09-09 01:46:40Z");
+        assert_eq!(format_timestamp(1_700_000_000_000), "2023-11-14 22:13:20Z");
+        // A leap day is the one date an off-by-one days conversion breaks on.
+        assert_eq!(format_timestamp(1_709_164_800_000), "2024-02-29 00:00:00Z");
+    }
+
+    #[test]
+    fn command_summaries_stay_on_one_bounded_line() {
+        assert_eq!(summarise("  echo   ok  "), "echo ok");
+        assert_eq!(summarise("line one\nline two\tthree"), "line one line two three");
+        assert_eq!(summarise("   "), "-");
+        let long = "x".repeat(200);
+        let summary = summarise(&long);
+        assert_eq!(summary.len(), 83, "{summary}");
+        assert!(summary.ends_with("..."), "{summary}");
+        // Multi-byte characters count as one column, not one byte.
+        let wide = "命".repeat(100);
+        let summary = summarise(&wide);
+        assert_eq!(summary.chars().count(), 83, "{summary}");
+    }
+
+    #[test]
+    fn a_net_open_request_is_summarised_by_its_destination() {
+        let item = approvals::PendingApproval {
+            id: "apr-1-1".into(),
+            method: "net.open".into(),
+            request_id: "srs-1".into(),
+            host_id: "conn-1".into(),
+            host: "Prod".into(),
+            command: None,
+            cwd: None,
+            dest: Some("db.internal:5432".into()),
+            ttl_sec: Some(600),
+            created_at: 1,
+        };
+        assert_eq!(request_summary(&item), "connect db.internal:5432");
+    }
+
+    #[test]
+    fn summaries_drop_ansi_sequences_and_control_characters() {
+        // A pending document is user-writable; its command must not be able to
+        // move the cursor, clear the screen or forge table rows.
+        assert_eq!(clean("\u{1b}[31mred\u{1b}[0m"), "red");
+        assert_eq!(clean("\u{1b}]0;title\u{7}done"), "done");
+        assert_eq!(clean("a\u{7}b\u{0}c"), "abc");
+        assert_eq!(clean("one\ntwo\rthree\tfour"), "one two three four");
+        assert_eq!(summarise("\u{1b}[2Jecho \u{1b}[1mok\u{1b}[0m"), "echo ok");
+        // Escape sequences do not eat the text that follows them.
+        assert_eq!(clean("ls \u{1b}[1;31m-l"), "ls -l");
+    }
+
+    #[test]
+    fn approval_help_keeps_the_human_commands_and_names_the_boundary() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["approvals", "--help"]), &mut out, &mut err)
+            .expect("group-level help must be reachable");
+        assert_eq!(code, 0);
+        let help = String::from_utf8(out).expect("help output must be UTF-8");
+        // Help is wrapped, so assertions run on the flattened text.
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("srs approvals list"), "{help}");
+        assert!(help.contains("srs approvals approve <id>"), "{help}");
+        assert!(help.contains("srs approvals deny <id>"), "{help}");
+        // The human front end is documented as a guard, not a security line…
+        assert!(flat.contains("not a security boundary"), "{help}");
+        // …and the label it writes is never presented as verified.
+        assert!(flat.contains("self-declared"), "{help}");
+        assert!(flat.contains("4096 bytes"), "{help}");
+
+        // `srs --help` carries the same boundary next to the same commands.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(&args(&["--help"]), &mut out, &mut err).expect("help");
+        let usage = String::from_utf8(out).expect("usage must be UTF-8");
+        let flat = usage.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(usage.contains("srs approvals approve <id>"), "{usage}");
+        assert!(flat.contains("not a security sandbox"), "{usage}");
+        assert!(flat.contains("not verified"), "{usage}");
+    }
+
+    #[test]
+    fn approval_reasons_are_bounded_by_bytes_before_anything_is_written() {
+        // The budget is bytes, so a wide multi-byte reason is refused even
+        // though it is shorter than 4096 characters. No data directory is set:
+        // validation must happen before any file lookup.
+        let _env = env_guard();
+        let too_long = "x".repeat(4097);
+        let wide = "命".repeat(2048);
+        let escape_heavy = "\"".repeat(4096);
+        for (reason, needle) in [
+            (too_long.as_str(), "at most 4096 bytes"),
+            (wide.as_str(), "at most 4096 bytes"),
+            // 4096 quotes need 8192 bytes once escaped, which the decision
+            // reader (8 KiB) would never see.
+            (escape_heavy.as_str(), "JSON-escaped"),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let error = run(
+                &args(&["approvals", "deny", "apr-1-1", "--reason", reason]),
+                &mut out,
+                &mut err,
+            )
+            .expect_err("an oversized reason must be refused");
+            assert!(error.contains(needle), "{}: {error}", reason.len());
+            assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
+        }
+        // Exactly at the budget is accepted (nothing is written here because no
+        // pending directory exists; the call reports the missing request).
+        let at_budget = "x".repeat(4096);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(
+            &args(&["approvals", "deny", "apr-1-1", "--reason", at_budget.as_str()]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("no pending request is staged here");
+        assert!(!error.contains("--reason"), "{error}");
+    }
+
+    #[test]
+    fn approval_list_cleans_the_command_and_shows_cwd_and_ttl() {
+        use std::fs;
+
+        let _env = env_guard();
+        let dir = test_dir("approvals-list");
+        let _data_dir = EnvGuard::set("SRS_DATA_DIR", dir.to_str().expect("UTF-8"));
+        let queue = approvals::Queue::new(&dir);
+        let pending = queue
+            .create(approvals::PendingDraft {
+                method: "ssh.exec".into(),
+                request_id: "srs-9".into(),
+                host_id: "conn-prod".into(),
+                host: "Prod\u{1b}[0m".into(),
+                command: Some("echo \u{1b}[31mred\u{1b}[0m \u{7}done".into()),
+                cwd: Some("/srv/app".into()),
+                dest: None,
+                ttl_sec: Some(600),
+            })
+            .expect("pending request");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["approvals", "list"]), &mut out, &mut err)
+            .expect("approvals list must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let table = String::from_utf8(out).expect("table must be UTF-8");
+        assert!(
+            table.contains("ID\tMETHOD\tHOST\tREQUEST\tCWD\tTTL\tCREATED"),
+            "{table}"
+        );
+        assert!(table.contains(&pending.id), "{table}");
+        // The command arrives cleaned: no escape byte, no BEL, no fused words.
+        assert!(!table.contains('\u{1b}'), "{table:?}");
+        assert!(!table.contains('\u{7}'), "{table:?}");
+        assert!(table.contains("echo red done"), "{table:?}");
+        assert!(table.contains("/srv/app"), "{table}");
+        assert!(table.contains("600s"), "{table}");
+        assert!(table.contains("Prod"), "{table}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

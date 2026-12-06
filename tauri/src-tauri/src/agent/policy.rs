@@ -10,6 +10,7 @@
 //!   "hosts": { "allow": [], "deny": [] },
 //!   "commands": { "allowContains": [], "denyContains": [] },
 //!   "network": { "allowDestinations": [], "maxTtlSec": 3600 },
+//!   "approvalTimeoutSec": 300,
 //!   "audit": true
 //! }
 //! ```
@@ -28,6 +29,15 @@
 //!   through with rules nobody can see.
 //! * `mode: "read-only"` keeps `hosts.list`, `task.status`, `task.logs` and
 //!   `ping` available and refuses `ssh.exec`, `net.open` and `task.run`.
+//! * `mode: "ask"` runs the host/command/network rules first and then parks the
+//!   request in the approval queue ([`super::approvals`]) instead of running it:
+//!   a person answers it in the app's Approvals panel (the `srs approvals`
+//!   commands write the same decision file), and an unanswered request is
+//!   refused with `approval_timeout` after `approvalTimeoutSec` (default 300,
+//!   accepted range 1..=[`MAX_APPROVAL_TIMEOUT_SEC`] — a longer wait is refused
+//!   at load time). A static denial never becomes an approval — the rules run
+//!   first, so a `commands.denyContains` match is refused as before.
+//!   `hosts.list`, `task.status`, `task.logs` and `ping` never ask.
 //!
 //! This is an advisory guard against mistakes an agent makes on the user's
 //! behalf — an accidental `rm -rf`, a wrong host, an open-ended forward. It is
@@ -35,6 +45,14 @@
 //! command text instead of arguing about a parsed command line, and a command
 //! the policy allows may still do something the user did not intend. Real
 //! isolation has to happen on the remote host.
+//!
+//! `mode: "ask"` is not a security boundary either. The decision file lives in
+//! the user's data directory, and every process that runs as that user — the
+//! app, `srs`, `srs-mcp`, the agent itself, any other program — can write one.
+//! It is a human-in-the-loop speed bump: a request waits until someone looks at
+//! it, and the audit trail records that it waited, who (supposedly) answered
+//! and how it ended. The recorded `decidedBy` is self-reported and
+//! unauthenticated; see [`AuditEntry::decided_by`].
 //!
 //! Every decision is appended to `<data dir>/logs/agent-audit.jsonl` as one JSON
 //! object per line while `audit` stays `true`. `"audit": false` stops the
@@ -62,6 +80,8 @@ pub const AUDIT_FILE: &str = "agent-audit.jsonl";
 /// message.
 pub const CODE_POLICY_DENIED: &str = "policy_denied";
 pub const CODE_POLICY_ERROR: &str = "policy_error";
+/// `mode: "ask"` ran out of time before a human answered.
+pub const CODE_APPROVAL_TIMEOUT: &str = "approval_timeout";
 
 /// Machine-readable reasons. They are also the audit `reason` values, so a log
 /// reader and a client see the same words.
@@ -79,12 +99,38 @@ pub const REASON_LISTED: &str = "listed";
 pub const REASON_COMPLETED: &str = "completed";
 pub const REASON_CLIENT_DISCONNECTED: &str = "client_disconnected";
 pub const REASON_OUTPUT_LIMIT: &str = "output_limit";
+/// `mode: "ask"` lifecycle. These are audit `reason` values; the denial the
+/// client sees is `approval_denied` (policy_denied) or `approval_timeout`.
+pub const REASON_APPROVAL_REQUESTED: &str = "approval_requested";
+pub const REASON_APPROVAL_GRANTED: &str = "approval_granted";
+pub const REASON_APPROVAL_DENIED: &str = "approval_denied";
+pub const REASON_APPROVAL_TIMEOUT: &str = "approval_timeout";
+/// The client that asked disconnected while its request was still parked: the
+/// wait was cancelled, nothing ran, and the pending file is gone.
+pub const REASON_APPROVAL_CANCELLED: &str = "approval_cancelled";
+/// A request (or a decision) a previous host left behind, removed on the next
+/// start because no live waiter can execute it. It is neither a denial nor an
+/// expiry: nobody decided while the request was still live.
+pub const REASON_APPROVAL_ABANDONED: &str = "approval_abandoned";
 
 /// Forward lifetime used when the caller names no TTL and the policy sets no
 /// `network.maxTtlSec`. The default lives here, on the side that enforces the
 /// rules, so every front end (`srs`, `srs-mcp`) gets the same answer and a
 /// policy cap can replace it without a client sending a number of its own.
 pub const DEFAULT_NET_TTL_SEC: u64 = 600;
+
+/// How long `mode: "ask"` waits for an answer when the policy names no
+/// `approvalTimeoutSec`. The default lives on the side that enforces it, so
+/// every front end sees the same deadline.
+pub const DEFAULT_APPROVAL_TIMEOUT_SEC: u64 = 300;
+
+/// Longest accepted `approvalTimeoutSec` (24 hours).
+///
+/// The wait holds a connection and a parked request, so an unbounded value would
+/// keep both alive for as long as the process runs. A policy that asks for more
+/// fails to load instead of being clamped: silently shortening a deadline the
+/// user wrote would be its own surprise.
+pub const MAX_APPROVAL_TIMEOUT_SEC: u64 = 86_400;
 
 /// `mode` of the policy document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +140,9 @@ pub enum Mode {
     Allow,
     /// Only read-only methods; the three write methods are refused.
     ReadOnly,
+    /// Write methods run only after a human approved them; the static rules
+    /// still run first.
+    Ask,
 }
 
 /// A refused request. The code is what the client sees, the reason is the
@@ -109,6 +158,15 @@ impl Denial {
     fn denied(reason: &'static str, message: String) -> Self {
         Self {
             code: CODE_POLICY_DENIED,
+            reason,
+            message,
+        }
+    }
+
+    /// A refusal whose code is not `policy_denied` (`approval_timeout`).
+    pub fn new(code: &'static str, reason: &'static str, message: String) -> Self {
+        Self {
+            code,
             reason,
             message,
         }
@@ -168,6 +226,8 @@ pub struct Policy {
     /// Canonical `host:port` strings.
     network_allow: Vec<String>,
     max_ttl_sec: Option<u64>,
+    /// How long `mode: "ask"` waits for a decision.
+    approval_timeout_sec: u64,
     audit: bool,
 }
 
@@ -182,6 +242,7 @@ impl Default for Policy {
             commands_deny: Vec::new(),
             network_allow: Vec::new(),
             max_ttl_sec: None,
+            approval_timeout_sec: DEFAULT_APPROVAL_TIMEOUT_SEC,
             audit: true,
         }
     }
@@ -216,6 +277,18 @@ impl Policy {
 
     pub fn audit_enabled(&self) -> bool {
         self.audit
+    }
+
+    /// How long `mode: "ask"` waits for a decision before refusing.
+    pub fn approval_timeout_sec(&self) -> u64 {
+        self.approval_timeout_sec
+    }
+
+    /// True when `method` changes a remote host and the mode parks it in the
+    /// approval queue. The read-only methods, `ping` and unknown methods never
+    /// ask.
+    pub fn requires_approval(&self, method: &str) -> bool {
+        self.mode == Mode::Ask && Self::is_write_method(method)
     }
 
     /// Methods that change a remote host; refused wholesale in read-only mode.
@@ -366,6 +439,8 @@ struct PolicyFile {
     hosts: HostsFile,
     commands: CommandsFile,
     network: NetworkFile,
+    /// `mode: "ask"` deadline. `None` keeps the default.
+    approval_timeout_sec: Option<u64>,
     audit: bool,
 }
 
@@ -376,6 +451,7 @@ impl Default for PolicyFile {
             hosts: HostsFile::default(),
             commands: CommandsFile::default(),
             network: NetworkFile::default(),
+            approval_timeout_sec: None,
             audit: true,
         }
     }
@@ -419,10 +495,11 @@ fn parse_policy(text: &str, path: &Path) -> Result<Policy, PolicyError> {
     let mode = match file.mode.trim().to_ascii_lowercase().as_str() {
         "allow" => Mode::Allow,
         "read-only" => Mode::ReadOnly,
+        "ask" => Mode::Ask,
         other => {
             return Err(PolicyError::new(
                 path,
-                format!("mode `{other}` must be \"allow\" or \"read-only\""),
+                format!("mode `{other}` must be \"allow\", \"read-only\" or \"ask\""),
             ))
         }
     };
@@ -458,6 +535,26 @@ fn parse_policy(text: &str, path: &Path) -> Result<Policy, PolicyError> {
         }
         other => other,
     };
+    // `0` is not "wait forever" here: it would refuse every request the moment
+    // it is parked, which reads as a broken queue rather than a decision. An
+    // enormous value is refused for the opposite reason: it would park the
+    // request, and hold its connection, for as long as the process lives.
+    let approval_timeout_sec = match file.approval_timeout_sec {
+        Some(0) => {
+            return Err(PolicyError::new(
+                path,
+                format!("approvalTimeoutSec must be greater than 0; remove the key (default {DEFAULT_APPROVAL_TIMEOUT_SEC}s) instead of setting 0"),
+            ))
+        }
+        Some(seconds) if seconds > MAX_APPROVAL_TIMEOUT_SEC => {
+            return Err(PolicyError::new(
+                path,
+                format!("approvalTimeoutSec must not exceed {MAX_APPROVAL_TIMEOUT_SEC} (24 hours), got {seconds}; a longer wait would keep the request and its connection parked for the life of the process"),
+            ))
+        }
+        Some(seconds) => seconds,
+        None => DEFAULT_APPROVAL_TIMEOUT_SEC,
+    };
     Ok(Policy {
         mode,
         hosts_allow,
@@ -466,6 +563,7 @@ fn parse_policy(text: &str, path: &Path) -> Result<Policy, PolicyError> {
         commands_deny,
         network_allow,
         max_ttl_sec,
+        approval_timeout_sec,
         audit: file.audit,
     })
 }
@@ -538,6 +636,20 @@ pub struct AuditEntry {
     /// Hex SHA-256 of the command bytes. The command itself is never logged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_sha256: Option<String>,
+    /// Approval id of a `mode: "ask"` decision, so the approval lines
+    /// (requested/granted/denied/timeout/cancelled/abandoned) and the pending
+    /// file can be paired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    /// Who wrote the approval decision, as the decision file reports it.
+    ///
+    /// This is **self-reported and unauthenticated**: the label is whatever the
+    /// writer put into `decidedBy`, every writer runs as the same user, and
+    /// nothing checks it against an identity. It is recorded so the trail can
+    /// say what was claimed — not as evidence of who answered. A missing or
+    /// unusable label is recorded as `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
     /// Remote directory a `task.run` command was prefixed with. Two runs of the
     /// same command text after `cd` into different directories must stay
     /// distinguishable in the trail; the path is not a secret.
@@ -564,6 +676,8 @@ impl AuditEntry {
             ttl_sec: None,
             command_len: None,
             command_sha256: None,
+            approval_id: None,
+            decided_by: None,
             cwd: None,
             exit_code: None,
             timed_out: None,
@@ -585,6 +699,8 @@ impl AuditEntry {
             ttl_sec: None,
             command_len: None,
             command_sha256: None,
+            approval_id: None,
+            decided_by: None,
             cwd: of.cwd.clone(),
             exit_code: None,
             timed_out: None,
@@ -632,6 +748,53 @@ impl AuditEntry {
 
     pub fn with_reason(mut self, reason: &str) -> Self {
         self.reason = reason.to_string();
+        self
+    }
+
+    /// Correlates a line with the pending approval file it belongs to.
+    pub fn with_approval(mut self, approval_id: &str) -> Self {
+        let approval_id = approval_id.trim();
+        if !approval_id.is_empty() {
+            self.approval_id = Some(approval_id.to_string());
+        }
+        self
+    }
+
+    /// `approval` for the four `mode: "ask"` lines. They are neither the
+    /// admission nor the completion of a command, and keeping them apart lets a
+    /// reader pair each request with its command lines by `id`.
+    pub fn with_phase(mut self, phase: &'static str) -> Self {
+        self.phase = phase;
+        self
+    }
+
+    /// `pending` while a request waits; `allow`/`deny` otherwise.
+    pub fn with_decision(mut self, decision: &'static str) -> Self {
+        self.decision = decision;
+        self
+    }
+
+    /// Records who the decision file says answered an `mode: "ask"` request.
+    ///
+    /// The value is a **self-report** read out of the decision document: it is
+    /// not authenticated and any same-user process can write any label, so the
+    /// trail must not present it as proof of identity. Control characters are
+    /// dropped and the label is capped so one file cannot bloat the log; a
+    /// missing or empty label becomes `unknown`.
+    pub fn with_decided_by(mut self, decided_by: Option<&str>) -> Self {
+        let label: String = decided_by
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(64)
+            .collect();
+        let label = label.trim();
+        self.decided_by = Some(if label.is_empty() {
+            "unknown".to_string()
+        } else {
+            label.to_string()
+        });
         self
     }
 
@@ -821,7 +984,7 @@ mod tests {
             "",
             "{",
             "not json",
-            r#"{"mode": "ask"}"#,
+            r#"{"mode": "asky"}"#,
             r#"{"hosts": {"allow": [""]}}"#,
             r#"{"commands": {"denyContains": ["  "]}}"#,
             r#"{"network": {"allowDestinations": ["db"]}}"#,
@@ -935,6 +1098,147 @@ mod tests {
     }
 
     #[test]
+    fn ask_mode_parks_only_the_write_methods_and_defaults_its_timeout() {
+        let dir = test_dir("ask");
+        write_policy(&dir, r#"{"mode": "ask"}"#);
+        let policy = Policy::load(&dir).expect("policy must load");
+        assert_eq!(policy.mode(), Mode::Ask);
+        assert_eq!(
+            policy.approval_timeout_sec(),
+            DEFAULT_APPROVAL_TIMEOUT_SEC,
+            "an omitted approvalTimeoutSec must use the documented default"
+        );
+        for method in [
+            protocol::METHOD_SSH_EXEC,
+            protocol::METHOD_NET_OPEN,
+            protocol::METHOD_TASK_RUN,
+        ] {
+            assert!(policy.requires_approval(method), "{method} must ask");
+            // Ask mode is not a refusal by itself: the static checks and the
+            // queue decide, so `check_method` lets the request through.
+            assert!(policy.check_method(method).is_ok(), "{method}");
+        }
+        for method in [
+            protocol::METHOD_HOSTS_LIST,
+            protocol::METHOD_TASK_STATUS,
+            protocol::METHOD_TASK_LOGS,
+            protocol::METHOD_PING,
+            "unknown.method",
+        ] {
+            assert!(!policy.requires_approval(method), "{method} must not ask");
+            assert!(policy.check_method(method).is_ok(), "{method}");
+        }
+
+        // A named timeout is honoured; the read-only and allow modes never ask.
+        write_policy(&dir, r#"{"mode": "ask", "approvalTimeoutSec": 45}"#);
+        assert_eq!(Policy::load(&dir).expect("policy").approval_timeout_sec(), 45);
+        write_policy(&dir, r#"{"mode": "read-only"}"#);
+        assert!(!Policy::load(&dir)
+            .expect("policy")
+            .requires_approval(protocol::METHOD_SSH_EXEC));
+        write_policy(&dir, r#"{"mode": "allow"}"#);
+        assert!(!Policy::load(&dir)
+            .expect("policy")
+            .requires_approval(protocol::METHOD_SSH_EXEC));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_zero_or_invalid_approval_timeout_is_a_parse_error() {
+        let dir = test_dir("approval-timeout");
+        for text in [
+            r#"{"mode": "ask", "approvalTimeoutSec": 0}"#,
+            r#"{"mode": "ask", "approvalTimeoutSec": -1}"#,
+            r#"{"mode": "ask", "approvalTimeoutSec": "300"}"#,
+        ] {
+            write_policy(&dir, text);
+            let error = Policy::load(&dir).expect_err("an unusable timeout must fail closed");
+            assert!(
+                error.message().contains("approvalTimeoutSec")
+                    || error.message().contains("unknown keys are refused"),
+                "unexpected message for {text:?}: {}",
+                error.message()
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_approval_timeout_above_the_cap_is_a_parse_error() {
+        let dir = test_dir("approval-timeout-cap");
+        // The cap itself is valid.
+        write_policy(
+            &dir,
+            &format!(r#"{{"mode": "ask", "approvalTimeoutSec": {MAX_APPROVAL_TIMEOUT_SEC}}}"#),
+        );
+        assert_eq!(
+            Policy::load(&dir)
+                .expect("the documented cap must load")
+                .approval_timeout_sec(),
+            MAX_APPROVAL_TIMEOUT_SEC
+        );
+        // One second past it, and an absurd value, fail closed instead of
+        // parking a request (and its connection) indefinitely.
+        for text in [
+            r#"{"mode": "ask", "approvalTimeoutSec": 86401}"#.to_string(),
+            format!(
+                r#"{{"mode": "ask", "approvalTimeoutSec": {}}}"#,
+                u64::MAX
+            ),
+        ] {
+            write_policy(&dir, &text);
+            let error = Policy::load(&dir).expect_err("a timeout past the cap must not load");
+            assert!(
+                error.message().contains("approvalTimeoutSec")
+                    && error.message().contains("86400"),
+                "unexpected message for {text}: {}",
+                error.message()
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_lines_report_the_writer_as_a_self_report() {
+        let entry = AuditEntry::request(protocol::METHOD_TASK_RUN, "req-7")
+            .with_approval("apr-1790000000000-3")
+            .with_phase("approval")
+            .with_decided_by(Some("ui"))
+            .allowed(REASON_APPROVAL_GRANTED);
+        let text = serde_json::to_string(&entry).expect("entry must encode");
+        assert!(text.contains("\"decidedBy\":\"ui\""), "{text}");
+
+        // A decision without a label still says something: `unknown`, never an
+        // absent field that could be misread as "the bridge answered".
+        for label in [None, Some(""), Some("   ")] {
+            let entry = AuditEntry::request(protocol::METHOD_TASK_RUN, "req-7")
+                .with_phase("approval")
+                .with_decided_by(label)
+                .denied(REASON_APPROVAL_DENIED);
+            let text = serde_json::to_string(&entry).expect("entry must encode");
+            assert!(text.contains("\"decidedBy\":\"unknown\""), "{label:?}: {text}");
+        }
+
+        // The label is untrusted input from a file: control characters go and
+        // the length is capped so one decision cannot bloat the audit log.
+        let hostile = format!("\u{7}{}", "x".repeat(200));
+        let entry = AuditEntry::request(protocol::METHOD_TASK_RUN, "req-8")
+            .with_phase("approval")
+            .with_decided_by(Some(&hostile))
+            .denied(REASON_APPROVAL_DENIED);
+        let rendered = serde_json::to_string(&entry).expect("entry must encode");
+        let value: serde_json::Value = serde_json::from_str(&rendered).expect("JSON");
+        let label = value["decidedBy"].as_str().expect("decidedBy");
+        assert_eq!(label.len(), 64, "{label}");
+        assert!(!label.chars().any(char::is_control), "{label}");
+
+        // Lines without an approval decision keep the field out entirely.
+        let plain = serde_json::to_string(&AuditEntry::request("hosts.list", "req-9"))
+            .expect("entry must encode");
+        assert!(!plain.contains("decidedBy"), "{plain}");
+    }
+
+    #[test]
     fn a_misspelled_key_is_refused_instead_of_ignored() {
         let dir = test_dir("typo");
         // Each of these used to load as "no rule", i.e. fail open.
@@ -1028,6 +1332,41 @@ mod tests {
         assert!(text.contains("\"exitCode\":0"), "{text}");
         assert!(text.contains("\"timedOut\":false"), "{text}");
         assert!(!text.contains("commandSha256"), "{text}");
+    }
+
+    #[test]
+    fn approval_lines_name_the_queue_entry_without_the_command() {
+        let entry = AuditEntry::request(protocol::METHOD_TASK_RUN, "req-7")
+            .with_host("conn-1")
+            .with_command("export TOKEN=hunter2; deploy")
+            .with_cwd(Some("/srv/app"))
+            .with_phase("approval")
+            .with_decision("pending")
+            .with_approval("apr-1790000000000-3")
+            .with_reason(REASON_APPROVAL_REQUESTED);
+        let text = serde_json::to_string(&entry).expect("entry must encode");
+        assert!(text.contains("\"phase\":\"approval\""), "{text}");
+        assert!(text.contains("\"decision\":\"pending\""), "{text}");
+        assert!(text.contains("\"approvalId\":\"apr-1790000000000-3\""), "{text}");
+        assert!(text.contains("\"cwd\":\"/srv/app\""), "{text}");
+        assert!(
+            text.contains(&format!("\"commandLen\":{}", "export TOKEN=hunter2; deploy".len())),
+            "{text}"
+        );
+        assert!(!text.contains("hunter2"), "{text}");
+        // A granted line keeps the same correlation fields and flips the
+        // decision; the reason stays the stable audit token.
+        let granted = AuditEntry::request(protocol::METHOD_TASK_RUN, "req-7")
+            .with_approval("apr-1790000000000-3")
+            .with_phase("approval")
+            .allowed(REASON_APPROVAL_GRANTED);
+        let text = serde_json::to_string(&granted).expect("entry must encode");
+        assert!(text.contains("\"decision\":\"allow\""), "{text}");
+        assert!(text.contains(&format!("\"reason\":\"{REASON_APPROVAL_GRANTED}\"")), "{text}");
+        // An entry without an approval keeps the field out entirely.
+        let plain = serde_json::to_string(&AuditEntry::request("hosts.list", "req-8"))
+            .expect("entry must encode");
+        assert!(!plain.contains("approvalId"), "{plain}");
     }
 
     #[test]

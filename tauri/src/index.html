@@ -92,6 +92,21 @@
     <div id="sidebar-resizer" class="pane-resizer" role="separator" aria-orientation="vertical" data-i18n-title="layout.resizeSidebar"></div>
 
     <main id="main">
+      <!-- Agent approvals (M1b-4b): a bar that only appears while the bridge
+           has pending requests. The list opens on an explicit click and is
+           rendered by approvals.js; no inline script or style. -->
+      <div id="approvals-bar" class="approvals-bar" role="region" data-i18n-aria="approvals.region" hidden>
+        <svg class="ic"><use href="#i-shield"/></svg>
+        <span id="approvals-label" class="approvals-label" data-i18n="approvals.title">Agent 审批</span>
+        <span id="approvals-count" class="approvals-count" hidden>0</span>
+        <span id="approvals-hint" class="approvals-hint" role="status"></span>
+        <span class="spacer"></span>
+        <button id="approvals-retry" class="ghost small" type="button" data-i18n="approvals.retry" hidden>重试</button>
+        <button id="approvals-toggle" class="ghost small" type="button" aria-controls="approvals-panel" aria-expanded="false" data-i18n="approvals.review" hidden>查看</button>
+      </div>
+      <div id="approvals-panel" class="approvals-panel" role="dialog" aria-modal="false" data-i18n-aria="approvals.title" hidden>
+        <div id="approvals-list" class="approvals-list" role="list"></div>
+      </div>
       <div id="welcome">
         <div class="welcome-bg" aria-hidden="true"></div>
         <div class="welcome-card">
@@ -470,6 +485,7 @@
   <script src="ports.js"></script>
   <script src="terminal.js"></script>
   <script src="mini.js"></script>
+  <script src="approvals.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -21,7 +21,13 @@
 //! optional [`policy`] gate in `<data dir>/agent-policy.json` restricts what an
 //! agent may do and appends each decision to `logs/agent-audit.jsonl` while its
 //! `audit` flag is true; it can only narrow what the token allows, never widen
-//! it.
+//! it. With `mode: "ask"` a write method that passes the static rules waits in
+//! the file queue of [`approvals`] for a human decision instead of running.
+//! The decision file is written by the app's Approvals panel and, equivalently,
+//! by `srs approvals` — and by any other same-user process: "ask" is a
+//! human-in-the-loop speed bump plus an audit trail, **not** a boundary against
+//! a malicious agent, and the requester is never handed a way to answer its own
+//! request.
 //!
 //! Resource posture: one request line is capped at [`MAX_REQUEST_BYTES`], at
 //! most [`MAX_CONNECTIONS`] peers are served at once, the first request (the
@@ -30,6 +36,7 @@
 //! local process cannot turn the bridge into an unbounded read, write or
 //! channel producer.
 
+pub mod approvals;
 pub mod cli;
 pub mod client;
 pub mod daemon;
@@ -245,6 +252,13 @@ fn start_with(
     // Take the instance lock before touching the descriptor or token: a second
     // instance must never overwrite files the first one still owns.
     let lock = acquire_instance_lock(&agent_dir)?;
+    // Now that this host owns the data directory, leftovers of a previous run
+    // can go: nothing is polling for them any more, so an answered-but-unread
+    // request or a decision whose bridge crashed would otherwise sit in the
+    // Approvals panel forever, waiting for a waiter that does not exist. Every
+    // leftover goes, however young; the audit says it was abandoned.
+    let policy = PolicyContext::new(data_dir);
+    cleanup_abandoned_approvals(&policy);
     let tasks_dir = data_dir.join(TASKS_DIR);
     let repository: Arc<dyn TaskRepository> = Arc::new(JsonTaskRepository::new(&tasks_dir)?);
 
@@ -283,7 +297,7 @@ fn start_with(
         state,
         token.clone(),
         repository,
-        PolicyContext::new(data_dir),
+        policy,
         limits,
     ));
     Ok(AgentHandle {
@@ -697,7 +711,7 @@ async fn dispatch(
                 Some(params) => params,
                 None => return Flow::Continue,
             };
-            run_task(state, repository, context, &policy, tx, &id, params).await;
+            run_task(state, repository, context, &policy, tx, &id, reader, limits, params).await;
             Flow::Continue
         }
         protocol::METHOD_TASK_STATUS => {
@@ -767,6 +781,312 @@ fn audit(context: &PolicyContext, policy: &Policy, entry: &AuditEntry) {
 
 fn send_denial(tx: &mpsc::UnboundedSender<Vec<u8>>, id: &str, denial: &policy::Denial) {
     send_error(tx, id, denial.code(), denial.message().to_string());
+}
+
+/// Remove every approval file a previous host left behind (M1b-4a).
+///
+/// Runs once per start, after the instance lock is held, so a live host's queue
+/// is never touched. There is no live waiter at that point — the process that
+/// created the pending file is gone — so *all* pending requests and decisions
+/// are removed, not only old ones: a request kept "because it is still young"
+/// would appear in the Approvals panel with nobody able to execute it.
+///
+/// Each removed request gets one `approval_abandoned` audit line. When a
+/// decision was already written, the line carries its allow/deny and the
+/// self-reported `decidedBy`; it is still not executed, and it is not recorded
+/// as a denial or an expiry because nobody decided while the request was live.
+///
+/// Cleanup failures are logged and otherwise ignored: a leftover file that
+/// cannot be deleted must not keep the bridge from starting.
+fn cleanup_abandoned_approvals(context: &PolicyContext) {
+    let policy = context.load();
+    let report = approvals::Queue::new(context.data_dir()).cleanup();
+    if !report.removed_any() {
+        return;
+    }
+    // A policy that cannot be read is exactly when a trail matters most, so the
+    // cleanup lines are written unless a readable policy turned auditing off.
+    let audit_enabled = policy.as_ref().map(Policy::audit_enabled).unwrap_or(true);
+    if audit_enabled {
+        for item in &report.abandoned {
+            let entry = match &item.pending {
+                Some(pending) => {
+                    let entry = AuditEntry::request(&pending.method, &pending.request_id)
+                        .with_host(&pending.host_id)
+                        .with_approval(&pending.id)
+                        .with_phase("approval")
+                        .with_reason(policy::REASON_APPROVAL_ABANDONED);
+                    match pending.command.as_deref() {
+                        Some(command) => entry.with_command(command),
+                        None => entry,
+                    }
+                }
+                // A decision whose pending file was already gone: the method is
+                // unknown, but the leftover still belongs in the trail.
+                None => AuditEntry::request("unknown", "")
+                    .with_approval(&item.id)
+                    .with_phase("approval")
+                    .with_reason(policy::REASON_APPROVAL_ABANDONED),
+            };
+            let entry = match &item.decision {
+                Some(decision) => entry
+                    .with_decision(if decision.allow { "allow" } else { "deny" })
+                    // Self-reported in the decision file; never verified.
+                    .with_decided_by(decision.decided_by.as_deref()),
+                // No answer was ever written: the request was abandoned while
+                // still pending, which is not a denial the user made.
+                None => entry.with_decision("pending"),
+            };
+            context.record(&entry);
+        }
+    }
+    let mut summary = format!(
+        "srs agent: removed {} abandoned approval request(s), {} leftover decision file(s) and {} unreadable pending file(s) from {}",
+        report
+            .abandoned
+            .iter()
+            .filter(|item| item.pending.is_some())
+            .count(),
+        report.decisions,
+        report.unreadable_pending,
+        context
+            .data_dir()
+            .join(AGENT_DIR)
+            .join(approvals::APPROVALS_DIR)
+            .display()
+    );
+    if report.failed > 0 {
+        summary.push_str(&format!(
+            " ({} file(s) could not be removed; see the lines above)",
+            report.failed
+        ));
+    }
+    eprintln!("{summary}");
+}
+
+/// How a `mode: "ask"` gate ended for one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Approval {
+    /// Not required, or a human allowed it: the caller may run.
+    Approved,
+    /// Denied or timed out; the client was answered here.
+    Refused,
+    /// The requesting client disconnected while the request was parked. The
+    /// wait was cancelled, the files are gone and nothing may run.
+    ClientGone,
+}
+
+/// `mode: "ask"`: park one request and wait for a human (M1b-4a).
+///
+/// Returns [`Approval::Approved`] when the command may run. A denial or timeout
+/// answers the client and records the audit line here, so the caller only has
+/// to stop. `cancel` (the request stream's EOF detector) ends the wait when the
+/// client that asked goes away: the pending and decision files are removed and
+/// an `approval_cancelled` line is written, because there is nobody left to
+/// execute the request for and nobody left to act on a late answer.
+///
+/// The static host/command/network rules must already have passed: a statically
+/// denied request never reaches the queue, so "ask" cannot turn a rule the user
+/// wrote into a prompt that a hurried click overrides.
+#[allow(clippy::too_many_arguments)]
+async fn request_approval<F>(
+    context: &PolicyContext,
+    policy: &Policy,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    entry: &AuditEntry,
+    profile: &ConnectionProfile,
+    command: Option<&str>,
+    cwd: Option<&str>,
+    dest: Option<&str>,
+    ttl_sec: Option<u64>,
+    cancel: F,
+) -> Approval
+where
+    F: std::future::Future<Output = ()>,
+{
+    if !policy.requires_approval(&entry.method) {
+        return Approval::Approved;
+    }
+    let timeout_sec = policy.approval_timeout_sec();
+    let queue = approvals::Queue::new(context.data_dir());
+    let pending = match queue.create(approvals::PendingDraft {
+        method: entry.method.clone(),
+        request_id: entry.id.clone(),
+        host_id: profile.id.clone(),
+        host: profile.name.clone(),
+        command: command.map(str::to_string),
+        cwd: cwd.map(str::to_string),
+        dest: dest.map(str::to_string),
+        ttl_sec,
+    }) {
+        Ok(pending) => pending,
+        Err(message) => {
+            // Without a pending file nobody can approve: fail closed, like an
+            // unusable policy file.
+            audit(
+                context,
+                policy,
+                &entry.clone().denied(policy::REASON_POLICY_ERROR),
+            );
+            send_error(
+                tx,
+                &entry.id,
+                protocol::CODE_INTERNAL,
+                format!("Could not record the approval request: {message}"),
+            );
+            return Approval::Refused;
+        }
+    };
+    audit(
+        context,
+        policy,
+        &entry
+            .clone()
+            .with_ttl(ttl_sec)
+            .with_approval(&pending.id)
+            .with_phase("approval")
+            .with_decision("pending")
+            .with_reason(policy::REASON_APPROVAL_REQUESTED),
+    );
+    // The requester is told that a person has to act. It deliberately names
+    // neither the approval id nor a command to answer it: the decision file is
+    // writable by the same user, so pointing the agent at it would only invite
+    // self-approval, and "ask" never claimed to prevent that.
+    send_event(
+        tx,
+        Envelope {
+            id: entry.id.clone(),
+            event: Event::Notice {
+                message: "Approval required; a human must approve this request in the app's Approvals panel"
+                    .to_string(),
+            },
+        },
+    );
+    let outcome = tokio::select! {
+        outcome = queue.wait(&pending.id, Duration::from_secs(timeout_sec)) => outcome,
+        _ = cancel => {
+            // The client that asked is gone. Remove both files so the panel
+            // does not offer a request nobody can execute, and record why:
+            // this is not a deny and not an expiry.
+            queue.remove(&pending.id);
+            audit(
+                context,
+                policy,
+                &entry
+                    .clone()
+                    .with_ttl(ttl_sec)
+                    .with_approval(&pending.id)
+                    .with_phase("approval")
+                    .with_decision("pending")
+                    .with_reason(policy::REASON_APPROVAL_CANCELLED),
+            );
+            return Approval::ClientGone;
+        }
+    };
+    let approval = match outcome {
+        approvals::Outcome::Allowed(decision) => {
+            audit(
+                context,
+                policy,
+                &entry
+                    .clone()
+                    .with_ttl(ttl_sec)
+                    .with_approval(&pending.id)
+                    .with_phase("approval")
+                    // Self-reported by whoever wrote the decision file.
+                    .with_decided_by(decision.decided_by.as_deref())
+                    .allowed(policy::REASON_APPROVAL_GRANTED),
+            );
+            Approval::Approved
+        }
+        approvals::Outcome::Denied(decision) => {
+            audit(
+                context,
+                policy,
+                &entry
+                    .clone()
+                    .with_ttl(ttl_sec)
+                    .with_approval(&pending.id)
+                    .with_phase("approval")
+                    .with_decided_by(decision.decided_by.as_deref())
+                    .denied(policy::REASON_APPROVAL_DENIED),
+            );
+            let mut message = format!(
+                "Approval {} denied {} on {}; nothing was run",
+                pending.id, entry.method, profile.name
+            );
+            if let Some(by) = decision
+                .decided_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+            {
+                message.push_str(&format!(" (decided by {by})"));
+            }
+            if let Some(reason) = decision.reason.as_deref().and_then(approval_reason_text) {
+                message.push_str(&format!(": {reason}"));
+            }
+            send_denial(
+                tx,
+                &entry.id,
+                &policy::Denial::new(
+                    policy::CODE_POLICY_DENIED,
+                    policy::REASON_APPROVAL_DENIED,
+                    message,
+                ),
+            );
+            Approval::Refused
+        }
+        approvals::Outcome::Timeout => {
+            audit(
+                context,
+                policy,
+                &entry
+                    .clone()
+                    .with_ttl(ttl_sec)
+                    .with_approval(&pending.id)
+                    .with_phase("approval")
+                    .denied(policy::REASON_APPROVAL_TIMEOUT),
+            );
+            send_denial(
+                tx,
+                &entry.id,
+                &policy::Denial::new(
+                    policy::CODE_APPROVAL_TIMEOUT,
+                    policy::REASON_APPROVAL_TIMEOUT,
+                    // No hint at how to answer: a requester that can write the
+                    // decision file itself is not the audience of "ask".
+                    format!(
+                        "Approval {} was not decided within {}s, so {} on {} was not run",
+                        pending.id, timeout_sec, entry.method, profile.name
+                    ),
+                ),
+            );
+            Approval::Refused
+        }
+    };
+    // The bridge owns the lifecycle: the files go as soon as a decision was
+    // observed (or time ran out), so `srs approvals list` only shows live work.
+    queue.remove(&pending.id);
+    approval
+}
+
+/// A denial reason written by the user is quoted into the client's error, so it
+/// is trimmed, stripped of control characters and bounded. Empty means "no
+/// reason was given".
+fn approval_reason_text(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .take(200)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
 }
 
 /// The raw `host` parameter, for audit lines written before the profile is
@@ -901,7 +1221,10 @@ async fn ensure_connected(state: &AppState, connection_id: &str) -> Result<(), S
 }
 
 /// Resolves when the peer stops sending, i.e. when the CLI process exited.
-/// `ssh exec` cancels its remote command on it; `task run` never does.
+/// `ssh exec` cancels its remote command on it, every `mode: "ask"` wait is
+/// cancelled by it (a vanished client must not leave a pending request behind),
+/// and `task run` never lets it cancel the running task — only its approval
+/// wait.
 ///
 /// Any *extra* well-formed request on the connection is ignored: the CLI sends
 /// exactly one request per connection, so it can only be stray traffic.
@@ -939,6 +1262,28 @@ async fn run_exec(
         .with_command(&params.command);
     if !check_host_and_command(context, policy, tx, &entry, &profile, &params.command) {
         return Flow::Continue;
+    }
+    // `mode: "ask"` parks the request after the static rules passed; only an
+    // allow (or a non-ask mode) gets here. EOF on the request stream cancels
+    // the *wait*: the client that asked is gone, so there is nobody to answer
+    // for and nothing left to run the command for.
+    let approval = request_approval(
+        context,
+        policy,
+        tx,
+        &entry,
+        &profile,
+        Some(&params.command),
+        None,
+        None,
+        None,
+        wait_for_disconnect(reader, limits.max_request_bytes),
+    )
+    .await;
+    match approval {
+        Approval::Approved => {}
+        Approval::Refused => return Flow::Continue,
+        Approval::ClientGone => return Flow::Close,
     }
     audit(
         context,
@@ -1111,6 +1456,24 @@ async fn run_net_open(
             return Flow::Continue;
         }
     };
+    let approval = request_approval(
+        context,
+        policy,
+        tx,
+        &entry,
+        &profile,
+        None,
+        None,
+        Some(&params.dest),
+        Some(ttl_sec),
+        wait_for_disconnect(reader, limits.max_request_bytes),
+    )
+    .await;
+    match approval {
+        Approval::Approved => {}
+        Approval::Refused => return Flow::Continue,
+        Approval::ClientGone => return Flow::Close,
+    }
     audit(
         context,
         policy,
@@ -1246,6 +1609,8 @@ async fn run_task(
     policy: &Policy,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
+    reader: &mut RequestReader,
+    limits: Limits,
     params: TaskRunParams,
 ) {
     if params.command.trim().is_empty() {
@@ -1277,6 +1642,25 @@ async fn run_task(
         // different directories apart (`cd <cwd> && <command>` is what runs).
         .with_cwd(params.cwd.as_deref());
     if !check_host_and_command(context, policy, tx, &entry, &profile, &params.command) {
+        return;
+    }
+    // Only the wait for a decision is bound to the request stream: once a human
+    // approved the task, the task runs to completion even if its viewer is gone
+    // (a task is a persistent job; the CLI is only a viewer).
+    let approval = request_approval(
+        context,
+        policy,
+        tx,
+        &entry,
+        &profile,
+        Some(&params.command),
+        params.cwd.as_deref(),
+        None,
+        None,
+        wait_for_disconnect(reader, limits.max_request_bytes),
+    )
+    .await;
+    if approval != Approval::Approved {
         return;
     }
     audit(
@@ -4299,6 +4683,468 @@ pub(crate) mod tests {
         cleanup_fixture(&fixture, &dir, handle);
     }
 
+    // ---------------------------------------------------------- mode: ask
+    //
+    // `mode: "ask"` runs the static rules, parks the request in the queue and
+    // waits for a decision file. The tests write that file themselves, which is
+    // what the UI and `srs approvals` do (and what any same-user process can
+    // do — the queue is a speed bump, not a boundary); the SSH dial stays a
+    // refused connection to 127.0.0.1:1, so only the gate is under test.
+
+    /// The one request currently parked in the approval queue.
+    ///
+    /// The bridge deliberately does not send the approval id to the requester
+    /// any more, so a test reads the queue like the Approvals panel does.
+    async fn pending_request(dir: &Path) -> approvals::PendingApproval {
+        let queue = approvals::Queue::new(dir);
+        for _ in 0..100 {
+            let mut items = queue.list().expect("the approval queue must be readable");
+            if items.len() == 1 {
+                return items.remove(0);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the approval request was never parked");
+    }
+
+    /// The notice a requester gets while its request waits for a human.
+    const APPROVAL_NOTICE: &str =
+        "Approval required; a human must approve this request in the app's Approvals panel";
+
+    #[tokio::test]
+    async fn ask_mode_grants_a_request_after_a_human_approval() {
+        let dir = test_dir("policy-ask-allow");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        write_policy(&dir, r#"{"mode": "ask", "approvalTimeoutSec": 30}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Alpha", "command": "echo ask-ok"}),
+                &token,
+            )
+            .await;
+        let notice = client.next_for(&id).await;
+        assert_eq!(notice["event"], "notice", "{notice}");
+        // B1: the requester is told a human has to act, and is handed neither
+        // the approval id nor a command that would answer its own request.
+        let message = notice["message"].as_str().unwrap_or_default();
+        assert_eq!(message, APPROVAL_NOTICE, "{notice}");
+        assert!(!message.contains("apr-"), "{notice}");
+        assert!(!message.contains("srs approvals"), "{notice}");
+
+        // What the UI/CLI reads: the full command, the host and the timeout.
+        let queue = approvals::Queue::new(&dir);
+        let pending = pending_request(&dir).await;
+        let approval_id = pending.id.clone();
+        assert_eq!(pending.method, protocol::METHOD_SSH_EXEC);
+        assert_eq!(pending.request_id, id);
+        assert_eq!(pending.host_id, "conn-alpha");
+        assert_eq!(pending.host, "Alpha");
+        assert_eq!(pending.command.as_deref(), Some("echo ask-ok"));
+        assert_eq!(pending.cwd, None);
+        assert!(pending.ttl_sec.is_none());
+
+        queue
+            .decide(&approval_id, true, None, approvals::DECIDED_BY_UI)
+            .expect("the approval must be accepted");
+        // Allow releases the request: the dial fails, but with the SSH error,
+        // not a policy or approval refusal.
+        let event = next_error(&mut client, &id).await;
+        assert_ne!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert_ne!(event["code"], policy::CODE_APPROVAL_TIMEOUT, "{event}");
+        assert!(!queue.pending_path(&approval_id).exists(), "the bridge owns cleanup");
+        assert!(!queue.decision_path(&approval_id).exists());
+
+        let requested = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_REQUESTED
+        })
+        .await;
+        assert_eq!(requested["phase"], "approval");
+        assert_eq!(requested["decision"], "pending");
+        assert_eq!(requested["approvalId"], approval_id.as_str());
+        assert_eq!(requested["method"], protocol::METHOD_SSH_EXEC);
+        assert_eq!(requested["host"], "conn-alpha");
+        assert_eq!(requested["commandLen"], "echo ask-ok".len());
+        assert_eq!(
+            requested["commandSha256"],
+            policy::command_digest("echo ask-ok")
+        );
+
+        let granted = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_GRANTED
+        })
+        .await;
+        assert_eq!(granted["approvalId"], approval_id.as_str());
+        assert_eq!(granted["decision"], "allow");
+        assert_eq!(granted["method"], protocol::METHOD_SSH_EXEC);
+        // M3: the line names the writer the decision file reported.
+        assert_eq!(granted["decidedBy"], approvals::DECIDED_BY_UI);
+
+        // The admission line still follows the approval, so the trail reads
+        // requested → granted → request(allow) → completion.
+        wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_SSH_EXEC
+                && entry["phase"] == "request"
+                && entry["reason"] == policy::REASON_ALLOWED
+        })
+        .await;
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ask_mode_denial_reports_approval_denied() {
+        let dir = test_dir("policy-ask-deny");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        write_policy(&dir, r#"{"mode": "ask"}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({
+                    "host": "Alpha",
+                    "command": "deploy",
+                    "cwd": "/srv/app",
+                }),
+                &token,
+            )
+            .await;
+        assert_eq!(client.next_for(&id).await["message"], APPROVAL_NOTICE);
+        let queue = approvals::Queue::new(&dir);
+        // The pending document keeps the cwd the task would run in.
+        let pending = pending_request(&dir).await;
+        let approval_id = pending.id.clone();
+        assert_eq!(pending.cwd.as_deref(), Some("/srv/app"));
+        queue
+            .decide(&approval_id, false, Some("wrong host"), "alice")
+            .expect("deny");
+
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("denied"), "{message}");
+        assert!(message.contains("alice"), "{message}");
+        assert!(message.contains("wrong host"), "{message}");
+        assert!(!queue.pending_path(&approval_id).exists());
+
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_DENIED
+        })
+        .await;
+        assert_eq!(entry["approvalId"], approval_id.as_str());
+        assert_eq!(entry["decision"], "deny");
+        assert_eq!(entry["cwd"], "/srv/app");
+        assert_eq!(entry["commandSha256"], policy::command_digest("deploy"));
+        // M3: a denial names the writer too.
+        assert_eq!(entry["decidedBy"], "alice");
+        // A denied request never gets an admission line.
+        assert!(
+            !audit_entries(&dir).iter().any(|entry| {
+                entry["method"] == protocol::METHOD_TASK_RUN
+                    && entry["phase"] == "request"
+                    && entry["reason"] == policy::REASON_ALLOWED
+            }),
+            "a denied request must not be admitted"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ask_mode_times_out_with_the_documented_error() {
+        let dir = test_dir("policy-ask-timeout");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        write_policy(&dir, r#"{"mode": "ask", "approvalTimeoutSec": 1}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_NET_OPEN,
+                serde_json::json!({"host": "Alpha", "dest": "db.internal:5432"}),
+                &token,
+            )
+            .await;
+        let notice = client.next_for(&id).await;
+        assert_eq!(notice["message"], APPROVAL_NOTICE);
+        let queue = approvals::Queue::new(&dir);
+        let pending = pending_request(&dir).await;
+        let approval_id = pending.id.clone();
+        assert_eq!(pending.dest.as_deref(), Some("db.internal:5432"));
+        assert_eq!(pending.ttl_sec, Some(policy::DEFAULT_NET_TTL_SEC));
+
+        let event = tokio::time::timeout(Duration::from_secs(15), next_error(&mut client, &id))
+            .await
+            .expect("the approval must time out instead of waiting forever");
+        assert_eq!(event["code"], policy::CODE_APPROVAL_TIMEOUT, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not decided within 1s"),
+            "{event}"
+        );
+        assert!(!queue.pending_path(&approval_id).exists());
+        assert!(!queue.decision_path(&approval_id).exists());
+
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_TIMEOUT
+        })
+        .await;
+        assert_eq!(entry["approvalId"], approval_id.as_str());
+        assert_eq!(entry["method"], protocol::METHOD_NET_OPEN);
+        assert_eq!(entry["dest"], "db.internal:5432");
+        assert_eq!(entry["ttlSec"], policy::DEFAULT_NET_TTL_SEC);
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ask_mode_never_queues_a_statically_denied_request() {
+        let dir = test_dir("policy-ask-static-deny");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        write_policy(
+            &dir,
+            r#"{"mode": "ask", "commands": {"denyContains": ["rm -rf"]}}"#,
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Alpha", "command": "rm -rf /srv/tmp"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("commands.denyContains"), "{message}");
+
+        let queue = approvals::Queue::new(&dir);
+        assert!(
+            queue.list().expect("queue must be readable").is_empty(),
+            "a static denial must not create an approval"
+        );
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_SSH_EXEC && entry["decision"] == "deny"
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_COMMAND_DENIED);
+        assert!(
+            !audit_entries(&dir)
+                .iter()
+                .any(|entry| entry["reason"] == policy::REASON_APPROVAL_REQUESTED),
+            "a static denial must not be audited as an approval request"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ask_mode_leaves_read_methods_unattended() {
+        let dir = test_dir("policy-ask-reads");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        write_policy(&dir, r#"{"mode": "ask"}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        for (method, params) in [
+            (protocol::METHOD_PING, serde_json::json!({})),
+            (protocol::METHOD_HOSTS_LIST, serde_json::json!({})),
+            (
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({"id": "task-missing"}),
+            ),
+        ] {
+            let id = client.send(method, params, &token).await;
+            // A read method answers immediately: no notice, no wait.
+            let event = tokio::time::timeout(Duration::from_secs(5), client.next_for(&id))
+                .await
+                .unwrap_or_else(|_| panic!("{method} must not wait for an approval"));
+            assert_ne!(event["event"], "notice", "{method}: {event}");
+            assert_ne!(event["code"], policy::CODE_APPROVAL_TIMEOUT, "{method}: {event}");
+        }
+        assert!(
+            approvals::Queue::new(&dir)
+                .list()
+                .expect("queue must be readable")
+                .is_empty(),
+            "read methods must never be queued"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ask_mode_cancels_the_wait_when_the_client_disconnects() {
+        let dir = test_dir("policy-ask-disconnect");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        write_policy(&dir, r#"{"mode": "ask", "approvalTimeoutSec": 30}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Alpha", "command": "echo ask-gone"}),
+                &token,
+            )
+            .await;
+        assert_eq!(client.next_for(&id).await["message"], APPROVAL_NOTICE);
+        let queue = approvals::Queue::new(&dir);
+        let pending = pending_request(&dir).await;
+        assert!(queue.pending_path(&pending.id).is_file());
+
+        // The client that asked goes away while the request is still parked.
+        // Nobody is waiting for an answer any more, so the files must not stay
+        // behind for a human to answer into the void.
+        drop(client);
+
+        let mut gone = false;
+        for _ in 0..100 {
+            if !queue.pending_path(&pending.id).exists()
+                && !queue.decision_path(&pending.id).exists()
+            {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "a cancelled wait must remove the pending request");
+        assert!(queue.list().expect("queue must be readable").is_empty());
+
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_CANCELLED
+        })
+        .await;
+        assert_eq!(entry["approvalId"], pending.id.as_str());
+        assert_eq!(entry["phase"], "approval");
+        // Cancelled is not a denial and not a timeout: nobody decided anything.
+        assert_eq!(entry["decision"], "pending");
+        assert!(
+            !audit_entries(&dir).iter().any(|entry| {
+                entry["reason"] == policy::REASON_APPROVAL_GRANTED
+                    || entry["reason"] == policy::REASON_APPROVAL_DENIED
+                    || entry["reason"] == policy::REASON_APPROVAL_TIMEOUT
+                    || entry["reason"] == policy::REASON_ALLOWED
+            }),
+            "a cancelled wait must not run, allow, deny or time out anything"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_start_abandons_every_leftover_approval() {
+        let dir = test_dir("policy-ask-cleanup");
+        let queue = approvals::Queue::new(&dir);
+        let answered = queue
+            .create(approvals::PendingDraft {
+                method: protocol::METHOD_SSH_EXEC.into(),
+                request_id: "req-old".into(),
+                host_id: "conn-old".into(),
+                host: "Old".into(),
+                command: Some("echo old".into()),
+                ..Default::default()
+            })
+            .expect("answered request");
+        let waiting = queue
+            .create(approvals::PendingDraft {
+                method: protocol::METHOD_SSH_EXEC.into(),
+                request_id: "req-live".into(),
+                host_id: "conn-live".into(),
+                host: "Live".into(),
+                command: Some("echo live".into()),
+                ..Default::default()
+            })
+            .expect("waiting request");
+        // A previous host wrote a decision but stopped before observing it.
+        queue
+            .decide(&answered.id, true, None, approvals::DECIDED_BY_UI)
+            .expect("decision");
+        assert!(queue.decision_path(&answered.id).is_file());
+
+        let state = test_state(&dir);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        // No live waiter exists for either request: a fresh one is abandoned
+        // too, because keeping it would offer a request nobody can execute.
+        assert!(
+            queue.list().expect("queue must be readable").is_empty(),
+            "a start must remove every leftover request"
+        );
+        assert!(!queue.pending_path(&answered.id).exists());
+        assert!(!queue.decision_path(&answered.id).exists());
+        assert!(!queue.pending_path(&waiting.id).exists());
+
+        let decided = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_ABANDONED
+                && entry["approvalId"] == answered.id.as_str()
+        })
+        .await;
+        assert_eq!(decided["method"], protocol::METHOD_SSH_EXEC);
+        assert_eq!(decided["host"], "conn-old");
+        // The decision that was already written is reported with its answer and
+        // its self-reported writer, but it is still not executed.
+        assert_eq!(decided["decision"], "allow");
+        assert_eq!(decided["decidedBy"], approvals::DECIDED_BY_UI);
+        assert_eq!(
+            decided["commandSha256"],
+            policy::command_digest("echo old")
+        );
+
+        let abandoned = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_ABANDONED
+                && entry["approvalId"] == waiting.id.as_str()
+        })
+        .await;
+        assert_eq!(abandoned["decision"], "pending");
+        assert!(
+            abandoned.get("decidedBy").is_none(),
+            "no decision means no decidedBy: {abandoned}"
+        );
+        // Abandoned is neither a denial nor an expiry of a live request.
+        assert!(
+            !audit_entries(&dir).iter().any(|entry| {
+                entry["reason"] == policy::REASON_APPROVAL_DENIED
+                    || entry["reason"] == policy::REASON_APPROVAL_TIMEOUT
+                    || entry["reason"] == policy::REASON_ALLOWED
+            }),
+            "a leftover must be audited as abandoned, not as a decision"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     // ------------------------------------------------------------------- CLI
     //
@@ -4702,5 +5548,156 @@ pub(crate) mod tests {
         let text = String::from_utf8(out).expect("version output must be UTF-8");
         assert_eq!(text.trim(), format!("srs {}", env!("CARGO_PKG_VERSION")));
         assert!(err.is_empty(), "version must not write to stderr");
+    }
+
+    #[test]
+    fn cli_answers_the_approval_queue_without_a_bridge() {
+        let _env = env_guard();
+        let dir = test_dir("cli-approvals");
+        fs::create_dir_all(&dir).expect("data dir");
+        let _data_dir = EnvGuard::set(
+            "SRS_DATA_DIR",
+            dir.to_str().expect("temporary path is UTF-8"),
+        );
+        let queue = approvals::Queue::new(&dir);
+        let pending = queue
+            .create(approvals::PendingDraft {
+                method: "ssh.exec".into(),
+                request_id: "srs-7".into(),
+                host_id: "conn-prod".into(),
+                host: "Prod".into(),
+                command: Some("rm -rf /tmp/x".into()),
+                cwd: Some("/srv/app".into()),
+                dest: None,
+                ttl_sec: None,
+            })
+            .expect("pending request");
+
+        // The help lists the new commands, so a caller can find the queue.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(&args(&["--help"]), &mut out, &mut err).expect("help");
+        assert_eq!(code, 0);
+        let help = String::from_utf8_lossy(&out).into_owned();
+        assert!(help.contains("srs approvals list"), "{help}");
+        assert!(help.contains("srs approvals approve <id>"), "{help}");
+
+        // list: one row per pending request, with the command summary.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(&args(&["approvals", "list"]), &mut out, &mut err)
+            .expect("approvals list must succeed without a bridge");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let table = String::from_utf8_lossy(&out).into_owned();
+        assert!(table.contains(&pending.id), "{table}");
+        assert!(table.contains("ssh.exec"), "{table}");
+        assert!(table.contains("Prod"), "{table}");
+        assert!(table.contains("rm -rf /tmp/x"), "{table}");
+        assert!(table.contains("ID\tMETHOD\tHOST"), "{table}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        cli::run(&args(&["approvals", "list", "--json"]), &mut out, &mut err)
+            .expect("approvals list --json");
+        let json: Value = serde_json::from_slice(&out).expect("list --json must be JSON");
+        assert_eq!(json[0]["id"], pending.id.as_str());
+        assert_eq!(json[0]["requestId"], "srs-7");
+        assert_eq!(json[0]["hostId"], "conn-prod");
+        assert_eq!(json[0]["host"], "Prod");
+        assert_eq!(json[0]["command"], "rm -rf /tmp/x");
+        assert_eq!(json[0]["cwd"], "/srv/app");
+        assert!(json[0]["ttlSec"].is_null());
+        assert!(json[0]["createdAt"].as_u64().unwrap_or(0) > 0);
+
+        // approve writes a decision and is idempotent while the request lives.
+        for (index, extra) in [vec![], vec!["--by", "alice"]].into_iter().enumerate() {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut argv = args(&["approvals", "approve", &pending.id]);
+            argv.extend(extra.into_iter().map(str::to_string));
+            let code = cli::run(&argv, &mut out, &mut err).expect("approve must succeed");
+            assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+            assert!(
+                String::from_utf8_lossy(&out).contains(&format!("approved {}", pending.id)),
+                "{}",
+                String::from_utf8_lossy(&out)
+            );
+            let decision: Value = serde_json::from_str(
+                &fs::read_to_string(queue.decision_path(&pending.id)).expect("decision file"),
+            )
+            .expect("decision JSON");
+            assert_eq!(decision["allow"], true);
+            assert!(decision["reason"].is_null());
+            assert_eq!(
+                decision["decidedBy"],
+                if index == 0 { "cli" } else { "alice" }
+            );
+            assert!(decision["decidedAt"].as_u64().unwrap_or(0) > 0);
+        }
+        // The CLI never deletes the pending file: the bridge does, after it read
+        // the decision.
+        assert!(queue.pending_path(&pending.id).is_file());
+
+        // deny overwrites the same decision with the reason.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cli::run(
+            &args(&[
+                "approvals",
+                "deny",
+                &pending.id,
+                "--reason",
+                "not now",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("deny must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(String::from_utf8_lossy(&out).contains("denied"));
+        let decision: Value = serde_json::from_str(
+            &fs::read_to_string(queue.decision_path(&pending.id)).expect("decision file"),
+        )
+        .expect("decision JSON");
+        assert_eq!(decision["allow"], false);
+        assert_eq!(decision["reason"], "not now");
+
+        // A missing request is an error, not a silent success.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = cli::run(
+            &args(&["approvals", "approve", "apr-1-1"]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("an unknown id must fail");
+        assert!(error.contains("no longer pending"), "{error}");
+
+        // An id that is not a plain apr-… segment never becomes a path.
+        for id in ["../escape", "apr-1/2", "apr-..", "nope"] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let error = cli::run(&args(&["approvals", "deny", id]), &mut out, &mut err)
+                .expect_err("an unsafe id must fail");
+            assert!(error.contains("invalid approval id"), "{id}: {error}");
+        }
+
+        // Argument-level mistakes are refused before any file is touched.
+        for argv in [
+            vec!["approvals"],
+            vec!["approvals", "list", "extra"],
+            vec!["approvals", "approve"],
+            vec!["approvals", "approve", "apr-1-1", "apr-2-2"],
+            vec!["approvals", "approve", "apr-1-1", "--reason", "no"],
+            vec!["approvals", "decide", "apr-1-1"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let error = cli::run(&args(&argv), &mut out, &mut err)
+                .expect_err("a usage error must fail");
+            assert!(!error.is_empty(), "{argv:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
