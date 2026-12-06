@@ -17,7 +17,11 @@
 //!
 //! Security posture: the listener binds `127.0.0.1` only, every request needs
 //! the per-launch token written to the app data directory, and a connection
-//! that presents a wrong token is closed after one `unauthorized` error.
+//! that presents a wrong token is closed after one `unauthorized` error. The
+//! optional [`policy`] gate in `<data dir>/agent-policy.json` restricts what an
+//! agent may do and appends each decision to `logs/agent-audit.jsonl` while its
+//! `audit` flag is true; it can only narrow what the token allows, never widen
+//! it.
 //!
 //! Resource posture: one request line is capped at [`MAX_REQUEST_BYTES`], at
 //! most [`MAX_CONNECTIONS`] peers are served at once, the first request (the
@@ -31,6 +35,7 @@ pub mod client;
 pub mod daemon;
 pub mod host;
 pub mod mcp;
+pub mod policy;
 pub mod protocol;
 pub mod tasks;
 
@@ -49,6 +54,7 @@ use tokio::sync::{mpsc, Semaphore};
 use crate::commands::{self, AppState};
 use crate::model::{ConnectRequest, ConnectionProfile};
 use crate::store::Store;
+use policy::{AuditEntry, Policy, PolicyContext};
 use protocol::{
     Envelope, Event, ExecParams, HostSummary, NetOpenParams, Request, TaskIdParams, TaskRunParams,
 };
@@ -277,6 +283,7 @@ fn start_with(
         state,
         token.clone(),
         repository,
+        PolicyContext::new(data_dir),
         limits,
     ));
     Ok(AgentHandle {
@@ -366,6 +373,7 @@ async fn serve(
     state: Arc<AppState>,
     token: String,
     repository: Arc<dyn TaskRepository>,
+    policy: PolicyContext,
     limits: Limits,
 ) {
     let listener = match tokio::net::TcpListener::from_std(listener) {
@@ -397,10 +405,11 @@ async fn serve(
                 let state = Arc::clone(&state);
                 let token = token.clone();
                 let repository = Arc::clone(&repository);
+                let policy = policy.clone();
                 tokio::spawn(async move {
                     // Held for the whole connection; dropping it frees the slot.
                     let _permit = permit;
-                    handle_connection(stream, state, token, repository, limits).await;
+                    handle_connection(stream, state, token, repository, policy, limits).await;
                 });
             }
             Err(error) => {
@@ -480,6 +489,7 @@ async fn handle_connection(
     state: Arc<AppState>,
     token: String,
     repository: Arc<dyn TaskRepository>,
+    policy: PolicyContext,
     limits: Limits,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -594,7 +604,7 @@ async fn handle_connection(
         }
         authenticated = true;
         failures = 0;
-        if dispatch(&state, &repository, &tx, &mut reader, limits, request)
+        if dispatch(&state, &repository, &policy, &tx, &mut reader, limits, request)
             .await
             == Flow::Close
         {
@@ -609,12 +619,39 @@ async fn handle_connection(
 async fn dispatch(
     state: &Arc<AppState>,
     repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     reader: &mut RequestReader,
     limits: Limits,
     request: Request,
 ) -> Flow {
     let id = request.id.clone();
+    // The policy is read per request: an edit takes effect on the next call.
+    let policy = match context.load() {
+        Ok(policy) => policy,
+        Err(error) => {
+            // A policy file that exists but cannot be used fails closed. The
+            // audit entry is written regardless of the (unreadable) audit flag:
+            // a broken policy is exactly when a trail matters most.
+            context.record(
+                &AuditEntry::request(&request.method, &id).denied(policy::REASON_POLICY_ERROR),
+            );
+            send_error(tx, &id, policy::CODE_POLICY_ERROR, error.message());
+            return Flow::Continue;
+        }
+    };
+    // Read-only mode is decided before the parameters are parsed: a write
+    // request is refused the same way whether or not its payload is valid.
+    if let Err(denial) = policy.check_method(&request.method) {
+        let entry = AuditEntry::request(&request.method, &id);
+        let entry = match requested_host(&request) {
+            Some(host) => entry.with_host(&host),
+            None => entry,
+        };
+        audit(context, &policy, &entry.denied(denial.reason()));
+        send_denial(tx, &id, &denial);
+        return Flow::Continue;
+    }
     match request.method.as_str() {
         protocol::METHOD_PING => {
             send_result(tx, &id, serde_json::json!({ "ok": true }));
@@ -622,7 +659,21 @@ async fn dispatch(
         }
         protocol::METHOD_HOSTS_LIST => {
             match list_hosts(state) {
-                Ok(hosts) => send_result(tx, &id, serde_json::json!({ "hosts": hosts })),
+                Ok(hosts) => {
+                    // The policy also decides what an agent can *see*: a denied
+                    // host is not offered, and a non-empty allow list is an
+                    // intersection.
+                    let visible: Vec<HostSummary> = hosts
+                        .into_iter()
+                        .filter(|host| policy.allows_host(&host.id, &host.name))
+                        .collect();
+                    audit(
+                        context,
+                        &policy,
+                        &AuditEntry::request(&request.method, &id).allowed(policy::REASON_LISTED),
+                    );
+                    send_result(tx, &id, serde_json::json!({ "hosts": visible }))
+                }
                 Err(message) => send_error(tx, &id, classify(&message), message),
             }
             Flow::Continue
@@ -632,21 +683,21 @@ async fn dispatch(
                 Some(params) => params,
                 None => return Flow::Continue,
             };
-            run_exec(state, tx, &id, reader, limits, params).await
+            run_exec(state, context, &policy, tx, &id, reader, limits, params).await
         }
         protocol::METHOD_NET_OPEN => {
             let params: NetOpenParams = match parse_params(&request, tx, &id) {
                 Some(params) => params,
                 None => return Flow::Continue,
             };
-            run_net_open(state, tx, &id, reader, limits, params).await
+            run_net_open(state, context, &policy, tx, &id, reader, limits, params).await
         }
         protocol::METHOD_TASK_RUN => {
             let params: TaskRunParams = match parse_params(&request, tx, &id) {
                 Some(params) => params,
                 None => return Flow::Continue,
             };
-            run_task(state, repository, tx, &id, params).await;
+            run_task(state, repository, context, &policy, tx, &id, params).await;
             Flow::Continue
         }
         protocol::METHOD_TASK_STATUS => {
@@ -655,7 +706,19 @@ async fn dispatch(
                 None => return Flow::Continue,
             };
             match repository.get(params.id.trim()) {
-                Ok(record) => send_result(tx, &id, serde_json::json!(record)),
+                Ok(record) => {
+                    // A task id is not a policy bypass: the record names the
+                    // host it ran on, so the host rules decide whether its
+                    // status is readable at all.
+                    let entry = AuditEntry::request(&request.method, &id).with_host(&record.host_id);
+                    if let Err(denial) = policy.check_task_host(&record.host_id, &record.host) {
+                        audit(context, &policy, &entry.denied(denial.reason()));
+                        send_denial(tx, &id, &denial);
+                    } else {
+                        audit(context, &policy, &entry.allowed(policy::REASON_ALLOWED));
+                        send_result(tx, &id, serde_json::json!(record));
+                    }
+                }
                 Err(message) => send_error(tx, &id, classify(&message), message),
             }
             Flow::Continue
@@ -665,7 +728,21 @@ async fn dispatch(
                 Some(params) => params,
                 None => return Flow::Continue,
             };
-            stream_task_logs(repository, tx, &id, params.id.trim()).await;
+            match repository.get(params.id.trim()) {
+                Ok(record) => {
+                    // The log can name the remote host and its files, so it is
+                    // gated exactly like the status record.
+                    let entry = AuditEntry::request(&request.method, &id).with_host(&record.host_id);
+                    if let Err(denial) = policy.check_task_host(&record.host_id, &record.host) {
+                        audit(context, &policy, &entry.denied(denial.reason()));
+                        send_denial(tx, &id, &denial);
+                    } else {
+                        audit(context, &policy, &entry.allowed(policy::REASON_ALLOWED));
+                        stream_task_logs_record(tx, &id, &record).await;
+                    }
+                }
+                Err(message) => send_error(tx, &id, classify(&message), message),
+            }
             Flow::Continue
         }
         other => {
@@ -678,6 +755,55 @@ async fn dispatch(
             Flow::Continue
         }
     }
+}
+
+/// Append `entry` when the policy enables auditing. A disabled audit flag
+/// suppresses the line; the decision itself is unaffected.
+fn audit(context: &PolicyContext, policy: &Policy, entry: &AuditEntry) {
+    if policy.audit_enabled() {
+        context.record(entry);
+    }
+}
+
+fn send_denial(tx: &mpsc::UnboundedSender<Vec<u8>>, id: &str, denial: &policy::Denial) {
+    send_error(tx, id, denial.code(), denial.message().to_string());
+}
+
+/// The raw `host` parameter, for audit lines written before the profile is
+/// resolved (read-only refusals, invalid payloads).
+fn requested_host(request: &Request) -> Option<String> {
+    request
+        .params
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_string)
+}
+
+/// Apply the host and command rules of an admitted write request. Returns false
+/// after recording the denial and answering the client, so the caller only has
+/// to stop. The audit line is completed here, next to the decision, so a denial
+/// and the reason it was recorded with cannot drift apart.
+fn check_host_and_command(
+    context: &PolicyContext,
+    policy: &Policy,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    entry: &AuditEntry,
+    profile: &ConnectionProfile,
+    command: &str,
+) -> bool {
+    if let Err(denial) = policy.check_host(&profile.id, &profile.name) {
+        audit(context, policy, &entry.clone().denied(denial.reason()));
+        send_denial(tx, &entry.id, &denial);
+        return false;
+    }
+    if let Err(denial) = policy.check_command(command) {
+        audit(context, policy, &entry.clone().denied(denial.reason()));
+        send_denial(tx, &entry.id, &denial);
+        return false;
+    }
+    true
 }
 
 fn parse_params<T: serde::de::DeserializeOwned>(
@@ -724,7 +850,11 @@ fn summarize(profile: &ConnectionProfile) -> HostSummary {
 
 /// Resolve `--host <id|name>` against the saved profiles. An exact id wins, a
 /// unique name (case-insensitive) is accepted, and anything ambiguous is an
-/// error that names the candidates instead of guessing.
+/// error that names the needle instead of guessing.
+///
+/// The error deliberately does **not** list the saved hosts or the candidate
+/// ids: a policy that hides hosts must not have them leaked by a failed
+/// lookup. `hosts.list` is the policy-filtered way to see what is reachable.
 fn resolve_profile(store: &Store, needle: &str) -> Result<ConnectionProfile, String> {
     let needle = needle.trim();
     if needle.is_empty() {
@@ -740,25 +870,11 @@ fn resolve_profile(store: &Store, needle: &str) -> Result<ConnectionProfile, Str
         .collect::<Vec<_>>();
     match matches.as_slice() {
         [] => Err(format!(
-            "Host not found: {needle} (saved hosts: {})",
-            if profiles.is_empty() {
-                "none".to_string()
-            } else {
-                profiles
-                    .iter()
-                    .map(|profile| profile.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
+            "Host not found: {needle} (use hosts.list to see the hosts this policy allows)"
         )),
         [profile] => Ok((*profile).clone()),
         _ => Err(format!(
-            "Host name is ambiguous: {needle} matches {}",
-            matches
-                .iter()
-                .map(|profile| profile.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "Host name is ambiguous: {needle} matches several saved hosts (use hosts.list to see the hosts this policy allows)"
         )),
     }
 }
@@ -802,6 +918,8 @@ async fn wait_for_disconnect(reader: &mut RequestReader, limit: usize) {
 
 async fn run_exec(
     state: &Arc<AppState>,
+    context: &PolicyContext,
+    policy: &Policy,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
     reader: &mut RequestReader,
@@ -816,7 +934,25 @@ async fn run_exec(
         Some(profile) => profile,
         None => return Flow::Continue,
     };
+    let entry = AuditEntry::request(protocol::METHOD_SSH_EXEC, id)
+        .with_host(&profile.id)
+        .with_command(&params.command);
+    if !check_host_and_command(context, policy, tx, &entry, &profile, &params.command) {
+        return Flow::Continue;
+    }
+    audit(
+        context,
+        policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
     if let Err(message) = ensure_connected(state, &profile.id).await {
+        // The admission said allow; the trail still has to say how it ended, or
+        // an "allowed" line would read as a successful command.
+        audit(
+            context,
+            policy,
+            &AuditEntry::completion(&entry).with_reason(classify(&message)),
+        );
         send_error(tx, id, classify(&message), message);
         return Flow::Continue;
     }
@@ -852,8 +988,22 @@ async fn run_exec(
     .await;
     match result {
         // The peer is gone; there is nobody left to answer.
-        Ok(stream) if stream.cancelled => Flow::Close,
+        Ok(stream) if stream.cancelled => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry).with_reason(policy::REASON_CLIENT_DISCONNECTED),
+            );
+            Flow::Close
+        }
         Ok(stream) if stream.limit_exceeded => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry)
+                    .with_reason(policy::REASON_OUTPUT_LIMIT)
+                    .with_exit(None, false),
+            );
             send_event(
                 tx,
                 Envelope {
@@ -878,10 +1028,21 @@ async fn run_exec(
             Flow::Continue
         }
         Ok(stream) => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry)
+                    .with_exit(stream.code.map(|code| code as i32), stream.timed_out),
+            );
             finish_stream(tx, id, Ok(stream));
             Flow::Continue
         }
         Err(message) => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry).with_reason(classify(&message)),
+            );
             send_error(tx, id, classify(&message), message);
             Flow::Continue
         }
@@ -912,6 +1073,8 @@ fn finish_stream(
 
 async fn run_net_open(
     state: &Arc<AppState>,
+    context: &PolicyContext,
+    policy: &Policy,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
     reader: &mut RequestReader,
@@ -929,7 +1092,41 @@ async fn run_net_open(
         Some(profile) => profile,
         None => return Flow::Continue,
     };
+    let entry = AuditEntry::request(protocol::METHOD_NET_OPEN, id)
+        .with_host(&profile.id)
+        .with_destination(&params.dest, params.ttl_sec);
+    if let Err(denial) = policy.check_host(&profile.id, &profile.name) {
+        audit(context, policy, &entry.clone().denied(denial.reason()));
+        send_denial(tx, id, &denial);
+        return Flow::Continue;
+    }
+    // The policy decides the effective TTL: it fills in a missing one (600s, or
+    // its own maxTtlSec) and refuses one that is too long. What the forward, the
+    // answer and the audit use is therefore the same number.
+    let ttl_sec = match policy.check_network(&params.dest, params.ttl_sec) {
+        Ok(ttl) => ttl,
+        Err(denial) => {
+            audit(context, policy, &entry.clone().denied(denial.reason()));
+            send_denial(tx, id, &denial);
+            return Flow::Continue;
+        }
+    };
+    audit(
+        context,
+        policy,
+        &AuditEntry::request(protocol::METHOD_NET_OPEN, id)
+            .with_host(&profile.id)
+            .with_destination(&params.dest, Some(ttl_sec))
+            .allowed(policy::REASON_ALLOWED),
+    );
     if let Err(message) = ensure_connected(state, &profile.id).await {
+        audit(
+            context,
+            policy,
+            &AuditEntry::completion(&entry)
+                .with_destination(&params.dest, Some(ttl_sec))
+                .with_reason(classify(&message)),
+        );
         send_error(tx, id, classify(&message), message);
         return Flow::Continue;
     }
@@ -947,6 +1144,13 @@ async fn run_net_open(
     {
         Ok(started) => started,
         Err(message) => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry)
+                    .with_destination(&params.dest, Some(ttl_sec))
+                    .with_reason(classify(&message)),
+            );
             send_error(tx, id, classify(&message), message);
             return Flow::Continue;
         }
@@ -960,7 +1164,7 @@ async fn run_net_open(
             "dest": format!("{dest_host}:{dest_port}"),
             "host": profile.id,
             "forwardId": started.id.clone(),
-            "ttlSec": params.ttl_sec,
+            "ttlSec": ttl_sec,
         }),
     );
 
@@ -969,27 +1173,16 @@ async fn run_net_open(
     // session (or stopping the row in the UI) removes the registry entry, and
     // the poll below is what turns that into a `closed` event instead of a
     // client waiting forever.
-    let ttl_deadline = params
-        .ttl_sec
-        .filter(|seconds| *seconds > 0)
-        .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds.min(MAX_TIMEOUT_SEC)));
+    let ttl_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(ttl_sec.min(MAX_TIMEOUT_SEC));
     let limit = limits.max_request_bytes;
-    let reason = match ttl_deadline {
-        Some(deadline) => tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => "ttl",
-            line = read_request_line(reader, limit) => match line {
-                Ok(Some(_)) => "client-request",
-                _ => "client-disconnected",
-            },
-            _ = wait_for_tunnel_close(state, &started.id) => "tunnel-closed",
+    let reason = tokio::select! {
+        _ = tokio::time::sleep_until(ttl_deadline) => "ttl",
+        line = read_request_line(reader, limit) => match line {
+            Ok(Some(_)) => "client-request",
+            _ => "client-disconnected",
         },
-        None => tokio::select! {
-            line = read_request_line(reader, limit) => match line {
-                Ok(Some(_)) => "client-request",
-                _ => "client-disconnected",
-            },
-            _ = wait_for_tunnel_close(state, &started.id) => "tunnel-closed",
-        },
+        _ = wait_for_tunnel_close(state, &started.id) => "tunnel-closed",
     };
     // The tunnel may already be gone: the UI stopped it, its SSH session
     // dropped, or it ended with the request stream. That is the normal outcome
@@ -1018,6 +1211,15 @@ async fn run_net_open(
             },
         },
     );
+    // How the forward ended, with the TTL it actually ran with, so the
+    // admission line does not look like an open-ended success.
+    audit(
+        context,
+        policy,
+        &AuditEntry::completion(&entry)
+            .with_destination(&params.dest, Some(ttl_sec))
+            .with_reason(reason),
+    );
     Flow::Close
 }
 
@@ -1040,6 +1242,8 @@ async fn wait_for_tunnel_close(state: &AppState, tunnel_id: &str) {
 async fn run_task(
     state: &Arc<AppState>,
     repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    policy: &Policy,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
     params: TaskRunParams,
@@ -1066,7 +1270,26 @@ async fn run_task(
         Some(profile) => profile,
         None => return,
     };
+    let entry = AuditEntry::request(protocol::METHOD_TASK_RUN, id)
+        .with_host(&profile.id)
+        .with_command(&params.command)
+        // The command digest alone cannot tell two runs of the same text in
+        // different directories apart (`cd <cwd> && <command>` is what runs).
+        .with_cwd(params.cwd.as_deref());
+    if !check_host_and_command(context, policy, tx, &entry, &profile, &params.command) {
+        return;
+    }
+    audit(
+        context,
+        policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
     if let Err(message) = ensure_connected(state, &profile.id).await {
+        audit(
+            context,
+            policy,
+            &AuditEntry::completion(&entry).with_reason(classify(&message)),
+        );
         send_error(tx, id, classify(&message), message);
         return;
     }
@@ -1200,6 +1423,16 @@ async fn run_task(
         send_error(tx, id, protocol::CODE_INTERNAL, message);
         return;
     }
+    // The completion line lands once the record is durable, so the audit never
+    // reports an exit status the task store does not have.
+    audit(
+        context,
+        policy,
+        &AuditEntry::completion(&entry).with_exit(
+            record.exit_code,
+            record.status == "timeout",
+        ),
+    );
     send_event(
         tx,
         Envelope {
@@ -1370,19 +1603,13 @@ fn powershell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-async fn stream_task_logs(
-    repository: &Arc<dyn TaskRepository>,
+/// Stream one task's combined log. The record is passed in because the
+/// dispatcher already fetched it to audit the host it ran on.
+async fn stream_task_logs_record(
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
-    task_id: &str,
+    record: &protocol::TaskRecord,
 ) {
-    let record = match repository.get(task_id) {
-        Ok(record) => record,
-        Err(message) => {
-            send_error(tx, id, classify(&message), message);
-            return;
-        }
-    };
     let mut file = match tokio::fs::File::open(&record.log_path).await {
         Ok(file) => file,
         Err(error) => {
@@ -2302,6 +2529,776 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // ------------------------------------------------------- policy + audit
+    //
+    // `agent-policy.json` is reloaded per request, so these tests write it next
+    // to an already running bridge. The policy checks run before any SSH dial,
+    // which is what makes an unreachable profile (`127.0.0.1:1`) enough to prove
+    // a refusal without the Node fixture.
+
+    fn write_policy(dir: &Path, text: &str) {
+        fs::create_dir_all(dir).expect("data dir");
+        fs::write(dir.join(policy::POLICY_FILE), text).expect("policy file must be written");
+    }
+
+    fn save_host(state: &Arc<AppState>, id: &str, name: &str, host: &str, port: u16) {
+        commands::store(state)
+            .expect("store must exist")
+            .save_connection(ConnectionInput {
+                id: id.into(),
+                name: name.into(),
+                host: host.into(),
+                port,
+                username: "deploy".into(),
+                auth_type: "key".into(),
+                private_key_path: "/keys/id_ed25519".into(),
+                ..Default::default()
+            })
+            .expect("profile must save");
+    }
+
+    fn audit_entries(dir: &Path) -> Vec<Value> {
+        let path = dir.join(policy::AUDIT_DIR).join(policy::AUDIT_FILE);
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        text.lines()
+            .map(|line| serde_json::from_str(line).expect("audit line must be JSON"))
+            .collect()
+    }
+
+    async fn wait_for_audit(dir: &Path, predicate: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..100 {
+            if let Some(entry) = audit_entries(dir).into_iter().find(|entry| predicate(entry)) {
+                return entry;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the expected audit line was never written");
+    }
+
+    async fn next_error(client: &mut Client, id: &str) -> Value {
+        let event = client.next_for(id).await;
+        assert_eq!(event["event"], "error", "{event}");
+        event
+    }
+
+    #[tokio::test]
+    async fn read_only_policy_keeps_reads_and_refuses_writes() {
+        let dir = test_dir("policy-read-only");
+        let state = test_state(&dir);
+        save_host(&state, "conn-fixture", "Fixture", "127.0.0.1", 1);
+        // A finished task record the read-only methods must still reach.
+        let repository = JsonTaskRepository::new(dir.join(TASKS_DIR)).expect("task repository");
+        let mut record = repository
+            .create(TaskDraft {
+                host_id: "conn-fixture".into(),
+                host: "Fixture".into(),
+                command: "echo done".into(),
+                cwd: None,
+            })
+            .expect("task record");
+        fs::write(&record.log_path, "done from a task\n").expect("log file");
+        record.status = "succeeded".into();
+        record.exit_code = Some(0);
+        record.finished_at = Some(record.started_at + 1);
+        repository.save(&record).expect("record must save");
+        drop(repository);
+
+        write_policy(&dir, r#"{"mode": "read-only", "audit": true}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // Reads stay available.
+        let id = client
+            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), &token)
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["hosts"].as_array().expect("hosts").len(), 1);
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({"id": record.id}),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "succeeded");
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({"id": record.id}),
+                &token,
+            )
+            .await;
+        let mut logged = Vec::new();
+        loop {
+            let event = client.next().await.expect("log stream must not end early");
+            assert_eq!(event["id"], id, "{event}");
+            match event["event"].as_str().unwrap_or_default() {
+                "stdout" => logged.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(event["data"].as_str().expect("log data"))
+                        .expect("log must be base64"),
+                ),
+                "exit" => break,
+                other => panic!("unexpected log event {other}: {event}"),
+            }
+        }
+        assert_eq!(String::from_utf8_lossy(&logged), "done from a task\n");
+
+        // Every write method is refused before any SSH work starts.
+        for (method, params) in [
+            (
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Fixture", "command": "echo ok"}),
+            ),
+            (
+                protocol::METHOD_NET_OPEN,
+                serde_json::json!({"host": "Fixture", "dest": "db.internal:5432"}),
+            ),
+            (
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "Fixture", "command": "echo ok"}),
+            ),
+        ] {
+            let id = client.send(method, params, &token).await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(
+                event["code"],
+                policy::CODE_POLICY_DENIED,
+                "{method} must be denied in read-only mode: {event}"
+            );
+            let message = event["message"].as_str().unwrap_or_default();
+            assert!(message.contains("read-only"), "{method}: {message}");
+        }
+
+        // The refusal is audited with its machine-readable reason and the host
+        // text the caller asked for.
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_SSH_EXEC && entry["decision"] == "deny"
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_READ_ONLY);
+        assert_eq!(entry["host"], "Fixture");
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_rules_filter_the_list_and_refuse_a_denied_host() {
+        let dir = test_dir("policy-hosts");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        save_host(&state, "conn-beta", "Beta", "127.0.0.1", 1);
+        write_policy(&dir, r#"{"hosts": {"deny": ["BETA"]}}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // hosts.list only offers what the policy allows (deny by name, case-insensitive).
+        let id = client
+            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), &token)
+            .await;
+        let event = client.next_for(&id).await;
+        let hosts = event["data"]["hosts"].as_array().expect("hosts");
+        assert_eq!(hosts.len(), 1, "{event}");
+        assert_eq!(hosts[0]["id"], "conn-alpha");
+
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Beta", "command": "echo ok"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("hosts.deny"), "{message}");
+
+        // A non-empty allow list is an intersection: unlisted hosts disappear
+        // from the list and are refused for commands.
+        write_policy(&dir, r#"{"hosts": {"allow": ["alpha"]}}"#);
+        let id = client
+            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), &token)
+            .await;
+        let event = client.next_for(&id).await;
+        let hosts = event["data"]["hosts"].as_array().expect("hosts");
+        assert_eq!(hosts.len(), 1, "{event}");
+        assert_eq!(hosts[0]["id"], "conn-alpha");
+
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "conn-beta", "command": "echo ok"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("hosts.allow"), "{message}");
+
+        // The allowed host passes the gate: its admission is audited as allow
+        // even though the dial to 127.0.0.1:1 cannot succeed.
+        let _id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Alpha", "command": "echo ok"}),
+                &token,
+            )
+            .await;
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_SSH_EXEC
+                && entry["host"] == "conn-alpha"
+                && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_ALLOWED);
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_host_does_not_reveal_the_hosts_the_policy_hides() {
+        let dir = test_dir("policy-host-leak");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        save_host(&state, "conn-hidden", "Hidden", "127.0.0.1", 1);
+        write_policy(&dir, r#"{"hosts": {"allow": ["alpha"]}}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // A failed lookup must not enumerate the saved hosts: the policy hid
+        // `Hidden` from hosts.list, and the error is not a way around it.
+        for needle in ["Hiden", "conn-hid"] {
+            let id = client
+                .send(
+                    protocol::METHOD_SSH_EXEC,
+                    serde_json::json!({"host": needle, "command": "echo ok"}),
+                    &token,
+                )
+                .await;
+            let event = next_error(&mut client, &id).await;
+            let message = event["message"].as_str().unwrap_or_default();
+            assert!(message.contains("Host not found"), "{message}");
+            assert!(message.contains("hosts.list"), "{message}");
+            assert!(!message.contains("Hidden"), "the message must not name hidden hosts: {message}");
+            assert!(
+                !message.contains("conn-hidden"),
+                "the message must not name hidden ids: {message}"
+            );
+        }
+
+        // hosts.list still answers with the policy-filtered view only.
+        let id = client
+            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), &token)
+            .await;
+        let event = client.next_for(&id).await;
+        let hosts = event["data"]["hosts"].as_array().expect("hosts");
+        assert_eq!(hosts.len(), 1, "{event}");
+        assert_eq!(hosts[0]["id"], "conn-alpha");
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn task_records_are_gated_by_the_host_policy() {
+        let dir = test_dir("policy-task-hosts");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        save_host(&state, "conn-beta", "Beta", "127.0.0.1", 1);
+        // One finished task per host: a task id must not be a way around the
+        // host rules that hosts.list and ssh.exec already enforce.
+        let repository = JsonTaskRepository::new(dir.join(TASKS_DIR)).expect("task repository");
+        let mut from_beta = repository
+            .create(TaskDraft {
+                host_id: "conn-beta".into(),
+                host: "Beta".into(),
+                command: "echo beta".into(),
+                cwd: None,
+            })
+            .expect("task record");
+        fs::write(&from_beta.log_path, "beta secret output\n").expect("log file");
+        from_beta.status = "succeeded".into();
+        from_beta.exit_code = Some(0);
+        from_beta.finished_at = Some(from_beta.started_at + 1);
+        repository.save(&from_beta).expect("record must save");
+        let mut from_alpha = repository
+            .create(TaskDraft {
+                host_id: "conn-alpha".into(),
+                host: "Alpha".into(),
+                command: "echo alpha".into(),
+                cwd: None,
+            })
+            .expect("task record");
+        fs::write(&from_alpha.log_path, "alpha output\n").expect("log file");
+        from_alpha.status = "succeeded".into();
+        from_alpha.exit_code = Some(0);
+        from_alpha.finished_at = Some(from_alpha.started_at + 1);
+        repository.save(&from_alpha).expect("record must save");
+        drop(repository);
+
+        write_policy(&dir, r#"{"hosts": {"allow": ["alpha"]}}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // The task of a host the policy refuses is refused too, with the same
+        // policy_denied code an ssh.exec to that host gets.
+        for method in [protocol::METHOD_TASK_STATUS, protocol::METHOD_TASK_LOGS] {
+            let id = client
+                .send(method, serde_json::json!({"id": from_beta.id}), &token)
+                .await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{method}: {event}");
+            let message = event["message"].as_str().unwrap_or_default();
+            // The refusal names the rule, never the host the policy hides: the
+            // caller only presented a task id.
+            assert!(message.contains("hosts.list"), "{method}: {message}");
+            assert!(!message.contains("Beta"), "{method}: {message}");
+            assert!(!message.contains("conn-beta"), "{method}: {message}");
+            let entry = wait_for_audit(&dir, |entry| {
+                entry["method"] == method && entry["decision"] == "deny"
+            })
+            .await;
+            assert_eq!(entry["reason"], policy::REASON_HOST_NOT_ALLOWED);
+            assert_eq!(entry["host"], "conn-beta");
+        }
+
+        // The allowed host stays readable, status and log alike.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({"id": from_alpha.id}),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["hostId"], "conn-alpha");
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({"id": from_alpha.id}),
+                &token,
+            )
+            .await;
+        let mut logged = Vec::new();
+        loop {
+            let event = client.next().await.expect("log stream must not end early");
+            assert_eq!(event["id"], id, "{event}");
+            match event["event"].as_str().unwrap_or_default() {
+                "stdout" => logged.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(event["data"].as_str().expect("log data"))
+                        .expect("log must be base64"),
+                ),
+                "exit" => break,
+                other => panic!("unexpected log event {other}: {event}"),
+            }
+        }
+        assert_eq!(String::from_utf8_lossy(&logged), "alpha output\n");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_LOGS && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["host"], "conn-alpha");
+        assert_eq!(entry["reason"], policy::REASON_ALLOWED);
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn net_open_and_task_run_complete_the_audit_trail() {
+        let Some((fixture, dir, state, handle, token)) =
+            start_fixture_bridge("policy-completion").await
+        else {
+            eprintln!("skipping agent audit trail test: node fixture unavailable");
+            return;
+        };
+        let dest = format!("127.0.0.1:{}", fixture.echo_port);
+
+        // No policy file at all: the bridge default TTL is what the caller is
+        // told and what the completion line records.
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_NET_OPEN,
+                serde_json::json!({"host": "Fixture", "dest": dest}),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["ttlSec"], policy::DEFAULT_NET_TTL_SEC, "{event}");
+        let forward_id = event["data"]["forwardId"]
+            .as_str()
+            .expect("forward id must be reported")
+            .to_string();
+
+        // Ending the forward must leave a completion line (reason + effective
+        // TTL), not just the admission line.
+        commands::tunnel_stop(&state, forward_id)
+            .await
+            .expect("the forward must stop");
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "closed", "{event}");
+        assert_eq!(event["reason"], "tunnel-closed", "{event}");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_NET_OPEN && entry["phase"] == "completion"
+        })
+        .await;
+        assert_eq!(entry["id"], id);
+        assert_eq!(entry["reason"], "tunnel-closed");
+        assert_eq!(entry["ttlSec"], policy::DEFAULT_NET_TTL_SEC);
+        assert_eq!(entry["dest"], dest);
+        drop(client);
+
+        // A task keeps its working directory in the trail: the same command in
+        // two directories must not look like the same audit line.
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "command": "echo cwd-check",
+                    "cwd": "/srv/app",
+                    "timeoutSec": 30,
+                }),
+                &token,
+            )
+            .await;
+        loop {
+            let event = client.next().await.expect("task stream must not end early");
+            if event["id"] != id {
+                continue;
+            }
+            match event["event"].as_str().unwrap_or_default() {
+                "exit" => break,
+                "error" => panic!("the task must be admitted: {event}"),
+                _ => {}
+            }
+        }
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RUN
+                && entry["phase"] == "request"
+                && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["host"], "conn-fixture");
+        assert_eq!(entry["cwd"], "/srv/app");
+        assert_eq!(entry["commandSha256"], policy::command_digest("echo cwd-check"));
+        drop(client);
+
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    #[tokio::test]
+    async fn command_rules_refuse_denied_patterns_and_require_allow_matches() {
+        let dir = test_dir("policy-commands");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        write_policy(&dir, r#"{"commands": {"denyContains": ["rm -rf"]}}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // The match is a case-insensitive substring, for exec and task alike.
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Alpha", "command": "sudo RM -RF /srv"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("commands.denyContains"), "{message}");
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "Alpha", "command": "rm -rf /srv/tmp"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RUN && entry["decision"] == "deny"
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_COMMAND_DENIED);
+
+        // A non-empty allow list requires a match.
+        write_policy(&dir, r#"{"commands": {"allowContains": ["echo "]}}"#);
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Alpha", "command": "ls /"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("commands.allowContains"), "{message}");
+
+        let _id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Alpha", "command": "echo ok"}),
+                &token,
+            )
+            .await;
+        wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_SSH_EXEC
+                && entry["decision"] == "allow"
+                && entry["commandLen"] == "echo ok".len()
+        })
+        .await;
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn network_rules_check_destination_and_maximum_ttl() {
+        let dir = test_dir("policy-network");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        write_policy(
+            &dir,
+            r#"{"network": {"allowDestinations": ["db.internal:5432"], "maxTtlSec": 60}}"#,
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // A TTL past the maximum is refused instead of being silently shortened.
+        let id = client
+            .send(
+                protocol::METHOD_NET_OPEN,
+                serde_json::json!({
+                    "host": "Alpha",
+                    "dest": "db.internal:5432",
+                    "ttlSec": 3600,
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("maxTtlSec") && message.contains("60"), "{message}");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_NET_OPEN
+                && entry["decision"] == "deny"
+                && entry["ttlSec"] == 3600
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_TTL_EXCEEDS_MAX);
+
+        // Just past the maximum is refused the same way (the boundary is not a
+        // special case that silently shortens the request).
+        let id = client
+            .send(
+                protocol::METHOD_NET_OPEN,
+                serde_json::json!({"host": "Alpha", "dest": "db.internal:5432", "ttlSec": 90}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_NET_OPEN
+                && entry["decision"] == "deny"
+                && entry["ttlSec"] == 90
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_TTL_EXCEEDS_MAX);
+
+        // Another port or another host is not the same destination.
+        for dest in ["db.internal:5433", "other.internal:5432"] {
+            let id = client
+                .send(
+                    protocol::METHOD_NET_OPEN,
+                    serde_json::json!({"host": "Alpha", "dest": dest, "ttlSec": 10}),
+                    &token,
+                )
+                .await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{dest}: {event}");
+            let message = event["message"].as_str().unwrap_or_default();
+            assert!(message.contains("allowDestinations"), "{dest}: {message}");
+        }
+
+        // An omitted TTL never becomes "forever": the policy maximum fills it
+        // in, and the admission line records the effective value.
+        let _id = client
+            .send(
+                protocol::METHOD_NET_OPEN,
+                serde_json::json!({"host": "Alpha", "dest": "db.internal:5432"}),
+                &token,
+            )
+            .await;
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_NET_OPEN
+                && entry["decision"] == "allow"
+                && entry["ttlSec"] == 60
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_ALLOWED);
+        assert_eq!(entry["dest"], "db.internal:5432");
+
+        // An admitted destination inside the maximum is audited with its TTL.
+        let _id = client
+            .send(
+                protocol::METHOD_NET_OPEN,
+                serde_json::json!({
+                    "host": "Alpha",
+                    "dest": "db.internal:5432",
+                    "ttlSec": 30,
+                }),
+                &token,
+            )
+            .await;
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_NET_OPEN
+                && entry["decision"] == "allow"
+                && entry["ttlSec"] == 30
+        })
+        .await;
+        assert_eq!(entry["dest"], "db.internal:5432");
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_broken_policy_file_fails_closed_until_it_is_fixed() {
+        let dir = test_dir("policy-broken");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        write_policy(&dir, "{\"mode\": ");
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // Even ping and hosts.list are refused: a policy nobody can parse must
+        // never be treated as "no policy".
+        for (method, params) in [
+            (protocol::METHOD_PING, serde_json::json!({})),
+            (protocol::METHOD_HOSTS_LIST, serde_json::json!({})),
+        ] {
+            let id = client.send(method, params, &token).await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(
+                event["code"],
+                policy::CODE_POLICY_ERROR,
+                "{method}: {event}"
+            );
+            let message = event["message"].as_str().unwrap_or_default();
+            assert!(message.contains("agent-policy.json"), "{message}");
+            assert!(message.contains("refused"), "{message}");
+        }
+
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_POLICY_ERROR
+        })
+        .await;
+        assert_eq!(entry["decision"], "deny");
+
+        // Fixing the file takes effect on the next request, without a restart.
+        write_policy(&dir, r#"{"mode": "allow"}"#);
+        let id = client
+            .send(protocol::METHOD_PING, serde_json::json!({}), &token)
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_lines_record_decisions_without_secrets() {
+        let dir = test_dir("policy-audit");
+        let state = test_state(&dir);
+        save_host(&state, "conn-denied", "Denied", "127.0.0.1", 1);
+        write_policy(&dir, r#"{"hosts": {"deny": ["denied"]}}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), &token)
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+
+        let command = "export API_TOKEN=SUPER-SECRET-VALUE; deploy";
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Denied", "command": command}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+
+        let deny = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_SSH_EXEC && entry["decision"] == "deny"
+        })
+        .await;
+        assert_eq!(deny["reason"], policy::REASON_HOST_DENIED);
+        assert_eq!(deny["host"], "conn-denied");
+        assert_eq!(deny["id"], id);
+        assert_eq!(deny["commandLen"], command.len());
+        assert_eq!(deny["commandSha256"], policy::command_digest(command));
+        assert!(deny["ts"].as_u64().unwrap_or(0) > 0, "{deny}");
+
+        let list = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_HOSTS_LIST
+        })
+        .await;
+        assert_eq!(list["decision"], "allow");
+        assert_eq!(list["reason"], policy::REASON_LISTED);
+
+        // The audit file names what happened, never the command text and never
+        // the endpoint token.
+        let text = fs::read_to_string(dir.join(policy::AUDIT_DIR).join(policy::AUDIT_FILE))
+            .expect("audit file must exist");
+        assert!(!text.contains("SUPER-SECRET-VALUE"), "{text}");
+        assert!(!text.contains("API_TOKEN"), "{text}");
+        assert!(!text.contains(&token), "the endpoint token must never be audited");
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn destinations_parse_and_validate() {
         assert_eq!(
@@ -2673,6 +3670,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// Remove a host-key pin left by an earlier fixture run on a recycled
+/// 127.0.0.1 port. The fixture generates a fresh key each time, so a stale TOFU
+/// pin would otherwise reject the new server before the test reaches its code.
+    fn clear_fixture_hostkey(host: &str, port: u16) {
+        if let Ok(name) = crate::hostkeys::credential_name(host, port) {
+            if let Ok(secret) = crate::credential_store::hostkey_secret(&name) {
+                let _ = crate::credential_store::delete(&secret);
+            }
+        }
+    }
+
     fn start_fixture() -> Option<Fixture> {
         let script = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../test/agent-fixture.js");
@@ -2709,7 +3717,7 @@ pub(crate) mod tests {
         );
         let value: Value = serde_json::from_str(line.trim())
             .unwrap_or_else(|error| panic!("agent fixture JSON must parse: {error}; line={line:?}"));
-        Some(Fixture {
+        let fixture = Fixture {
             child,
             host: value["host"].as_str().expect("fixture host").to_string(),
             port: value["port"].as_u64().expect("fixture port") as u16,
@@ -2720,7 +3728,9 @@ pub(crate) mod tests {
                 .to_string(),
             echo_port: value["echoPort"].as_u64().expect("fixture echoPort") as u16,
             root: PathBuf::from(value["root"].as_str().expect("fixture root")),
-        })
+        };
+        clear_fixture_hostkey(&fixture.host, fixture.port);
+        Some(fixture)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3057,6 +4067,74 @@ pub(crate) mod tests {
             .await;
         let event = client.next_for(&ping).await;
         assert_eq!(event["event"], "result", "{event}");
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn policy_fills_in_the_ttl_and_audits_a_completed_exec() {
+        let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("policy-e2e").await
+        else {
+            eprintln!("skipping agent policy end-to-end test: node fixture unavailable");
+            return;
+        };
+        // Written after the bridge started: the policy is read per request.
+        write_policy(&dir, r#"{"network": {"maxTtlSec": 5}, "audit": true}"#);
+
+        // exec still works under the default (allow) mode and is audited end to
+        // end, including the exit status.
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_SSH_EXEC,
+                serde_json::json!({"host": "Fixture", "command": "echo ok", "timeoutSec": 30}),
+                &token,
+            )
+            .await;
+        let mut stdout = Vec::new();
+        let exit = loop {
+            let event = client.next().await.expect("exec stream must not end early");
+            assert_eq!(event["id"], id, "{event}");
+            match event["event"].as_str().unwrap_or_default() {
+                "stdout" => stdout.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(event["data"].as_str().expect("stdout data"))
+                        .expect("stdout must be base64"),
+                ),
+                "exit" => break event,
+                other => panic!("unexpected exec event {other}: {event}"),
+            }
+        };
+        assert_eq!(String::from_utf8_lossy(&stdout), "ok\n");
+        assert_eq!(exit["code"], 0);
+
+        let completion = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_SSH_EXEC && entry["phase"] == "completion"
+        })
+        .await;
+        assert_eq!(completion["id"], id);
+        assert_eq!(completion["host"], "conn-fixture");
+        assert_eq!(completion["decision"], "allow");
+        assert_eq!(completion["exitCode"], 0);
+        assert_eq!(completion["timedOut"], false);
+
+        // A forward without a TTL gets the policy maximum instead of no limit.
+        let mut tunnel_client = Client::connect(&handle).await;
+        let id = tunnel_client
+            .send(
+                protocol::METHOD_NET_OPEN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "dest": format!("127.0.0.1:{}", fixture.echo_port),
+                }),
+                &token,
+            )
+            .await;
+        let event = tunnel_client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["ttlSec"], 5);
+        drop(tunnel_client);
 
         drop(client);
         cleanup_fixture(&fixture, &dir, handle);

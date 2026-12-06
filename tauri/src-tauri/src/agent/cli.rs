@@ -36,7 +36,9 @@ Usage:
 
 Options:
   --timeout <seconds>   Wall-clock limit; 0 means no limit (default 300).
-  --ttl <duration>      Stop the forward after 30, 30s, 5m or 1h.
+  --ttl <duration>      Stop the forward after 30, 30s, 5m or 1h. Without
+                        --ttl the bridge applies its default (600s, or the
+                        policy's network.maxTtlSec).
   --shell <name>        Shell that runs the --cwd prefix for `task run`:
                         posix (default), cmd or powershell. A Windows remote
                         needs `--shell cmd` or `--shell powershell`.
@@ -47,6 +49,17 @@ Environment:
                         IP:port (127.0.0.1 only)
   SRS_AGENT_TOKEN       Token override (required with an IP:port endpoint)
   SRS_DATA_DIR          Data directory to probe for the endpoint descriptor
+
+Policy:
+  The host app reads agent-policy.json from its data directory (next to
+  config.json) on every request. mode \"read-only\" refuses ssh exec, net open
+  and task run while hosts list, task status, task logs and ping stay available;
+  hosts/commands/network rules narrow what is allowed, and each decision is
+  appended to logs/agent-audit.jsonl unless the policy sets \"audit\": false
+  (the rules still apply, only the trail stops). An empty allow list means no
+  restriction. The policy is an advisory guard against mistakes, not a sandbox:
+  it matches command text as substrings in the app's own process, and it does
+  not affect the app's own terminal or file commands.
 
 The command text passed to `ssh exec` is exactly one argument after `--`. srs
 does not join, split or re-quote it, so shell syntax reaches the remote shell
@@ -88,7 +101,9 @@ srs net open --host <id|name> --dest <host:port> [--ttl <duration>]
 Opens a loopback -L forward through the saved host and prints the local endpoint
 (127.0.0.1:<port>). The forward lives as long as this process: exiting srs (or
 Ctrl+C) closes the listener on the app side, and so does disconnecting the SSH
-session or stopping the forward in the UI. --ttl closes it earlier.
+session or stopping the forward in the UI. --ttl closes it earlier; without
+--ttl the bridge default applies (600 seconds, or the policy's
+network.maxTtlSec, which may also refuse a TTL above its maximum).
 ";
 
 const TASK_HELP: &str = "\
@@ -280,11 +295,14 @@ fn net_open(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
         Some(raw) => Some(parse_duration(raw)?),
         None => None,
     };
+    // An omitted TTL stays omitted: the bridge fills in its default (600s, or
+    // the policy's maxTtlSec), so `srs net open` and `srs-mcp` agree.
+    let mut params = json!({ "host": host, "dest": dest });
+    if let Some(ttl) = ttl {
+        params["ttlSec"] = json!(ttl);
+    }
     let mut client = AgentClient::connect()?;
-    let id = client.request(
-        protocol::METHOD_NET_OPEN,
-        json!({ "host": host, "dest": dest, "ttlSec": ttl }),
-    )?;
+    let id = client.request(protocol::METHOD_NET_OPEN, params)?;
     loop {
         let envelope = client.read_for(&id)?;
         match envelope.event {

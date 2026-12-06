@@ -1,0 +1,1079 @@
+//! Policy gate and audit trail for the local agent bridge (M1b-3).
+//!
+//! `<data dir>/agent-policy.json` is a user-editable file next to `config.json`.
+//! It is consulted on every request, so an edit takes effect on the next call
+//! without restarting the app or `srsd`:
+//!
+//! ```json
+//! {
+//!   "mode": "allow",
+//!   "hosts": { "allow": [], "deny": [] },
+//!   "commands": { "allowContains": [], "denyContains": [] },
+//!   "network": { "allowDestinations": [], "maxTtlSec": 3600 },
+//!   "audit": true
+//! }
+//! ```
+//!
+//! * Every section and key is optional; an omitted key keeps its default.
+//! * An **empty allow list means no restriction**: `hosts.allow`,
+//!   `commands.allowContains` and `network.allowDestinations` only narrow what
+//!   is reachable once they list at least one entry.
+//! * A key the format does not define is refused instead of ignored
+//!   (`deny_unknown_fields`), so a mistyped `hosts.deny`/`commands.deny` fails
+//!   the load instead of leaving the rule silently absent.
+//! * No file means the pre-policy behaviour: mode `allow`, no restriction, audit
+//!   on.
+//! * A file that exists but cannot be read or parsed fails *closed*: every
+//!   bridge request is refused with `policy_error` instead of being waved
+//!   through with rules nobody can see.
+//! * `mode: "read-only"` keeps `hosts.list`, `task.status`, `task.logs` and
+//!   `ping` available and refuses `ssh.exec`, `net.open` and `task.run`.
+//!
+//! This is an advisory guard against mistakes an agent makes on the user's
+//! behalf — an accidental `rm -rf`, a wrong host, an open-ended forward. It is
+//! **not** a sandbox: it runs in the same process as the SSH layer, it matches
+//! command text instead of arguing about a parsed command line, and a command
+//! the policy allows may still do something the user did not intend. Real
+//! isolation has to happen on the remote host.
+//!
+//! Every decision is appended to `<data dir>/logs/agent-audit.jsonl` as one JSON
+//! object per line while `audit` stays `true`. `"audit": false` stops the
+//! writes — the decisions are still enforced, there is just no trail. A command
+//! is recorded by length and SHA-256 only: the audit file must never become a
+//! place where a token or a password embedded in a command leaks.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::protocol;
+
+/// File name of the policy document, relative to the data directory.
+pub const POLICY_FILE: &str = "agent-policy.json";
+/// Subdirectory (relative to the data directory) that holds audit logs.
+pub const AUDIT_DIR: &str = "logs";
+pub const AUDIT_FILE: &str = "agent-audit.jsonl";
+
+/// Wire error codes. They are new spellings beside the existing vocabulary in
+/// [`super::protocol`]; a client that does not know them still prints the
+/// message.
+pub const CODE_POLICY_DENIED: &str = "policy_denied";
+pub const CODE_POLICY_ERROR: &str = "policy_error";
+
+/// Machine-readable reasons. They are also the audit `reason` values, so a log
+/// reader and a client see the same words.
+pub const REASON_READ_ONLY: &str = "read_only";
+pub const REASON_HOST_DENIED: &str = "host_denied";
+pub const REASON_HOST_NOT_ALLOWED: &str = "host_not_allowed";
+pub const REASON_COMMAND_DENIED: &str = "command_denied";
+pub const REASON_COMMAND_NOT_ALLOWED: &str = "command_not_allowed";
+pub const REASON_DESTINATION_NOT_ALLOWED: &str = "destination_not_allowed";
+pub const REASON_TTL_EXCEEDS_MAX: &str = "ttl_exceeds_max";
+pub const REASON_POLICY_ERROR: &str = "policy_error";
+/// Audit-only reasons for decisions that are not denials.
+pub const REASON_ALLOWED: &str = "allowed";
+pub const REASON_LISTED: &str = "listed";
+pub const REASON_COMPLETED: &str = "completed";
+pub const REASON_CLIENT_DISCONNECTED: &str = "client_disconnected";
+pub const REASON_OUTPUT_LIMIT: &str = "output_limit";
+
+/// Forward lifetime used when the caller names no TTL and the policy sets no
+/// `network.maxTtlSec`. The default lives here, on the side that enforces the
+/// rules, so every front end (`srs`, `srs-mcp`) gets the same answer and a
+/// policy cap can replace it without a client sending a number of its own.
+pub const DEFAULT_NET_TTL_SEC: u64 = 600;
+
+/// `mode` of the policy document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Everything the bridge implements is reachable (host/command/network
+    /// rules still apply).
+    Allow,
+    /// Only read-only methods; the three write methods are refused.
+    ReadOnly,
+}
+
+/// A refused request. The code is what the client sees, the reason is the
+/// stable token used in the audit log, and the message explains the rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Denial {
+    code: &'static str,
+    reason: &'static str,
+    message: String,
+}
+
+impl Denial {
+    fn denied(reason: &'static str, message: String) -> Self {
+        Self {
+            code: CODE_POLICY_DENIED,
+            reason,
+            message,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub fn reason(&self) -> &'static str {
+        self.reason
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// A policy file that exists but cannot be used. The bridge fails closed on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyError {
+    path: PathBuf,
+    reason: String,
+}
+
+impl PolicyError {
+    fn new(path: &Path, reason: impl Into<String>) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            reason: reason.into(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// User-facing message: names the file, the problem and the way out.
+    pub fn message(&self) -> String {
+        format!(
+            "The agent policy {} cannot be used: {}. Every agent bridge request is refused until the file is fixed or removed",
+            self.path.display(),
+            self.reason
+        )
+    }
+}
+
+/// A loaded policy. Lists are trimmed and case-folded at load time, so a check
+/// never has to normalise again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy {
+    mode: Mode,
+    hosts_allow: Vec<String>,
+    hosts_deny: Vec<String>,
+    commands_allow: Vec<String>,
+    commands_deny: Vec<String>,
+    /// Canonical `host:port` strings.
+    network_allow: Vec<String>,
+    max_ttl_sec: Option<u64>,
+    audit: bool,
+}
+
+impl Default for Policy {
+    /// The pre-policy behaviour, used when no policy file exists.
+    fn default() -> Self {
+        Self {
+            mode: Mode::Allow,
+            hosts_allow: Vec::new(),
+            hosts_deny: Vec::new(),
+            commands_allow: Vec::new(),
+            commands_deny: Vec::new(),
+            network_allow: Vec::new(),
+            max_ttl_sec: None,
+            audit: true,
+        }
+    }
+}
+
+impl Policy {
+    /// Load `<data_dir>/agent-policy.json`.
+    ///
+    /// A missing file is the compatibility default, not an error. Any other
+    /// failure (unreadable file, invalid JSON, invalid rule) is an error the
+    /// caller must treat as a refusal.
+    pub fn load(data_dir: &Path) -> Result<Policy, PolicyError> {
+        let path = data_dir.join(POLICY_FILE);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Policy::default())
+            }
+            Err(error) => {
+                return Err(PolicyError::new(
+                    &path,
+                    format!("it cannot be read: {error}"),
+                ))
+            }
+        };
+        parse_policy(&text, &path)
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn audit_enabled(&self) -> bool {
+        self.audit
+    }
+
+    /// Methods that change a remote host; refused wholesale in read-only mode.
+    pub fn is_write_method(method: &str) -> bool {
+        matches!(
+            method,
+            protocol::METHOD_SSH_EXEC | protocol::METHOD_NET_OPEN | protocol::METHOD_TASK_RUN
+        )
+    }
+
+    /// The read-only gate. Everything else (including `ping` and unknown
+    /// methods, which fail on their own) is left to the normal dispatch.
+    pub fn check_method(&self, method: &str) -> Result<(), Denial> {
+        if self.mode == Mode::ReadOnly && Self::is_write_method(method) {
+            return Err(Denial::denied(
+                REASON_READ_ONLY,
+                format!(
+                    "{method} is refused: {POLICY_FILE} sets mode to \"read-only\", so only hosts.list, task.status, task.logs and ping are available. Edit the policy file to allow write operations"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `deny` wins; a non-empty `allow` must contain the host. The id and the
+    /// display name are both matched, case-insensitively.
+    pub fn check_host(&self, id: &str, name: &str) -> Result<(), Denial> {
+        let id = id.trim();
+        let name = name.trim();
+        let id_key = id.to_ascii_lowercase();
+        let name_key = name.to_ascii_lowercase();
+        let matches = |list: &[String]| -> bool {
+            list.iter()
+                .any(|entry| entry.as_str() == id_key || entry.as_str() == name_key)
+        };
+        if matches(&self.hosts_deny) {
+            return Err(Denial::denied(
+                REASON_HOST_DENIED,
+                format!("Host `{id}` ({name}) is denied by {POLICY_FILE} hosts.deny"),
+            ));
+        }
+        if !self.hosts_allow.is_empty() && !matches(&self.hosts_allow) {
+            return Err(Denial::denied(
+                REASON_HOST_NOT_ALLOWED,
+                format!("Host `{id}` ({name}) is not in {POLICY_FILE} hosts.allow"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Convenience for `hosts.list`: no detail needed, only visibility.
+    pub fn allows_host(&self, id: &str, name: &str) -> bool {
+        self.check_host(id, name).is_ok()
+    }
+
+    /// Host rules for a persisted task record (`task.status`, `task.logs`).
+    ///
+    /// The decision is the same as [`Policy::check_host`], but the refusal does
+    /// not repeat the record's host id or name: the client only presented a task
+    /// id, and a denied host has already been removed from `hosts.list`. Naming
+    /// it here would turn a task id into a way to read a hidden host.
+    pub fn check_task_host(&self, id: &str, name: &str) -> Result<(), Denial> {
+        self.check_host(id, name).map_err(|denial| Denial {
+            code: CODE_POLICY_DENIED,
+            reason: denial.reason,
+            message: format!(
+                "This task belongs to a host that {POLICY_FILE} refuses ({}). Use hosts.list to see the hosts this policy allows",
+                denial.reason
+            ),
+        })
+    }
+
+    /// Case-insensitive `contains` matching. `denyContains` wins; a non-empty
+    /// `allowContains` must match.
+    pub fn check_command(&self, command: &str) -> Result<(), Denial> {
+        let command = command.to_ascii_lowercase();
+        for needle in &self.commands_deny {
+            if command.contains(needle.as_str()) {
+                return Err(Denial::denied(
+                    REASON_COMMAND_DENIED,
+                    format!("Command is refused: it contains `{needle}`, which {POLICY_FILE} commands.denyContains blocks"),
+                ));
+            }
+        }
+        if !self.commands_allow.is_empty()
+            && !self
+                .commands_allow
+                .iter()
+                .any(|needle| command.contains(needle.as_str()))
+        {
+            return Err(Denial::denied(
+                REASON_COMMAND_NOT_ALLOWED,
+                format!("Command is refused: {POLICY_FILE} commands.allowContains is set and none of its entries match"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Destination and TTL rules for `net.open`.
+    ///
+    /// Returns the *effective* TTL, because the default lives here and not in a
+    /// front end: a missing or `0` request TTL becomes `network.maxTtlSec` when
+    /// the policy sets one and [`DEFAULT_NET_TTL_SEC`] otherwise. A request past
+    /// the maximum is refused instead of being silently shortened.
+    pub fn check_network(&self, dest: &str, ttl_sec: Option<u64>) -> Result<u64, Denial> {
+        if !self.network_allow.is_empty() {
+            let destination = canonical_destination(dest).ok_or_else(|| {
+                Denial::denied(
+                    REASON_DESTINATION_NOT_ALLOWED,
+                    format!("Destination `{dest}` cannot be matched against {POLICY_FILE} network.allowDestinations (expected host:port)"),
+                )
+            })?;
+            if !self.network_allow.contains(&destination) {
+                return Err(Denial::denied(
+                    REASON_DESTINATION_NOT_ALLOWED,
+                    format!("Destination {destination} is not in {POLICY_FILE} network.allowDestinations"),
+                ));
+            }
+        }
+        match self.max_ttl_sec {
+            Some(max) => match ttl_sec {
+                None | Some(0) => Ok(max),
+                Some(requested) if requested > max => Err(Denial::denied(
+                    REASON_TTL_EXCEEDS_MAX,
+                    format!("TTL {requested}s exceeds {POLICY_FILE} network.maxTtlSec ({max}s); it is refused, not shortened"),
+                )),
+                Some(requested) => Ok(requested),
+            },
+            // No maximum: the default still applies, so a forgotten TTL cannot
+            // keep a listener alive for the whole session.
+            None => Ok(ttl_sec
+                .filter(|seconds| *seconds > 0)
+                .unwrap_or(DEFAULT_NET_TTL_SEC)),
+        }
+    }
+}
+
+/// The parsed shape of the document. Every section is optional so a file that
+/// only sets `mode` still works.
+///
+/// Unknown keys are refused (`deny_unknown_fields`) instead of ignored: a
+/// mistyped `hosts.deny` or `commands.deny` would otherwise load as "no rule",
+/// which is exactly the fail-open mistake this gate exists to prevent.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct PolicyFile {
+    mode: String,
+    hosts: HostsFile,
+    commands: CommandsFile,
+    network: NetworkFile,
+    audit: bool,
+}
+
+impl Default for PolicyFile {
+    fn default() -> Self {
+        Self {
+            mode: "allow".into(),
+            hosts: HostsFile::default(),
+            commands: CommandsFile::default(),
+            network: NetworkFile::default(),
+            audit: true,
+        }
+    }
+}
+
+/// `allow` is a restriction only when it lists something; an empty list (the
+/// default) allows every host that `deny` does not refuse.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct HostsFile {
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
+/// As with hosts: an empty `allowContains` is "no restriction".
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct CommandsFile {
+    allow_contains: Vec<String>,
+    deny_contains: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct NetworkFile {
+    /// Empty means "any destination"; the TTL rules still apply.
+    allow_destinations: Vec<String>,
+    max_ttl_sec: Option<u64>,
+}
+
+fn parse_policy(text: &str, path: &Path) -> Result<Policy, PolicyError> {
+    // Notepad and PowerShell `>` write a UTF-8 BOM often enough that refusing
+    // it would be a support ticket, not a safety feature.
+    let text = text.trim_start_matches('\u{feff}');
+    let file: PolicyFile = serde_json::from_str(text).map_err(|error| {
+        PolicyError::new(
+            path,
+            format!("it is not a valid policy document (unknown keys are refused, so a typo cannot be ignored): {error}"),
+        )
+    })?;
+    let mode = match file.mode.trim().to_ascii_lowercase().as_str() {
+        "allow" => Mode::Allow,
+        "read-only" => Mode::ReadOnly,
+        other => {
+            return Err(PolicyError::new(
+                path,
+                format!("mode `{other}` must be \"allow\" or \"read-only\""),
+            ))
+        }
+    };
+    let hosts_allow = clean_list(file.hosts.allow, "hosts.allow", path)?;
+    let hosts_deny = clean_list(file.hosts.deny, "hosts.deny", path)?;
+    let commands_allow = clean_list(file.commands.allow_contains, "commands.allowContains", path)?;
+    let commands_deny = clean_list(file.commands.deny_contains, "commands.denyContains", path)?;
+    let mut network_allow = Vec::with_capacity(file.network.allow_destinations.len());
+    for entry in file.network.allow_destinations {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(PolicyError::new(
+                path,
+                "network.allowDestinations must not contain an empty entry",
+            ));
+        }
+        let destination = canonical_destination(trimmed).ok_or_else(|| {
+            PolicyError::new(
+                path,
+                format!("network.allowDestinations entry `{entry}` is not host:port"),
+            )
+        })?;
+        network_allow.push(destination);
+    }
+    // `0` is not "no limit" here: it would read as a maximum of zero seconds and
+    // every forward would be refused, so it is a mistake worth failing on.
+    let max_ttl_sec = match file.network.max_ttl_sec {
+        Some(0) => {
+            return Err(PolicyError::new(
+                path,
+                "network.maxTtlSec must be greater than 0; remove the key (default 600s) instead of setting 0",
+            ))
+        }
+        other => other,
+    };
+    Ok(Policy {
+        mode,
+        hosts_allow,
+        hosts_deny,
+        commands_allow,
+        commands_deny,
+        network_allow,
+        max_ttl_sec,
+        audit: file.audit,
+    })
+}
+
+/// Trim and case-fold one rule list. An empty entry is refused: an empty string
+/// would match everything (in a deny list that silently blocks every command,
+/// in an allow list it silently allows them).
+fn clean_list(values: Vec<String>, section: &str, path: &Path) -> Result<Vec<String>, PolicyError> {
+    let mut cleaned = Vec::with_capacity(values.len());
+    for value in values {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(PolicyError::new(
+                path,
+                format!("{section} must not contain an empty entry"),
+            ));
+        }
+        cleaned.push(trimmed.to_ascii_lowercase());
+    }
+    Ok(cleaned)
+}
+
+/// `host:port` with the host lower-cased and the port canonicalised (`[::1]:22`
+/// and `::1:22` both become `::1:22`).
+fn canonical_destination(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        (host, tail.strip_prefix(':')?)
+    } else {
+        raw.rsplit_once(':')?
+    };
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port: u16 = port.trim().parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+/// One audit line. `ts` is filled when the line is written.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEntry {
+    /// Unix milliseconds (UTC).
+    pub ts: u64,
+    /// `request` (the admission decision) or `completion` (how it ended).
+    pub phase: &'static str,
+    pub method: String,
+    /// Request id chosen by the client, so a decision and its completion line
+    /// can be paired.
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// `allow` or `deny`.
+    pub decision: &'static str,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_sec: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_len: Option<usize>,
+    /// Hex SHA-256 of the command bytes. The command itself is never logged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_sha256: Option<String>,
+    /// Remote directory a `task.run` command was prefixed with. Two runs of the
+    /// same command text after `cd` into different directories must stay
+    /// distinguishable in the trail; the path is not a secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+}
+
+impl AuditEntry {
+    /// The admission line of one request.
+    pub fn request(method: &str, id: &str) -> Self {
+        Self {
+            ts: 0,
+            phase: "request",
+            method: method.to_string(),
+            id: id.to_string(),
+            host: None,
+            decision: "allow",
+            reason: String::new(),
+            dest: None,
+            ttl_sec: None,
+            command_len: None,
+            command_sha256: None,
+            cwd: None,
+            exit_code: None,
+            timed_out: None,
+        }
+    }
+
+    /// The completion line of an admitted command: method, id, host and cwd are
+    /// copied from the admission line.
+    pub fn completion(of: &AuditEntry) -> Self {
+        Self {
+            ts: 0,
+            phase: "completion",
+            method: of.method.clone(),
+            id: of.id.clone(),
+            host: of.host.clone(),
+            decision: "allow",
+            reason: REASON_COMPLETED.to_string(),
+            dest: None,
+            ttl_sec: None,
+            command_len: None,
+            command_sha256: None,
+            cwd: of.cwd.clone(),
+            exit_code: None,
+            timed_out: None,
+        }
+    }
+
+    pub fn with_host(mut self, host: &str) -> Self {
+        let host = host.trim();
+        if !host.is_empty() {
+            self.host = Some(host.to_string());
+        }
+        self
+    }
+
+    /// Records the command without its text.
+    pub fn with_command(mut self, command: &str) -> Self {
+        self.command_len = Some(command.len());
+        self.command_sha256 = Some(command_digest(command));
+        self
+    }
+
+    /// Records the remote directory the command was prefixed with. An empty
+    /// value is "no cwd" and stays absent.
+    pub fn with_cwd(mut self, cwd: Option<&str>) -> Self {
+        if let Some(cwd) = cwd.map(str::trim).filter(|value| !value.is_empty()) {
+            self.cwd = Some(cwd.to_string());
+        }
+        self
+    }
+
+    pub fn with_destination(mut self, dest: &str, ttl_sec: Option<u64>) -> Self {
+        let dest = dest.trim();
+        if !dest.is_empty() {
+            self.dest = Some(dest.to_string());
+        }
+        self.ttl_sec = ttl_sec;
+        self
+    }
+
+    /// The effective TTL a forward actually got, on a completion line.
+    pub fn with_ttl(mut self, ttl_sec: Option<u64>) -> Self {
+        self.ttl_sec = ttl_sec;
+        self
+    }
+
+    pub fn with_reason(mut self, reason: &str) -> Self {
+        self.reason = reason.to_string();
+        self
+    }
+
+    pub fn with_exit(mut self, code: Option<i32>, timed_out: bool) -> Self {
+        self.exit_code = code;
+        self.timed_out = Some(timed_out);
+        self
+    }
+
+    pub fn allowed(mut self, reason: &str) -> Self {
+        self.decision = "allow";
+        self.reason = reason.to_string();
+        self
+    }
+
+    pub fn denied(mut self, reason: &str) -> Self {
+        self.decision = "deny";
+        self.reason = reason.to_string();
+        self
+    }
+}
+
+/// Hex SHA-256 of the command bytes.
+pub fn command_digest(command: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(command.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Everything the request path needs to enforce and record the policy: the
+/// directory to reload from and the audit file to append to.
+#[derive(Debug, Clone)]
+pub struct PolicyContext {
+    data_dir: PathBuf,
+}
+
+impl PolicyContext {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Read the policy again. The file is small and an edit must take effect
+    /// immediately, so it is reloaded per request instead of cached.
+    pub fn load(&self) -> Result<Policy, PolicyError> {
+        Policy::load(&self.data_dir)
+    }
+
+    /// Path of the audit file; exposed for diagnostics and tests.
+    pub fn audit_path(&self) -> PathBuf {
+        self.data_dir.join(AUDIT_DIR).join(AUDIT_FILE)
+    }
+
+    /// Append one audit line. `ts` is stamped here, when the line is written.
+    ///
+    /// A failure is reported on stderr and otherwise ignored: an unwritable log
+    /// must not change what the user's command does.
+    pub fn record(&self, entry: &AuditEntry) {
+        let mut entry = entry.clone();
+        entry.ts = super::tasks::now_millis();
+        if let Err(error) = self.append(&entry) {
+            eprintln!(
+                "srs agent: could not write the audit log {}: {error}",
+                self.audit_path().display()
+            );
+        }
+    }
+
+    fn append(&self, entry: &AuditEntry) -> std::io::Result<()> {
+        let directory = self.data_dir.join(AUDIT_DIR);
+        fs::create_dir_all(&directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // The audit log can name hosts and commands; keep it private to the
+            // user like the agent token. Best effort: a pre-existing mode is
+            // not worth failing the write over.
+            let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700));
+        }
+        let mut line = serde_json::to_vec(entry).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("could not encode the audit entry: {error}"),
+            )
+        })?;
+        line.push(b'\n');
+        let path = directory.join(AUDIT_FILE);
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // `create` honours the umask; set the mode explicitly.
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        // One write per line: concurrent connections append whole lines.
+        file.write_all(&line)?;
+        file.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "srs-policy-test-{label}-{}-{}",
+            std::process::id(),
+            super::super::tasks::now_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("test dir");
+        dir
+    }
+
+    fn write_policy(dir: &Path, text: &str) {
+        fs::write(dir.join(POLICY_FILE), text).expect("policy file");
+    }
+
+    #[test]
+    fn a_missing_file_is_the_compatibility_default() {
+        let dir = test_dir("missing");
+        let policy = Policy::load(&dir).expect("missing policy must load");
+        assert_eq!(policy, Policy::default());
+        assert_eq!(policy.mode(), Mode::Allow);
+        assert!(policy.audit_enabled());
+        assert!(policy.check_host("anything", "Anything").is_ok());
+        assert!(policy.check_command("rm -rf /").is_ok());
+        // No file and no policy maxTtlSec: the bridge default fills in the TTL.
+        assert_eq!(
+            policy.check_network("db:5432", None).unwrap(),
+            DEFAULT_NET_TTL_SEC
+        );
+        assert_eq!(policy.check_network("db:5432", Some(0)).unwrap(), 600);
+        assert_eq!(policy.check_network("db:5432", Some(90)).unwrap(), 90);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_refuses_only_the_write_methods() {
+        let dir = test_dir("read-only");
+        write_policy(&dir, r#"{"mode": "read-only"}"#);
+        let policy = Policy::load(&dir).expect("policy must load");
+        assert_eq!(policy.mode(), Mode::ReadOnly);
+        for method in [
+            protocol::METHOD_HOSTS_LIST,
+            protocol::METHOD_TASK_STATUS,
+            protocol::METHOD_TASK_LOGS,
+            protocol::METHOD_PING,
+        ] {
+            assert!(policy.check_method(method).is_ok(), "{method} must stay readable");
+        }
+        for method in [
+            protocol::METHOD_SSH_EXEC,
+            protocol::METHOD_NET_OPEN,
+            protocol::METHOD_TASK_RUN,
+        ] {
+            let denial = policy
+                .check_method(method)
+                .expect_err("a write method must be refused");
+            assert_eq!(denial.code(), CODE_POLICY_DENIED);
+            assert_eq!(denial.reason(), REASON_READ_ONLY);
+            assert!(denial.message().contains("read-only"), "{}", denial.message());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_file_fails_closed() {
+        let dir = test_dir("broken");
+        for text in [
+            "",
+            "{",
+            "not json",
+            r#"{"mode": "ask"}"#,
+            r#"{"hosts": {"allow": [""]}}"#,
+            r#"{"commands": {"denyContains": ["  "]}}"#,
+            r#"{"network": {"allowDestinations": ["db"]}}"#,
+            r#"{"network": {"allowDestinations": [":0"]}}"#,
+        ] {
+            write_policy(&dir, text);
+            let error = Policy::load(&dir).expect_err("a broken policy must not load");
+            assert!(
+                error.message().contains("cannot be used"),
+                "unexpected message for {text:?}: {}",
+                error.message()
+            );
+        }
+        // A readable file after the broken ones works again (no caching).
+        write_policy(&dir, r#"{"mode": "allow"}"#);
+        assert!(Policy::load(&dir).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_utf8_bom_is_tolerated() {
+        let dir = test_dir("bom");
+        write_policy(&dir, "\u{feff}{\"mode\": \"read-only\", \"audit\": false}");
+        let policy = Policy::load(&dir).expect("a BOM must not fail the load");
+        assert_eq!(policy.mode(), Mode::ReadOnly);
+        assert!(!policy.audit_enabled());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deny_wins_and_a_non_empty_allow_must_match() {
+        let dir = test_dir("hosts");
+        write_policy(
+            &dir,
+            r#"{"hosts": {"allow": ["Prod Box", "conn-2"], "deny": ["prod box"]}}"#,
+        );
+        let policy = Policy::load(&dir).expect("policy must load");
+        // deny wins even when the same name is allowed (case-insensitively).
+        let denial = policy
+            .check_host("conn-1", "Prod Box")
+            .expect_err("deny must win");
+        assert_eq!(denial.reason(), REASON_HOST_DENIED);
+        // The allow list matches by id or name, case-insensitively.
+        assert!(policy.check_host("CONN-2", "other").is_ok());
+        assert!(policy.allows_host("conn-2", "Other"));
+        let denial = policy
+            .check_host("conn-3", "staging")
+            .expect_err("an unlisted host must be refused");
+        assert_eq!(denial.reason(), REASON_HOST_NOT_ALLOWED);
+        assert!(!policy.allows_host("conn-3", "staging"));
+        // A task record refusal keeps the host text out of the message.
+        let denial = policy
+            .check_task_host("conn-3", "staging")
+            .expect_err("a task on an unlisted host must be refused");
+        assert_eq!(denial.reason(), REASON_HOST_NOT_ALLOWED);
+        assert_eq!(denial.code(), CODE_POLICY_DENIED);
+        assert!(!denial.message().contains("conn-3"), "{}", denial.message());
+        assert!(!denial.message().contains("staging"), "{}", denial.message());
+        assert!(policy.check_task_host("CONN-2", "other").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_rules_are_case_insensitive_substrings() {
+        let dir = test_dir("commands");
+        write_policy(
+            &dir,
+            r#"{"commands": {"denyContains": ["rm -rf", "mkfs"], "allowContains": ["echo", "uptime"]}}"#,
+        );
+        let policy = Policy::load(&dir).expect("policy must load");
+        let denial = policy
+            .check_command("sudo RM -RF /var")
+            .expect_err("deny must match case-insensitively");
+        assert_eq!(denial.reason(), REASON_COMMAND_DENIED);
+        assert!(denial.message().contains("rm -rf"));
+        assert!(policy.check_command("echo ok").is_ok());
+        assert!(policy.check_command("uptime && df -h").is_ok());
+        let denial = policy
+            .check_command("ls")
+            .expect_err("a command outside allowContains must be refused");
+        assert_eq!(denial.reason(), REASON_COMMAND_NOT_ALLOWED);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_rules_match_host_and_port_exactly() {
+        let dir = test_dir("network");
+        write_policy(
+            &dir,
+            r#"{"network": {"allowDestinations": ["DB.Internal:5432", "[::1]:8080"], "maxTtlSec": 60}}"#,
+        );
+        let policy = Policy::load(&dir).expect("policy must load");
+        assert!(policy.check_network("db.internal:5432", None).is_ok());
+        assert!(policy.check_network("::1:8080", Some(30)).is_ok());
+        for dest in ["db.internal:5433", "other.internal:5432", "db.internal"] {
+            let denial = policy
+                .check_network(dest, Some(10))
+                .expect_err("a destination outside the allow list must be refused");
+            assert_eq!(denial.reason(), REASON_DESTINATION_NOT_ALLOWED, "{dest}");
+        }
+        // maxTtlSec: a missing or 0 TTL is filled in, a larger one is refused.
+        assert_eq!(policy.check_network("db.internal:5432", None).unwrap(), 60);
+        assert_eq!(policy.check_network("db.internal:5432", Some(0)).unwrap(), 60);
+        assert_eq!(policy.check_network("db.internal:5432", Some(60)).unwrap(), 60);
+        let denial = policy
+            .check_network("db.internal:5432", Some(61))
+            .expect_err("a TTL past the maximum must be refused");
+        assert_eq!(denial.reason(), REASON_TTL_EXCEEDS_MAX);
+        assert!(denial.message().contains("60"), "{}", denial.message());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_misspelled_key_is_refused_instead_of_ignored() {
+        let dir = test_dir("typo");
+        // Each of these used to load as "no rule", i.e. fail open.
+        for text in [
+            r#"{"hosts": {"denys": ["prod"]}}"#,
+            r#"{"hosts": {"Allow": ["prod"]}}"#,
+            r#"{"commands": {"deny": ["rm -rf"]}}"#,
+            r#"{"commands": {"denycontains": ["rm -rf"]}}"#,
+            r#"{"network": {"max_ttl_sec": 60}}"#,
+            r#"{"network": {"allowdestinations": ["db:5432"]}}"#,
+            r#"{"auditLog": true}"#,
+            r#"{"mode": "allow", "host": {}}"#,
+        ] {
+            write_policy(&dir, text);
+            let error = Policy::load(&dir).expect_err("a mistyped key must not load");
+            assert!(
+                error.message().contains("unknown keys are refused"),
+                "unexpected message for {text:?}: {}",
+                error.message()
+            );
+        }
+        // The correctly spelled document still loads.
+        write_policy(
+            &dir,
+            r#"{"hosts": {"allow": ["prod"], "deny": []}, "commands": {"allowContains": ["echo"], "denyContains": []}, "network": {"allowDestinations": ["db:5432"], "maxTtlSec": 60}}"#,
+        );
+        assert!(Policy::load(&dir).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_zero_maximum_ttl_is_a_parse_error() {
+        let dir = test_dir("zero-ttl");
+        write_policy(&dir, r#"{"network": {"maxTtlSec": 0}}"#);
+        let error = Policy::load(&dir).expect_err("maxTtlSec: 0 must not load");
+        assert!(
+            error.message().contains("maxTtlSec must be greater than 0"),
+            "{}",
+            error.message()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_allow_lists_do_not_restrict() {
+        let dir = test_dir("empty-allow");
+        write_policy(
+            &dir,
+            r#"{"hosts": {"allow": []}, "commands": {"allowContains": []}, "network": {"allowDestinations": []}}"#,
+        );
+        let policy = Policy::load(&dir).expect("policy must load");
+        assert!(policy.check_host("conn-1", "Prod Box").is_ok());
+        assert!(policy.check_command("rm -rf /").is_ok());
+        assert!(policy.check_network("any.internal:1", Some(30)).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_configuration_defaults_to_on() {
+        let dir = test_dir("audit-flag");
+        write_policy(&dir, r#"{"audit": false}"#);
+        assert!(!Policy::load(&dir).expect("policy").audit_enabled());
+        write_policy(&dir, "{}");
+        assert!(Policy::load(&dir).expect("policy").audit_enabled());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_entries_carry_a_digest_instead_of_the_command() {
+        let command = "export TOKEN=hunter2; deploy";
+        let entry = AuditEntry::request("ssh.exec", "req-1")
+            .with_host("conn-1")
+            .with_command(command)
+            .allowed(REASON_ALLOWED);
+        assert_eq!(entry.command_len, Some(command.len()));
+        let digest = command_digest(command);
+        assert_eq!(digest.len(), 64);
+        assert_eq!(entry.command_sha256.as_deref(), Some(digest.as_str()));
+        let text = serde_json::to_string(&entry).expect("entry must encode");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("deploy"), "{text}");
+        assert!(
+            text.contains(&format!("\"commandLen\":{}", command.len())),
+            "{text}"
+        );
+        assert!(text.contains("\"decision\":\"allow\""), "{text}");
+        // A completion line copies the correlation fields only.
+        let completion = AuditEntry::completion(&entry).with_exit(Some(0), false);
+        let text = serde_json::to_string(&completion).expect("entry must encode");
+        assert!(text.contains("\"phase\":\"completion\""), "{text}");
+        assert!(text.contains("\"exitCode\":0"), "{text}");
+        assert!(text.contains("\"timedOut\":false"), "{text}");
+        assert!(!text.contains("commandSha256"), "{text}");
+    }
+
+    #[test]
+    fn an_unwritable_audit_log_does_not_fail_the_request() {
+        let dir = test_dir("audit-unwritable");
+        // A regular file where the log directory belongs makes every append
+        // fail; `record` must swallow the failure (stderr only) instead of
+        // changing the outcome of the request it describes.
+        fs::write(dir.join(AUDIT_DIR), b"not a directory").expect("blocking file");
+        let context = PolicyContext::new(&dir);
+        context.record(
+            &AuditEntry::request("hosts.list", "req-1").allowed(REASON_LISTED),
+        );
+        assert!(!context.audit_path().exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_lines_are_appended_and_stamped() {
+        let dir = test_dir("audit-write");
+        let context = PolicyContext::new(&dir);
+        context.record(
+            &AuditEntry::request("hosts.list", "req-1")
+                .allowed(REASON_LISTED),
+        );
+        context.record(
+            &AuditEntry::request("ssh.exec", "req-2")
+                .with_host("conn-1")
+                .with_command("rm -rf /")
+                .denied(REASON_COMMAND_DENIED),
+        );
+        let path = dir.join(AUDIT_DIR).join(AUDIT_FILE);
+        let text = fs::read_to_string(&path).expect("audit file must exist");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            let value: serde_json::Value = serde_json::from_str(line).expect("line must be JSON");
+            assert!(value["ts"].as_u64().unwrap_or(0) > 0, "{line}");
+        }
+        let second: serde_json::Value = serde_json::from_str(lines[1]).expect("JSON");
+        assert_eq!(second["method"], "ssh.exec");
+        assert_eq!(second["id"], "req-2");
+        assert_eq!(second["decision"], "deny");
+        assert_eq!(second["reason"], REASON_COMMAND_DENIED);
+        assert_eq!(second["commandLen"], 8);
+        assert!(!text.contains("rm -rf /"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
