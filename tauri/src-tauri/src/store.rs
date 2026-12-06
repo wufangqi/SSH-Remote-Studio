@@ -27,6 +27,19 @@ struct StoreData {
     settings: HashMap<String, Value>,
 }
 
+/// Change detector for `config.json`: size plus a SHA-256 content digest.
+///
+/// Size plus mtime is not enough: two edits can keep the same length and land
+/// in the same filesystem timestamp tick, which would keep a long-running
+/// reader on the old snapshot. The app writes through an atomic rename, so a
+/// different digest always describes a complete file. `None` means the file
+/// does not exist (fresh store, or deleted from outside the app).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FileSignature {
+    len: u64,
+    digest: [u8; 32],
+}
+
 pub struct Store {
     path: PathBuf,
     /// Directory of this store's DPAPI-encrypted overflow secrets. Kept
@@ -35,6 +48,11 @@ pub struct Store {
     secret_dir: PathBuf,
     data: Mutex<StoreData>,
     mutation: Mutex<()>,
+    /// Signature of `config.json` as last loaded or written by this store.
+    /// Compared by [`Store::reload_if_changed`] so a process that shares the
+    /// data directory with the app (long-running `srsd`) notices UI edits
+    /// instead of serving the snapshot it read at startup.
+    signature: Mutex<Option<FileSignature>>,
 }
 
 impl Store {
@@ -77,22 +95,31 @@ impl Store {
         }
         credential_store::configure_overflow(&secret_dir);
         let path = dir.join("config.json");
+        // Take the signature before reading. If another process writes during
+        // startup, the stored signature describes an older file than `data`;
+        // the next `reload_if_changed` then reads once more (self-healing). The
+        // opposite order could record the newer signature next to older data
+        // and keep a stale snapshot that looks current.
+        let mut signature = file_signature(&path)?;
         let mut data = StoreData::default();
-        if path.exists() {
-            match fs::read(&path)
-                .map_err(|error| format!("Could not read configuration: {error}"))
-                .and_then(|bytes| {
-                    serde_json::from_slice::<StoreData>(&bytes)
-                        .map_err(|error| format!("Could not parse configuration: {error}"))
-                }) {
-                Ok(parsed) => data = parsed,
+        if signature.is_some() {
+            match fs::read(&path) {
+                Ok(bytes) => match serde_json::from_slice::<StoreData>(&bytes) {
+                    Ok(parsed) => data = parsed,
+                    Err(error) => {
+                        let backup = dir.join(format!("config.corrupt-{}.json", now_millis()));
+                        let _ = fs::rename(&path, &backup);
+                        return Err(format!(
+                            "Could not parse configuration: {error}; corrupt file preserved at {}",
+                            backup.display()
+                        ));
+                    }
+                },
+                // Deleted between the stat and the read: start empty instead of
+                // failing startup over a file that is already gone.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => signature = None,
                 Err(error) => {
-                    let backup = dir.join(format!("config.corrupt-{}.json", now_millis()));
-                    let _ = fs::rename(&path, &backup);
-                    return Err(format!(
-                        "{error}; corrupt file preserved at {}",
-                        backup.display()
-                    ));
+                    return Err(format!("Could not read configuration: {error}"));
                 }
             }
         }
@@ -101,6 +128,7 @@ impl Store {
             secret_dir,
             data: Mutex::new(data),
             mutation: Mutex::new(()),
+            signature: Mutex::new(signature),
         })
     }
 
@@ -124,11 +152,77 @@ impl Store {
             .map_err(|_| "Configuration mutation lock poisoned".to_string())
     }
 
+    fn lock_signature(&self) -> Result<std::sync::MutexGuard<'_, Option<FileSignature>>, String> {
+        self.signature
+            .lock()
+            .map_err(|_| "Configuration signature lock poisoned".to_string())
+    }
+
     // The caller holds `mutation`. Build and persist a complete candidate first;
     // readers keep seeing the old in-memory state until the atomic rename wins.
     fn commit(&self, next: &StoreData) -> Result<(), String> {
         commit_file(&self.path, next)?;
         *self.lock_data()? = next.clone();
+        // Remember what we just wrote so the next `reload_if_changed` does not
+        // re-read our own commit. A failed read-back only costs one redundant
+        // reload, so it must not turn a successful write into an error.
+        *self.lock_signature()? = file_signature(&self.path).unwrap_or_default();
+        Ok(())
+    }
+
+    /// Refresh the in-memory configuration when `config.json` changed on disk.
+    ///
+    /// The app and a long-running `srsd` share one data directory, so serving
+    /// the snapshot read at startup would let the agent use hosts the user
+    /// already edited or deleted. Every reader gets its store through
+    /// `commands::store`, which calls this first, so the UI and the agent see
+    /// the same refresh point.
+    ///
+    /// * `mutation` is taken first: a reload never interleaves with this
+    ///   store's own `commit`, and the later data replacement is atomic for
+    ///   readers.
+    /// * An unchanged signature (size + SHA-256 of the contents) returns after one
+    ///   read+hash; the common case does not parse the JSON.
+    /// * A deleted `config.json` means "no saved connections": the profile list
+    ///   is cleared instead of resurrecting hosts the user removed. The app
+    ///   itself only replaces the file through an atomic rename, so a deletion
+    ///   comes from outside (data reset, operator removing the file), and
+    ///   keeping stale hosts would be the dangerous reading.
+    /// * A file that does not parse is an error and leaves the previous
+    ///   configuration untouched: silently applying a partial or hand-edited
+    ///   file would hand the agent wrong hosts, and the app's atomic write never
+    ///   produces a half-written file for us to tolerate.
+    pub fn reload_if_changed(&self) -> Result<(), String> {
+        let _mutation = self.lock_mutation()?;
+        let current = file_signature(&self.path)?;
+        if *self.lock_signature()? == current {
+            return Ok(());
+        }
+        // Parse before taking the `data` lock so readers keep the previous
+        // snapshot until a complete replacement is ready.
+        let parsed = match &current {
+            None => None,
+            Some(_) => match fs::read(&self.path) {
+                Ok(bytes) => Some(serde_json::from_slice::<StoreData>(&bytes).map_err(
+                    |error| {
+                        format!(
+                            "Could not parse configuration {}: {error}",
+                            self.path.display()
+                        )
+                    },
+                )?),
+                // Deleted between the stat and the read: the same "cleared"
+                // case as above.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(format!("Could not read configuration: {error}")),
+            },
+        };
+        let (data, signature) = match parsed {
+            Some(data) => (data, current),
+            None => (StoreData::default(), None),
+        };
+        *self.lock_data()? = data;
+        *self.lock_signature()? = signature;
         Ok(())
     }
 
@@ -785,6 +879,26 @@ fn restore_secrets(
     }
 }
 
+/// Signature of `config.json`, or `None` when it does not exist. A missing file
+/// is not an inspection error; any other failure is, because it prevents us from
+/// deciding whether the in-memory configuration is still current.
+///
+/// The file is small, so hashing it on every `store()` lookup is cheaper than
+/// ever serving a stale host and avoids the mtime-resolution trap entirely.
+fn file_signature(path: &Path) -> Result<Option<FileSignature>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(FileSignature {
+            len: bytes.len() as u64,
+            digest: Sha256::digest(&bytes).into(),
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "Could not read configuration {}: {error}",
+            path.display()
+        )),
+    }
+}
+
 fn commit_file(path: &Path, data: &StoreData) -> Result<(), String> {
     let json = serde_json::to_vec_pretty(data)
         .map_err(|error| format!("Could not serialize configuration: {error}"))?;
@@ -1278,6 +1392,143 @@ mod tests {
             );
         }
         assert_eq!(store.get_profile(id).unwrap().forwards, saved);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_second_store_sees_connections_saved_by_the_first() {
+        let dir = test_dir("reload-shared-save");
+        let first = Store::new(&dir).expect("store must initialize");
+        let second = Store::new(&dir).expect("store must initialize");
+        assert!(second.list_connections().unwrap().is_empty());
+
+        first
+            .save_connection(input("conn-reload-save", "Reload save"))
+            .expect("save must succeed");
+        second
+            .reload_if_changed()
+            .expect("reload must succeed after a save");
+
+        let seen = second.list_connections().expect("list must succeed");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].id, "conn-reload-save");
+        assert_eq!(seen[0].name, "Reload save");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reload_picks_up_an_edited_host_address() {
+        let dir = test_dir("reload-shared-edit");
+        let writer = Store::new(&dir).expect("store must initialize");
+        writer
+            .save_connection(input("conn-reload-edit", "Reload edit"))
+            .expect("save must succeed");
+        // The long-running reader loaded before the edit, like `srsd` at start.
+        let reader = Store::new(&dir).expect("store must initialize");
+        assert_eq!(
+            reader.get_profile("conn-reload-edit").unwrap().host,
+            "example.com"
+        );
+
+        let mut edited = input("conn-reload-edit", "Reload edit");
+        edited.host = "edited.example.com".into();
+        writer.save_connection(edited).expect("edit must succeed");
+        reader
+            .reload_if_changed()
+            .expect("reload must succeed after an edit");
+
+        assert_eq!(
+            reader.get_profile("conn-reload-edit").unwrap().host,
+            "edited.example.com"
+        );
+        // The connect request is what the agent actually dials.
+        assert_eq!(
+            reader.connect_request("conn-reload-edit").unwrap().host,
+            "edited.example.com"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reload_clears_connections_after_configuration_is_deleted() {
+        let dir = test_dir("reload-shared-delete");
+        let writer = Store::new(&dir).expect("store must initialize");
+        writer
+            .save_connection(input("conn-reload-delete", "Reload delete"))
+            .expect("save must succeed");
+        let reader = Store::new(&dir).expect("store must initialize");
+        assert!(reader.get_profile("conn-reload-delete").is_ok());
+
+        // A deleted configuration means "no saved connections": keeping the
+        // hosts would let the agent dial profiles the user removed.
+        fs::remove_file(&writer.path).expect("configuration must exist");
+        reader
+            .reload_if_changed()
+            .expect("a deleted configuration is not an error");
+        assert!(reader.list_connections().unwrap().is_empty());
+        assert!(reader.get_profile("conn-reload-delete").is_err());
+
+        // The writer notices the deletion too, and a re-created configuration
+        // is picked up again instead of being masked by the cleared signature.
+        writer
+            .reload_if_changed()
+            .expect("reload after deletion must succeed");
+        writer
+            .save_connection(input("conn-reload-back", "Back"))
+            .expect("save must recreate the configuration");
+        reader
+            .reload_if_changed()
+            .expect("reload must succeed after the file reappears");
+        let seen = reader.list_connections().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].id, "conn-reload-back");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reload_rejects_corrupt_configuration_without_discarding_memory() {
+        let dir = test_dir("reload-corrupt");
+        let writer = Store::new(&dir).expect("store must initialize");
+        writer
+            .save_connection(input("conn-reload-corrupt", "Corrupt"))
+            .expect("save must succeed");
+        let reader = Store::new(&dir).expect("store must initialize");
+        assert!(reader.get_profile("conn-reload-corrupt").is_ok());
+
+        // A hand-edited or truncated file must never be applied silently.
+        fs::write(&writer.path, b"{\"connections\": [ truncated")
+            .expect("corrupt configuration must be written");
+        let error = reader
+            .reload_if_changed()
+            .expect_err("a corrupt configuration must be an error");
+        assert!(
+            error.contains("Could not parse configuration"),
+            "unexpected error: {error}"
+        );
+        // The previous snapshot stays usable instead of becoming empty.
+        assert_eq!(
+            reader.get_profile("conn-reload-corrupt").unwrap().name,
+            "Corrupt"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reload_without_a_disk_change_keeps_the_loaded_snapshot() {
+        let dir = test_dir("reload-unchanged");
+        let writer = Store::new(&dir).expect("store must initialize");
+        writer
+            .save_connection(input("conn-reload-same", "Same"))
+            .expect("save must succeed");
+        let reader = Store::new(&dir).expect("store must initialize");
+        reader
+            .reload_if_changed()
+            .expect("first reload must succeed");
+        let before = reader.list_connections().unwrap();
+        reader
+            .reload_if_changed()
+            .expect("an unchanged signature must reload without error");
+        assert_eq!(reader.list_connections().unwrap(), before);
         let _ = fs::remove_dir_all(dir);
     }
 
