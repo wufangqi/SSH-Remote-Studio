@@ -101,7 +101,7 @@ const AGENT_NODE_IDS = [
   'agents-start', 'agents-start-label', 'agents-clear', 'agents-form-status',
   'agents-form-error', 'agents-refresh', 'agents-count', 'agents-list-error',
   'agents-empty', 'agents-list', 'agents-detail', 'agents-detail-meta',
-  'agents-detail-status', 'agents-stop',
+  'agents-detail-status', 'agents-rerun', 'agents-stop',
   'agents-log', 'agents-log-empty', 'agents-log-truncated', 'agents-log-error',
 ];
 
@@ -213,6 +213,15 @@ function createRenderer(options = {}) {
     toast() {},
   };
 
+  // M1b-7 stores the selected task id here; the Map lets a test seed a stored
+  // value (simulating a reload) and read back what the page wrote.
+  const storage = new Map(Object.entries(options.storage || {}));
+  const localStorageStub = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => { storage.set(key, String(value)); },
+    removeItem: (key) => { storage.delete(key); },
+  };
+
   const intervals = [];
   const sandbox = {
     console,
@@ -228,7 +237,7 @@ function createRenderer(options = {}) {
       if (entry) entry.cleared = true;
     },
     document: documentStub,
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: localStorageStub,
     App,
     api,
     fmtTime: (ms) => 'T' + ms,
@@ -251,6 +260,8 @@ function createRenderer(options = {}) {
     documentStub,
     documentListeners,
     intervals,
+    storage,
+    localStorage: localStorageStub,
     startCalls,
     taskCalls,
     logCalls,
@@ -305,6 +316,9 @@ test('index markup wires the fourth tab, the view and the script order', () => {
   // M1b-6: the stop button belongs to the detail head and is a real button; the
   // feedback line follows the detail meta.
   assert.match(html, /class="agents-detail-head"[\s\S]*?<button id="agents-stop" type="button" class="ghost small" data-i18n="agents\.stop"[^>]*hidden>停止<\/button>/);
+  // M1b-7: "run again" lives in the same detail head and starts hidden.
+  assert.match(html, /<button id="agents-rerun" type="button" class="ghost small" data-i18n="agents\.rerun"[^>]*hidden>再次运行<\/button>/);
+  assert.ok(html.indexOf('id="agents-rerun"') < html.indexOf('id="agents-detail-meta"'));
   assert.ok(html.indexOf('id="agents-stop"') < html.indexOf('id="agents-detail-meta"'));
   assert.match(html, /<p id="agents-detail-status" class="agents-status" role="status" hidden><\/p>/);
   assert.ok(html.indexOf('id="agents-detail-meta"') < html.indexOf('id="agents-detail-status"'));
@@ -330,6 +344,7 @@ test('styles cover the two-column layout, list, log and narrow stacking', () => 
     '.agents-list',
     '.agents-detail',
     '.agents-detail-head',
+    '#agents-rerun',
     '#agents-stop',
     '#agents-detail-status[hidden]',
     '.agents-log',
@@ -347,6 +362,7 @@ test('styles cover the two-column layout, list, log and narrow stacking', () => 
   // M1b-6: the stop button is pushed right inside the detail head and the
   // cancelled badge stays muted like interrupted.
   assert.match(css, /\.agents-detail-head\s*\{[^}]*display:\s*flex/s);
+  assert.match(css, /#agents-rerun\s*\{[^}]*margin-left:\s*auto/s);
   assert.match(css, /#agents-stop\s*\{[^}]*margin-left:\s*auto/s);
   assert.match(css, /\.agent-status\[data-status="interrupted"\][^{]*\{[^}]*color:\s*var\(--fg-muted\)/s);
   assert.match(css, /\.agent-status\[data-status="cancelled"\][^{]*\{[^}]*color:\s*var\(--fg-muted\)/s);
@@ -381,8 +397,8 @@ test('both locales carry every agents key and stay symmetric', () => {
     'agents.duration', 'agents.exit', 'agents.logEmpty', 'agents.logTruncated',
     'agents.ask', 'agents.errorPrefix', 'agents.bytes', 'agents.command',
     'agents.err.promptEscaped', 'agents.stop', 'agents.stopping', 'agents.stopTitle',
-    'agents.stopRequested', 'agents.stopError', 'agents.status.cancelled',
-    'agents.status.cancel_requested',
+    'agents.stopRequested', 'agents.stopError', 'agents.rerun', 'agents.rerunTitle',
+    'agents.status.cancelled', 'agents.status.cancel_requested',
   ]) {
     assert.equal(sandbox.hasText(key), true, key);
     assert.equal(vm.runInContext(`setLang('en'); t(${JSON.stringify(key)})`, sandbox) === key, false, key);
@@ -933,6 +949,185 @@ test('a failed stop is shown inline and leaves the button usable', async () => {
   assert.deepEqual(r.approvalCalls, []);
 });
 
+test('the selected task id is remembered and restored after a reload', async () => {
+  const tasks = [task('task-1'), task('task-2', { status: 'running', finishedAt: undefined })];
+  const first = createRenderer({ connections: hosts, tasks });
+  await first.agents.refreshTasks();
+  await first.agents.selectTask('task-2');
+  assert.equal(first.storage.get('srs.agents.selectedTask'), 'task-2',
+    'only the selected id is stored');
+
+  // A reload is a fresh renderer that still sees the same storage.
+  const second = createRenderer({
+    connections: hosts,
+    tasks,
+    storage: { 'srs.agents.selectedTask': 'task-2' },
+  });
+  assert.equal(second.agents.selectedId, null, 'a fresh page starts unselected');
+  await second.agents.onShow();
+  assert.equal(second.agents.selectedId, 'task-2', 'the stored id is restored when it still exists');
+  assert.equal(second.node('agents-detail').hidden, false, 'the restored task renders its detail');
+  const rows = within(second.node('agents-list'), 'agent-task');
+  assert.equal(hasClass(rows[1], 'selected'), true, 'the restored row is marked selected');
+  assert.ok(second.logCalls.some(([id]) => id === 'task-2'), 'the restored task loads its log');
+  assert.equal(second.intervals.length, 1, 'restoring never starts a second poll timer');
+});
+
+test('a stored selection that is gone is ignored and cleared', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('task-1')],
+    storage: { 'srs.agents.selectedTask': 'task-gone' },
+  });
+  await r.agents.onShow();
+  assert.equal(r.agents.selectedId, null, 'a missing task is not selected');
+  assert.equal(r.node('agents-detail').hidden, true);
+  assert.equal(r.storage.has('srs.agents.selectedTask'), false, 'the stale id is cleared');
+  assert.deepEqual(r.logCalls, [], 'nothing is read for a task that is not there');
+});
+
+test('the per-second refresh keeps the restored selection and follows a running log', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('task-1'),
+      task('task-run', { status: 'running', finishedAt: undefined, startedAt: Date.now() - 3000 }),
+    ],
+    storage: { 'srs.agents.selectedTask': 'task-run' },
+  });
+  r.setLog(async (id) => ({ text: 'tail for ' + id, truncated: false }));
+  await r.agents.onShow();
+  assert.equal(r.agents.selectedId, 'task-run');
+
+  // A reader at the bottom of the log continues to follow the tail.
+  const logNode = r.node('agents-log');
+  logNode.scrollHeight = 200;
+  logNode.clientHeight = 20;
+  logNode.scrollTop = 180;
+  const before = r.logCalls.length;
+  r.setTasks([
+    task('task-run', { status: 'running', finishedAt: undefined, startedAt: Date.now() - 4000 }),
+    task('task-1'),
+  ]);
+  await r.intervals[0].fn();
+  assert.equal(r.agents.selectedId, 'task-run', 'refreshing the list keeps the selection');
+  assert.equal(r.logCalls.length, before + 1, 'a selected running task still reads its log every tick');
+  assert.equal(logNode.textContent, 'tail for task-run');
+  assert.equal(logNode.scrollTop, logNode.scrollHeight, 'the restored running task follows the tail');
+  assert.equal(r.intervals.length, 1, 'polling never duplicates its timer');
+});
+
+test('run again prefills host, agent, cwd and optional fields without starting', async () => {
+  const record = task('task-old', {
+    status: 'succeeded',
+    agent: 'custom',
+    model: 'gpt-5',
+    sandbox: 'read-only',
+    shell: 'powershell',
+    customCommand: 'my-agent --print',
+    timeoutSec: 90,
+  });
+  const r = createRenderer({ connections: hosts, tasks: [record] });
+  await r.agents.refreshTasks();
+  await r.agents.selectTask('task-old');
+  // Leave stale values behind; the prefill must replace or clear them.
+  r.node('agents-prompt').value = 'leftover prompt';
+  r.node('agents-cwd').value = '/elsewhere';
+
+  const rerun = r.node('agents-rerun');
+  assert.equal(rerun.hidden, false, 'a succeeded task can run again');
+  assert.equal(rerun.disabled, false);
+  assert.equal(rerun.textContent, 'Run again');
+
+  rerun.listeners.click[0]();
+  assert.deepEqual(r.startCalls, [], 'run again never starts a task');
+  assert.equal(r.node('agents-host').value, 'conn-1');
+  assert.equal(r.node('agents-agent').value, 'custom');
+  assert.equal(r.node('agents-cwd').value, '/srv/app');
+  assert.equal(r.node('agents-model').value, 'gpt-5');
+  assert.equal(r.node('agents-sandbox').value, 'read-only');
+  assert.equal(r.node('agents-shell').value, 'powershell');
+  assert.equal(r.node('agents-custom-command').value, 'my-agent --print');
+  assert.equal(r.node('agents-timeout').value, '90');
+  assert.equal(r.node('agents-prompt').value, '', 'the prompt is always cleared');
+  assert.equal(r.node('agents-prompt').focused, true, 'the prompt is focused for the next run');
+  assert.equal(r.node('agents-prompt-count').textContent, 'UTF-8 0 / 49152 bytes');
+  assert.equal(r.node('agents-shell-field').hidden, false, 'the custom fields are shown before prefill');
+});
+
+test('run again skips fields an old record never had and is hidden while running', async () => {
+  // A record written before M1b-7: no model/sandbox/shell/customCommand/timeoutSec.
+  const legacy = {
+    id: 'task-legacy', hostId: 'conn-1', host: 'Prod', command: 'pi run',
+    cwd: undefined, agent: 'pi', status: 'failed', startedAt: 1,
+  };
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [legacy, task('task-run', { status: 'running', finishedAt: undefined })],
+  });
+  await r.agents.refreshTasks();
+  await r.agents.selectTask('task-legacy');
+  // Values that must survive because the record omits the optional field.
+  r.node('agents-model').value = 'kept-model';
+  r.node('agents-timeout').value = '45';
+  r.node('agents-prompt').value = 'will be cleared';
+
+  const rerun = r.node('agents-rerun');
+  assert.equal(rerun.hidden, false, 'a failed task can run again');
+  rerun.listeners.click[0]();
+  assert.deepEqual(r.startCalls, []);
+  assert.equal(r.node('agents-agent').value, 'pi');
+  assert.equal(r.node('agents-cwd').value, '', 'a missing cwd clears the field');
+  assert.equal(r.node('agents-model').value, 'kept-model', 'an absent optional field is left alone');
+  assert.equal(r.node('agents-timeout').value, '45');
+  assert.equal(r.node('agents-prompt').value, '');
+  assert.equal(r.node('agents-prompt').focused, true);
+  assert.equal(r.storage.get('srs.agents.selectedTask'), 'task-legacy', 'the open id stays stored');
+
+  // A running task shows Stop, not Run again, and cannot be re-armed.
+  await r.agents.selectTask('task-run');
+  assert.equal(r.node('agents-rerun').hidden, true);
+  assert.equal(r.node('agents-stop').hidden, false);
+  assert.equal(r.agents.rerunTask(), null);
+  assert.deepEqual(r.startCalls, []);
+});
+
+test('run again clears the host when the recorded host was deleted', async () => {
+  const gone = {
+    id: 'task-gone', hostId: 'conn-gone', host: 'legacy.example',
+    command: 'pi run', agent: 'pi', status: 'failed', startedAt: 1,
+  };
+  const r = createRenderer({ connections: hosts, activeId: 'conn-2', tasks: [gone] });
+  await r.agents.refreshTasks();
+  await r.agents.selectTask('task-gone');
+  assert.equal(r.node('agents-host').value, 'conn-2', 'the form starts on the active host');
+  r.node('agents-rerun').listeners.click[0]();
+  assert.equal(r.node('agents-host').value, '', 'a deleted host must not silently become another');
+  assert.match(r.agents.validate().error, /host/i, 'starting then asks for a deliberate host choice');
+  assert.deepEqual(r.startCalls, []);
+});
+
+test('run again handles a real DOM select whose children are array-like, not an Array', async () => {
+  // A browser's HTMLSelectElement.children is an HTMLCollection: it has
+  // `length` and indices but no `.map`. Copying it with Array.from is what
+  // keeps the prefill from throwing in the real WebView.
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('task-old', { status: 'failed', agent: 'pi' })],
+  });
+  await r.agents.refreshTasks();
+  await r.agents.selectTask('task-old');
+  r.node('agents-host').children = {
+    0: { value: 'conn-1' },
+    1: { value: 'conn-other' },
+    length: 2,
+  };
+  r.node('agents-rerun').listeners.click[0]();
+  assert.equal(r.node('agents-host').value, 'conn-1');
+  assert.equal(r.node('agents-prompt').value, '');
+  assert.deepEqual(r.startCalls, []);
+});
+
 test('the ask hint exists and the page never decides an approval', () => {
   assert.match(read('index.html'), /data-i18n="agents\.ask"/);
   const source = read('agents.js');
@@ -941,7 +1136,11 @@ test('the ask hint exists and the page never decides an approval', () => {
   assert.ok(writes.length > 0);
   assert.deepEqual([...new Set(writes)], ["''"], 'innerHTML is only used to clear a container');
   assert.doesNotMatch(source, /console\./);
-  assert.doesNotMatch(source, /localStorage\.|sessionStorage\./);
+  // M1b-7 uses storage only to remember the open task id under a prefixed key;
+  // it never stores the prompt or reads session storage.
+  assert.match(source, /'srs\.agents\.selectedTask'/);
+  assert.doesNotMatch(source, /sessionStorage/);
+  assert.doesNotMatch(source, /setItem\([^)]*prompt/i);
   // One interval guarded by onShow/onHide, never a load-time global poll.
   assert.match(source, /POLL_MS = 1000/);
   assert.match(source, /startPolling\(\)/);

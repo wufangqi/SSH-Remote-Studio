@@ -109,6 +109,11 @@ pub const REASON_OUTPUT_LIMIT: &str = "output_limit";
 pub const REASON_CANCEL_REQUESTED: &str = "cancel_requested";
 pub const REASON_CANCELLED: &str = "cancelled";
 pub const REASON_TASK_NOT_RUNNING: &str = "task_not_running";
+/// `task.retry` (M1b-7). A plain task is only retryable once it finished in a
+/// non-success state, so a `running` or `succeeded` record is refused. An agent
+/// task is never retryable from its record because the prompt is not persisted.
+pub const REASON_TASK_NOT_RETRYABLE: &str = "task_not_retryable";
+pub const REASON_AGENT_TASK_NOT_RETRYABLE: &str = "agent_task_not_retryable";
 /// `mode: "ask"` lifecycle. These are audit `reason` values; the denial the
 /// client sees is `approval_denied` (policy_denied) or `approval_timeout`.
 pub const REASON_APPROVAL_REQUESTED: &str = "approval_requested";
@@ -303,6 +308,10 @@ impl Policy {
     /// asks: stopping a runaway task is itself a safety control, and parking it
     /// would let the task keep running while it waits for a person. Its host
     /// rules still run at dispatch.
+    ///
+    /// `task.retry` is a write method that *does* ask: it starts a new remote
+    /// run, so it goes through the same gate as `task.run` instead of reusing
+    /// the approval its original run already got.
     pub fn requires_approval(&self, method: &str) -> bool {
         self.mode == Mode::Ask
             && Self::is_write_method(method)
@@ -318,6 +327,7 @@ impl Policy {
                 | protocol::METHOD_TASK_RUN
                 | protocol::METHOD_AGENT_RUN
                 | protocol::METHOD_TASK_CANCEL
+                | protocol::METHOD_TASK_RETRY
         )
     }
 
@@ -1030,7 +1040,10 @@ mod tests {
             protocol::METHOD_TASK_LOGS,
             protocol::METHOD_PING,
         ] {
-            assert!(policy.check_method(method).is_ok(), "{method} must stay readable");
+            assert!(
+                policy.check_method(method).is_ok(),
+                "{method} must stay readable"
+            );
         }
         for method in [
             protocol::METHOD_SSH_EXEC,
@@ -1038,13 +1051,19 @@ mod tests {
             protocol::METHOD_TASK_RUN,
             protocol::METHOD_AGENT_RUN,
             protocol::METHOD_TASK_CANCEL,
+            // A retry starts a remote run, so read-only refuses it too.
+            protocol::METHOD_TASK_RETRY,
         ] {
             let denial = policy
                 .check_method(method)
                 .expect_err("a write method must be refused");
             assert_eq!(denial.code(), CODE_POLICY_DENIED);
             assert_eq!(denial.reason(), REASON_READ_ONLY);
-            assert!(denial.message().contains("read-only"), "{}", denial.message());
+            assert!(
+                denial.message().contains("read-only"),
+                "{}",
+                denial.message()
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1114,7 +1133,11 @@ mod tests {
         assert_eq!(denial.reason(), REASON_HOST_NOT_ALLOWED);
         assert_eq!(denial.code(), CODE_POLICY_DENIED);
         assert!(!denial.message().contains("conn-3"), "{}", denial.message());
-        assert!(!denial.message().contains("staging"), "{}", denial.message());
+        assert!(
+            !denial.message().contains("staging"),
+            "{}",
+            denial.message()
+        );
         assert!(policy.check_task_host("CONN-2", "other").is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1159,8 +1182,14 @@ mod tests {
         }
         // maxTtlSec: a missing or 0 TTL is filled in, a larger one is refused.
         assert_eq!(policy.check_network("db.internal:5432", None).unwrap(), 60);
-        assert_eq!(policy.check_network("db.internal:5432", Some(0)).unwrap(), 60);
-        assert_eq!(policy.check_network("db.internal:5432", Some(60)).unwrap(), 60);
+        assert_eq!(
+            policy.check_network("db.internal:5432", Some(0)).unwrap(),
+            60
+        );
+        assert_eq!(
+            policy.check_network("db.internal:5432", Some(60)).unwrap(),
+            60
+        );
         let denial = policy
             .check_network("db.internal:5432", Some(61))
             .expect_err("a TTL past the maximum must be refused");
@@ -1185,6 +1214,9 @@ mod tests {
             protocol::METHOD_NET_OPEN,
             protocol::METHOD_TASK_RUN,
             protocol::METHOD_AGENT_RUN,
+            // A retry starts a new remote run, so it earns its own approval
+            // instead of inheriting the one its original run got.
+            protocol::METHOD_TASK_RETRY,
         ] {
             assert!(policy.requires_approval(method), "{method} must ask");
             // Ask mode is not a refusal by itself: the static checks and the
@@ -1216,7 +1248,10 @@ mod tests {
 
         // A named timeout is honoured; the read-only and allow modes never ask.
         write_policy(&dir, r#"{"mode": "ask", "approvalTimeoutSec": 45}"#);
-        assert_eq!(Policy::load(&dir).expect("policy").approval_timeout_sec(), 45);
+        assert_eq!(
+            Policy::load(&dir).expect("policy").approval_timeout_sec(),
+            45
+        );
         write_policy(&dir, r#"{"mode": "read-only"}"#);
         assert!(!Policy::load(&dir)
             .expect("policy")
@@ -1266,16 +1301,12 @@ mod tests {
         // parking a request (and its connection) indefinitely.
         for text in [
             r#"{"mode": "ask", "approvalTimeoutSec": 86401}"#.to_string(),
-            format!(
-                r#"{{"mode": "ask", "approvalTimeoutSec": {}}}"#,
-                u64::MAX
-            ),
+            format!(r#"{{"mode": "ask", "approvalTimeoutSec": {}}}"#, u64::MAX),
         ] {
             write_policy(&dir, &text);
             let error = Policy::load(&dir).expect_err("a timeout past the cap must not load");
             assert!(
-                error.message().contains("approvalTimeoutSec")
-                    && error.message().contains("86400"),
+                error.message().contains("approvalTimeoutSec") && error.message().contains("86400"),
                 "unexpected message for {text}: {}",
                 error.message()
             );
@@ -1301,7 +1332,10 @@ mod tests {
                 .with_decided_by(label)
                 .denied(REASON_APPROVAL_DENIED);
             let text = serde_json::to_string(&entry).expect("entry must encode");
-            assert!(text.contains("\"decidedBy\":\"unknown\""), "{label:?}: {text}");
+            assert!(
+                text.contains("\"decidedBy\":\"unknown\""),
+                "{label:?}: {text}"
+            );
         }
 
         // The label is untrusted input from a file: control characters go and
@@ -1500,10 +1534,16 @@ mod tests {
         let text = serde_json::to_string(&entry).expect("entry must encode");
         assert!(text.contains("\"phase\":\"approval\""), "{text}");
         assert!(text.contains("\"decision\":\"pending\""), "{text}");
-        assert!(text.contains("\"approvalId\":\"apr-1790000000000-3\""), "{text}");
+        assert!(
+            text.contains("\"approvalId\":\"apr-1790000000000-3\""),
+            "{text}"
+        );
         assert!(text.contains("\"cwd\":\"/srv/app\""), "{text}");
         assert!(
-            text.contains(&format!("\"commandLen\":{}", "export TOKEN=hunter2; deploy".len())),
+            text.contains(&format!(
+                "\"commandLen\":{}",
+                "export TOKEN=hunter2; deploy".len()
+            )),
             "{text}"
         );
         assert!(!text.contains("hunter2"), "{text}");
@@ -1515,7 +1555,10 @@ mod tests {
             .allowed(REASON_APPROVAL_GRANTED);
         let text = serde_json::to_string(&granted).expect("entry must encode");
         assert!(text.contains("\"decision\":\"allow\""), "{text}");
-        assert!(text.contains(&format!("\"reason\":\"{REASON_APPROVAL_GRANTED}\"")), "{text}");
+        assert!(
+            text.contains(&format!("\"reason\":\"{REASON_APPROVAL_GRANTED}\"")),
+            "{text}"
+        );
         // An entry without an approval keeps the field out entirely.
         let plain = serde_json::to_string(&AuditEntry::request("hosts.list", "req-8"))
             .expect("entry must encode");
@@ -1530,9 +1573,7 @@ mod tests {
         // changing the outcome of the request it describes.
         fs::write(dir.join(AUDIT_DIR), b"not a directory").expect("blocking file");
         let context = PolicyContext::new(&dir);
-        context.record(
-            &AuditEntry::request("hosts.list", "req-1").allowed(REASON_LISTED),
-        );
+        context.record(&AuditEntry::request("hosts.list", "req-1").allowed(REASON_LISTED));
         assert!(!context.audit_path().exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1541,10 +1582,7 @@ mod tests {
     fn audit_lines_are_appended_and_stamped() {
         let dir = test_dir("audit-write");
         let context = PolicyContext::new(&dir);
-        context.record(
-            &AuditEntry::request("hosts.list", "req-1")
-                .allowed(REASON_LISTED),
-        );
+        context.record(&AuditEntry::request("hosts.list", "req-1").allowed(REASON_LISTED));
         context.record(
             &AuditEntry::request("ssh.exec", "req-2")
                 .with_host("conn-1")
