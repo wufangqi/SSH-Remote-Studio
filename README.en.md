@@ -6,17 +6,17 @@
 
 Cross-platform desktop app (**Windows first; macOS / Linux beta**). Built on **Tauri 2** (Rust backend + WebView2 / WKWebView / WebKitGTK frontend), with native HTML/CSS/JS (no bundler) and a locally bundled `xterm.js`. The local terminal uses Windows ConPTY, so **Windows 10 1809 or newer is required** (older systems receive a clear error when opening a local terminal).
 
-> **Current release**: [`tauri-v0.5.0` unsigned prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.0). Electron v0.3.1 is discontinued and kept only as a historical release (see [History and migration](#history-and-migration)).
+> **Current release (0.5.1)**: [`tauri-v0.5.1` unsigned prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1) (published after the AI-native M0–M1b-7 merge; the previous release is [`tauri-v0.5.0`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.0)). Electron v0.3.1 is discontinued and kept only as a historical release (see [History and migration](#history-and-migration)).
 
 ## Download
 
 | Platform | Artifact |
 |---|---|
-| Windows | `SSH.Remote.Studio_0.5.0_x64-setup.exe` (NSIS installer) |
-| macOS | `SSH.Remote.Studio_0.5.0_aarch64.dmg`, `.app.zip` (unsigned beta) |
-| Linux | `.AppImage`, `.deb`, `.rpm` (unsigned beta) |
+| Windows | `SSH.Remote.Studio_0.5.1_x64-setup.exe` (NSIS installer) |
+| macOS | `SSH.Remote.Studio_0.5.1_aarch64.dmg`, `.app.zip` (unsigned beta) |
+| Linux | `SSH.Remote.Studio_0.5.1_amd64.AppImage`, `.deb`, `.rpm` (unsigned beta) |
 
-All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.0 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.0). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
+All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1) (created after the merge). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
 
 ## Who it is for
 
@@ -43,6 +43,7 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.0 release](https
 - **Port forwarding**: local `-L`, remote `-R` and dynamic SOCKS5 `-D`, with status, traffic, batch start/stop and persisted definitions.
 - **Transfer Station**: remote/local → local cache → any remote host; batch drag-and-drop, skip-by-default conflicts, rollback-safe overwrite.
 - **Markdown preview**: safe subset, tables, code blocks, Mermaid and local/remote image preview.
+- **AI agent tasks (optional)**: a local agent bridge (`srs` CLI, `srs-mcp` stdio MCP, `srsd` headless), optional remote adapters `pi` / `codex` / a custom command, `read-only` / `ask` policy with an approval queue and audit log, and an Agents page with cancel, retry and log follow. The base SSH workspace needs **no remote component**; the optional adapters require `codex` / `pi` or a custom command on the target host.
 
 ## Features
 
@@ -100,6 +101,17 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.0 release](https
 - Output uses a Tauri Channel with raw bytes; Rust coalesces through a bounded queue and does not split UTF-8; control events distinguish `started` / `exit` / `closed` / `error`.
 - A separate local terminal uses Windows ConPTY / Unix `$SHELL` and shares the local workspace with the file page.
 
+### AI agent tasks (srs / srsd / srs-mcp)
+
+- **Local bridge**: the app exposes a token-protected IPC on the loopback interface (`agent/endpoint.json` plus a token file, `127.0.0.1` only). Three entry points share it: the `srs` CLI, `srs-mcp` (a stdio MCP server) and `srsd` (headless resident daemon). The base SSH workspace and local file features do not depend on them.
+- **Task API**: `task.run` / `task.status` / `task.logs` / `task.cancel` / `task.retry` and `agent.run`; the CLI maps them to `srs task ...` and `srs agent run ...`, MCP to the `srs_task_run` / `srs_agent_run` tool set.
+- **Remote adapters (optional)**: `agent.run` invokes `pi`, `codex` or a `--custom-command` on the target host; the prompt is uploaded over SFTP and the remote side reads `SRS_AGENT_PROMPT_FILE`. This requires codex/pi or a usable command on the target—it is not a local model bundled with the app.
+- **Prompts are never persisted**: a prompt only travels in the request and in memory; task records keep no prompt text (an agent task keeps only the command template/path), so an agent task can only be re-run by re-entering the prompt.
+- **Policy, approval and audit**: `agent-policy.json` supports `read-only` (refuses `ssh exec` / forwarding / task writes) and `ask` (host/command/network rules first, then the request parks in the approval queue until a human answers, 300 s default timeout); every decision is appended to `logs/agent-audit.jsonl`. Approval guards against mistakes and leaves a trail; it is not a security sandbox.
+- **Cancel and retry**: `task.cancel` closes the task's SSH channel and marks the record cancelled (`read-only` refuses it, `ask` never parks it); `task.retry` on an ordinary task creates a new task whose record carries `retryOf` pointing at the original, which is left unchanged, and the retry re-applies the host/command rules, `ask` approval and audit trail.
+- **Logs**: `task.logs` is a one-shot snapshot by default (exit 0 whether the task succeeded or failed); only `srs task logs --follow` keeps streaming and then returns the task's own exit status (124 timeout / 130 cancelled). The MCP `srs_task_logs` call always stays a snapshot.
+- **Agents page**: task list and detail, cancel and re-run; after a reload it restores the task selected by id (no prompt is stored), and a finished task offers “Run again”, which refills host, agent, cwd and the optional parameters into the form without starting anything.
+
 ### UI and personalization
 
 - Four themes, Chinese/English UI, mini window, draggable connection/file/transfer panel widths, persisted layout and a Windows autostart toggle.
@@ -112,9 +124,13 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.0 release](https
 tauri/
   src-tauri/        # Rust backend: auth/host keys, ProxyJump, terminals, SFTP, forwarding, transfer station, persistence
     src/transfer/   # TransferManager, cache/index, fetch/send queues, conflict plans
+    src/agent/      # Agent bridge: loopback endpoint/token, task registry, policy/approval/audit, pi/codex/custom adapters, srsd
+    src/bin/        # ssh-remote-studio (app), srs (CLI), srs-mcp (stdio MCP), srsd (headless)
   src/              # Native HTML/CSS/JS frontend (xterm.js bundled locally)
     transfer.js     # Transfer Station panel/events/conflicts/settings
     transfer-drag.js# Pointer-based internal drag + OS file drop
+    agents.js       # Agents page: task list/detail, cancel, re-run
+    approvals.js    # Approval bar: approve/deny the pending queue
   test/             # Renderer/contract tests + in-process SSH/SFTP/PTY fixtures
   smoke-server.js   # Real SSH fixture launcher (smoke and startup acceptance)
   accept-startup.cjs / accept-installed-startup.cjs
@@ -132,10 +148,10 @@ The repository root contains only the Tauri app, README, LICENSE and CI; the roo
 npm --prefix tauri ci                    # Install Tauri CLI/API and ssh2 test deps only
 npm --prefix tauri run contract:check    # Contract snapshot check
 npm --prefix tauri run test:contract     # 4 contract tests
-npm --prefix tauri run test:renderer     # 98 renderer tests (including Transfer Station)
-npm --prefix tauri test                  # 98 renderer + 130 Rust tests (1 ignored)
-npm --prefix tauri run smoke             # Real SSH/SFTP/PTY smoke (76 checks)
-npm --prefix tauri run smoke:transfer    # Transfer station fetch/send/conflict/cancel/disconnect/clear (12 checks)
+npm --prefix tauri run test:renderer     # 145 renderer tests (Agents/approvals/Transfer Station)
+npm --prefix tauri test                  # 145 renderer + 4 contract (149 total) + 362 Rust tests (1 ignored)
+npm --prefix tauri run smoke             # Real SSH/SFTP/PTY smoke (76 checks as of v0.5.0; use the run output on this branch)
+npm --prefix tauri run smoke:transfer    # Transfer station fetch/send/conflict/cancel/disconnect/clear (12 checks as of v0.5.0)
 # Real local PTY smoke (ignored by default; run manually before Windows releases):
 cargo test --manifest-path tauri/src-tauri/Cargo.toml --lib smoke_local_pty_roundtrip -- --ignored
 ```
@@ -184,11 +200,20 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 
 ## Verification status (Windows x64)
 
+**Current evidence (AI-native M1b-7, 2026-12-07)**
+
 | Check | Result |
 |---|---|
 | Contract tests | 4/4 |
-| Renderer unit tests | 98/98 (including Transfer Station panel/bridge) |
-| Rust unit tests | 130/130 (staging + pinned MSVC; 1 real PTY smoke ignored) |
+| Renderer unit tests | 145/145 (Agents/approvals/Transfer Station panels); `node --test tauri/test/*.test.js` totals 149/149 |
+| Rust tests | lib 362 passed + 1 ignored (the ignored one is the real PTY smoke); bridge host tests 8; srsd tests 8 |
+| CI (M1b-7) | run `47759720689`: all verify / package jobs succeeded |
+| Tri-platform install and acceptance | 2026-12-07: Windows real retry / log follow / Agents UI; macOS and Linux launch plus sidecar `--help` |
+
+**Historical evidence (v0.5.0 release cycle, kept for reference and not the current branch)**
+
+| Check | Result |
+|---|---|
 | Transfer Station smoke | 12/12 (fetch SHA, send bytes, conflicts, cancel, disconnect, clear) |
 | Real SSH/SFTP/PTY smoke | 76/76, `status: pass` |
 | Real WebView2 startup acceptance | 108/108, `exceptions`/console errors/`cdpErrors` all 0 |
@@ -208,9 +233,11 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | B4 persistence, connections and restart recovery | Done (Windows) |
 | B5 workspace UI, themes/bilingual/mini/Markdown | Done (Windows) |
 | Transfer Station (remote/local → cache → any remote) | Done (Windows), `tauri-v0.5.0` prerelease |
+| AI-native M0–M1b-7 (`srs`/`srs-mcp`/`srsd`, policy/approval/audit, Agents page, cancel/retry, live log follow) | Done, merged into `main` (`48fe0f5`) |
+| AI-native release gate 0.5.1 | `tauri-v0.5.1` prerelease pending (tag created after the merge) |
 | B6 macOS/Linux adaptation, signing and release gate | Beta / partial (CI native builds pass dmg/deb install-launch smoke; unsigned; no equivalent manual Windows UI acceptance) |
 
-Multi-tab terminals (8 per host, reconnect rebuild, rejection handling and zero-tab semantics) were merged and released as `tauri-v0.4.0` prerelease. The multi-host Transfer Station was merged and released as `tauri-v0.5.0` prerelease.
+Multi-tab terminals (8 per host, reconnect rebuild, rejection handling and zero-tab semantics) were merged and released as `tauri-v0.4.0` prerelease. The multi-host Transfer Station was merged and released as `tauri-v0.5.0` prerelease; AI-native M0–M1b-7 is merged but not yet released on its own, and 0.5.1 is its first prerelease.
 
 ## Known limitations
 
@@ -219,12 +246,16 @@ Multi-tab terminals (8 per host, reconnect rebuild, rejection handling and zero-
 - SFTP file page: upload has progress but no cancel UI; exiting does not actively clean leftover remote `.part` files (normal disconnect/failure does); overwrite rename is not atomic; recursive delete over 50,000 entries or 64 levels returns `ETREELIMIT` and may have partially deleted; download always goes to the local download directory (no native “Save As”).
 - Transfer Station: cached content is stored **in plaintext** in the configured local directory, with no encryption or automatic expiry. Clearing active work waits up to 5 seconds; a blocked remote read can return `EBUSY`. Same-batch duplicate target names and remote changes after a plan can still conflict; rename suggestions are based on the plan snapshot. Plans and jobs live in memory only, so long sessions with many sends accumulate; two instances sharing one station directory have no lock. Normal failure/cancel cleans temp files, but a crash or power loss can leave hidden `.srs-part-*` / `.srs-bak-*` files on the remote (the latter is the pre-overwrite target backup).
 - Markdown: raw HTML is escaped; external `http(s)` images are subject to CSP restrictions and may not load; remote Markdown never reads local files, while local Markdown can read `C:/...` images; each image is limited to 20 MiB.
+- AI agent tasks: the local bridge listens on loopback only (`127.0.0.1` plus a token file); there is no remote or multi-user access path, and it serves only the SSH connections already open in this app.
+- AI agent tasks: prompts are never persisted—records hold only the id, command template and log—so an agent task cannot be replayed and must be re-run by re-entering the prompt; MCP task logs stay snapshot-only.
+- AI agent tasks: human approval guards against accidental writes and leaves an audit trail but is **not a security boundary**: the queue is plain local files and the decision label is not verified; an MCP/agent caller cannot approve its own request.
+- AI agent tasks: remote adapters depend on `codex` / `pi` or a custom command already present on the target; the policy gates only the dispatch, and what the remote agent then does on that host is outside the app's policy.
+- No single-instance lock; launching two instances may overwrite configuration or compete for listening ports. The Windows installer auto-launches the app after install, so close the old instance manually before upgrading or reinstalling instead of relying on single-instance protection.
 - ProxyJump: up to 4 hops; no ProxyCommand, SOCKS jump host or per-hop host-key policy; connection setup cannot be cancelled.
 - `-D` is SOCKS5 TCP CONNECT only, with no UDP or authentication; there is no continuous health check, and forwarding recovery happens only after an app restart or manual reconnect.
 - `~/.ssh/config` `Include` / `Match` are not expanded; imported jump-host password authentication has no edit UI.
 - No automatic reconnect/retry. A network drop is detected by the 1-second poll, sessions are cleaned up, and recovery is manual (reconnect or restart).
 - No in-app host-key reset; a changed key requires clearing the pinned entry in the OS credential store.
-- No single-instance lock; launching two instances may overwrite configuration or compete for listening ports.
 - Regular session events are still driven by polling and command return values; the Transfer Station uses a dedicated Channel. On restart Tauri may print a callback-id warning (a warning, not a renderer error).
 - Unsigned macOS artifacts are subject to Gatekeeper; Windows is not code-signed. macOS/Linux Keychain/Secret Service have not been manually verified; autostart after logout/login has not been verified.
 - Real external SSH, real external jump/Agent jump hosts and long-term stability have not been accepted.
