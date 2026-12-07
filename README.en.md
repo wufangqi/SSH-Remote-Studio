@@ -16,7 +16,7 @@ Cross-platform desktop app (**Windows first; macOS / Linux beta**). Built on **T
 | macOS | `SSH.Remote.Studio_0.5.1_aarch64.dmg`, `.app.zip` (unsigned beta) |
 | Linux | `SSH.Remote.Studio_0.5.1_amd64.AppImage`, `.deb`, `.rpm` (unsigned beta) |
 
-All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1) (created after the merge). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
+All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
 
 ## Who it is for
 
@@ -208,7 +208,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | Renderer unit tests | 145/145 (Agents/approvals/Transfer Station panels); `node --test tauri/test/*.test.js` totals 149/149 |
 | Rust tests | lib 362 passed + 1 ignored (the ignored one is the real PTY smoke); bridge host tests 8; srsd tests 8 |
 | CI (M1b-7) | run `47759720689`: all verify / package jobs succeeded |
-| Tri-platform install and acceptance | 2026-12-07: Windows real retry / log follow / Agents UI; macOS and Linux launch plus sidecar `--help` |
+| Tri-platform install and acceptance | 2026-12-07: all three machines uninstalled the old build and installed 0.5.1; version and SHA256 checks matched, and launch plus sidecar report 0.5.1 on each. Windows additionally verified retry / log follow / Agents UI (M1b-7) |
 
 **Historical evidence (v0.5.0 release cycle, kept for reference and not the current branch)**
 
@@ -234,7 +234,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | B5 workspace UI, themes/bilingual/mini/Markdown | Done (Windows) |
 | Transfer Station (remote/local → cache → any remote) | Done (Windows), `tauri-v0.5.0` prerelease |
 | AI-native M0–M1b-7 (`srs`/`srs-mcp`/`srsd`, policy/approval/audit, Agents page, cancel/retry, live log follow) | Done, merged into `main` (`48fe0f5`) |
-| AI-native release gate 0.5.1 | `tauri-v0.5.1` prerelease pending (tag created after the merge) |
+| AI-native release gate 0.5.1 | Released: `tauri-v0.5.1` prerelease (2026-12-07) |
 | B6 macOS/Linux adaptation, signing and release gate | Beta / partial (CI native builds pass dmg/deb install-launch smoke; unsigned; no equivalent manual Windows UI acceptance) |
 
 Multi-tab terminals (8 per host, reconnect rebuild, rejection handling and zero-tab semantics) were merged and released as `tauri-v0.4.0` prerelease. The multi-host Transfer Station was merged and released as `tauri-v0.5.0` prerelease; AI-native M0–M1b-7 is merged but not yet released on its own, and 0.5.1 is its first prerelease.
@@ -251,6 +251,7 @@ Multi-tab terminals (8 per host, reconnect rebuild, rejection handling and zero-
 - AI agent tasks: human approval guards against accidental writes and leaves an audit trail but is **not a security boundary**: the queue is plain local files and the decision label is not verified; an MCP/agent caller cannot approve its own request.
 - AI agent tasks: remote adapters depend on `codex` / `pi` or a custom command already present on the target; the policy gates only the dispatch, and what the remote agent then does on that host is outside the app's policy.
 - No single-instance lock; launching two instances may overwrite configuration or compete for listening ports. The Windows installer auto-launches the app after install, so close the old instance manually before upgrading or reinstalling instead of relying on single-instance protection.
+- Upgrading does not stop a running older `srsd`: on Linux/macOS, if the previous version's resident process is still alive, the new app adopts its old bridge (observed while accepting 0.5.1). Stop the old `srsd` manually; on Windows, stop `srsd.exe` before upgrading.
 - ProxyJump: up to 4 hops; no ProxyCommand, SOCKS jump host or per-hop host-key policy; connection setup cannot be cancelled.
 - `-D` is SOCKS5 TCP CONNECT only, with no UDP or authentication; there is no continuous health check, and forwarding recovery happens only after an app restart or manual reconnect.
 - `~/.ssh/config` `Include` / `Match` are not expanded; imported jump-host password authentication has no edit UI.

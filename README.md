@@ -16,7 +16,7 @@
 | macOS | `SSH.Remote.Studio_0.5.1_aarch64.dmg`、`.app.zip`（未签名 beta） |
 | Linux | `SSH.Remote.Studio_0.5.1_amd64.AppImage`、`.deb`、`.rpm`（未签名 beta） |
 
-所有产物与 `SHA256SUMS` 见 [tauri-v0.5.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1)（合并后创建）。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
+所有产物与 `SHA256SUMS` 见 [tauri-v0.5.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1)。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
 
 ## 产品定位
 
@@ -208,7 +208,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | renderer 单元测试 | 145/145（含 Agents/审批/中转站面板）；`node --test tauri/test/*.test.js` 合计 149/149 |
 | Rust 单元测试 | lib 362 passed + 1 ignored（ignored 为真实 PTY smoke）；bridge host 测试 8；srsd 测试 8 |
 | CI（M1b-7） | run `47759720689`：全部 verify / package job 成功 |
-| 三平台安装与验收 | 2026-12-07：Windows 实机验证重试 / 日志跟随 / Agents UI；macOS 与 Linux 验证启动与 sidecar `--help` |
+| 三平台安装与验收 | 2026-12-07：三台机器卸载旧版后安装 0.5.1，版本号与 SHA256 校验一致，启动及 sidecar 均报告 0.5.1；Windows 另验证重试 / 日志跟随 / Agents UI（M1b-7） |
 
 **历史证据（v0.5.0 发布期，保留备查，不代表当前分支）**
 
@@ -234,7 +234,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | B5 工作台 UI、主题/双语/mini/Markdown | 已完成（Windows） |
 | 文件中转站（远端/本机 → 缓存 → 任意远端） | 已完成（Windows），`tauri-v0.5.0` prerelease |
 | AI-native M0–M1b-7（`srs`/`srs-mcp`/`srsd`、策略/审批/审计、Agents 页、取消/重试、日志跟随） | 已完成，合并入 `main`（`48fe0f5`） |
-| AI-native 发布门 0.5.1 | `tauri-v0.5.1` prerelease 待发布（合并后创建 Tag） |
+| AI-native 发布门 0.5.1 | 已发布：`tauri-v0.5.1` prerelease（2026-12-07） |
 | B6 macOS / Linux 适配、签名与发布门 | beta / 部分完成（CI 原生构建并通过 dmg/deb 安装启动冒烟；未签名、未做 Windows 等价人工 UI 验收） |
 
 多标签终端（每主机 8 个、重连恢复、拒绝处理与 0 标签语义）已合并并以 `tauri-v0.4.0` prerelease 发布。多主机文件中转站已合并并以 `tauri-v0.5.0` prerelease 发布；AI-native M0–M1b-7 已合并但尚未单独发版，0.5.1 是它们的第一个 prerelease。
@@ -251,6 +251,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 - AI Agent 任务：人工审批用于防误操作与留痕，**不是安全边界**——队列是本地明文文件，决策人标签不校验；MCP/agent 调用方无法批准自己的请求。
 - AI Agent 任务：远端适配器依赖目标主机上已有 `codex` / `pi` 或自定义命令；策略只约束派发本身，远端 agent 之后在该主机上的行为不受本应用策略约束。
 - 没有单实例锁；同时启动两个实例可能互相覆盖配置或争抢监听端口。Windows 安装包安装完成后会自动启动应用，升级或重装请先手动关闭旧实例，不要依赖单实例保护。
+- 升级不会结束仍在运行的旧版 `srsd`：Linux/macOS 升级时若旧版常驻进程仍存活，新版应用会沿用旧版本 bridge（0.5.1 验收时实测），需要手动结束旧 `srsd`；Windows 升级前请先结束 `srsd.exe`。
 - ProxyJump：最多 4 跳；不支持 ProxyCommand、SOCKS 跳板与每跳独立主机密钥策略；建链不可取消。
 - `-D` 仅 SOCKS5 TCP CONNECT，无 UDP/认证；没有持续健康检查，转发恢复只在应用重启/手动重连成功时执行。
 - `~/.ssh/config` 的 `Include` / `Match` 暂不展开；导入跳板机密码认证暂无编辑入口。
