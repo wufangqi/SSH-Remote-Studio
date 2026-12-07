@@ -6,17 +6,17 @@
 
 跨平台桌面应用（**Windows 优先；macOS / Linux 为 beta**）。当前产品线基于 **Tauri 2（Rust 后端 + WebView2 / WKWebView / WebKitGTK 前端）**，前端为原生 HTML/CSS/JS（无打包器），终端使用本地打包的 `xterm.js`。本机终端依赖 Windows ConPTY，因此 **Windows 最低版本为 10 1809**（更早系统会在打开本机终端时返回明确错误）。
 
-> **当前发布**：[`tauri-v0.5.0` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.0)。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
+> **当前发布（0.5.1）**：[`tauri-v0.5.1` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1)（AI-native M0–M1b-7 合并后发布；上一版为 [`tauri-v0.5.0`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.0)）。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
 
 ## 下载
 
 | 平台 | 产物 |
 |---|---|
-| Windows | `SSH.Remote.Studio_0.5.0_x64-setup.exe`（NSIS 安装包） |
-| macOS | `SSH.Remote.Studio_0.5.0_aarch64.dmg`、`.app.zip`（未签名 beta） |
-| Linux | `.AppImage`、`.deb`、`.rpm`（未签名 beta） |
+| Windows | `SSH.Remote.Studio_0.5.1_x64-setup.exe`（NSIS 安装包） |
+| macOS | `SSH.Remote.Studio_0.5.1_aarch64.dmg`、`.app.zip`（未签名 beta） |
+| Linux | `SSH.Remote.Studio_0.5.1_amd64.AppImage`、`.deb`、`.rpm`（未签名 beta） |
 
-所有产物与 `SHA256SUMS` 见 [tauri-v0.5.0 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.0)。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
+所有产物与 `SHA256SUMS` 见 [tauri-v0.5.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1)（合并后创建）。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
 
 ## 产品定位
 
@@ -43,6 +43,7 @@
 - **端口转发**：本地 `-L`、远程 `-R`、动态 SOCKS5 `-D`，带状态、流量、批量启停和定义持久化。
 - **文件中转站**：远端/本机 → 本地缓存 → 任意远端；批量拖拽，冲突默认跳过，覆盖失败可回滚。
 - **Markdown 预览**：安全子集、表格、代码块、Mermaid，以及本机/远端图片预览。
+- **AI Agent 任务（可选）**：本地 agent bridge（`srs` CLI、`srs-mcp` stdio MCP、`srsd` 常驻）；可选远端适配器 `pi` / `codex` / 自定义命令；`read-only` / `ask` 策略、审批队列与审计日志；Agents 页支持取消、重试与日志跟随。基础 SSH 工作区**不需要任何远端组件**；可选适配器要求目标主机上已装 `codex` / `pi` 或提供自定义命令。
 
 ## 功能
 
@@ -100,6 +101,17 @@
 - 输出走 Tauri Channel 原始字节，Rust 侧有界队列合并后发送，不在 Rust 侧切分 UTF-8；控制事件区分 `started` / `exit` / `closed` / `error`。
 - 另有本机终端，使用 Windows ConPTY / Unix `$SHELL`，与本机文件页共享工作区。
 
+### AI Agent 任务（srs / srsd / srs-mcp）
+
+- **本地 bridge**：应用在本机回环地址上提供一个 token 保护的 IPC（`agent/endpoint.json` + token 文件，仅接受 `127.0.0.1`）；三个入口共用它：`srs` 命令行、`srs-mcp`（stdio MCP server）与 `srsd`（无界面常驻）。基础 SSH 工作区与本机文件功能不依赖这些组件。
+- **任务接口**：`task.run` / `task.status` / `task.logs` / `task.cancel` / `task.retry` 与 `agent.run`；CLI 对应 `srs task ...`、`srs agent run ...`，MCP 对应 `srs_task_run` / `srs_agent_run` 等工具集。
+- **远程适配器（可选）**：`agent.run` 在目标主机上调用 `pi`、`codex`，或用 `--custom-command` 执行自定义命令；prompt 经 SFTP 上传，远端从 `SRS_AGENT_PROMPT_FILE` 读取。这要求目标主机已有 codex/pi 或可用命令，不是本工具的本地模型。
+- **Prompt 不落盘**：prompt 只在请求与内存中传递，任务记录不保存 prompt 文本（agent 任务只保留命令模板/路径），因此 agent 任务只能重新输入 prompt 再执行。
+- **策略、审批与审计**：`agent-policy.json` 支持 `read-only`（拒绝 `ssh exec` / 转发 / 任务类写操作）与 `ask`（按主机/命令/网络规则放行后进入审批队列，等人批准，默认 300 秒超时）；每次决定追加到 `logs/agent-audit.jsonl`。审批用于防误操作与留痕，不是安全沙箱。
+- **取消与重试**：`task.cancel` 关闭任务 SSH 通道并把记录标记为 cancelled（`read-only` 拒绝，`ask` 不排队等待）；普通任务的 `task.retry` 生成新任务并在记录里带 `retryOf` 指向原任务，原记录不变，重试重新走策略规则、`ask` 审批与审计。
+- **日志**：`task.logs` 默认是一次性快照（成功或失败都退出 0）；`srs task logs --follow` 才持续跟随输出，并在任务结束时返回任务自身的退出码（124 超时 / 130 取消）。MCP 的 `srs_task_logs` 始终是快照。
+- **Agents 页**：任务列表与详情、取消与重跑；刷新后按任务 id 恢复上次选中项（不保存 prompt），终态任务可「再次运行」，把主机、agent、cwd 与可选参数填回表单但不自动启动。
+
 ### 界面与个性化
 
 - 4 套主题、中英双语、mini 小窗、连接面板/文件树/中转站宽度拖动、布局持久化、Windows 自启动开关。
@@ -112,9 +124,13 @@
 tauri/
   src-tauri/        # Rust 后端：认证/主机密钥、ProxyJump、终端、SFTP、转发、中转站、持久化
     src/transfer/   # TransferManager、缓存/索引、取回/发送队列、冲突计划
+    src/agent/      # agent bridge：回环 endpoint/token、任务注册表、策略/审批/审计、pi/codex/custom 适配器、srsd
+    src/bin/        # ssh-remote-studio（应用）、srs（CLI）、srs-mcp（stdio MCP）、srsd（常驻）
   src/              # 原生 HTML/CSS/JS 前端（xterm.js 本地 vendor）
     transfer.js     # 中转站面板/事件/冲突/设置
     transfer-drag.js# Pointer 内部拖拽 + 系统文件拖入
+    agents.js       # Agents 页：任务列表/详情/取消/重跑
+    approvals.js    # 审批条：pending 队列批准/拒绝
   test/             # renderer/contract 测试 + 进程内 SSH/SFTP/PTY 夹具
   smoke-server.js   # 真实 SSH 夹具启动器（供 smoke 与启动验收）
   accept-startup.cjs / accept-installed-startup.cjs
@@ -132,10 +148,10 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 102 项（含中转站）
-npm --prefix tauri test                  # renderer 102 + Rust 132 项（1 ignored）
-npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（76 项）
-npm --prefix tauri run smoke:transfer    # 中转站 fetch/send/冲突/取消/断线/清空（12 项）
+npm --prefix tauri run test:renderer     # renderer 145 项（含 Agents/审批/中转站）
+npm --prefix tauri test                  # renderer 145 + 契约 4（共 149）+ Rust 362 项（1 ignored）
+npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（v0.5.0 期 76 项，当前分支以运行输出为准）
+npm --prefix tauri run smoke:transfer    # 中转站 fetch/send/冲突/取消/断线/清空（v0.5.0 期 12 项）
 # 本机 PTY 真实 smoke（ignored，默认不跑；Windows 发布前手动执行）：
 cargo test --manifest-path tauri/src-tauri/Cargo.toml --lib smoke_local_pty_roundtrip -- --ignored
 ```
@@ -184,11 +200,20 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 
 ## 验证状态（Windows x64）
 
+**当前证据（AI-native M1b-7，2026-12-07）**
+
 | 检查 | 结果 |
 |---|---|
 | 契约测试 | 4/4 |
-| renderer 单元测试 | 102/102（含中转站面板/bridge） |
-| Rust 单元测试 | 132 项：131 passed + 1 ignored（staging + pinned MSVC；ignored 为真实 PTY smoke） |
+| renderer 单元测试 | 145/145（含 Agents/审批/中转站面板）；`node --test tauri/test/*.test.js` 合计 149/149 |
+| Rust 单元测试 | lib 362 passed + 1 ignored（ignored 为真实 PTY smoke）；bridge host 测试 8；srsd 测试 8 |
+| CI（M1b-7） | run `47759720689`：全部 verify / package job 成功 |
+| 三平台安装与验收 | 2026-12-07：Windows 实机验证重试 / 日志跟随 / Agents UI；macOS 与 Linux 验证启动与 sidecar `--help` |
+
+**历史证据（v0.5.0 发布期，保留备查，不代表当前分支）**
+
+| 检查 | 结果 |
+|---|---|
 | 中转站 smoke | 12/12（fetch SHA、send 字节、冲突、取消、断线、清空） |
 | 真实 SSH/SFTP/PTY smoke | 76/76，`status: pass` |
 | 真实 WebView2 启动验收 | 108/108，`exceptions`/console error/`cdpErrors` 均为 0 |
@@ -208,9 +233,11 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | B4 持久化、连接与重启恢复 | 已完成（Windows） |
 | B5 工作台 UI、主题/双语/mini/Markdown | 已完成（Windows） |
 | 文件中转站（远端/本机 → 缓存 → 任意远端） | 已完成（Windows），`tauri-v0.5.0` prerelease |
+| AI-native M0–M1b-7（`srs`/`srs-mcp`/`srsd`、策略/审批/审计、Agents 页、取消/重试、日志跟随） | 已完成，合并入 `main`（`48fe0f5`） |
+| AI-native 发布门 0.5.1 | `tauri-v0.5.1` prerelease 待发布（合并后创建 Tag） |
 | B6 macOS / Linux 适配、签名与发布门 | beta / 部分完成（CI 原生构建并通过 dmg/deb 安装启动冒烟；未签名、未做 Windows 等价人工 UI 验收） |
 
-多标签终端（每主机 8 个、重连恢复、拒绝处理与 0 标签语义）已合并并以 `tauri-v0.4.0` prerelease 发布。多主机文件中转站已合并并以 `tauri-v0.5.0` prerelease 发布。
+多标签终端（每主机 8 个、重连恢复、拒绝处理与 0 标签语义）已合并并以 `tauri-v0.4.0` prerelease 发布。多主机文件中转站已合并并以 `tauri-v0.5.0` prerelease 发布；AI-native M0–M1b-7 已合并但尚未单独发版，0.5.1 是它们的第一个 prerelease。
 
 ## 已知限制
 
@@ -219,12 +246,16 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 - SFTP 文件页：上传有进度但无取消 UI；退出不主动清理遗留远端 `.part`（正常断开/失败会清理）；覆盖式 rename 非原子；递归删除超过 50,000 条目或 64 层返回 `ETREELIMIT` 且可能已部分删除；下载固定落到本地下载目录，没有原生「另存为」。
 - 文件中转站：缓存以**明文**存放在本机指定目录，没有加密或自动过期；清空活动任务有 5 秒等待上限，远端读阻塞过久会返回 `EBUSY`；同一批次同名目标、计划生成后的远端并发改动仍可能冲突；重命名建议基于计划时快照。计划与任务记录只保存在内存，长时间大量发送会累积；同一站点目录被两个实例同时使用没有锁保护。正常失败/取消会清理临时文件，但进程崩溃或断电时远端可能留下隐藏的 `.srs-part-*` / `.srs-bak-*`（后者是覆盖前的原目标备份）。
 - Markdown：原始 HTML 不执行；外部 `http(s)` 图片受 CSP 限制，不保证加载；远端 Markdown 不会读取本机文件，本机 Markdown 可读取 `C:/...` 图片；单张图片上限 20 MiB。
+- AI Agent 任务：本地 bridge 只监听回环地址（`127.0.0.1` + token 文件），没有远程或多用户访问入口；只服务本机已经登录的 SSH 连接。
+- AI Agent 任务：prompt 从不落盘，任务记录只有 id、命令模板与日志，因此 agent 任务无法重放，只能重新输入 prompt 再执行；MCP 的任务日志是快照，不支持跟随。
+- AI Agent 任务：人工审批用于防误操作与留痕，**不是安全边界**——队列是本地明文文件，决策人标签不校验；MCP/agent 调用方无法批准自己的请求。
+- AI Agent 任务：远端适配器依赖目标主机上已有 `codex` / `pi` 或自定义命令；策略只约束派发本身，远端 agent 之后在该主机上的行为不受本应用策略约束。
+- 没有单实例锁；同时启动两个实例可能互相覆盖配置或争抢监听端口。Windows 安装包安装完成后会自动启动应用，升级或重装请先手动关闭旧实例，不要依赖单实例保护。
 - ProxyJump：最多 4 跳；不支持 ProxyCommand、SOCKS 跳板与每跳独立主机密钥策略；建链不可取消。
 - `-D` 仅 SOCKS5 TCP CONNECT，无 UDP/认证；没有持续健康检查，转发恢复只在应用重启/手动重连成功时执行。
 - `~/.ssh/config` 的 `Include` / `Match` 暂不展开；导入跳板机密码认证暂无编辑入口。
 - 没有自动重连/自动重试；网络闪断后由 1 秒轮询发现并清理，需要手动重连或重启应用恢复。
 - 无应用内主机密钥重置入口；密钥变化需手动清理系统凭据中的固定记录。
-- 没有单实例锁；同时启动两个实例可能互相覆盖配置或争抢监听端口。
 - 常规会话事件仍以轮询与命令返回值驱动；中转站使用独立 Channel。应用重启时 Tauri 可能打印 callback id warning（warning，不是渲染错误）。
 - macOS 未签名产物受 Gatekeeper 限制；Windows 未配置代码签名。macOS / Linux 的 Keychain / Secret Service 尚未真实手工验证；自启动未验证注销后重新登录的拉起。
 - 真实外网 SSH、真实外部跳板/Agent 跳板与长期稳定性未验收。
