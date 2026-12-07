@@ -363,8 +363,10 @@
               <div id="agents-detail" class="agents-detail" hidden>
                 <div class="agents-detail-head">
                   <span class="agents-detail-title" data-i18n="agents.detail">任务详情</span>
+                  <button id="agents-stop" type="button" class="ghost small" data-i18n="agents.stop" data-i18n-title="agents.stopTitle" hidden>停止</button>
                 </div>
                 <div id="agents-detail-meta" class="agents-detail-meta"></div>
+                <p id="agents-detail-status" class="agents-status" role="status" hidden></p>
                 <div class="agents-log-wrap">
                   <pre id="agents-log" class="agents-log" role="log" aria-live="off" tabindex="0" data-i18n-aria="agents.log"></pre>
                   <p id="agents-log-empty" class="agents-log-empty muted" data-i18n="agents.logEmpty">没有日志输出。</p>

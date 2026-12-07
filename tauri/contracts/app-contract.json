@@ -86,7 +86,8 @@
     { "name": "approvals_decide", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
     { "name": "agent_start", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
     { "name": "agent_tasks_list", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
-    { "name": "agent_task_log", "domain": "agent", "status": "implemented", "sensitiveInputs": [] }
+    { "name": "agent_task_log", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_task_cancel", "domain": "agent", "status": "implemented", "sensitiveInputs": [] }
   ],
   "events": [
     { "name": "session:state", "status": "reserved" },

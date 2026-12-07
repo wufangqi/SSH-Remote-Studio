@@ -6,6 +6,11 @@
 // until a person decides. This page has no decision path at all: it never
 // approves, never talks SSH itself, and never writes a task record.
 //
+// M1b-6 adds a stop button on the running task's detail: it calls
+// `agent_task_cancel` and reports the bridge answer. Cancelling is not an
+// approval decision either — the bridge applies the policy (read-only refuses,
+// ask does not park a cancel), so this page never decides anything.
+//
 // Everything the backend returns (command, paths, error text, log tail) is
 // inserted with textContent only. Polling exists only while the page is
 // visible: onShow starts one interval, onHide clears it, and a hidden document
@@ -23,7 +28,7 @@
   // 64 KiB line and its 48 KiB escaped cap even when the raw text is small.
   const PROMPT_MAX_ESCAPED_BYTES = 49152;
   const AGENTS = ['pi', 'codex', 'custom'];
-  const STATUSES = ['running', 'succeeded', 'failed', 'timeout', 'error', 'interrupted'];
+  const STATUSES = ['running', 'succeeded', 'failed', 'timeout', 'error', 'interrupted', 'cancelled'];
 
   const agentsApi = () => (window.api && window.api.agents) || null;
   const pageVisible = () => !(document && document.hidden === true);
@@ -129,6 +134,19 @@
     _timer: null,
     _tickInFlight: false,
     _starting: false,
+    // M1b-6: one cancel request at a time; a second click is ignored until the
+    // bridge answers, otherwise a double click would queue two cancels.
+    // _stoppingId keeps the "stopping" label and the feedback on the task the
+    // request belongs to, even if the user selects another row meanwhile.
+    _stopping: false,
+    _stoppingId: null,
+    // Tasks whose cancel was admitted but whose record still says running. The
+    // list polls once a second, so without this a second click in that gap
+    // would reach the bridge as an already-stopped task and show a red error.
+    _stopPending: new Set(),
+    // The detail notice is stored as a key + params (not as finished text) so a
+    // locale switch re-renders the same feedback in the new language.
+    _detailNotice: null,
     _listKey: '',
     _listError: null,
     _logAtBottom: true,
@@ -325,6 +343,51 @@
       }
     },
 
+    // Stop the selected task. The bridge records the request and answers at
+    // once; the task turns `cancelled` later, so the list/log stay on the same
+    // poll they already follow. Read-only policy is refused by the bridge and
+    // surfaces here as an ordinary error — the page never decides approvals
+    // and never asks for a confirmation of its own.
+    async stopTask() {
+      if (this._stopping) return null;
+      const task = this.tasks.find((entry) => entry.id === this.selectedId);
+      if (!task || task.status !== 'running') return null;
+      if (this._stopPending.has(task.id)) return null;
+      const api = agentsApi();
+      if (!api || typeof api.cancel !== 'function') {
+        this.setDetailNotice('agents.err.unavailable', null, { kind: 'error' });
+        return null;
+      }
+      this._stopping = true;
+      this._stoppingId = task.id;
+      const sameSelection = () => this.selectedId === task.id;
+      // Render before the round-trip: the button must show "stopping" and
+      // refuse a second click while the bridge is busy.
+      this.renderDetail();
+      try {
+        const result = await api.cancel(task.id);
+        const id = result && typeof result.id === 'string' && result.id ? result.id : task.id;
+        const status = result && typeof result.status === 'string' && result.status
+          ? result.status : 'cancel_requested';
+        this._stopPending.add(task.id);
+        if (sameSelection()) this.setDetailNotice('agents.stopRequested', { id }, { status });
+        await this.refreshTasks();
+        if (this.selectedId) await this.loadLog();
+        return result;
+      } catch (error) {
+        // A failure belongs to the task that was on screen when it was asked
+        // for; never borrow another task's detail line.
+        if (sameSelection()) {
+          this.setDetailNotice('agents.stopError', { message: errorText(error) }, { kind: 'error' });
+        }
+        return null;
+      } finally {
+        this._stopping = false;
+        this._stoppingId = null;
+        this.renderDetail();
+      }
+    },
+
     // ---------- task list ----------
     async refreshTasks() {
       const api = agentsApi();
@@ -332,6 +395,11 @@
       try {
         const listed = await api.tasks(TASKS_LIMIT);
         this.tasks = (Array.isArray(listed) ? listed : []).map(normalizeTask).filter(Boolean);
+        // A pending stop ends when its record leaves running (or disappears).
+        for (const id of [...this._stopPending]) {
+          const task = this.tasks.find((entry) => entry.id === id);
+          if (!task || task.status !== 'running') this._stopPending.delete(id);
+        }
         this._listError = null;
         if (this.selectedId && !this.tasks.some((task) => task.id === this.selectedId)) {
           this.selectedId = null;
@@ -441,14 +509,37 @@
     renderDetail() {
       const detail = $('#agents-detail');
       if (!detail) return;
+      const stop = $('#agents-stop');
       const task = this.tasks.find((entry) => entry.id === this.selectedId);
       if (!task) {
         detail.hidden = true;
+        // A hidden detail keeps no stale cancel feedback.
+        this._detailNotice = null;
+        this.renderDetailStatus();
+        if (stop) {
+          stop.hidden = true;
+          stop.disabled = false;
+          stop.textContent = t('agents.stop');
+          stop.setAttribute('aria-busy', 'false');
+        }
         const meta = $('#agents-detail-meta');
         if (meta) meta.innerHTML = '';
         return;
       }
       detail.hidden = false;
+      if (stop) {
+        // Only a task the bridge still reports as running can be stopped.
+        const running = task.status === 'running';
+        const pending = this._stopPending.has(task.id);
+        const stopping = (this._stopping && this._stoppingId === task.id) || pending;
+        const label = stopping ? t('agents.stopping') : t('agents.stop');
+        stop.hidden = !running;
+        stop.disabled = running && (this._stopping || pending);
+        // The list polls every second; do not churn the button's text node.
+        if (stop.textContent !== label) stop.textContent = label;
+        stop.setAttribute('aria-busy', stopping ? 'true' : 'false');
+      }
+      this.renderDetailStatus();
       const meta = $('#agents-detail-meta');
       if (meta) {
         meta.innerHTML = '';
@@ -474,6 +565,39 @@
         el('span', { class: 'agent-meta-value' }, value));
     },
 
+    // Cancel feedback lives under the detail meta. The message is kept as a key
+    // + params (not as finished text) so a locale switch re-renders it in the
+    // new language; the raw status is translated at render time for the same
+    // reason.
+    setDetailNotice(key, params, options = {}) {
+      this._detailNotice = key
+        ? { key, params: params || null, status: options.status || null, kind: options.kind || null }
+        : null;
+      this.renderDetailStatus();
+    },
+
+    renderDetailStatus() {
+      const slot = $('#agents-detail-status');
+      if (!slot) return;
+      const notice = this._detailNotice;
+      if (!notice) {
+        if (slot.textContent !== '') slot.textContent = '';
+        slot.hidden = true;
+        if (slot.classList && typeof slot.classList.toggle === 'function') {
+          slot.classList.toggle('danger', false);
+        }
+        return;
+      }
+      const params = { ...(notice.params || {}) };
+      if (notice.status) params.status = this.statusText(notice.status);
+      const text = t(notice.key, params);
+      if (slot.textContent !== text) slot.textContent = text;
+      slot.hidden = false;
+      if (slot.classList && typeof slot.classList.toggle === 'function') {
+        slot.classList.toggle('danger', notice.kind === 'error');
+      }
+    },
+
     _isAtBottom(pre) {
       if (!pre || typeof pre.scrollTop !== 'number') return true;
       const height = typeof pre.clientHeight === 'number' ? pre.clientHeight : 0;
@@ -487,7 +611,9 @@
       this.selectedId = id;
       if (changed) {
         // Do not leave the previous task's log or truncation notice on screen
-        // while the new tail is loading.
+        // while the new tail is loading. The cancel feedback belongs to one
+        // task as well, so it goes with the old selection.
+        this.setDetailNotice(null);
         this._logAtBottom = true;
         const pre = $('#agents-log');
         if (pre) pre.textContent = '';
@@ -599,6 +725,8 @@
 
     onLocaleChanged() {
       // Dynamic text is not covered by data-i18n: rebuild it once.
+      // renderDetail also re-labels the stop button and re-renders the cancel
+      // notice from its key, so a language switch never freezes old text.
       this._listKey = '';
       this.fillHosts();
       this.renderAgentFields();
@@ -639,6 +767,8 @@
       }
       const log = $('#agents-log');
       if (log) log.addEventListener('scroll', () => { this._logAtBottom = this._isAtBottom(log); });
+      const stop = $('#agents-stop');
+      if (stop) stop.addEventListener('click', () => this.stopTask());
       document.addEventListener('visibilitychange', () => {
         if (this._active && pageVisible()) this.tick().catch(() => {});
       });

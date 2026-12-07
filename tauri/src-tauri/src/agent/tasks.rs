@@ -83,7 +83,9 @@ impl JsonTaskRepository {
     /// A record still marked `running` at startup belongs to a process that is
     /// gone; nothing can finish it any more. Closing it out keeps `task status`
     /// from reporting a job that will never complete (the M0 equivalent of a
-    /// recoverable job journal).
+    /// recoverable job journal). Only `running` is rewritten: `succeeded`,
+    /// `failed`, `timeout`, `error`, `cancelled` and `interrupted` are final,
+    /// so a task the user stopped is never turned back into an interruption.
     fn close_interrupted_tasks(&self) {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return;
@@ -622,6 +624,30 @@ mod tests {
         assert!(record.finished_at.is_some(), "the record must be closed out");
         assert!(record.error.is_some(), "the record must explain the gap");
         assert_eq!(record.exit_code, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M1b-6: `cancelled` is a final state, not a half-finished run. A restart
+    /// must leave it alone instead of rewriting it as `interrupted`.
+    #[test]
+    fn a_cancelled_task_is_not_closed_out_after_a_restart() {
+        let root = test_dir("cancelled-final");
+        let record = {
+            let repository = JsonTaskRepository::new(&root).expect("repository must open");
+            let mut record = repository.create(draft()).expect("task must be created");
+            record.status = "cancelled".into();
+            record.finished_at = Some(record.started_at + 2);
+            repository.save(&record).expect("record must save");
+            record
+        };
+
+        let repository = JsonTaskRepository::new(&root).expect("repository must reopen");
+        let stored = repository.get(&record.id).expect("task must load");
+        assert_eq!(stored.status, "cancelled");
+        assert_eq!(stored.exit_code, None);
+        assert_eq!(stored.signal, None);
+        assert_eq!(stored.finished_at, record.finished_at);
+        assert_eq!(stored.error, None);
         let _ = fs::remove_dir_all(&root);
     }
 }

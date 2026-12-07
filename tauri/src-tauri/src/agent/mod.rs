@@ -37,12 +37,23 @@
 //! A prompt file is removed best-effort once the task ends, and eagerly when a
 //! failure between upload and execution would otherwise leave it behind.
 //!
+//! Stopping a task (M1b-6): `task.cancel` names one task id and is answered at
+//! once with `cancel_requested`. Only a task still streaming in this bridge
+//! process can be stopped — the registry of running tasks is filled between the
+//! record and the first `task` event and emptied when the stream ends — and the
+//! stop itself is best effort: the task's SSH channel is closed and its record
+//! closes as `cancelled` with no exit status. A record that already finished
+//! (or that a dead bridge left `running`) answers `task_not_running`. A task
+//! still runs independently of its viewer: only this explicit request stops it.
+//!
 //! Resource posture: one request line is capped at [`MAX_REQUEST_BYTES`], at
-//! most [`MAX_CONNECTIONS`] peers are served at once, the first request (the
-//! one carrying the token) has a deadline, a bridged command's output is
-//! budgeted, and a task log stops growing at its budget. Every cap exists so a
-//! local process cannot turn the bridge into an unbounded read, write or
-//! channel producer.
+//! most [`MAX_CONNECTIONS`] peers are served at once, plus one reserved
+//! connection that may only send `task.cancel` while every normal slot is busy
+//! (stopping a runaway task must not depend on a free task slot), the first
+//! request (the one carrying the token) has a deadline, a bridged command's
+//! output is budgeted, and a task log stops growing at its budget. Every cap
+//! exists so a local process cannot turn the bridge into an unbounded read,
+//! write or channel producer.
 
 pub mod approvals;
 mod adapters;
@@ -55,6 +66,7 @@ pub mod policy;
 pub mod protocol;
 pub mod tasks;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -65,7 +77,7 @@ use std::time::Duration;
 use base64::Engine;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use crate::commands::{self, AppState};
 use crate::model::{ConnectRequest, ConnectionProfile};
@@ -99,8 +111,10 @@ pub const MAX_TIMEOUT_SEC: u64 = 86_400;
 /// peer from making the bridge buffer an unbounded line before it is even
 /// authenticated.
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
-/// Peers served concurrently. Beyond this the socket is refused instead of
-/// queued, so one local process cannot starve every other client.
+/// Peers served concurrently. One extra connection is admitted only for
+/// `task.cancel` while all of these are busy, so stopping a task never depends
+/// on a free task slot; beyond that the socket is refused instead of queued, so
+/// one local process cannot starve every other client.
 const MAX_CONNECTIONS: usize = 16;
 /// Deadline for the first request on a connection, i.e. the request that
 /// carries the token. An idle socket cannot hold a slot indefinitely.
@@ -271,6 +285,11 @@ fn start_with(
     cleanup_abandoned_approvals(&policy);
     let tasks_dir = data_dir.join(TASKS_DIR);
     let repository: Arc<dyn TaskRepository> = Arc::new(JsonTaskRepository::new(&tasks_dir)?);
+    // One registry per bridge: the tasks this process is streaming, keyed by
+    // task id, so a cancel that arrives on a different connection can find
+    // them. A second bridge cannot exist in the same data directory (the
+    // instance lock above), so ids never collide across processes.
+    let cancel: CancelRegistry = Arc::new(StdMutex::new(HashMap::new()));
 
     // Bind before writing the descriptor: the file must never point at a port
     // nothing listens on.
@@ -308,6 +327,7 @@ fn start_with(
         token.clone(),
         repository,
         policy,
+        cancel,
         limits,
     ));
     Ok(AgentHandle {
@@ -398,6 +418,7 @@ async fn serve(
     token: String,
     repository: Arc<dyn TaskRepository>,
     policy: PolicyContext,
+    cancel: CancelRegistry,
     limits: Limits,
 ) {
     let listener = match tokio::net::TcpListener::from_std(listener) {
@@ -408,32 +429,52 @@ async fn serve(
         }
     };
     let permits = Arc::new(Semaphore::new(limits.max_connections.max(1)));
+    // One connection past the cap is still accepted, but it may only send
+    // `task.cancel`. Otherwise a bridge with every slot streaming a task could
+    // not stop any of them: the Stop button would be refused by the same limit
+    // it exists to relieve.
+    let cancel_permits = Arc::new(Semaphore::new(1));
     loop {
         match listener.accept().await {
             Ok((stream, _peer)) => {
-                let permit = match Arc::clone(&permits).try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        // At the cap: close the socket instead of queueing it.
-                        // A peer that keeps its slot idle is dropped by the
-                        // first-request timeout, so this is backpressure, not a
-                        // permanent refusal.
-                        eprintln!(
-                            "srs agent: refusing a connection: {} peers are already connected",
-                            limits.max_connections
-                        );
-                        drop(stream);
-                        continue;
-                    }
+                let (permit, cancel_only) = match Arc::clone(&permits).try_acquire_owned() {
+                    Ok(permit) => (permit, false),
+                    Err(_) => match Arc::clone(&cancel_permits).try_acquire_owned() {
+                        Ok(permit) => (permit, true),
+                        Err(_) => {
+                            // At the cap and the reserved slot is busy: close
+                            // the socket instead of queueing it. A peer that
+                            // keeps its slot idle is dropped by the
+                            // first-request timeout, so this is backpressure,
+                            // not a permanent refusal.
+                            eprintln!(
+                                "srs agent: refusing a connection: {} peers are already connected and the reserved cancel slot is busy",
+                                limits.max_connections
+                            );
+                            drop(stream);
+                            continue;
+                        }
+                    },
                 };
                 let state = Arc::clone(&state);
                 let token = token.clone();
                 let repository = Arc::clone(&repository);
                 let policy = policy.clone();
+                let cancel = Arc::clone(&cancel);
                 tokio::spawn(async move {
                     // Held for the whole connection; dropping it frees the slot.
                     let _permit = permit;
-                    handle_connection(stream, state, token, repository, policy, limits).await;
+                    handle_connection(
+                        stream,
+                        state,
+                        token,
+                        repository,
+                        policy,
+                        cancel,
+                        limits,
+                        cancel_only,
+                    )
+                    .await;
                 });
             }
             Err(error) => {
@@ -514,7 +555,9 @@ async fn handle_connection(
     token: String,
     repository: Arc<dyn TaskRepository>,
     policy: PolicyContext,
+    cancel: CancelRegistry,
     limits: Limits,
+    cancel_only: bool,
 ) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -628,10 +671,20 @@ async fn handle_connection(
         }
         authenticated = true;
         failures = 0;
-        if dispatch(&state, &repository, &policy, &tx, &mut reader, limits, request)
-            .await
-            == Flow::Close
-        {
+        if cancel_only && request.method != protocol::METHOD_TASK_CANCEL {
+            send_error(
+                &tx,
+                &request.id,
+                protocol::CODE_NOT_READY,
+                "The agent is at its connection limit; only task.cancel is accepted until a running task ends"
+                    .to_string(),
+            );
+            break;
+        }
+        let flow =
+            dispatch(&state, &repository, &policy, &cancel, &tx, &mut reader, limits, request)
+                .await;
+        if flow == Flow::Close || cancel_only {
             break;
         }
     }
@@ -644,6 +697,7 @@ async fn dispatch(
     state: &Arc<AppState>,
     repository: &Arc<dyn TaskRepository>,
     context: &PolicyContext,
+    cancel: &CancelRegistry,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     reader: &mut RequestReader,
     limits: Limits,
@@ -671,6 +725,14 @@ async fn dispatch(
         let entry = match requested_host(&request) {
             Some(host) => entry.with_host(&host),
             None => entry,
+        };
+        let entry = if request.method == protocol::METHOD_TASK_CANCEL {
+            match requested_task(&request) {
+                Some(task) => entry.with_task(&task),
+                None => entry,
+            }
+        } else {
+            entry
         };
         audit(context, &policy, &entry.denied(denial.reason()));
         send_denial(tx, &id, &denial);
@@ -721,7 +783,19 @@ async fn dispatch(
                 Some(params) => params,
                 None => return Flow::Continue,
             };
-            run_task(state, repository, context, &policy, tx, &id, reader, limits, params).await;
+            run_task(
+                state,
+                repository,
+                context,
+                &policy,
+                cancel,
+                tx,
+                &id,
+                reader,
+                limits,
+                params,
+            )
+            .await;
             Flow::Continue
         }
         protocol::METHOD_AGENT_RUN => {
@@ -729,7 +803,31 @@ async fn dispatch(
                 Some(params) => params,
                 None => return Flow::Continue,
             };
-            run_agent(state, repository, context, &policy, tx, &id, reader, limits, params).await;
+            run_agent(
+                state,
+                repository,
+                context,
+                &policy,
+                cancel,
+                tx,
+                &id,
+                reader,
+                limits,
+                params,
+            )
+            .await;
+            Flow::Continue
+        }
+        protocol::METHOD_TASK_CANCEL => {
+            let params: TaskIdParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            // Never parked for approval (`Policy::requires_approval`): the stop
+            // runs here, after the same host rules `task.status`/`task.logs`
+            // enforce. A record nothing is running is `task_not_running`, and an
+            // unknown id keeps the repository's not_found path.
+            cancel_task(repository, context, &policy, cancel, tx, &id, params);
             Flow::Continue
         }
         protocol::METHOD_TASK_STATUS => {
@@ -799,6 +897,135 @@ fn audit(context: &PolicyContext, policy: &Policy, entry: &AuditEntry) {
 
 fn send_denial(tx: &mpsc::UnboundedSender<Vec<u8>>, id: &str, denial: &policy::Denial) {
     send_error(tx, id, denial.code(), denial.message().to_string());
+}
+
+// ------------------------------------------------------- task cancellation (M1b-6)
+//
+// A task is a persistent job, so its own viewer's disconnect must never stop it
+// (see `run_task_stream`). Stopping is therefore an explicit `task.cancel`,
+// which may arrive on another connection, from another process (`srs`,
+// `srs-mcp`, the app). The bridge keeps the running tasks of this process in a
+// registry keyed by task id; the entry is the oneshot sender the task stream's
+// cancel future awaits.
+
+/// The tasks this `serve` is still streaming, by task id.
+type CancelRegistry = Arc<StdMutex<HashMap<String, oneshot::Sender<()>>>>;
+
+/// Removes a task from [`CancelRegistry`] when the stream ends, whichever path
+/// it takes (log open failure, SSH error, rejected command, normal end). The
+/// registry therefore only ever names tasks that can still be stopped.
+struct CancelRegistration {
+    registry: CancelRegistry,
+    id: String,
+}
+
+impl CancelRegistration {
+    /// Create the entry for `id` and return the future's receiver. Callers
+    /// register after the record exists and before the first `task` event, so a
+    /// cancel can never name an id nobody has seen yet.
+    fn register(registry: &CancelRegistry, id: &str) -> (Self, oneshot::Receiver<()>) {
+        let (sender, receiver) = oneshot::channel();
+        registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id.to_string(), sender);
+        (
+            Self {
+                registry: Arc::clone(registry),
+                id: id.to_string(),
+            },
+            receiver,
+        )
+    }
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+    }
+}
+
+/// Ask the task still running under `id` to stop. Removing the sender is what
+/// makes the first request succeed and every later one `task_not_running`: the
+/// entry exists only while the task can still be stopped. A send that finds the
+/// receiver gone (the stream just ended) is reported as "not running", because
+/// nothing will observe the signal.
+fn cancel_active_task(registry: &CancelRegistry, id: &str) -> bool {
+    let sender = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(id);
+    sender.map(|sender| sender.send(()).is_ok()).unwrap_or(false)
+}
+
+/// The task stream's stop signal. Only an explicit send resolves it: when the
+/// bridge drops the sender (process shutdown), the receiver fails with
+/// `RecvError`, and that must not read as "the user cancelled" — it must leave
+/// the task exactly as a viewer disconnect does, i.e. running.
+async fn task_cancel_signal(receiver: oneshot::Receiver<()>) {
+    match receiver.await {
+        Ok(()) => {}
+        Err(_) => std::future::pending::<()>().await,
+    }
+}
+
+/// `task.cancel`. Answers as soon as the stop is handed to the running stream;
+/// the stream itself closes the SSH channel and closes its record later.
+fn cancel_task(
+    repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    policy: &Policy,
+    cancel: &CancelRegistry,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    params: TaskIdParams,
+) {
+    let task_id = params.id.trim().to_string();
+    match repository.get(&task_id) {
+        Ok(record) => {
+            // A task id is not a policy bypass: stopping a task on a host the
+            // policy refuses is refused like reading its status would be.
+            let entry = AuditEntry::request(protocol::METHOD_TASK_CANCEL, id)
+                .with_host(&record.host_id)
+                .with_task(&record.id);
+            if let Err(denial) = policy.check_task_host(&record.host_id, &record.host) {
+                audit(context, policy, &entry.denied(denial.reason()));
+                send_denial(tx, id, &denial);
+                return;
+            }
+            if !cancel_active_task(cancel, &record.id) {
+                // A record left `running` by a bridge that is gone, or one that
+                // already finished, is not running here: there is no channel to
+                // close.
+                audit(
+                    context,
+                    policy,
+                    &entry.denied(policy::REASON_TASK_NOT_RUNNING),
+                );
+                send_error(
+                    tx,
+                    id,
+                    protocol::CODE_TASK_NOT_RUNNING,
+                    format!(
+                        "Task {} is not running in this agent bridge; only an actively running task can be cancelled",
+                        record.id
+                    ),
+                );
+                return;
+            }
+            audit(
+                context,
+                policy,
+                &entry.allowed(policy::REASON_CANCEL_REQUESTED),
+            );
+            send_result(
+                tx,
+                id,
+                serde_json::json!({ "id": record.id, "status": "cancel_requested" }),
+            );
+        }
+        Err(message) => send_error(tx, id, classify(&message), message),
+    }
 }
 
 /// Remove every approval file a previous host left behind (M1b-4a).
@@ -1124,6 +1351,19 @@ fn requested_host(request: &Request) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The raw `id` parameter of `task.cancel`, for the pre-parse read-only denial.
+/// A denied stop still names the task it tried to stop, even though the request
+/// is refused before its payload is deserialized.
+fn requested_task(request: &Request) -> Option<String> {
+    request
+        .params
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|task| !task.is_empty())
+        .map(str::to_string)
+}
+
 /// Apply the host and command rules of an admitted write request. Returns false
 /// after recording the denial and answering the client, so the caller only has
 /// to stop. The audit line is completed here, next to the decision, so a denial
@@ -1433,6 +1673,7 @@ fn finish_stream(
                     code: stream.code.map(|code| code as i32),
                     signal: stream.signal,
                     timed_out: stream.timed_out,
+                    cancelled: stream.cancelled,
                 },
             },
         ),
@@ -1632,6 +1873,7 @@ async fn run_task(
     repository: &Arc<dyn TaskRepository>,
     context: &PolicyContext,
     policy: &Policy,
+    cancel: &CancelRegistry,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
     reader: &mut RequestReader,
@@ -1708,6 +1950,7 @@ async fn run_task(
         repository,
         context,
         policy,
+        cancel,
         tx,
         id,
         &profile.id,
@@ -1727,12 +1970,17 @@ async fn run_task(
 /// command into the task logs and the caller's events, close the record out and
 /// write the completion audit line. `task.run` and `agent.run` both end here, so
 /// a bridged agent task is inspectable exactly like any other task.
+///
+/// The task registers in [`CancelRegistry`] between its record and its first
+/// `task` event (M1b-6), so an explicit `task.cancel` can stop the SSH channel
+/// while the viewer stays connected.
 #[allow(clippy::too_many_arguments)]
 async fn run_task_stream(
     state: &Arc<AppState>,
     repository: &Arc<dyn TaskRepository>,
     context: &PolicyContext,
     policy: &Policy,
+    cancel: &CancelRegistry,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
     profile_id: &str,
@@ -1760,7 +2008,8 @@ async fn run_task_stream(
         }
     };
     // The id reaches the caller before the first byte of output so a long
-    // command can be inspected while it runs.
+    // command can be inspected while it runs, and a `task.cancel` can name it.
+    let (registration, cancel_signal) = CancelRegistration::register(cancel, &record.id);
     send_event(
         tx,
         Envelope {
@@ -1793,17 +2042,17 @@ async fn run_task_stream(
     };
 
     // A task is a persistent job; the CLI is only a viewer. Its disconnect must
-    // never cancel the command, so the cancel future can never resolve (unlike
-    // `ssh exec`, where the CLI is the only consumer of the output). The output
-    // budget still applies, so neither the log files nor the event queue can
-    // grow without bound.
+    // never cancel the command, so only an explicit `task.cancel` resolves the
+    // cancel future (a dropped registry sender does not; see
+    // [`task_cancel_signal`]). The output budget still applies, so neither the
+    // log files nor the event queue can grow without bound.
     let result = commands::exec_streaming(
         state,
         profile_id,
         remote_command,
         timeout,
         Some(TASK_OUTPUT_BUDGET),
-        std::future::pending::<()>(),
+        task_cancel_signal(cancel_signal),
         |chunk, is_stderr| {
             if is_stderr {
                 stderr_log.write(chunk);
@@ -1829,6 +2078,9 @@ async fn run_task_stream(
         },
     )
     .await;
+    // The SSH channel is gone, so the task can no longer be stopped: a cancel
+    // that arrives while the record is finalized answers `task_not_running`.
+    drop(registration);
 
     // A buffered tail only reports a full disk here, so the flush result is part
     // of the record: a task must never be "succeeded" with incomplete logs.
@@ -1842,7 +2094,16 @@ async fn run_task_stream(
     );
     match &result {
         Ok(stream) => {
-            if let Some(error) = io_error {
+            if stream.cancelled {
+                // The user stopped the task (M1b-6): there is no result the
+                // remote command produced, so no exit code or signal is
+                // recorded. The output already written stays; a local log
+                // failure is not reported either, because the task was asked to
+                // end rather than to succeed.
+                record.exit_code = None;
+                record.signal = None;
+                record.status = "cancelled".into();
+            } else if let Some(error) = io_error {
                 record.exit_code = stream.code.map(|code| code as i32);
                 record.signal = stream.signal.clone();
                 record.status = "error".into();
@@ -1877,15 +2138,19 @@ async fn run_task_stream(
         return;
     }
     // The completion line lands once the record is durable, so the audit never
-    // reports an exit status the task store does not have.
-    audit(
-        context,
-        policy,
-        &AuditEntry::completion(entry).with_exit(
-            record.exit_code,
-            record.status == "timeout",
-        ),
-    );
+    // reports an exit status the task store does not have. It carries the task
+    // id, so the `task.cancel` admission and the task it ended pair up; a
+    // cancelled task has no exit status to report.
+    let cancelled = record.status == "cancelled";
+    let completion = AuditEntry::completion(entry).with_task(&record.id);
+    let completion = if cancelled {
+        completion
+            .with_reason(policy::REASON_CANCELLED)
+            .with_exit(None, false)
+    } else {
+        completion.with_exit(record.exit_code, record.status == "timeout")
+    };
+    audit(context, policy, &completion);
     send_event(
         tx,
         Envelope {
@@ -1953,6 +2218,7 @@ async fn run_agent(
     repository: &Arc<dyn TaskRepository>,
     context: &PolicyContext,
     policy: &Policy,
+    cancel: &CancelRegistry,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
     reader: &mut RequestReader,
@@ -2092,6 +2358,7 @@ async fn run_agent(
         repository,
         context,
         policy,
+        cancel,
         tx,
         id,
         &profile.id,
@@ -2361,6 +2628,7 @@ async fn stream_task_logs_record(
                 code: Some(0),
                 signal: None,
                 timed_out: false,
+                cancelled: false,
             },
         },
     );
@@ -3084,11 +3352,85 @@ pub(crate) mod tests {
         assert!(first.line().await.expect("first hello").contains("hello"));
         assert!(second.line().await.expect("second hello").contains("hello"));
 
-        // At the cap the extra socket is closed instead of queued.
+        // At the cap one reserved connection is still accepted, but it may only
+        // cancel. A normal request is refused precisely instead of the socket
+        // being dropped without an answer.
         let mut extra = RawClient::connect(&handle).await;
+        let hello = extra
+            .line()
+            .await
+            .expect("the reserved connection must be greeted");
+        assert!(hello.contains("hello"), "{hello}");
+        // The reserved slot is a single slot: one more connection past both
+        // caps is dropped rather than queued.
+        let mut overflow_busy = RawClient::connect(&handle).await;
         assert!(
-            extra.line().await.is_none(),
-            "a connection past the cap must be refused"
+            overflow_busy.line().await.is_none(),
+            "a second connection past both caps must be dropped"
+        );
+        let ping = serde_json::json!({
+            "id": "cap-ping",
+            "method": protocol::METHOD_PING,
+            "params": {},
+            "token": handle.token(),
+        });
+        extra.write(format!("{ping}\n").as_bytes()).await;
+        let line = tokio::time::timeout(Duration::from_secs(10), extra.line())
+            .await
+            .expect("the reserved connection must answer")
+            .expect("an error line must be sent");
+        let event: Value = serde_json::from_str(&line).expect("the error must be JSON");
+        assert_eq!(event["event"], "error", "{event}");
+        assert_eq!(event["code"], protocol::CODE_NOT_READY, "{event}");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), extra.closed())
+                .await
+                .expect("the reserved connection must close"),
+            "a non-cancel request on the reserved slot must close it"
+        );
+
+        // The reserved slot exists so a task can still be stopped when every
+        // normal slot is streaming. An unknown id proves the request reached
+        // dispatch (not_found), rather than being refused at accept time.
+        let mut cancel_answered = false;
+        for _ in 0..100 {
+            let mut candidate = RawClient::connect(&handle).await;
+            match tokio::time::timeout(Duration::from_secs(2), candidate.line()).await {
+                Ok(Some(line)) if line.contains("hello") => {}
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            }
+            let cancel = serde_json::json!({
+                "id": "cap-cancel",
+                "method": protocol::METHOD_TASK_CANCEL,
+                "params": {"id": "no-such-task"},
+                "token": handle.token(),
+            });
+            candidate.write(format!("{cancel}\n").as_bytes()).await;
+            let line = match tokio::time::timeout(Duration::from_secs(2), candidate.line()).await {
+                Ok(Some(line)) => line,
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let event: Value = serde_json::from_str(&line).expect("the error must be JSON");
+            assert_eq!(event["event"], "error", "{event}");
+            assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), candidate.closed())
+                    .await
+                    .expect("the reserved cancel connection must close"),
+                "a cancel-only connection must close after its one request"
+            );
+            cancel_answered = true;
+            break;
+        }
+        assert!(
+            cancel_answered,
+            "a task.cancel must reach the bridge even when every normal slot is busy"
         );
 
         // Releasing a slot lets a new peer in again.
@@ -3360,6 +3702,7 @@ pub(crate) mod tests {
         }
         assert_eq!(String::from_utf8_lossy(&logged), "done from a task\n");
 
+        let task_id = record.id.clone();
         // Every write method is refused before any SSH work starts.
         for (method, params) in [
             (
@@ -3373,6 +3716,12 @@ pub(crate) mod tests {
             (
                 protocol::METHOD_TASK_RUN,
                 serde_json::json!({"host": "Fixture", "command": "echo ok"}),
+            ),
+            // M1b-6: stopping a task is a write operation; read-only refuses it
+            // like the others, before the record is even resolved.
+            (
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({"id": task_id.clone()}),
             ),
         ] {
             let id = client.send(method, params, &token).await;
@@ -3394,6 +3743,15 @@ pub(crate) mod tests {
         .await;
         assert_eq!(entry["reason"], policy::REASON_READ_ONLY);
         assert_eq!(entry["host"], "Fixture");
+
+        // A denied stop still names the task it tried to stop, even though the
+        // payload is not parsed before the read-only gate.
+        let cancel_denial = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_CANCEL && entry["decision"] == "deny"
+        })
+        .await;
+        assert_eq!(cancel_denial["reason"], policy::REASON_READ_ONLY);
+        assert_eq!(cancel_denial["task"].as_str(), Some(task_id.as_str()));
 
         handle.stop();
         let _ = fs::remove_dir_all(&dir);
@@ -3628,6 +3986,96 @@ pub(crate) mod tests {
         .await;
         assert_eq!(entry["host"], "conn-alpha");
         assert_eq!(entry["reason"], policy::REASON_ALLOWED);
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// M1b-6: a finished record, a `running` record no live bridge owns (a
+    /// crash) and an unknown id are refused without touching any SSH channel.
+    /// The host rules apply to a cancel exactly as they do to `task.status`.
+    #[tokio::test]
+    async fn cancelling_a_task_that_is_not_running_is_refused() {
+        let dir = test_dir("cancel-not-running");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        save_host(&state, "conn-beta", "Beta", "127.0.0.1", 1);
+        let repository = JsonTaskRepository::new(dir.join(TASKS_DIR)).expect("task repository");
+        let mut finished = repository
+            .create(TaskDraft {
+                host_id: "conn-alpha".into(),
+                host: "Alpha".into(),
+                command: "echo done".into(),
+                cwd: None,
+                agent: None,
+            })
+            .expect("task record");
+        finished.status = "succeeded".into();
+        finished.exit_code = Some(0);
+        finished.finished_at = Some(finished.started_at + 1);
+        repository.save(&finished).expect("record must save");
+        // Nothing in this process streams this record: a cancel must not invent
+        // a running task for it.
+        let stale = repository
+            .create(TaskDraft {
+                host_id: "conn-beta".into(),
+                host: "Beta".into(),
+                command: "sleep 1".into(),
+                cwd: None,
+                agent: None,
+            })
+            .expect("task record");
+        drop(repository);
+
+        write_policy(&dir, r#"{"hosts": {"allow": ["alpha"]}}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({ "id": finished.id }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_TASK_NOT_RUNNING, "{event}");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_CANCEL
+        })
+        .await;
+        assert_eq!(entry["decision"], "deny");
+        assert_eq!(entry["reason"], policy::REASON_TASK_NOT_RUNNING);
+        assert_eq!(entry["task"], finished.id);
+
+        // The task of a host the policy refuses is refused too, and the refusal
+        // does not name the host it hides.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({ "id": stale.id }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("hosts.list"), "{message}");
+        assert!(!message.contains("Beta"), "{message}");
+        assert!(!message.contains("conn-beta"), "{message}");
+
+        // An unknown id keeps the repository's not_found path.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({ "id": "task-404" }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
 
         drop(client);
         handle.stop();
@@ -4968,6 +5416,178 @@ pub(crate) mod tests {
             .expect("the record must be readable");
         assert_eq!(stored.status, "succeeded");
         assert_eq!(stored.exit_code, Some(0));
+
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// M1b-6: the registry is the whole "only a running task can be stopped"
+    /// rule, so its semantics are locked here: an explicit send resolves once,
+    /// a finished task is removed, an unknown id is refused, and dropping the
+    /// sender (bridge shutdown) is NOT a cancel.
+    #[tokio::test]
+    async fn the_cancel_registry_resolves_only_on_an_explicit_send() {
+        let registry: CancelRegistry = Arc::new(StdMutex::new(HashMap::new()));
+
+        // An explicit send resolves the stream's signal and removes the entry:
+        // a second cancel for the same id fails.
+        let (guard, signal) = CancelRegistration::register(&registry, "task-1");
+        assert!(cancel_active_task(&registry, "task-1"));
+        tokio::time::timeout(Duration::from_secs(5), task_cancel_signal(signal))
+            .await
+            .expect("an explicit cancel must resolve the signal");
+        assert!(
+            !cancel_active_task(&registry, "task-1"),
+            "a second cancel must fail"
+        );
+        // The RAII guard removes the entry however the stream ends.
+        drop(guard);
+        assert!(!cancel_active_task(&registry, "task-1"));
+
+        // Finishing a task takes it out of the registry.
+        let (guard, _signal) = CancelRegistration::register(&registry, "task-2");
+        drop(guard);
+        assert!(
+            !cancel_active_task(&registry, "task-2"),
+            "a finished task must be refused"
+        );
+        assert!(!cancel_active_task(&registry, "task-unknown"));
+
+        // A dropped sender must not read as "the user cancelled": the signal
+        // stays unresolved, so the task keeps running across a bridge shutdown.
+        let (guard, signal) = CancelRegistration::register(&registry, "task-3");
+        drop(guard);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                task_cancel_signal(signal)
+            )
+            .await
+            .is_err(),
+            "a dropped sender must map to a pending future, not a cancel"
+        );
+        assert!(!cancel_active_task(&registry, "task-3"));
+    }
+
+    /// M1b-6: the whole stop path end to end — a task is cancelled from a
+    /// *different* connection than the one streaming it, the stream closes with
+    /// `cancelled: true`, and the record persists `cancelled` with no exit
+    /// status.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_can_be_cancelled_from_another_connection() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("task-cancel").await
+        else {
+            eprintln!("skipping agent task cancel test: node fixture unavailable");
+            return;
+        };
+
+        let mut viewer = Client::connect(&handle).await;
+        let id = viewer
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "command": "sleep 30",
+                    "timeoutSec": 120,
+                }),
+                &token,
+            )
+            .await;
+        let event = tokio::time::timeout(Duration::from_secs(10), viewer.next_for(&id))
+            .await
+            .expect("the task id must arrive");
+        assert_eq!(event["task"]["status"], "running", "{event}");
+        let task_id = event["task"]["id"]
+            .as_str()
+            .expect("task id must be reported")
+            .to_string();
+
+        // A second connection stops the task; the viewer keeps its stream.
+        let mut canceller = Client::connect(&handle).await;
+        let cancel_id = canceller
+            .send(
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({ "id": task_id }),
+                &token,
+            )
+            .await;
+        let event = canceller.next_for(&cancel_id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["id"], task_id);
+        assert_eq!(event["data"]["status"], "cancel_requested");
+
+        // The first cancel removed the entry, so a repeat is not running.
+        let again = canceller
+            .send(
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({ "id": task_id }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut canceller, &again).await;
+        assert_eq!(event["code"], protocol::CODE_TASK_NOT_RUNNING, "{event}");
+
+        // The viewer sees the stopped stream: an exit with `cancelled` and no
+        // exit status, after the record was closed as cancelled.
+        let mut final_record = Value::Null;
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(20), viewer.next())
+                .await
+                .expect("the task stream must not hang")
+                .expect("the task stream must not end early");
+            if event["id"] != id {
+                continue;
+            }
+            match event["event"].as_str().unwrap_or_default() {
+                "task" => {
+                    if event["task"]["status"] != "running" {
+                        final_record = event["task"].clone();
+                    }
+                }
+                "exit" => {
+                    assert_eq!(event["cancelled"], true, "{event}");
+                    assert!(event["code"].is_null(), "{event}");
+                    assert_eq!(event["timedOut"], false, "{event}");
+                    break;
+                }
+                "stdout" | "stderr" => {}
+                other => panic!("unexpected task event {other}: {event}"),
+            }
+        }
+        assert_eq!(final_record["status"], "cancelled", "{final_record}");
+        assert!(final_record["exitCode"].is_null(), "{final_record}");
+        assert!(final_record["finishedAt"].is_u64(), "{final_record}");
+        assert!(
+            final_record["error"].is_null(),
+            "a cancel is not an error: {final_record}"
+        );
+
+        // The persisted record says the same, and the logs survive.
+        let stored = JsonTaskRepository::new(dir.join(TASKS_DIR))
+            .expect("repository must open")
+            .get(&task_id)
+            .expect("the record must be readable");
+        assert_eq!(stored.status, "cancelled");
+        assert_eq!(stored.exit_code, None);
+        assert_eq!(stored.signal, None);
+        assert!(stored.finished_at.is_some());
+        assert_eq!(stored.error, None);
+        assert!(Path::new(&stored.log_path).is_file(), "the log must survive");
+
+        // The audit pairs the admission with the task it stopped, and the
+        // completion line says how it ended.
+        let admitted = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_CANCEL && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(admitted["task"], task_id);
+        assert_eq!(admitted["reason"], policy::REASON_CANCEL_REQUESTED);
+        let completed = wait_for_audit(&dir, |entry| {
+            entry["phase"] == "completion" && entry["task"] == task_id
+        })
+        .await;
+        assert_eq!(completed["reason"], policy::REASON_CANCELLED);
+        assert!(!completed.as_object().expect("object").contains_key("exitCode"));
 
         cleanup_fixture(&fixture, &dir, handle);
     }

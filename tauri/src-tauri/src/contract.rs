@@ -239,6 +239,7 @@ mod tests {
                 "agent_start",
                 "agent_tasks_list",
                 "agent_task_log",
+                "agent_task_cancel",
             ]
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));

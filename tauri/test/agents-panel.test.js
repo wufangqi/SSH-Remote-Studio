@@ -1,7 +1,8 @@
 'use strict';
-// M1b-5b renderer checks for the Agents page: the real agents.js runs in a vm
-// context against a minimal DOM shim, with the real i18n dictionaries. No
-// jsdom, no backend, no network; timers are captured instead of started.
+// M1b-5b renderer checks for the Agents page (plus M1b-6 cancellation): the
+// real agents.js runs in a vm context against a minimal DOM shim, with the real
+// i18n dictionaries. No jsdom, no backend, no network; timers are captured
+// instead of started.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -100,6 +101,7 @@ const AGENT_NODE_IDS = [
   'agents-start', 'agents-start-label', 'agents-clear', 'agents-form-status',
   'agents-form-error', 'agents-refresh', 'agents-count', 'agents-list-error',
   'agents-empty', 'agents-list', 'agents-detail', 'agents-detail-meta',
+  'agents-detail-status', 'agents-stop',
   'agents-log', 'agents-log-empty', 'agents-log-truncated', 'agents-log-error',
 ];
 
@@ -151,22 +153,32 @@ function createRenderer(options = {}) {
   const startCalls = [];
   const taskCalls = [];
   const logCalls = [];
+  const cancelCalls = [];
   const approvalCalls = [];
   const refreshCalls = [];
   const openFormCalls = [];
   let failTasks = options.failTasks || null;
   let failLog = options.failLog || null;
+  let failCancel = options.failCancel || null;
   let startImpl = options.start || (async (request) => ({
     id: 'task-new', hostId: request.host, host: 'Prod', command: 'codex exec', agent: request.agent,
     status: 'running', startedAt: 1, stdoutPath: '', stderrPath: '', logPath: '',
   }));
   let logImpl = options.log || (async (id) => ({ text: 'line for ' + id, truncated: false }));
+  let cancelImpl = options.cancel || (async (id) => ({ id, status: 'cancel_requested' }));
 
   const api = {
     agents: {
       start: async (request) => {
         startCalls.push(JSON.parse(JSON.stringify(request)));
         return startImpl(request);
+      },
+      cancel: (id) => {
+        cancelCalls.push(id);
+        return Promise.resolve().then(() => {
+          if (failCancel) throw new Error(failCancel);
+          return cancelImpl(id);
+        });
       },
       tasks: async (limit) => {
         taskCalls.push(limit);
@@ -242,14 +254,17 @@ function createRenderer(options = {}) {
     startCalls,
     taskCalls,
     logCalls,
+    cancelCalls,
     approvalCalls,
     refreshCalls,
     openFormCalls,
     setTasks(next) { tasks.splice(0, tasks.length, ...next.map((task) => ({ ...task }))); },
     setFailTasks(message) { failTasks = message; },
     setFailLog(message) { failLog = message; },
+    setFailCancel(message) { failCancel = message; },
     setStart(fn) { startImpl = fn; },
     setLog(fn) { logImpl = fn; },
+    setCancel(fn) { cancelImpl = fn; },
   };
 }
 
@@ -287,6 +302,13 @@ test('index markup wires the fourth tab, the view and the script order', () => {
     assert.ok(html.includes(`id="${id}"`), id);
   }
   assert.match(html, /id="agents-prompt"[\s\S]*?data-i18n-placeholder="agents\.prompt\.placeholder"/);
+  // M1b-6: the stop button belongs to the detail head and is a real button; the
+  // feedback line follows the detail meta.
+  assert.match(html, /class="agents-detail-head"[\s\S]*?<button id="agents-stop" type="button" class="ghost small" data-i18n="agents\.stop"[^>]*hidden>停止<\/button>/);
+  assert.ok(html.indexOf('id="agents-stop"') < html.indexOf('id="agents-detail-meta"'));
+  assert.match(html, /<p id="agents-detail-status" class="agents-status" role="status" hidden><\/p>/);
+  assert.ok(html.indexOf('id="agents-detail-meta"') < html.indexOf('id="agents-detail-status"'));
+  assert.ok(html.indexOf('id="agents-detail-status"') < html.indexOf('id="agents-log"'));
   assert.match(html, /id="agents-log"[^>]*role="log"/);
   assert.match(html, /id="agents-form-error"[^>]*role="alert"/);
   assert.match(html, /id="agents-form-status"[^>]*role="status"/);
@@ -307,6 +329,9 @@ test('styles cover the two-column layout, list, log and narrow stacking', () => 
     '.agents-monitor',
     '.agents-list',
     '.agents-detail',
+    '.agents-detail-head',
+    '#agents-stop',
+    '#agents-detail-status[hidden]',
     '.agents-log',
     '.agent-task',
     '.agent-status',
@@ -319,6 +344,12 @@ test('styles cover the two-column layout, list, log and narrow stacking', () => 
   assert.match(css, /\.agents-log\s*\{[^}]*overflow:\s*auto/s);
   // Narrow windows stack instead of widening the minimum window.
   assert.match(css, /@media \(max-width: 900px\)[^}]*[\s\S]*?flex-direction:\s*column/);
+  // M1b-6: the stop button is pushed right inside the detail head and the
+  // cancelled badge stays muted like interrupted.
+  assert.match(css, /\.agents-detail-head\s*\{[^}]*display:\s*flex/s);
+  assert.match(css, /#agents-stop\s*\{[^}]*margin-left:\s*auto/s);
+  assert.match(css, /\.agent-status\[data-status="interrupted"\][^{]*\{[^}]*color:\s*var\(--fg-muted\)/s);
+  assert.match(css, /\.agent-status\[data-status="cancelled"\][^{]*\{[^}]*color:\s*var\(--fg-muted\)/s);
 });
 
 test('both locales carry every agents key and stay symmetric', () => {
@@ -349,7 +380,9 @@ test('both locales carry every agents key and stay symmetric', () => {
     'agents.status.error', 'agents.status.interrupted', 'agents.running',
     'agents.duration', 'agents.exit', 'agents.logEmpty', 'agents.logTruncated',
     'agents.ask', 'agents.errorPrefix', 'agents.bytes', 'agents.command',
-    'agents.err.promptEscaped',
+    'agents.err.promptEscaped', 'agents.stop', 'agents.stopping', 'agents.stopTitle',
+    'agents.stopRequested', 'agents.stopError', 'agents.status.cancelled',
+    'agents.status.cancel_requested',
   ]) {
     assert.equal(sandbox.hasText(key), true, key);
     assert.equal(vm.runInContext(`setLang('en'); t(${JSON.stringify(key)})`, sandbox) === key, false, key);
@@ -766,6 +799,140 @@ test('an empty or failing task list stays usable', async () => {
   assert.deepEqual(r.approvalCalls, []);
 });
 
+test('stop is offered only for a running task and reports the bridge answer', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('task-run', { status: 'running', finishedAt: undefined }),
+      task('task-done'),
+      task('task-cancel', { status: 'cancelled', exitCode: null, finishedAt: 5000 }),
+    ],
+  });
+  await r.agents.refreshTasks();
+  const stop = r.node('agents-stop');
+  const detailStatus = r.node('agents-detail-status');
+
+  // No selection: the detail is hidden and so is the stop button.
+  stop.hidden = false;
+  r.agents.renderDetail();
+  assert.equal(r.node('agents-detail').hidden, true);
+  assert.equal(stop.hidden, true);
+  assert.equal(detailStatus.hidden, true);
+
+  await r.agents.selectTask('task-run');
+  assert.equal(stop.hidden, false, 'a running task can be stopped');
+  assert.equal(stop.disabled, false);
+  assert.equal(stop.textContent, 'Stop task');
+  assert.equal(detailStatus.hidden, true);
+
+  // A pending request disables the button, labels it "Stopping…" and refuses a
+  // second click instead of queueing another cancel.
+  let resolveCancel;
+  r.setCancel((id) => new Promise((resolve) => { resolveCancel = resolve; }));
+  const click = r.node('agents-stop').listeners.click[0];
+  const pending = click();
+  assert.deepEqual(r.cancelCalls, ['task-run'], 'the selected id is sent');
+  assert.equal(stop.disabled, true);
+  assert.equal(stop.textContent, 'Stopping…');
+  assert.equal(stop.attrs['aria-busy'], 'true');
+  assert.equal(await click(), null, 'the in-flight guard drops a double click');
+  assert.deepEqual(r.cancelCalls, ['task-run'], 'cancel is called exactly once');
+  resolveCancel({ id: 'task-run', status: 'cancel_requested' });
+  await pending;
+
+  // The bridge answered, but its record can still say running until the next
+  // poll. Keep the button disabled so a second click cannot become a red
+  // task_not_running error.
+  assert.equal(stop.disabled, true);
+  assert.equal(stop.textContent, 'Stopping…');
+  assert.equal(stop.attrs['aria-busy'], 'true');
+  assert.equal(detailStatus.hidden, false);
+  assert.equal(detailStatus.textContent, 'Stop requested for task task-run (Cancel requested)');
+  assert.ok(r.logCalls.some(([id]) => id === 'task-run'), 'the still-selected log is refreshed');
+  assert.deepEqual(r.approvalCalls, [], 'cancelling never decides an approval');
+
+  // Once the record leaves running, the pending stop and the button go away.
+  r.setTasks([
+    task('task-run', { status: 'cancelled', exitCode: null, finishedAt: 6000 }),
+    task('task-done'),
+    task('task-cancel', { status: 'cancelled', exitCode: null, finishedAt: 5000 }),
+  ]);
+  await r.agents.refreshTasks();
+  assert.equal(r.agents._stopPending.has('task-run'), false);
+  assert.equal(stop.hidden, true);
+
+  // A finished task offers no stop button, and neither does a cancelled one.
+  await r.agents.selectTask('task-done');
+  assert.equal(stop.hidden, true);
+  assert.equal(await r.agents.stopTask(), null);
+  await r.agents.selectTask('task-cancel');
+  assert.equal(stop.hidden, true);
+  assert.deepEqual(r.cancelCalls, ['task-run'], 'a non-running task never reaches the bridge');
+
+  // Selecting another task clears the previous feedback.
+  assert.equal(detailStatus.hidden, true);
+});
+
+test('a cancelled record renders its label and never offers Stop', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('task-c', { status: 'cancelled', exitCode: null, finishedAt: 5000 })],
+  });
+  await r.agents.refreshTasks();
+  const status = within(r.node('agents-list'), 'agent-status')[0];
+  assert.equal(status.textContent, 'Cancelled');
+  assert.equal(status['data-status'], 'cancelled');
+
+  await r.agents.selectTask('task-c');
+  assert.equal(r.node('agents-detail').hidden, false);
+  assert.equal(r.node('agents-stop').hidden, true);
+  const meta = within(r.node('agents-detail-meta'), 'agent-meta-row')
+    .map((row) => row.textContent).join(' | ');
+  assert.match(meta, /StatusCancelled/);
+  assert.deepEqual(r.cancelCalls, []);
+  assert.deepEqual(r.approvalCalls, []);
+});
+
+test('a failed stop is shown inline and leaves the button usable', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('task-run', { status: 'running', finishedAt: undefined }),
+      task('task-run-2', { status: 'running', finishedAt: undefined }),
+    ],
+  });
+  await r.agents.refreshTasks();
+  await r.agents.selectTask('task-run');
+
+  r.setFailCancel('read-only policy refuses cancellation');
+  await r.agents.stopTask();
+  const detailStatus = r.node('agents-detail-status');
+  const stop = r.node('agents-stop');
+  assert.equal(detailStatus.hidden, false);
+  assert.equal(detailStatus.textContent, 'Could not stop the task: read-only policy refuses cancellation');
+  assert.equal(hasClass(detailStatus, 'danger'), true);
+  assert.equal(stop.hidden, false);
+  assert.equal(stop.disabled, false, 'the user can try again');
+  assert.equal(stop.textContent, 'Stop task');
+  assert.deepEqual(r.cancelCalls, ['task-run']);
+  assert.deepEqual(r.approvalCalls, []);
+
+  // A different selection drops the previous task's error.
+  await r.agents.selectTask('task-run-2');
+  assert.equal(detailStatus.hidden, true);
+
+  // A backend without the command reports the existing "unsupported" error in
+  // the same line instead of silently doing nothing.
+  r.api.agents.cancel = undefined;
+  await r.agents.stopTask();
+  assert.equal(detailStatus.hidden, false);
+  assert.equal(detailStatus.textContent, 'This backend does not support agent tasks; update the app.');
+  assert.equal(hasClass(detailStatus, 'danger'), true);
+  assert.equal(r.node('agents-stop').disabled, false);
+  assert.deepEqual(r.cancelCalls, ['task-run'], 'nothing is sent when the bridge lacks cancel');
+  assert.deepEqual(r.approvalCalls, []);
+});
+
 test('the ask hint exists and the page never decides an approval', () => {
   assert.match(read('index.html'), /data-i18n="agents\.ask"/);
   const source = read('agents.js');
@@ -781,7 +948,7 @@ test('the ask hint exists and the page never decides an approval', () => {
   assert.match(source, /stopPolling\(\)/);
 });
 
-test('bridge exposes agent_start, agent_tasks_list and agent_task_log', async () => {
+test('bridge exposes agent_start, agent_task_cancel, agent_tasks_list and agent_task_log', async () => {
   const invoked = [];
   const sandbox = {
     console,
@@ -814,6 +981,7 @@ test('bridge exposes agent_start, agent_tasks_list and agent_task_log', async ()
   vm.runInContext(read('bridge.js'), sandbox, { filename: 'bridge.js' });
   const api = sandbox.window.api.agents;
   assert.equal(typeof api.start, 'function');
+  assert.equal(typeof api.cancel, 'function');
   assert.equal(typeof api.tasks, 'function');
   assert.equal(typeof api.log, 'function');
 
@@ -821,6 +989,11 @@ test('bridge exposes agent_start, agent_tasks_list and agent_task_log', async ()
   const request = { host: 'conn-1', agent: 'codex', prompt: 'p', sandbox: 'read-only' };
   await api.start(request);
   assert.deepEqual(plain(invoked[invoked.length - 1]), ['agent_start', { request }]);
+  await api.cancel('task-1');
+  assert.deepEqual(plain(invoked[invoked.length - 1]), ['agent_task_cancel', { taskId: 'task-1' }]);
+  await api.cancel(7);
+  assert.deepEqual(plain(invoked[invoked.length - 1]), ['agent_task_cancel', { taskId: '7' }],
+    'the id is coerced to the string the backend expects');
   await api.tasks();
   assert.deepEqual(plain(invoked[invoked.length - 1]), ['agent_tasks_list', { limit: 50 }]);
   await api.tasks(10);
