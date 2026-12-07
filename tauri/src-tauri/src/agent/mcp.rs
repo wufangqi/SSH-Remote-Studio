@@ -8,9 +8,9 @@
 //!
 //! Read-only tools (`srs_hosts_list`, `srs_task_status`, `srs_task_logs`) work
 //! out of the box. Tools that change a remote host (`srs_ssh_exec`,
-//! `srs_net_open`, `srs_task_run`, `srs_agent_run`) require the server to be
-//! started with `--allow-exec`; without it they stay listed (so a client can
-//! explain why) but every call returns an MCP tool error.
+//! `srs_net_open`, `srs_task_run`, `srs_agent_run`, `srs_task_cancel`) require
+//! the server to be started with `--allow-exec`; without it they stay listed
+//! (so a client can explain why) but every call returns an MCP tool error.
 //!
 //! A policy in mode `"ask"` parks a call until a human answers it in the app.
 //! That wait is not silent: the bridge's `notice` events (the approval request,
@@ -81,11 +81,12 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 /// Tools that change a remote host and therefore need `--allow-exec`.
-const GATED_TOOLS: [&str; 4] = [
+const GATED_TOOLS: [&str; 5] = [
     "srs_ssh_exec",
     "srs_net_open",
     "srs_task_run",
     "srs_agent_run",
+    "srs_task_cancel",
 ];
 
 pub const USAGE: &str = "\
@@ -96,10 +97,10 @@ Usage:
 
 Options:
   --allow-exec   Enable the tools that change a remote host: srs_ssh_exec,
-                 srs_net_open, srs_task_run and srs_agent_run. Without it they
-                 are still listed by tools/list but every tools/call fails with
-                 an MCP tool error. srs_hosts_list, srs_task_status and
-                 srs_task_logs are always available.
+                 srs_net_open, srs_task_run, srs_agent_run and srs_task_cancel.
+                 Without it they are still listed by tools/list but every
+                 tools/call fails with an MCP tool error. srs_hosts_list,
+                 srs_task_status and srs_task_logs are always available.
   --help         Print this help.
   --version      Print the version.
 
@@ -110,14 +111,16 @@ diagnostics go to stderr.
 
 Policy:
   The target app's agent-policy.json is enforced on the bridge. mode
-  \"read-only\" refuses srs_ssh_exec, srs_net_open, srs_task_run and
-  srs_agent_run; the read-only methods (srs_hosts_list, srs_task_status,
+  \"read-only\" refuses srs_ssh_exec, srs_net_open, srs_task_run, srs_agent_run
+  and srs_task_cancel; the read-only methods (srs_hosts_list, srs_task_status,
   srs_task_logs) and the bridge's own ping stay available. mode \"ask\" runs the
   same host, command and destination rules and then parks a write call in
   agent/approvals/pending/ until a human answers it in the app's Approvals
   panel (approvalTimeoutSec, default 300 seconds): the call can block until
   then, fails with approval_timeout when nobody answers, and a refusal arrives
-  as code policy_denied with reason approval_denied. Host, command and
+  as code policy_denied with reason approval_denied. srs_task_cancel is never
+  parked, even in ask mode: stopping a runaway task must not wait for a person,
+  though the task's host rules still apply. Host, command and
   destination rules can refuse a call, and each decision is appended to
   logs/agent-audit.jsonl unless the policy sets \"audit\": false (the rules
   still apply, only the trail stops). An empty allow list means no restriction.
@@ -156,6 +159,13 @@ the prompt itself is capped at 49152 UTF-8 bytes, which the schema states as
 JSON-escapes the text). srs_net_open keeps at most 4 forwards per process;
 when ttlSec is omitted the bridge applies its default (600 seconds, or the
 policy's maxTtlSec, which may also refuse a TTL that is too long).
+
+srs_task_cancel asks the app to stop a task that is still running in its
+bridge; it answers cancel_requested at once, the task closes its SSH channel,
+and its record ends as cancelled with no exit code. Only a task that is
+actually running can be stopped: one that finished, or a running record left
+by a bridge that is gone, answers task_not_running, and stopping is best effort
+by closing the channel (no process-tree kill).
 ";
 
 /// Run one `srs-mcp` invocation. `input` is stdin, `out` is stdout (protocol
@@ -401,7 +411,7 @@ fn initialize_result() -> Value {
         "protocolVersion": DEFAULT_PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Tools drive the running SSH Remote Studio app. srs_hosts_list, srs_task_status and srs_task_logs are read-only; srs_ssh_exec, srs_net_open, srs_task_run and srs_agent_run change a remote host and only work when srs-mcp was started with --allow-exec. The app's agent-policy.json can refuse any of these calls (mode \"read-only\" refuses the changing tools but keeps srs_hosts_list, srs_task_status, srs_task_logs and ping available); a refusal is reported as a tool error naming the rule. mode \"ask\" instead parks a changing call until a human answers it in the app's Approvals panel (approvalTimeoutSec, default 300s): the call can block until then, a refusal arrives as code policy_denied with reason approval_denied, and an unanswered call fails with approval_timeout. Give the host's tool timeout enough room for that wait. An approval is a guard against accidental writes and an audit trail, not a security sandbox: the queue is plain files the local user can write, and srs-mcp cannot approve its own call. The policy is advisory string matching inside the app, not a sandbox. srs_task_run returns as soon as the task starts; poll srs_task_status/srs_task_logs for its output. srs_agent_run dispatches an Agent task to a remote host (agent pi, codex or custom): it likewise returns the task id and status at once, its stdout/stderr are read back with srs_task_logs, and in ask mode the dispatch waits for a human before the remote agent starts. The policy gates only that start: what the remote agent does afterwards on that host is outside the app's policy, and with agent custom, customCommand is exactly a command line the remote host runs as given and reads the uploaded prompt from SRS_AGENT_PROMPT_FILE ($SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, \"%SRS_AGENT_PROMPT_FILE%\" for cmd, where the path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call wrapper.bat` or `cmd /c wrapper.bat` to return). With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group. A parked srs_agent_run shows the approver the agent, host, a bounded prompt preview, then cwd, model and sandbox, because the bridge writes that summary into the pending request's display text. The prompt is capped at 49152 UTF-8 bytes, and at 49152 bytes again once JSON-escaped (the request line is capped at 64 KiB); the schema states the raw bound as 12288 characters because JSON Schema counts characters while the bridge validates bytes. srs_net_open uses 600 seconds when ttlSec is omitted, unless the policy caps it with maxTtlSec."
+        "instructions": "Tools drive the running SSH Remote Studio app. srs_hosts_list, srs_task_status and srs_task_logs are read-only; srs_ssh_exec, srs_net_open, srs_task_run, srs_agent_run and srs_task_cancel change a remote host and only work when srs-mcp was started with --allow-exec. The app's agent-policy.json can refuse any of these calls (mode \"read-only\" refuses the changing tools but keeps srs_hosts_list, srs_task_status, srs_task_logs and ping available); a refusal is reported as a tool error naming the rule. mode \"ask\" instead parks a changing call until a human answers it in the app's Approvals panel (approvalTimeoutSec, default 300s): the call can block until then, a refusal arrives as code policy_denied with reason approval_denied, and an unanswered call fails with approval_timeout. srs_task_cancel is never parked, even in ask mode: stopping a runaway task must not wait for a person, though the task's host rules still apply. Give the host's tool timeout enough room for that wait. An approval is a guard against accidental writes and an audit trail, not a security sandbox: the queue is plain files the local user can write, and srs-mcp cannot approve its own call. The policy is advisory string matching inside the app, not a sandbox. srs_task_run returns as soon as the task starts; poll srs_task_status/srs_task_logs for its output. srs_agent_run dispatches an Agent task to a remote host (agent pi, codex or custom): it likewise returns the task id and status at once, its stdout/stderr are read back with srs_task_logs, and in ask mode the dispatch waits for a human before the remote agent starts. The policy gates only that start: what the remote agent does afterwards on that host is outside the app's policy, and with agent custom, customCommand is exactly a command line the remote host runs as given and reads the uploaded prompt from SRS_AGENT_PROMPT_FILE ($SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, \"%SRS_AGENT_PROMPT_FILE%\" for cmd, where the path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call wrapper.bat` or `cmd /c wrapper.bat` to return). With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group. A parked srs_agent_run shows the approver the agent, host, a bounded prompt preview, then cwd, model and sandbox, because the bridge writes that summary into the pending request's display text. The prompt is capped at 49152 UTF-8 bytes, and at 49152 bytes again once JSON-escaped (the request line is capped at 64 KiB); the schema states the raw bound as 12288 characters because JSON Schema counts characters while the bridge validates bytes. srs_net_open uses 600 seconds when ttlSec is omitted, unless the policy caps it with maxTtlSec. srs_task_cancel stops a task that is still running in the app's bridge: it answers cancel_requested at once, the task closes its SSH channel and its record ends as cancelled with no exit code, and the log written so far is kept. Only a running task can be stopped; one that finished, or a running record left by a bridge that is gone, answers task_not_running. Stopping is best effort by closing the channel; there is no process-tree kill."
     })
 }
 
@@ -617,6 +627,10 @@ fn call_tool(
             let task_id = required_string(args, "taskId")?;
             Ok(finish(task_logs(task_id)))
         }
+        "srs_task_cancel" => {
+            let task_id = required_string(args, "taskId")?;
+            Ok(finish(task_cancel(task_id)))
+        }
         _ => Err(ToolError::UnknownTool),
     }
 }
@@ -802,6 +816,19 @@ fn tools_json() -> Value {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "srs_task_cancel",
+            "description": "Stop a task that is still running in the app's agent bridge and return at once with its id and status (cancel_requested). The task then closes its SSH channel and its record ends as cancelled with no exit code; the log written so far is kept. Only a task actively running in that bridge process can be stopped: a task that already finished, or a running record left by a bridge that is gone, fails with code task_not_running, and an unknown id fails with not_found. Stopping is best effort by closing the channel (no process-tree kill), and it is never parked for approval, even in the app's ask mode, because a stop must not wait for a person. Requires srs-mcp to be started with --allow-exec.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string", "description": "Task id returned by srs_task_run or srs_agent_run." }
+                },
+                "required": ["taskId"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true }
         }
     ])
 }
@@ -898,6 +925,9 @@ fn ssh_exec(
                 code,
                 signal,
                 timed_out,
+                // `ssh exec` is cancelled only when its own connection goes
+                // away, which ends this stream before the event arrives.
+                cancelled: _,
             } => {
                 return Ok(ToolResult::json(&json!({
                     "exitCode": code,
@@ -1175,6 +1205,21 @@ fn task_logs(task_id: &str) -> Result<ToolResult, String> {
     }
 }
 
+/// Stop a task that is still running in the bridge (M1b-6). The answer is the
+/// admission (`{id, status: "cancel_requested"}`), not the task's end: the task
+/// stream closes its SSH channel afterwards and the record becomes `cancelled`.
+/// A task no bridge process is running (finished, or `running` left by a
+/// crashed bridge) fails the tool with `task_not_running`.
+fn task_cancel(task_id: &str) -> Result<ToolResult, String> {
+    let mut client = AgentClient::connect()?;
+    let id = client.request(protocol::METHOD_TASK_CANCEL, json!({ "id": task_id }))?;
+    match client.read_for(&id)?.event {
+        Event::Result { data } => Ok(ToolResult::json(&data)),
+        Event::Error { code, message } => Err(format!("{message} ({code})")),
+        other => Err(format!("unexpected agent response: {other:?}")),
+    }
+}
+
 // ------------------------------------------------------------------- output
 
 fn emit(writer: &mut dyn Write, text: &str) -> Result<(), String> {
@@ -1357,7 +1402,8 @@ mod tests {
                 "srs_task_run",
                 "srs_agent_run",
                 "srs_task_status",
-                "srs_task_logs"
+                "srs_task_logs",
+                "srs_task_cancel"
             ]
         );
         for tool in tools.as_array().expect("tools") {
@@ -1401,6 +1447,29 @@ mod tests {
         assert!(task_run.contains("Poll srs_task_status"), "{task_run}");
         assert!(task_run.contains("srs_task_logs"), "{task_run}");
         assert!(task_run.contains("does not wait"), "{task_run}");
+
+        // M1b-6: the stop tool names its id argument, says what it changes and
+        // must never look read-only or free of side effects.
+        let task_cancel = find_tool(tools, "srs_task_cancel");
+        assert_eq!(
+            task_cancel["inputSchema"]["required"],
+            json!(["taskId"]),
+            "only the task id is required"
+        );
+        assert_eq!(
+            task_cancel["annotations"],
+            json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true })
+        );
+        let cancel_description = task_cancel["description"]
+            .as_str()
+            .expect("task cancel description");
+        assert!(cancel_description.contains("task_not_running"), "{cancel_description}");
+        assert!(cancel_description.contains("cancel_requested"), "{cancel_description}");
+        assert!(
+            cancel_description.contains("no process-tree kill"),
+            "{cancel_description}"
+        );
+        assert!(cancel_description.contains("--allow-exec"), "{cancel_description}");
 
         // The agent tool carries the shared contract: enum values, the prompt
         // bound (chars in the schema, bytes enforced at runtime), the
@@ -1521,6 +1590,7 @@ mod tests {
                 "srs_agent_run" => {
                     json!({ "host": "Fixture", "agent": "pi", "prompt": "echo ok" })
                 }
+                "srs_task_cancel" => json!({ "taskId": "task-1" }),
                 _ => json!({ "host": "Fixture", "command": "echo ok" }),
             };
             let replies = serve_calls(&[tool_call(6, name, arguments)], false);
@@ -1732,6 +1802,66 @@ mod tests {
         let timed_out: Value = serde_json::from_str(&tool_text(&replies[1])).expect("timeout JSON");
         assert_eq!(timed_out["timedOut"], true);
         assert!(timed_out["exitCode"].is_null());
+
+        // Session 4 (M1b-6): a long task is stopped from another MCP call. The
+        // answer is the bridge's own result, and a repeat fails the same way.
+        let replies = serve_calls(
+            &[tool_call(
+                30,
+                "srs_task_run",
+                json!({ "host": "Fixture", "command": "sleep 30", "timeoutSec": 120 }),
+            )],
+            true,
+        );
+        assert!(!tool_is_error(&replies[0]), "{replies:?}");
+        let running: Value = serde_json::from_str(&tool_text(&replies[0])).expect("task JSON");
+        let running_id = running["taskId"]
+            .as_str()
+            .expect("task run must report its id")
+            .to_string();
+
+        let replies = serve_calls(
+            &[tool_call(31, "srs_task_cancel", json!({ "taskId": running_id }))],
+            true,
+        );
+        assert!(!tool_is_error(&replies[0]), "{replies:?}");
+        let cancelled: Value =
+            serde_json::from_str(&tool_text(&replies[0])).expect("cancel JSON");
+        assert_eq!(cancelled["id"], running_id);
+        assert_eq!(cancelled["status"], "cancel_requested");
+
+        let replies = serve_calls(
+            &[tool_call(32, "srs_task_cancel", json!({ "taskId": running_id }))],
+            true,
+        );
+        assert!(tool_is_error(&replies[0]), "{replies:?}");
+        assert!(
+            tool_text(&replies[0]).contains("task_not_running"),
+            "{}",
+            tool_text(&replies[0])
+        );
+
+        // The task ends as `cancelled` with no exit status.
+        let mut status = Value::Null;
+        for _ in 0..100 {
+            let replies = serve_calls(
+                &[tool_call(
+                    33,
+                    "srs_task_status",
+                    json!({ "taskId": running_id }),
+                )],
+                true,
+            );
+            assert!(!tool_is_error(&replies[0]), "{replies:?}");
+            status = serde_json::from_str(&tool_text(&replies[0])).expect("status JSON");
+            if status["status"] != "running" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(status["status"], "cancelled", "{status}");
+        assert!(status["exitCode"].is_null(), "{status}");
+        assert!(status["finishedAt"].as_u64().is_some(), "{status}");
 
         // The MCP server never registers a persistent session for the app.
         assert!(

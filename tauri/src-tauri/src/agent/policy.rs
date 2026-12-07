@@ -28,7 +28,8 @@
 //!   bridge request is refused with `policy_error` instead of being waved
 //!   through with rules nobody can see.
 //! * `mode: "read-only"` keeps `hosts.list`, `task.status`, `task.logs` and
-//!   `ping` available and refuses `ssh.exec`, `net.open` and `task.run`.
+//!   `ping` available and refuses `ssh.exec`, `net.open`, `task.run`,
+//!   `task.cancel` and `agent.run`.
 //! * `mode: "ask"` runs the host/command/network rules first and then parks the
 //!   request in the approval queue ([`super::approvals`]) instead of running it:
 //!   a person answers it in the app's Approvals panel (the `srs approvals`
@@ -37,7 +38,10 @@
 //!   accepted range 1..=[`MAX_APPROVAL_TIMEOUT_SEC`] — a longer wait is refused
 //!   at load time). A static denial never becomes an approval — the rules run
 //!   first, so a `commands.denyContains` match is refused as before.
-//!   `hosts.list`, `task.status`, `task.logs` and `ping` never ask.
+//!   `hosts.list`, `task.status`, `task.logs` and `ping` never ask, and neither
+//!   does `task.cancel`: stopping a runaway task is a safety control, so it
+//!   must not wait for a person who may not be there. The task's host rules
+//!   still apply.
 //!
 //! This is an advisory guard against mistakes an agent makes on the user's
 //! behalf — an accidental `rm -rf`, a wrong host, an open-ended forward. It is
@@ -99,6 +103,12 @@ pub const REASON_LISTED: &str = "listed";
 pub const REASON_COMPLETED: &str = "completed";
 pub const REASON_CLIENT_DISCONNECTED: &str = "client_disconnected";
 pub const REASON_OUTPUT_LIMIT: &str = "output_limit";
+/// `task.cancel` (M1b-6). `cancel_requested` is the admission line of a stop
+/// that reached the running task; `cancelled` is how that task's completion
+/// line ends; `task_not_running` refuses a stop for a record nothing is running.
+pub const REASON_CANCEL_REQUESTED: &str = "cancel_requested";
+pub const REASON_CANCELLED: &str = "cancelled";
+pub const REASON_TASK_NOT_RUNNING: &str = "task_not_running";
 /// `mode: "ask"` lifecycle. These are audit `reason` values; the denial the
 /// client sees is `approval_denied` (policy_denied) or `approval_timeout`.
 pub const REASON_APPROVAL_REQUESTED: &str = "approval_requested";
@@ -138,8 +148,8 @@ pub enum Mode {
     /// Everything the bridge implements is reachable (host/command/network
     /// rules still apply).
     Allow,
-    /// Only read-only methods; every write method (including `agent.run`) is
-    /// refused.
+    /// Only read-only methods; every write method (including `agent.run` and
+    /// `task.cancel`) is refused.
     ReadOnly,
     /// Write methods run only after a human approved them; the static rules
     /// still run first.
@@ -288,8 +298,15 @@ impl Policy {
     /// True when `method` changes a remote host and the mode parks it in the
     /// approval queue. The read-only methods, `ping` and unknown methods never
     /// ask.
+    ///
+    /// `task.cancel` is a write method (read-only mode refuses it) but it never
+    /// asks: stopping a runaway task is itself a safety control, and parking it
+    /// would let the task keep running while it waits for a person. Its host
+    /// rules still run at dispatch.
     pub fn requires_approval(&self, method: &str) -> bool {
-        self.mode == Mode::Ask && Self::is_write_method(method)
+        self.mode == Mode::Ask
+            && Self::is_write_method(method)
+            && method != protocol::METHOD_TASK_CANCEL
     }
 
     /// Methods that change a remote host; refused wholesale in read-only mode.
@@ -300,6 +317,7 @@ impl Policy {
                 | protocol::METHOD_NET_OPEN
                 | protocol::METHOD_TASK_RUN
                 | protocol::METHOD_AGENT_RUN
+                | protocol::METHOD_TASK_CANCEL
         )
     }
 
@@ -628,6 +646,11 @@ pub struct AuditEntry {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Persisted task id a line is about: the `task.cancel` admission and the
+    /// completion line of a task stream, so a stop and the task it ended pair
+    /// up. A task id is not a secret; the command text still never appears.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
     /// `allow` or `deny`.
     pub decision: &'static str,
     pub reason: String,
@@ -683,6 +706,7 @@ impl AuditEntry {
             method: method.to_string(),
             id: id.to_string(),
             host: None,
+            task: None,
             decision: "allow",
             reason: String::new(),
             dest: None,
@@ -708,6 +732,7 @@ impl AuditEntry {
             method: of.method.clone(),
             id: of.id.clone(),
             host: of.host.clone(),
+            task: of.task.clone(),
             decision: "allow",
             reason: REASON_COMPLETED.to_string(),
             dest: None,
@@ -728,6 +753,16 @@ impl AuditEntry {
         let host = host.trim();
         if !host.is_empty() {
             self.host = Some(host.to_string());
+        }
+        self
+    }
+
+    /// Records the persisted task id this line is about. An empty value stays
+    /// absent.
+    pub fn with_task(mut self, task: &str) -> Self {
+        let task = task.trim();
+        if !task.is_empty() {
+            self.task = Some(task.to_string());
         }
         self
     }
@@ -1002,6 +1037,7 @@ mod tests {
             protocol::METHOD_NET_OPEN,
             protocol::METHOD_TASK_RUN,
             protocol::METHOD_AGENT_RUN,
+            protocol::METHOD_TASK_CANCEL,
         ] {
             let denial = policy
                 .check_method(method)
@@ -1165,6 +1201,18 @@ mod tests {
             assert!(!policy.requires_approval(method), "{method} must not ask");
             assert!(policy.check_method(method).is_ok(), "{method}");
         }
+
+        // `task.cancel` changes a remote host (read-only refuses it) but it is
+        // never parked: a stop must not wait for a human to answer.
+        assert!(Policy::is_write_method(protocol::METHOD_TASK_CANCEL));
+        assert!(
+            !policy.requires_approval(protocol::METHOD_TASK_CANCEL),
+            "stopping a runaway task must not wait for an approval"
+        );
+        assert!(
+            policy.check_method(protocol::METHOD_TASK_CANCEL).is_ok(),
+            "ask mode admits the stop; the host rules run at dispatch"
+        );
 
         // A named timeout is honoured; the read-only and allow modes never ask.
         write_policy(&dir, r#"{"mode": "ask", "approvalTimeoutSec": 45}"#);
@@ -1369,6 +1417,49 @@ mod tests {
         assert!(text.contains("\"exitCode\":0"), "{text}");
         assert!(text.contains("\"timedOut\":false"), "{text}");
         assert!(!text.contains("commandSha256"), "{text}");
+    }
+
+    #[test]
+    fn audit_lines_pair_a_cancel_with_the_task_it_stopped() {
+        // The admission line of `task.cancel`: allowed, with the task it named.
+        let entry = AuditEntry::request(protocol::METHOD_TASK_CANCEL, "req-4")
+            .with_host("conn-1")
+            .with_task("task-7")
+            .allowed(REASON_CANCEL_REQUESTED);
+        let text = serde_json::to_string(&entry).expect("entry must encode");
+        assert!(text.contains("\"task\":\"task-7\""), "{text}");
+        assert!(
+            text.contains(&format!("\"reason\":\"{REASON_CANCEL_REQUESTED}\"")),
+            "{text}"
+        );
+
+        // The completion line copies the task id and reports the stop without
+        // inventing an exit status.
+        let completion = AuditEntry::completion(&entry)
+            .with_reason(REASON_CANCELLED)
+            .with_exit(None, false);
+        let text = serde_json::to_string(&completion).expect("entry must encode");
+        assert!(text.contains("\"task\":\"task-7\""), "{text}");
+        assert!(
+            text.contains(&format!("\"reason\":\"{REASON_CANCELLED}\"")),
+            "{text}"
+        );
+        assert!(!text.contains("exitCode"), "{text}");
+        assert!(text.contains("\"timedOut\":false"), "{text}");
+
+        // A refusal for a task nothing is running names the same ways.
+        let refused = AuditEntry::request(protocol::METHOD_TASK_CANCEL, "req-5")
+            .with_task("task-8")
+            .denied(REASON_TASK_NOT_RUNNING);
+        let text = serde_json::to_string(&refused).expect("entry must encode");
+        assert!(text.contains("\"task\":\"task-8\""), "{text}");
+        assert!(text.contains("\"decision\":\"deny\""), "{text}");
+        // An empty id never becomes an empty field.
+        let blank = AuditEntry::request(protocol::METHOD_TASK_CANCEL, "req-6")
+            .with_task("   ")
+            .allowed(REASON_CANCEL_REQUESTED);
+        let text = serde_json::to_string(&blank).expect("entry must encode");
+        assert!(!text.contains("\"task\""), "{text}");
     }
 
     #[test]

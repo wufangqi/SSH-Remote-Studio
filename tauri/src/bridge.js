@@ -532,11 +532,14 @@
         reason: reason == null ? null : String(reason),
       }),
     },
-    // M1b-5b: agent tasks run on the bridge host, which keeps the policy gate
-    // and the approval queue. Starting a task is the only mutating call here;
-    // the page never decides an approval and never opens its own SSH channel.
+    // M1b-5b/M1b-6: agent tasks run on the bridge host, which keeps the policy
+    // gate and the approval queue. Starting a task is mutating, and so is
+    // cancelling one, but a cancel is not an approval decision: the bridge
+    // applies the policy itself (read-only refuses, ask does not park it).
+    // The page never decides an approval and never opens its own SSH channel.
     agents: {
       start: (request) => invoke('agent_start', { request }),
+      cancel: (taskId) => invoke('agent_task_cancel', { taskId: String(taskId) }),
       tasks: (limit) => invoke('agent_tasks_list', { limit: limit ?? 50 }),
       log: (taskId, maxBytes) => invoke('agent_task_log', {
         taskId,

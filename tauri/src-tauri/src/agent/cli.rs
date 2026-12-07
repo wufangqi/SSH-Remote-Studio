@@ -11,9 +11,10 @@
 //! never touches keyring entries or `config.json`.
 //!
 //! Exit codes: the remote command's exit status for `ssh exec` / `task run` /
-//! `agent run` (124 when the bridge timed the command out), 0 on success, 1 for
-//! a bridge or usage error. `run` returns `Err` for those failures; the wrapper
-//! prints `srs: <message>` to stderr.
+//! `agent run` (124 when the bridge timed the command out); `task run` and
+//! `agent run` also exit 130 when an explicit `task cancel` stopped the task.
+//! 0 is success, 1 is a bridge or usage error. `run` returns `Err` for those
+//! failures; the wrapper prints `srs: <message>` to stderr.
 
 use std::io::Write;
 
@@ -59,6 +60,7 @@ Usage:
   srs agent run --host <id|name> --agent pi|codex|custom --prompt-file <file> [--cwd <dir>] [--model <model>] [--sandbox read-only|workspace-write] [--shell posix|cmd|powershell] [--timeout <seconds>] [--custom-command <cmd>] [--json]
   srs task status <task-id> [--json]
   srs task logs <task-id>
+  srs task cancel <task-id> [--json]
   srs approvals list [--json]
   srs approvals approve <id> [--by <label>]
   srs approvals deny <id> [--reason <text>] [--by <label>]
@@ -109,11 +111,13 @@ Environment:
 Policy:
   The host app reads agent-policy.json from its data directory (next to
   config.json) on every request. mode \"read-only\" refuses ssh exec, net open,
-  task run and agent run while hosts list, task status, task logs and ping
-  stay available; mode \"ask\" runs the same host/command/network rules and
-  then parks an allowed write request in agent/approvals/pending/ until a
-  human answers it
-  (approvalTimeoutSec, default 300, then approval_timeout). `srs approvals`
+  task run and agent run (and task cancel) while hosts list, task status, task
+  logs and ping stay available; mode \"ask\" runs the same host/command/network
+  rules and then parks an allowed write request in agent/approvals/pending/
+  until a human answers it (approvalTimeoutSec, default 300, then
+  approval_timeout).
+  task cancel is never parked, even in ask mode: stopping a runaway task must
+  not wait for a person, though its host rules still apply. `srs approvals`
   reads and answers that queue without a running bridge; the app UI shows the
   same files. An approval is a guard against mistakes and an audit trail, not a
   security sandbox: the queue is plain files the local user can write, and the
@@ -135,7 +139,9 @@ verbatim; quote the whole command in your own shell:
 `ssh exec` is tied to this process: exiting srs cancels the remote command.
 `task run` and `agent run` are persistent tasks: they keep running (and keep
 writing their log) after srs exits, and `srs task status/logs` can still reach
-them.
+them. Stop one explicitly with `srs task cancel <task-id>`: its SSH channel is
+closed, the record ends as cancelled, and a `task run` or `agent run` viewer
+exits 130.
 
 `agent run` dispatches an Agent task to the remote host (pi, codex or a custom
 command) and streams its output. It is remote dispatch, not a local agent: a
@@ -182,6 +188,7 @@ const TASK_HELP: &str = "\
 srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>]
 srs task status <task-id> [--json]
 srs task logs <task-id>
+srs task cancel <task-id> [--json]
 
 `task run` persists the record and its logs in the app data directory, prints
 `task: <id>` on stderr and streams the output. It is a persistent task: if srs
@@ -189,6 +196,18 @@ exits (or is killed), the command keeps running and keeps writing its log, and
 `task status`/`task logs` still reach it. Output is budgeted (64 MiB, shared by
 the log files); past that the command is stopped and the task is recorded with
 status error.
+
+`task cancel` asks the bridge to stop a task that is still running in that
+process; it answers `cancel_requested` at once and prints the id and status
+(--json prints the same result as JSON). That answer confirms the stop was
+delivered, not that the final record is always `cancelled`: a command that
+finishes at the same moment can still record its own status. The task then
+closes its SSH channel, its record normally ends as `cancelled` with no exit
+code, and the log written so far is kept. Only a running task can be stopped: a
+task that already finished, or a `running` record left by a bridge that is gone,
+answers task_not_running, and an unknown id answers not_found. Stopping is best
+effort by closing the channel; a local `task run` or `agent run` viewer exits
+130 once it sees the cancelled end.
 
 `--command` is one argument, handed to the remote shell verbatim.
 
@@ -211,7 +230,8 @@ srs agent run --host <id|name> --agent pi|codex|custom --prompt-file <local file
 Dispatches an Agent task to a saved host: the app starts the agent there with
 the prompt as its input, prints `task: <id>` on stderr and streams the task's
 output until it ends. The exit status is the task's exit status (124 when the
-bridge timed it out), exactly like `srs task run`.
+bridge timed it out, 130 when `srs task cancel` stopped it), exactly like
+`srs task run`.
 
 This is remote dispatch. The agent runs on the remote host through the app's
 already saved connection and credentials; nothing here starts a local Pi or
@@ -466,6 +486,9 @@ fn ssh_exec(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
                 code,
                 signal,
                 timed_out,
+                // `ssh exec` is cancelled only when this process disconnects,
+                // which ends the stream before the event can be read.
+                cancelled: _,
             } => {
                 if let Some(signal) = signal {
                     emit_line(err, &format!("srs: remote command terminated by signal {signal}"))?;
@@ -535,14 +558,15 @@ fn net_open(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
 
 fn task(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
     let Some(sub) = args.first() else {
-        return Err("usage: srs task run|status|logs ...".into());
+        return Err("usage: srs task run|status|logs|cancel ...".into());
     };
     match sub.as_str() {
         "run" => task_run(&args[1..], out, err),
         "status" => task_status(&args[1..], out),
         "logs" => task_logs(&args[1..], out),
+        "cancel" => task_cancel(&args[1..], out),
         other => Err(format!(
-            "unknown command `task {other}`; expected `task run`, `task status` or `task logs`"
+            "unknown command `task {other}`; expected `task run`, `task status`, `task logs` or `task cancel`"
         )),
     }
 }
@@ -589,7 +613,14 @@ fn task_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
                 code,
                 signal,
                 timed_out,
+                cancelled,
             } => {
+                // An explicit `task.cancel` is authoritative: there is no exit
+                // status to report and no timeout to blame.
+                if cancelled {
+                    emit_line(err, "srs: task cancelled")?;
+                    return Ok(EXIT_CANCELLED);
+                }
                 if let Some(signal) = signal {
                     emit_line(err, &format!("srs: remote command terminated by signal {signal}"))?;
                 }
@@ -674,6 +705,45 @@ fn task_logs(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
             Event::Error { code, message } => return Err(format!("{message} ({code})")),
             _ => {}
         }
+    }
+}
+
+/// Ask the bridge to stop one running task. The answer is the admission, not
+/// the task's end: the stream closes the SSH channel afterwards. A task that
+/// is not running in this bridge process (finished, or `running` left by a
+/// crashed one) answers `task_not_running`, which is reported as an error.
+fn task_cancel(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
+    if wants_help(args) {
+        emit(out, TASK_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    let flags = parse_flags(args, &[], &["json"])?;
+    if flags.rest.len() > 1 {
+        return Err("usage: srs task cancel <task-id> [--json]".into());
+    }
+    let task_id = flags
+        .rest
+        .first()
+        .ok_or_else(|| "usage: srs task cancel <task-id> [--json]".to_string())?
+        .clone();
+    let mut client = AgentClient::connect()?;
+    let id = client.request(protocol::METHOD_TASK_CANCEL, json!({ "id": task_id }))?;
+    match client.read_for(&id)?.event {
+        Event::Result { data } => {
+            if flags.switch("json") {
+                emit_line(
+                    out,
+                    &serde_json::to_string_pretty(&data)
+                        .map_err(|error| format!("could not encode the result: {error}"))?,
+                )?;
+                return Ok(0);
+            }
+            emit_line(out, &format!("id: {}", text(&data, "id")))?;
+            emit_line(out, &format!("status: {}", text(&data, "status")))?;
+            Ok(0)
+        }
+        Event::Error { code, message } => Err(format!("{message} ({code})")),
+        other => Err(format!("unexpected agent response: {other:?}")),
     }
 }
 
@@ -813,15 +883,10 @@ fn stream_agent_run(
                 code,
                 signal,
                 timed_out,
+                cancelled,
             } => {
-                if let Some(signal) = signal {
-                    emit_line(err, &format!("srs: remote command terminated by signal {signal}"))?;
-                }
-                if timed_out {
-                    emit_line(err, "srs: command timed out")?;
-                }
                 if json {
-                    let record = record.ok_or_else(|| {
+                    let record = record.take().ok_or_else(|| {
                         "the agent finished without sending a task record; drop --json to stream the output instead".to_string()
                     })?;
                     emit_line(
@@ -829,6 +894,18 @@ fn stream_agent_run(
                         &serde_json::to_string_pretty(&record)
                             .map_err(|error| format!("could not encode the task record: {error}"))?,
                     )?;
+                }
+                // A cancelled task wins over a missing status and over a timeout
+                // marker: the run was stopped on purpose.
+                if cancelled {
+                    emit_line(err, "srs: task cancelled")?;
+                    return Ok(EXIT_CANCELLED);
+                }
+                if let Some(signal) = signal {
+                    emit_line(err, &format!("srs: remote command terminated by signal {signal}"))?;
+                }
+                if timed_out {
+                    emit_line(err, "srs: command timed out")?;
                 }
                 return Ok(exit_code_of(code, timed_out));
             }
@@ -1211,9 +1288,15 @@ fn write_stream(writer: &mut dyn Write, data: &str) -> Result<(), String> {
     emit(writer, &bytes)
 }
 
+/// Process exit code of a task or command stopped by an explicit
+/// `task.cancel`. It follows the shell convention for a process ended by
+/// SIGINT (128 + 2), which is what a cancelled remote command effectively is.
+pub(crate) const EXIT_CANCELLED: u8 = 130;
+
 pub(crate) fn exit_code_of(code: Option<i32>, timed_out: bool) -> u8 {
     // A timeout is authoritative: whatever exit status the server reported
-    // before the deadline belongs to a command that never finished.
+    // before the deadline belongs to a command that never finished. An explicit
+    // cancel is handled before this function (it has no exit status at all).
     if timed_out {
         return 124;
     }
@@ -2229,5 +2312,179 @@ mod tests {
         let requests = server.join().expect("fake bridge must end");
         assert_eq!(requests.len(), 2, "{requests:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------- task cancel (M1b-6)
+
+    /// `srs task cancel` sends the documented request and prints the bridge's
+    /// admission; a refusal (`task_not_running`) is a bridge error.
+    #[test]
+    fn task_cancel_sends_the_task_id_and_reports_the_result() {
+        let _env = env_guard();
+        let (address, server) = fake_bridge(vec![
+            vec![json!({
+                "event": "result",
+                "data": { "id": "task-7", "status": "cancel_requested" },
+            })],
+            vec![json!({
+                "event": "result",
+                "data": { "id": "task-7", "status": "cancel_requested" },
+            })],
+            vec![json!({
+                "event": "error",
+                "code": "task_not_running",
+                "message": "Task task-7 is not running in this agent bridge",
+            })],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["task", "cancel", "task-7"]), &mut out, &mut err)
+            .expect("a running task must be cancellable");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8(out).expect("output must be UTF-8");
+        assert!(text.contains("id: task-7"), "{text}");
+        assert!(text.contains("status: cancel_requested"), "{text}");
+
+        // `--json` prints the same result as JSON.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(
+            &args(&["task", "cancel", "task-7", "--json"]),
+            &mut out,
+            &mut err,
+        )
+        .expect("--json must succeed");
+        let value: Value = serde_json::from_slice(&out).expect("--json prints the result");
+        assert_eq!(value["id"], "task-7");
+        assert_eq!(value["status"], "cancel_requested");
+
+        // A task that is not running is a bridge error with its own code.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["task", "cancel", "task-7"]), &mut out, &mut err)
+            .expect_err("a refused cancel must be an error");
+        assert!(error.contains("task_not_running"), "{error}");
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        for request in &requests {
+            assert_eq!(request["method"], protocol::METHOD_TASK_CANCEL);
+            assert_eq!(request["params"]["id"], "task-7");
+        }
+    }
+
+    /// A cancelled stream is reported clearly and exits 130, taking precedence
+    /// over the remote status and a timeout marker, for `task run` and
+    /// `agent run` alike.
+    #[test]
+    fn a_cancelled_task_exits_130_and_says_so() {
+        use std::fs;
+
+        let _env = env_guard();
+        let dir = test_dir("task-cancelled-exit");
+        let prompt_path = dir.join("prompt.md");
+        fs::write(&prompt_path, "stop me\n").expect("prompt file");
+        let prompt_arg = prompt_path.to_string_lossy().into_owned();
+
+        let (address, server) = fake_bridge(vec![
+            // The cancel flag wins over this exit code and timeout marker.
+            vec![
+                json!({ "event": "task", "task": agent_task("running", None) }),
+                json!({ "event": "task", "task": agent_task("cancelled", None) }),
+                json!({ "event": "exit", "code": 3, "signal": null, "timedOut": true, "cancelled": true }),
+            ],
+            // The agent viewer follows the same rule, and `--json` still prints
+            // the final record before answering 130.
+            vec![
+                json!({ "event": "task", "task": agent_task("running", None) }),
+                json!({ "event": "task", "task": agent_task("cancelled", None) }),
+                json!({ "event": "exit", "code": 0, "signal": null, "timedOut": false, "cancelled": true }),
+            ],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&["task", "run", "--host", "web", "--command", "sleep 30"]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a cancelled task still answers");
+        assert_eq!(code, EXIT_CANCELLED);
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        assert!(stderr.contains("srs: task cancelled"), "{stderr}");
+        assert!(!stderr.contains("timed out"), "{stderr}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "agent",
+                "run",
+                "--host",
+                "web",
+                "--agent",
+                "pi",
+                "--prompt-file",
+                &prompt_arg,
+                "--json",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a cancelled agent run still answers");
+        assert_eq!(code, EXIT_CANCELLED);
+        assert!(String::from_utf8_lossy(&err).contains("srs: task cancelled"));
+        let record: Value = serde_json::from_slice(&out).expect("--json prints the record");
+        assert_eq!(record["status"], "cancelled");
+        assert!(record["exitCode"].is_null(), "{record}");
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0]["method"], protocol::METHOD_TASK_RUN);
+        assert_eq!(requests[1]["method"], protocol::METHOD_AGENT_RUN);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_cancel_is_documented_and_the_group_names_it() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["task", "cancel", "--help"]), &mut out, &mut err)
+            .expect("help must be reachable");
+        assert_eq!(code, 0);
+        let help = String::from_utf8(out).expect("help output must be UTF-8");
+        assert!(help.contains("srs task cancel <task-id>"), "{help}");
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The stop contract a caller has to know is in the help itself.
+        assert!(flat.contains("cancel_requested"), "{help}");
+        assert!(flat.contains("task_not_running"), "{help}");
+        assert!(flat.contains("cancelled"), "{help}");
+
+        // The group names the new subcommand in both of its errors.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["task"]), &mut out, &mut err).expect_err("usage error");
+        assert!(error.contains("run|status|logs|cancel"), "{error}");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["task", "stop"]), &mut out, &mut err).expect_err("usage error");
+        assert!(error.contains("task cancel"), "{error}");
+
+        // `srs --help` lists the command and the policy that can refuse it.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(&args(&["--help"]), &mut out, &mut err).expect("usage");
+        let usage = String::from_utf8(out).expect("usage must be UTF-8");
+        let flat = usage.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(usage.contains("srs task cancel <task-id>"), "{usage}");
+        assert!(flat.contains("and task cancel"), "{usage}");
+        assert!(flat.contains("task cancel is never parked"), "{usage}");
     }
 }

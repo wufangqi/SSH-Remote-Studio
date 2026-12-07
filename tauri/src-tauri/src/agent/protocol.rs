@@ -30,6 +30,10 @@ pub const METHOD_NET_OPEN: &str = "net.open";
 pub const METHOD_TASK_RUN: &str = "task.run";
 pub const METHOD_TASK_STATUS: &str = "task.status";
 pub const METHOD_TASK_LOGS: &str = "task.logs";
+/// Stop a task that is still running in this bridge process (M1b-6). Answers
+/// at once with `{id, status: "cancel_requested"}`; the task itself ends its
+/// SSH channel and closes its record as `cancelled`.
+pub const METHOD_TASK_CANCEL: &str = "task.cancel";
 /// Run one prompt through a `codex`/`pi`/custom CLI on a saved remote host
 /// (M1b-5a). Streams the same `task`/stdout/stderr/exit events as `task.run`.
 pub const METHOD_AGENT_RUN: &str = "agent.run";
@@ -42,6 +46,9 @@ pub const CODE_INVALID_METHOD: &str = "invalid_method";
 pub const CODE_VALIDATION: &str = "validation";
 pub const CODE_NOT_FOUND: &str = "not_found";
 pub const CODE_NOT_READY: &str = "not_ready";
+/// `task.cancel`: the record exists but no task is running under that id in
+/// this bridge process (it finished, or a previous process left it `running`).
+pub const CODE_TASK_NOT_RUNNING: &str = "task_not_running";
 pub const CODE_AUTHENTICATION: &str = "authentication";
 pub const CODE_TIMEOUT: &str = "ETIMEDOUT";
 /// The command produced more output than the bridge's budget allows. The
@@ -92,10 +99,16 @@ pub enum Event {
     Task { task: TaskRecord },
     /// The command finished. `code` is the remote exit status when the server
     /// reported one; a timeout ends the stream with `timedOut` and no code.
+    /// `cancelled` marks a task stopped by an explicit `task.cancel`: its SSH
+    /// channel was closed, so there is no exit status to report. It defaults to
+    /// `false` on parse, so an event from a server that predates M1b-6 still
+    /// reads correctly.
     Exit {
         code: Option<i32>,
         signal: Option<String>,
         timed_out: bool,
+        #[serde(default)]
+        cancelled: bool,
     },
     /// The request failed; no further events for this id follow.
     Error { code: String, message: String },
@@ -210,10 +223,12 @@ pub struct AgentRunParams {
 }
 
 /// One persisted task. `status` is one of `running`, `succeeded`, `failed`,
-/// `timeout`, `error` or `interrupted` (the app stopped before the task
-/// finished; the record is closed out at the next start). Timestamps are Unix
-/// milliseconds (UTC). A timed-out or over-budget task has no `exit_code`:
-/// neither value is something the remote command produced.
+/// `timeout`, `error`, `cancelled` or `interrupted` (the app stopped before the
+/// task finished; the record is closed out at the next start). Timestamps are
+/// Unix milliseconds (UTC). A timed-out, over-budget or cancelled task has no
+/// `exit_code`: none of those values is something the remote command produced.
+/// `cancelled` is final: only a task that is still `running` in a live bridge
+/// process can be stopped.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
@@ -286,12 +301,51 @@ mod tests {
                 code: Some(0),
                 signal: None,
                 timed_out: false,
+                cancelled: false,
             },
         })
         .expect("exit must serialize");
         assert_eq!(exit["event"], "exit");
         assert_eq!(exit["timedOut"], false);
+        assert_eq!(exit["cancelled"], false);
         assert!(exit.get("signal").is_some(), "null signal stays present");
+    }
+
+    /// M1b-6: the field is new, so an event from an older server has no
+    /// `cancelled` key and must still parse as "not cancelled"; a cancelled
+    /// stream serializes the flag as `true`.
+    #[test]
+    fn a_cancelled_exit_round_trips_and_an_older_one_reads_as_false() {
+        let legacy: Envelope = serde_json::from_str(
+            r#"{"id":"7","event":"exit","code":0,"signal":null,"timedOut":false}"#,
+        )
+        .expect("an older exit event must parse");
+        assert_eq!(
+            legacy.event,
+            Event::Exit {
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+                cancelled: false,
+            }
+        );
+
+        let cancelled: Envelope = serde_json::from_str(
+            r#"{"id":"7","event":"exit","code":null,"signal":null,"timedOut":false,"cancelled":true}"#,
+        )
+        .expect("a cancelled exit event must parse");
+        let value = serde_json::to_value(cancelled).expect("exit must serialize");
+        assert_eq!(value["cancelled"], true);
+        assert!(value["code"].is_null(), "{value}");
+
+        let serialized = serde_json::to_value(Event::Exit {
+            code: None,
+            signal: None,
+            timed_out: false,
+            cancelled: true,
+        })
+        .expect("exit must serialize");
+        assert_eq!(serialized["cancelled"], true);
     }
 
     #[test]

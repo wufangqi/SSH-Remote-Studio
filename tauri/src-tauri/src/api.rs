@@ -1091,6 +1091,16 @@ pub struct TaskLogView {
     pub truncated: bool,
 }
 
+/// The bridge's immediate answer to `task.cancel` (M1b-6). It is the admission
+/// of the stop, not the task's end: the task stream closes its SSH channel
+/// afterwards, so the page re-reads the record/list to see `cancelled`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCancelView {
+    pub id: String,
+    pub status: String,
+}
+
 /// Bridge failures are not local filesystem, SFTP or SSH errors, so they get
 /// their own contract code. The message is the bridge's own (already redacted)
 /// explanation: it never contains the endpoint token, credentials or the prompt
@@ -1206,6 +1216,89 @@ fn start_bridged_agent(
     }
 }
 
+/// Stop one agent task that is still running in the bridge (M1b-6).
+///
+/// The bridge owns the task and its SSH channel: this command only sends
+/// `task.cancel` and returns its admission. Only a task actively running in the
+/// bridge process can be stopped — a finished task, or a `running` record left
+/// by a crashed bridge, comes back as the bridge's `task_not_running` error
+/// under the `agent` code, like every other bridge failure here. The stop is
+/// best effort (the channel is closed, no process tree is killed).
+#[tauri::command]
+pub async fn agent_task_cancel(
+    app: AppHandle,
+    task_id: String,
+) -> Result<TaskCancelView, AppError> {
+    let endpoint_path = agent_endpoint_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || cancel_bridged_task(&endpoint_path, &task_id))
+        .await
+        .map_err(|error| {
+            agent_error(format!("The agent task cancel request stopped unexpectedly: {error}"))
+        })?
+        .map_err(agent_error)
+}
+
+/// Map a bridge error from `task.cancel` to the message the page shows.
+///
+/// An adopted bridge left over from an older app build answers `invalid_method`
+/// because it predates this method. That is not a transient failure: the user
+/// has to stop the old host before the new app can replace it, so say that
+/// instead of echoing `Unknown method: task.cancel`.
+fn cancel_bridge_error(code: &str, message: &str) -> String {
+    if code == protocol::CODE_INVALID_METHOD {
+        return "The running agent host is from an older app version and cannot cancel tasks. Stop it with `srsd --stop`, then restart SSH Remote Studio.".to_string();
+    }
+    if message.contains(code) {
+        message.to_string()
+    } else {
+        format!("{message} ({code})")
+    }
+}
+
+/// The blocking half of [`agent_task_cancel`]: one short-lived connection that
+/// sends `task.cancel` and reads the result (or the bridge's error).
+fn cancel_bridged_task(
+    endpoint_path: &std::path::Path,
+    task_id: &str,
+) -> Result<TaskCancelView, String> {
+    let mut client = AgentClient::connect_at(endpoint_path)?;
+    let id = client.request(
+        protocol::METHOD_TASK_CANCEL,
+        serde_json::json!({ "id": task_id }),
+    )?;
+    loop {
+        let envelope = client.read_for(&id)?;
+        match envelope.event {
+            Event::Result { data } => {
+                let id = data["id"]
+                    .as_str()
+                    .ok_or_else(|| "The agent did not report which task it stopped".to_string())?;
+                let status = data["status"].as_str().ok_or_else(|| {
+                    "The agent did not report the cancel status".to_string()
+                })?;
+                return Ok(TaskCancelView {
+                    id: id.to_string(),
+                    status: status.to_string(),
+                });
+            }
+            // Nothing about a cancel is informational; a notice cannot end it.
+            Event::Notice { .. } => continue,
+            Event::Error { code, message } => {
+                // Same spelling as `agent_start`: precheck-style messages
+                // already name their code, and the policy/validation ones leave
+                // it to the event, so keep it visible for the renderer.
+                return Err(cancel_bridge_error(&code, &message));
+            }
+            Event::Closed { reason } => {
+                return Err(format!("The agent bridge closed the request: {reason}"))
+            }
+            // Other events belong to other methods' streams; an unrecognised
+            // one must not end the wait early.
+            _ => continue,
+        }
+    }
+}
+
 /// Recent agent tasks, newest first. Only `agent.run` records are listed: the
 /// page is the Agents page, and a plain `task.run` has no adapter to show.
 ///
@@ -1266,6 +1359,35 @@ mod tests {
             "the marker belongs in the code, not the message"
         );
         assert!(error.message.contains("1000 ms"));
+    }
+
+    #[test]
+    fn a_cancel_on_an_old_bridge_explains_how_to_replace_it() {
+        let message =
+            cancel_bridge_error(protocol::CODE_INVALID_METHOD, "Unknown method: task.cancel");
+        assert!(message.contains("older app version"), "{message}");
+        assert!(message.contains("srsd --stop"), "{message}");
+        assert!(!message.contains("invalid_method"), "{message}");
+        assert!(
+            !message.contains("Unknown method"),
+            "the wire code must not be the user-facing explanation: {message}"
+        );
+    }
+
+    #[test]
+    fn other_cancel_errors_keep_their_bridge_code() {
+        assert_eq!(
+            cancel_bridge_error(protocol::CODE_NOT_FOUND, "task missing"),
+            "task missing (not_found)"
+        );
+        assert_eq!(
+            cancel_bridge_error(protocol::CODE_TASK_NOT_RUNNING, "task is not running"),
+            "task is not running (task_not_running)"
+        );
+        assert_eq!(
+            cancel_bridge_error(protocol::CODE_TASK_NOT_RUNNING, "task_not_running: gone"),
+            "task_not_running: gone"
+        );
     }
 
     #[test]
