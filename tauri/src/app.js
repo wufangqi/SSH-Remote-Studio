@@ -13,12 +13,18 @@
 
   // ---------- tabs ----------
   function switchTab(name) {
-    // Local has a terminal and a file page; port forwards need an SSH host.
-    if (App.state.localActive && name !== 'terminal' && name !== 'files') return;
+    // Local has a terminal, a file page and the Agents page; port forwards
+    // need an SSH host.
+    if (App.state.localActive && name !== 'terminal' && name !== 'files' && name !== 'agents') return;
+    const agentsView = $('#view-agents');
+    const wasAgents = !!(agentsView && !agentsView.hidden);
     $all('.tab').forEach((tb) => tb.classList.toggle('active', tb.dataset.tab === name));
     $('#view-files').hidden = name !== 'files';
     $('#view-ports').hidden = name !== 'ports';
     $('#view-terminal').hidden = name !== 'terminal';
+    // The Agents page is optional markup: an older harness may not load it.
+    if (agentsView) agentsView.hidden = name !== 'agents';
+    if (wasAgents && name !== 'agents') callAgents('onHide');
     if (name === 'ports') App.ports.refresh();
     if (name === 'files' && App.files) {
       if (App.state.localActive && typeof App.files.ensureLocal === 'function') {
@@ -31,6 +37,18 @@
       }
     }
     if (name === 'terminal' && App.terminal) App.terminal.onShow();
+    // Polling belongs to the visible page only: onShow starts it and onHide
+    // clears the interval again.
+    if (name === 'agents') callAgents('onShow');
+  }
+  // agents.js loads before this file, but a browser test harness may not load
+  // it at all: every call is optional and must never break tab switching.
+  function callAgents(method) {
+    if (!App.agents || typeof App.agents[method] !== 'function') return;
+    try {
+      const result = App.agents[method]();
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+    } catch { /* the page must not break on an agents error */ }
   }
   // The terminal link provider needs a reliable entry point; simulating a tab
   // click would re-enter this closure from a different call stack.
@@ -436,6 +454,7 @@
     applyI18n();
     if (App.transfer && App.transfer.onLocaleChanged) App.transfer.onLocaleChanged();
     if (App.approvals && App.approvals.onLocaleChanged) App.approvals.onLocaleChanged();
+    if (App.agents && App.agents.onLocaleChanged) App.agents.onLocaleChanged();
     if (App.files && App.files.syncTargetChrome) App.files.syncTargetChrome();
     renderLangSeg();
     renderThemeButton();

@@ -1,7 +1,11 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 
+use crate::agent::cli;
+use crate::agent::client::AgentClient;
+use crate::agent::protocol::{self, Event, TaskRecord};
+use crate::agent::tasks;
 use crate::approvals::{ApprovalDecision, PendingApproval};
 use crate::commands::{
     self, AppState, DownloadDir, ExecResult, SftpContent, SftpDownload, SftpEntry, SftpMetadata,
@@ -1045,6 +1049,205 @@ pub fn approvals_decide(
     crate::approvals::decide(&data_dir, &id, allow, reason.as_deref()).map_err(approvals_error)
 }
 
+// ---------------------------------------------------------------------------
+// Agent runs and task views (M1b-5b)
+//
+// The App never opens the task repository: in a release build `srsd` is the
+// only task writer, and `JsonTaskRepository::new` closes every `running` record
+// it finds, which would turn a live `srsd` task into `interrupted`. Every write
+// goes through the bridge (`agent.run`), and the list/log views are read-only
+// functions over `<data dir>/tasks`.
+// ---------------------------------------------------------------------------
+
+/// One `agent.start` request. The shape mirrors the bridge's `agent.run`
+/// params, so a caller of the page and a caller of the CLI describe the same
+/// run. Everything but `host`/`agent`/`prompt` is optional; the bridge owns the
+/// validation (adapter names, prompt size, sandbox values).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStartInput {
+    pub host: String,
+    pub agent: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub sandbox: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub custom_command: Option<String>,
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+}
+
+/// The tail of a task log plus whether anything was cut off.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskLogView {
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Bridge failures are not local filesystem, SFTP or SSH errors, so they get
+/// their own contract code. The message is the bridge's own (already redacted)
+/// explanation: it never contains the endpoint token, credentials or the prompt
+/// text.
+fn agent_error(message: String) -> AppError {
+    AppError::new("agent", message)
+}
+
+/// `<data dir>/agent/endpoint.json`, the descriptor the bridge of *this* data
+/// directory wrote (`SRS_DATA_DIR` / startup-data included).
+fn agent_endpoint_path(app: &AppHandle) -> Result<std::path::PathBuf, AppError> {
+    Ok(agent_data_dir(app)?
+        .join(crate::agent::AGENT_DIR)
+        .join(crate::agent::ENDPOINT_FILE))
+}
+
+/// Start one agent run through the bridge and return its `running` record.
+///
+/// Returns on the first `task` event: the task is a persistent job owned by the
+/// bridge, so it keeps running (and keeps writing its log) after this viewer
+/// disconnects. In `ask` policy mode the bridge parks the request until the
+/// approval bar is answered, so this call resolves only after the human
+/// decision; a denial or precheck failure arrives as an `error` event instead.
+#[tauri::command]
+pub async fn agent_start(
+    app: AppHandle,
+    request: AgentStartInput,
+) -> Result<TaskRecord, AppError> {
+    // Refuse an oversized prompt here: the bridge's request line is capped at
+    // 64 KiB and its adapters cap the prompt at 48 KiB raw and escaped, so an
+    // over-limit prompt would otherwise fail after the approval wait (or close
+    // the line). The message carries sizes only, never prompt text.
+    validate_agent_prompt(&request.prompt)?;
+    let endpoint_path = agent_endpoint_path(&app)?;
+    let params = serde_json::json!({
+        "host": request.host,
+        "agent": request.agent,
+        "prompt": request.prompt,
+        "cwd": request.cwd,
+        "model": request.model,
+        "sandbox": request.sandbox,
+        "shell": request.shell,
+        "customCommand": request.custom_command,
+        "timeoutSec": request.timeout_sec,
+    });
+    tauri::async_runtime::spawn_blocking(move || start_bridged_agent(&endpoint_path, params))
+        .await
+        .map_err(|error| agent_error(format!("The agent run stopped unexpectedly: {error}")))?
+        .map_err(agent_error)
+}
+
+/// Refuse a prompt the bridge would reject after encoding. Mirrors the bridge's
+/// own precheck (`cli::read_prompt_file` / `agent::adapters`) so the caller gets
+/// a local `validation` error instead of a failed request line. Sizes only: the
+/// prompt text itself is never part of the message.
+fn validate_agent_prompt(prompt: &str) -> Result<(), AppError> {
+    let raw = prompt.len();
+    if raw > cli::MAX_AGENT_PROMPT_BYTES {
+        return Err(AppError::new(
+            "validation",
+            format!(
+                "The prompt is {raw} bytes; an agent prompt accepts at most {} bytes (48 KiB)",
+                cli::MAX_AGENT_PROMPT_BYTES
+            ),
+        ));
+    }
+    // The request line carries the escaped form, so quotes, backslashes and
+    // control characters can blow past the line cap even when `raw` fits.
+    let escaped = cli::json_escaped_len(prompt).unwrap_or(usize::MAX);
+    if escaped > cli::MAX_AGENT_PROMPT_ESCAPED_BYTES {
+        return Err(AppError::new(
+            "validation",
+            format!(
+                "The prompt needs {escaped} bytes once JSON-escaped; an agent prompt accepts at most {} bytes (48 KiB) after escaping",
+                cli::MAX_AGENT_PROMPT_ESCAPED_BYTES
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The blocking half of [`agent_start`]: one short-lived connection that sends
+/// `agent.run` and reads until the task record or a terminal event.
+fn start_bridged_agent(
+    endpoint_path: &std::path::Path,
+    params: serde_json::Value,
+) -> Result<TaskRecord, String> {
+    let mut client = AgentClient::connect_at(endpoint_path)?;
+    let id = client.request(protocol::METHOD_AGENT_RUN, params)?;
+    loop {
+        let envelope = client.read_for(&id)?;
+        match envelope.event {
+            Event::Task { task } => return Ok(task),
+            // `ask` mode explains itself before the wait, not an outcome.
+            Event::Notice { .. } => continue,
+            Event::Error { code, message } => {
+                // Precheck messages already name their code; the policy and
+                // validation ones only carry it in the event, so keep it
+                // visible for the renderer's error text.
+                return Err(if message.contains(&code) {
+                    message
+                } else {
+                    format!("{message} ({code})")
+                });
+            }
+            Event::Closed { reason } => {
+                return Err(format!("The agent bridge closed the request: {reason}"))
+            }
+            // stdout/stderr/exit/result belong to other methods' streams; an
+            // unrecognised event must not end the wait early.
+            _ => continue,
+        }
+    }
+}
+
+/// Recent agent tasks, newest first. Only `agent.run` records are listed: the
+/// page is the Agents page, and a plain `task.run` has no adapter to show.
+///
+/// The agent filter is applied before the sort/cap inside
+/// [`tasks::list_agent_task_records`], so newer ordinary tasks can never push
+/// agent tasks out of the answer. The scan reads every task record on disk (no
+/// index or cache); `limit` bounds the response, not the I/O, which is why the
+/// scan runs on a blocking thread instead of the IPC thread.
+#[tauri::command]
+pub async fn agent_tasks_list(
+    app: AppHandle,
+    limit: Option<usize>,
+) -> Result<Vec<TaskRecord>, AppError> {
+    let limit = limit.unwrap_or(50).clamp(1, tasks::MAX_LIST_LIMIT);
+    let root = agent_data_dir(&app)?.join(crate::agent::TASKS_DIR);
+    tauri::async_runtime::spawn_blocking(move || tasks::list_agent_task_records(&root, limit))
+        .await
+        .map_err(|error| agent_error(format!("Could not list agent tasks: {error}")))?
+        .map_err(agent_error)
+}
+
+/// The tail of one task's interleaved output log. `truncated` tells the page
+/// whether it is looking at the whole log or only its last `maxBytes` (default
+/// 64 KiB, clamped by the task module). The file read runs on a blocking
+/// thread: the page tails the log once a second while a task is selected.
+#[tauri::command]
+pub async fn agent_task_log(
+    app: AppHandle,
+    task_id: String,
+    max_bytes: Option<usize>,
+) -> Result<TaskLogView, AppError> {
+    let root = agent_data_dir(&app)?.join(crate::agent::TASKS_DIR);
+    let max_bytes = max_bytes.unwrap_or(65536);
+    tauri::async_runtime::spawn_blocking(move || {
+        tasks::read_task_log(&root, &task_id, max_bytes)
+    })
+    .await
+    .map_err(|error| agent_error(format!("Could not read the agent task log: {error}")))?
+    .map(|(text, truncated)| TaskLogView { text, truncated })
+    .map_err(agent_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,6 +1461,33 @@ mod tests {
 
         let io = approvals_error("Could not read approvals approvals/pending: denied".into());
         assert_eq!(io.code, "internal");
+    }
+
+    #[test]
+    fn agent_prompts_are_checked_raw_and_escaped_before_the_bridge() {
+        assert!(validate_agent_prompt("fix the failing test").is_ok());
+        // Landing exactly on each cap is allowed.
+        assert!(validate_agent_prompt(&"x".repeat(cli::MAX_AGENT_PROMPT_BYTES)).is_ok());
+        assert!(validate_agent_prompt(&"\"".repeat(cli::MAX_AGENT_PROMPT_ESCAPED_BYTES / 2)).is_ok());
+
+        let raw = "x".repeat(cli::MAX_AGENT_PROMPT_BYTES + 1);
+        let error = validate_agent_prompt(&raw).expect_err("an oversized prompt is refused");
+        assert_eq!(error.code, "validation");
+        assert!(error.message.contains("49153"), "{}", error.message);
+
+        // Quotes fit the raw cap but double once escaped: the bridge's request
+        // line would carry 49154 bytes, so this must be a local validation
+        // error, not a failed request.
+        let quotes = "\"".repeat(cli::MAX_AGENT_PROMPT_ESCAPED_BYTES / 2 + 1);
+        assert!(quotes.len() < cli::MAX_AGENT_PROMPT_BYTES);
+        let error = validate_agent_prompt(&quotes).expect_err("an over-escaped prompt is refused");
+        assert_eq!(error.code, "validation");
+        assert!(error.message.contains("49154"), "{}", error.message);
+        assert!(
+            !error.message.contains("\""),
+            "the message carries sizes, never prompt text: {}",
+            error.message
+        );
     }
 
     #[test]

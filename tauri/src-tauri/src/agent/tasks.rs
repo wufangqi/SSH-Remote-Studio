@@ -17,7 +17,7 @@
 //! task.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +31,14 @@ pub const STDOUT_LOG: &str = "stdout.log";
 pub const STDERR_LOG: &str = "stderr.log";
 pub const OUTPUT_LOG: &str = "output.log";
 
+/// Upper bound for [`list_task_records`]. A caller asking for "everything"
+/// still gets a bounded answer, so a large task directory cannot stall the UI.
+pub const MAX_LIST_LIMIT: usize = 200;
+/// Bounds for [`read_task_log`]: a tiny tail is useless for a log view and a
+/// multi-megabyte tail would be shipped through IPC on every refresh.
+pub const MIN_LOG_TAIL: usize = 4096;
+pub const MAX_LOG_TAIL: usize = 1024 * 1024;
+
 /// Everything the service layer knows before a command starts.
 #[derive(Debug, Clone)]
 pub struct TaskDraft {
@@ -38,6 +46,8 @@ pub struct TaskDraft {
     pub host: String,
     pub command: String,
     pub cwd: Option<String>,
+    /// `pi`/`codex`/`custom` for an `agent.run` task, `None` for `task.run`.
+    pub agent: Option<String>,
 }
 
 /// Persistence port. `JsonTaskRepository` is the M0 implementation; a future
@@ -128,6 +138,7 @@ impl TaskRepository for JsonTaskRepository {
             host: draft.host,
             command: draft.command,
             cwd: draft.cwd,
+            agent: draft.agent,
             status: "running".into(),
             exit_code: None,
             signal: None,
@@ -176,6 +187,116 @@ pub fn validate_task_id(id: &str) -> Result<(), String> {
         return Err("Task id must not be a relative path".into());
     }
     Ok(())
+}
+
+/// Read-only view of the task records below `root` (M1b-5b).
+///
+/// Deliberately not a [`JsonTaskRepository`]: the App process must never open
+/// the repository, because `JsonTaskRepository::new` closes every `running`
+/// record it finds (`close_interrupted_tasks`). In a release build `srsd` is
+/// the only task writer, so the App would otherwise mark a task that is still
+/// running under `srsd` as `interrupted`. This function only reads: no
+/// directory is created and no record is rewritten.
+///
+/// Entries that cannot be read or parsed are skipped instead of failing the
+/// list: one half-written or corrupt record must not hide the other tasks.
+/// Newest first (`started_at` descending, ties broken by id descending), capped
+/// at `limit` (clamped to `1..=`[`MAX_LIST_LIMIT`]). A missing `root` is an
+/// empty list, not an error: a fresh install has no tasks yet.
+pub fn list_task_records(root: &Path, limit: usize) -> Result<Vec<TaskRecord>, String> {
+    list_task_records_where(root, limit, |_| true)
+}
+
+/// Agent tasks only (`agent.run` records, M1b-5b).
+///
+/// The predicate runs *before* the sort and the cap, so ordinary `task.run`
+/// records cannot push an agent task out of the window no matter how many newer
+/// ordinary tasks the host has run. A caller gets at most `limit`
+/// (clamped to `1..=`[`MAX_LIST_LIMIT`]) agent records, newest first.
+pub fn list_agent_task_records(root: &Path, limit: usize) -> Result<Vec<TaskRecord>, String> {
+    list_task_records_where(root, limit, |record| record.agent.is_some())
+}
+
+/// Shared read-only scan behind [`list_task_records`] and
+/// [`list_agent_task_records`]. `limit` bounds the response, not the I/O: every
+/// task directory's `meta.json` is still read (there is no index or cache), so
+/// callers run this on a blocking thread. Records the predicate rejects are
+/// dropped before the sort and the truncation.
+fn list_task_records_where(
+    root: &Path,
+    limit: usize,
+    predicate: impl Fn(&TaskRecord) -> bool,
+) -> Result<Vec<TaskRecord>, String> {
+    let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "Could not read the task directory {}: {error}",
+                root.display()
+            ))
+        }
+    };
+    let mut records = Vec::new();
+    for entry in entries.flatten() {
+        // Only task directories hold a record; a stray `meta.json.tmp` (or any
+        // other file) at the root has no `meta.json` below it and is skipped.
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path().join(META_FILE)) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<TaskRecord>(&bytes) else {
+            continue;
+        };
+        if !predicate(&record) {
+            continue;
+        }
+        records.push(record);
+    }
+    // Newest first; the id breaks ties so two tasks started in the same
+    // millisecond keep a stable order across refreshes.
+    records.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    records.truncate(limit);
+    Ok(records)
+}
+
+/// Read the tail of one task's `output.log` (M1b-5b).
+///
+/// `max_bytes` is clamped to `MIN_LOG_TAIL..=MAX_LOG_TAIL`; the returned flag
+/// says whether the file is longer than the returned text, so the UI can say
+/// "showing the last N bytes" instead of pretending to show everything. A task
+/// log can contain arbitrary remote bytes, so invalid UTF-8 is replaced rather
+/// than refused. An unknown task is an error, not an empty log.
+pub fn read_task_log(root: &Path, id: &str, max_bytes: usize) -> Result<(String, bool), String> {
+    validate_task_id(id)?;
+    let max_bytes = max_bytes.clamp(MIN_LOG_TAIL, MAX_LOG_TAIL);
+    let path = root.join(id).join(OUTPUT_LOG);
+    let mut file = fs::File::open(&path)
+        .map_err(|error| format!("Task log not found: {id} ({error})"))?;
+    let length = file
+        .metadata()
+        .map_err(|error| format!("Could not read the task log {}: {error}", path.display()))?
+        .len();
+    let truncated = length > max_bytes as u64;
+    let offset = if truncated {
+        length - max_bytes as u64
+    } else {
+        0
+    };
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| format!("Could not read the task log {}: {error}", path.display()))?;
+    let mut tail = Vec::new();
+    file.take(max_bytes as u64)
+        .read_to_end(&mut tail)
+        .map_err(|error| format!("Could not read the task log {}: {error}", path.display()))?;
+    Ok((String::from_utf8_lossy(&tail).into_owned(), truncated))
 }
 
 /// Write through a temporary file and rename, so a reader never observes a
@@ -237,7 +358,204 @@ mod tests {
             host: "web".into(),
             command: "echo ok".into(),
             cwd: None,
+            agent: None,
         }
+    }
+
+    /// Write one task directory by hand so the tests control `started_at` and
+    /// the persisted shape instead of racing the clock.
+    fn write_task(root: &Path, id: &str, started_at: u64, agent: Option<&str>) {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).expect("task dir must be created");
+        fs::write(dir.join(OUTPUT_LOG), format!("output of {id}\n")).expect("log file");
+        let record = TaskRecord {
+            id: id.into(),
+            host_id: "conn-1".into(),
+            host: "web".into(),
+            command: "echo ok".into(),
+            cwd: None,
+            agent: agent.map(str::to_string),
+            status: "succeeded".into(),
+            exit_code: Some(0),
+            signal: None,
+            started_at,
+            finished_at: Some(started_at + 1),
+            stdout_path: dir.join(STDOUT_LOG).to_string_lossy().into_owned(),
+            stderr_path: dir.join(STDERR_LOG).to_string_lossy().into_owned(),
+            log_path: dir.join(OUTPUT_LOG).to_string_lossy().into_owned(),
+            error: None,
+        };
+        fs::write(
+            dir.join(META_FILE),
+            serde_json::to_vec(&record).expect("record must encode"),
+        )
+        .expect("meta file");
+    }
+
+    #[test]
+    fn creating_an_agent_task_records_the_agent() {
+        let root = test_dir("draft-agent");
+        let repository = JsonTaskRepository::new(&root).expect("repository must open");
+        let mut agent_draft = draft();
+        agent_draft.agent = Some("codex".into());
+        let record = repository.create(agent_draft).expect("task must be created");
+        assert_eq!(record.agent.as_deref(), Some("codex"));
+        let stored = repository.get(&record.id).expect("task must load");
+        assert_eq!(stored.agent.as_deref(), Some("codex"));
+
+        // A plain `task.run` must keep the key absent, not write a null the
+        // renderer has to special-case.
+        let plain = repository.create(draft()).expect("task must be created");
+        assert_eq!(plain.agent, None);
+        let meta = fs::read_to_string(root.join(&plain.id).join(META_FILE)).expect("meta file");
+        assert!(!meta.contains("\"agent\""), "{meta}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_records_list_newest_first_with_a_bounded_limit() {
+        let root = test_dir("list-order");
+        write_task(&root, "task-a", 100, Some("custom"));
+        write_task(&root, "task-b", 300, None);
+        write_task(&root, "task-c", 200, Some("pi"));
+        // Same start time: the id breaks the tie (descending).
+        write_task(&root, "task-d", 300, Some("codex"));
+
+        let listed = list_task_records(&root, 50).expect("list must succeed");
+        let ids: Vec<&str> = listed.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, ["task-d", "task-b", "task-c", "task-a"]);
+        assert_eq!(listed[0].agent.as_deref(), Some("codex"));
+        assert_eq!(listed[1].agent, None);
+
+        let limited = list_task_records(&root, 2).expect("list must succeed");
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].id, "task-d");
+        // The limit is clamped instead of trusted: 0 still returns one record.
+        assert_eq!(list_task_records(&root, 0).expect("list").len(), 1);
+
+        // Listing never opens the repository, so a `running` task stays
+        // running: `srsd` may still be writing to it.
+        write_task(&root, "task-e", 50, Some("pi"));
+        let meta = root.join("task-e").join(META_FILE);
+        let mut running: TaskRecord =
+            serde_json::from_slice(&fs::read(&meta).expect("meta")).expect("record");
+        running.status = "running".into();
+        fs::write(&meta, serde_json::to_vec(&running).expect("record")).expect("meta");
+        let listed = list_task_records(&root, 50).expect("list must succeed");
+        let resumed = listed
+            .iter()
+            .find(|record| record.id == "task-e")
+            .expect("task-e must be listed");
+        assert_eq!(resumed.status, "running");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_tasks_survive_a_window_of_newer_ordinary_tasks() {
+        let root = test_dir("list-agent-filter");
+        write_task(&root, "task-agent-old", 10, Some("pi"));
+        write_task(&root, "task-agent-new", 20, Some("codex"));
+        // 200 newer plain `task.run` records: a filter after the cap would hide
+        // both agent tasks completely.
+        for index in 0..200 {
+            write_task(
+                &root,
+                &format!("task-plain-{index:03}"),
+                1000 + index,
+                None,
+            );
+        }
+
+        let agents = list_agent_task_records(&root, 50).expect("agent list must succeed");
+        let ids: Vec<&str> = agents.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, ["task-agent-new", "task-agent-old"]);
+        assert_eq!(agents[0].agent.as_deref(), Some("codex"));
+
+        // The limit counts agent records, not scanned directories, and clamps
+        // like the plain list.
+        let one = list_agent_task_records(&root, 1).expect("agent list must succeed");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].id, "task-agent-new");
+        assert_eq!(list_agent_task_records(&root, 0).expect("agent list").len(), 1);
+
+        // The plain list is unchanged: the 200 newest records, all ordinary.
+        let all = list_task_records(&root, MAX_LIST_LIMIT).expect("list must succeed");
+        assert_eq!(all.len(), MAX_LIST_LIMIT);
+        assert!(all.iter().all(|record| record.agent.is_none()));
+        assert_eq!(all[0].id, "task-plain-199");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_records_are_skipped_and_a_missing_root_is_empty() {
+        let root = test_dir("list-corrupt");
+        write_task(&root, "task-ok", 10, Some("custom"));
+        fs::create_dir_all(root.join("task-broken")).expect("task dir");
+        fs::write(root.join("task-broken").join(META_FILE), b"{ not json").expect("broken meta");
+        fs::create_dir_all(root.join("task-empty")).expect("task dir");
+        // A half-written temp file at the root is not a task directory.
+        fs::write(root.join("meta.json.tmp"), b"{}").expect("stray file");
+
+        let listed = list_task_records(&root, 50).expect("list must succeed");
+        let ids: Vec<&str> = listed.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, ["task-ok"]);
+
+        let missing = test_dir("list-missing");
+        let listed = list_task_records(&missing, 50).expect("a missing root is an empty list");
+        assert!(listed.is_empty());
+        assert!(
+            !missing.exists(),
+            "listing must not create the task directory"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_tails_are_bounded_and_report_truncation() {
+        let root = test_dir("log-tail");
+        let dir = root.join("task-log");
+        fs::create_dir_all(&dir).expect("task dir");
+        let body = format!("{}TAIL", "x".repeat(MAX_LOG_TAIL + 10));
+        fs::write(dir.join(OUTPUT_LOG), body).expect("log file");
+
+        let (text, truncated) =
+            read_task_log(&root, "task-log", MAX_LOG_TAIL * 4).expect("log must read");
+        assert!(truncated, "a log past 1 MiB must be reported as truncated");
+        assert_eq!(
+            text.len(),
+            MAX_LOG_TAIL,
+            "the requested tail is clamped to MAX_LOG_TAIL"
+        );
+        assert!(text.ends_with("TAIL"), "{}", &text[text.len() - 8..]);
+
+        fs::write(dir.join(OUTPUT_LOG), "short log\n").expect("log file");
+        let (text, truncated) = read_task_log(&root, "task-log", 1).expect("log must read");
+        assert!(!truncated);
+        assert_eq!(text, "short log\n");
+
+        // Remote output is arbitrary bytes; invalid UTF-8 is replaced, not an
+        // error that hides the whole log.
+        fs::write(dir.join(OUTPUT_LOG), [0xff, 0xfe, b'o', b'k']).expect("log file");
+        let (text, truncated) = read_task_log(&root, "task-log", MIN_LOG_TAIL).expect("log");
+        assert!(!truncated);
+        assert!(text.ends_with("ok"), "{text}");
+        assert!(text.contains('\u{fffd}'), "{text}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_reads_reject_a_bad_id_and_report_a_missing_file() {
+        let root = test_dir("log-errors");
+        fs::create_dir_all(&root).expect("root");
+        for id in ["", "..", "../escape", "a/b", "a\\b", ".hidden"] {
+            assert!(
+                read_task_log(&root, id, MIN_LOG_TAIL).is_err(),
+                "{id} must be refused as a task id"
+            );
+        }
+        let error = read_task_log(&root, "task-404", MIN_LOG_TAIL).expect_err("missing log");
+        assert!(error.contains("not found"), "{error}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

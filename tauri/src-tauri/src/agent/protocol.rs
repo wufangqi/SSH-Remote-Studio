@@ -226,6 +226,11 @@ pub struct TaskRecord {
     pub command: String,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Which agent produced the task: `pi`, `codex` or `custom`. `None` is a
+    /// plain `task.run` (and every record written before M1b-5b), so the Agents
+    /// page can tell agent tasks from ordinary ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub status: String,
     #[serde(default)]
     pub exit_code: Option<i32>,
@@ -366,6 +371,7 @@ mod tests {
             host: "web".into(),
             command: "echo ok".into(),
             cwd: None,
+            agent: Some("custom".into()),
             status: "succeeded".into(),
             exit_code: Some(0),
             signal: None,
@@ -379,5 +385,29 @@ mod tests {
         let text = serde_json::to_string(&record).expect("record must serialize");
         let parsed: TaskRecord = serde_json::from_str(&text).expect("record must parse");
         assert_eq!(parsed, record);
+        assert_eq!(parsed.agent.as_deref(), Some("custom"));
+    }
+
+    /// Records written by an older build (or by `task.run`) have no `agent`
+    /// key. They must keep parsing, and a `None` agent must not be written out
+    /// as a null the renderer has to special-case.
+    #[test]
+    fn a_record_without_agent_is_an_ordinary_task() {
+        let legacy = r#"{
+            "id": "task-1",
+            "hostId": "conn-1",
+            "host": "web",
+            "command": "echo ok",
+            "status": "succeeded",
+            "startedAt": 1,
+            "stdoutPath": "a",
+            "stderrPath": "b",
+            "logPath": "c"
+        }"#;
+        let parsed: TaskRecord = serde_json::from_str(legacy).expect("legacy record must parse");
+        assert_eq!(parsed.agent, None);
+
+        let text = serde_json::to_string(&parsed).expect("record must serialize");
+        assert!(!text.contains("\"agent\""), "{text}");
     }
 }
