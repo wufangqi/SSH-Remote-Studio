@@ -11,10 +11,13 @@
 //! never touches keyring entries or `config.json`.
 //!
 //! Exit codes: the remote command's exit status for `ssh exec` / `task run` /
-//! `agent run` (124 when the bridge timed the command out); `task run` and
-//! `agent run` also exit 130 when an explicit `task cancel` stopped the task.
-//! 0 is success, 1 is a bridge or usage error. `run` returns `Err` for those
-//! failures; the wrapper prints `srs: <message>` to stderr.
+//! `task retry` / `agent run` (124 when the bridge timed the command out);
+//! `task run`, `task retry` and `agent run` also exit 130 when an explicit
+//! `task cancel` stopped the task. `task logs --follow` reports the same status
+//! once the followed task ends, while `task logs` without `--follow` is a
+//! snapshot and exits 0. 0 is success, 1 is a bridge or usage error. `run`
+//! returns `Err` for those failures; the wrapper prints `srs: <message>` to
+//! stderr.
 
 use std::io::Write;
 
@@ -59,8 +62,9 @@ Usage:
   srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>]
   srs agent run --host <id|name> --agent pi|codex|custom --prompt-file <file> [--cwd <dir>] [--model <model>] [--sandbox read-only|workspace-write] [--shell posix|cmd|powershell] [--timeout <seconds>] [--custom-command <cmd>] [--json]
   srs task status <task-id> [--json]
-  srs task logs <task-id>
+  srs task logs <task-id> [--follow]
   srs task cancel <task-id> [--json]
+  srs task retry <task-id>
   srs approvals list [--json]
   srs approvals approve <id> [--by <label>]
   srs approvals deny <id> [--reason <text>] [--by <label>]
@@ -97,6 +101,11 @@ Options:
   --json                Print the raw JSON result instead of a table. For
                         `agent run` it replaces the streamed output with the
                         final task record.
+  --follow              `task logs` keeps streaming: the existing log first,
+                        then everything the running task appends, until the
+                        task ends. The exit status is then the task's own
+                        (124 timeout, 130 cancelled). Without it the log is a
+                        one-shot snapshot that exits 0.
   --by <label>          Self-declared label recorded as the decision maker in
                         the decision file (default cli). It is not verified.
   --reason <text>       Why a pending request is denied (at most 4096 bytes).
@@ -111,13 +120,15 @@ Environment:
 Policy:
   The host app reads agent-policy.json from its data directory (next to
   config.json) on every request. mode \"read-only\" refuses ssh exec, net open,
-  task run and agent run (and task cancel) while hosts list, task status, task
-  logs and ping stay available; mode \"ask\" runs the same host/command/network
-  rules and then parks an allowed write request in agent/approvals/pending/
-  until a human answers it (approvalTimeoutSec, default 300, then
-  approval_timeout).
+  task run, task retry and agent run (and task cancel) while hosts list, task
+  status, task logs and ping stay available; mode \"ask\" runs the same
+  host/command/network rules and then parks an allowed write request in
+  agent/approvals/pending/ until a human answers it (approvalTimeoutSec,
+  default 300, then approval_timeout).
   task cancel is never parked, even in ask mode: stopping a runaway task must
-  not wait for a person, though its host rules still apply. `srs approvals`
+  not wait for a person, though its host rules still apply. A retry is a new
+  run of the recorded command, so it is gated and parked like `task run`, and
+  a mode \"read-only\" policy refuses it. `srs approvals`
   reads and answers that queue without a running bridge; the app UI shows the
   same files. An approval is a guard against mistakes and an audit trail, not a
   security sandbox: the queue is plain files the local user can write, and the
@@ -187,8 +198,9 @@ network.maxTtlSec, which may also refuse a TTL above its maximum).
 const TASK_HELP: &str = "\
 srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>]
 srs task status <task-id> [--json]
-srs task logs <task-id>
+srs task logs <task-id> [--follow]
 srs task cancel <task-id> [--json]
+srs task retry <task-id>
 
 `task run` persists the record and its logs in the app data directory, prints
 `task: <id>` on stderr and streams the output. It is a persistent task: if srs
@@ -196,6 +208,24 @@ exits (or is killed), the command keeps running and keeps writing its log, and
 `task status`/`task logs` still reach it. Output is budgeted (64 MiB, shared by
 the log files); past that the command is stopped and the task is recorded with
 status error.
+
+`task logs` prints the log written so far. It is a snapshot: the command exits 0
+whether the task succeeded or failed, so use `task status` for the record.
+`--follow` keeps the stream open instead: the existing log first, then what the
+still-running task appends, until the task ends, and the exit status is then the
+task's own (124 when the bridge timed it out, 130 when `task cancel` stopped
+it).
+
+`task retry` runs the recorded command again as a new task: a fresh id, a fresh
+log, and `retryOf` pointing at the original record, which is left untouched. It
+prints `task: <id>` on stderr and streams the new output like `task run`, and its
+exit status is the new run's (130 cancelled, 124 timed out) with the same rules.
+Only a finished task that did not succeed can be retried (failed, cancelled,
+timeout, error, interrupted); a running or succeeded one answers
+task_not_retryable, and so does an agent task, because an agent prompt is never
+persisted and the retry would have none. A retry is gated by the policy exactly
+like `task run`: the recorded host must still exist and pass the host/command
+rules, and mode \"ask\" parks it for approval again.
 
 `task cancel` asks the bridge to stop a task that is still running in that
 process; it answers `cancel_requested` at once and prints the id and status
@@ -206,8 +236,9 @@ closes its SSH channel, its record normally ends as `cancelled` with no exit
 code, and the log written so far is kept. Only a running task can be stopped: a
 task that already finished, or a `running` record left by a bridge that is gone,
 answers task_not_running, and an unknown id answers not_found. Stopping is best
-effort by closing the channel; a local `task run` or `agent run` viewer exits
-130 once it sees the cancelled end.
+effort by closing the channel; a local `task run`, `task retry`,
+`task logs --follow` or `agent run` viewer exits 130 once it sees the
+cancelled end.
 
 `--command` is one argument, handed to the remote shell verbatim.
 
@@ -388,7 +419,9 @@ fn hosts(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
         return Err("usage: srs hosts list [--json]".into());
     };
     if sub != "list" {
-        return Err(format!("unknown command `hosts {sub}`; expected `hosts list`"));
+        return Err(format!(
+            "unknown command `hosts {sub}`; expected `hosts list`"
+        ));
     }
     let flags = parse_flags(&args[1..], &[], &["json"])?;
     let mut client = AgentClient::connect()?;
@@ -435,7 +468,9 @@ fn ssh(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, 
     };
     match sub.as_str() {
         "exec" => ssh_exec(&args[1..], out, err),
-        other => Err(format!("unknown command `ssh {other}`; expected `ssh exec`")),
+        other => Err(format!(
+            "unknown command `ssh {other}`; expected `ssh exec`"
+        )),
     }
 }
 
@@ -491,7 +526,10 @@ fn ssh_exec(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
                 cancelled: _,
             } => {
                 if let Some(signal) = signal {
-                    emit_line(err, &format!("srs: remote command terminated by signal {signal}"))?;
+                    emit_line(
+                        err,
+                        &format!("srs: remote command terminated by signal {signal}"),
+                    )?;
                 }
                 if timed_out {
                     emit_line(err, "srs: command timed out")?;
@@ -510,7 +548,9 @@ fn net(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, 
     };
     match sub.as_str() {
         "open" => net_open(&args[1..], out, err),
-        other => Err(format!("unknown command `net {other}`; expected `net open`")),
+        other => Err(format!(
+            "unknown command `net {other}`; expected `net open`"
+        )),
     }
 }
 
@@ -558,15 +598,16 @@ fn net_open(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
 
 fn task(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
     let Some(sub) = args.first() else {
-        return Err("usage: srs task run|status|logs|cancel ...".into());
+        return Err("usage: srs task run|status|logs|cancel|retry ...".into());
     };
     match sub.as_str() {
         "run" => task_run(&args[1..], out, err),
         "status" => task_status(&args[1..], out),
-        "logs" => task_logs(&args[1..], out),
+        "logs" => task_logs(&args[1..], out, err),
         "cancel" => task_cancel(&args[1..], out),
+        "retry" => task_retry(&args[1..], out, err),
         other => Err(format!(
-            "unknown command `task {other}`; expected `task run`, `task status`, `task logs` or `task cancel`"
+            "unknown command `task {other}`; expected `task run`, `task status`, `task logs`, `task cancel` or `task retry`"
         )),
     }
 }
@@ -579,8 +620,7 @@ fn task_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
     let flags = parse_flags(args, &["host", "command", "cwd", "shell", "timeout"], &[])?;
     if !flags.rest.is_empty() {
         return Err(
-            "unexpected positional arguments; pass the whole command via --command \"...\""
-                .into(),
+            "unexpected positional arguments; pass the whole command via --command \"...\"".into(),
         );
     }
     let host = flags.required("host")?.to_string();
@@ -596,9 +636,44 @@ fn task_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
         protocol::METHOD_TASK_RUN,
         json!({ "host": host, "command": command, "cwd": cwd, "shell": shell, "timeoutSec": timeout }),
     )?;
+    stream_task(&mut client, &id, out, err)
+}
+
+/// Runs the recorded command of one finished task again (M1b-7). The bridge
+/// creates a new record with a fresh id and `retryOf` pointing at the original,
+/// so the whole answer is the same streamed shape `task run` has.
+fn task_retry(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
+    if wants_help(args) {
+        emit(out, TASK_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    let flags = parse_flags(args, &[], &[])?;
+    if flags.rest.len() > 1 {
+        return Err("usage: srs task retry <task-id>".into());
+    }
+    let task_id = flags
+        .rest
+        .first()
+        .ok_or_else(|| "usage: srs task retry <task-id>".to_string())?
+        .clone();
+    let mut client = AgentClient::connect()?;
+    let id = client.request(protocol::METHOD_TASK_RETRY, json!({ "id": task_id }))?;
+    stream_task(&mut client, &id, out, err)
+}
+
+/// The streamed body `task run` and `task retry` share: the new task's id once
+/// on stderr, then its output verbatim, then the exit mapping every task viewer
+/// uses (130 for an explicit `task cancel`, 124 for a bridge timeout, else the
+/// remote exit status).
+fn stream_task(
+    client: &mut AgentClient,
+    id: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8, String> {
     let mut announced = false;
     loop {
-        let envelope = client.read_for(&id)?;
+        let envelope = client.read_for(id)?;
         match envelope.event {
             Event::Task { task } => {
                 if !announced {
@@ -622,7 +697,10 @@ fn task_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
                     return Ok(EXIT_CANCELLED);
                 }
                 if let Some(signal) = signal {
-                    emit_line(err, &format!("srs: remote command terminated by signal {signal}"))?;
+                    emit_line(
+                        err,
+                        &format!("srs: remote command terminated by signal {signal}"),
+                    )?;
                 }
                 if timed_out {
                     emit_line(err, "srs: command timed out")?;
@@ -684,24 +762,66 @@ fn task_status(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
     }
 }
 
-fn task_logs(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
+/// Print a task's log. Without `--follow` this is the one-shot snapshot every
+/// caller has always got: the request carries only the id and the command exits
+/// 0 whether the task succeeded or failed. `--follow` keeps the stream open
+/// until the task ends and then reports the task's own status, so the exit code
+/// rules are `task run`'s (130 cancelled, 124 timed out).
+fn task_logs(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
     if wants_help(args) {
         emit(out, TASK_HELP.as_bytes())?;
         return Ok(0);
     }
-    let flags = parse_flags(args, &[], &[])?;
+    let flags = parse_flags(args, &[], &["follow"])?;
+    if flags.rest.len() > 1 {
+        return Err("usage: srs task logs <task-id> [--follow]".into());
+    }
     let task_id = flags
         .rest
         .first()
-        .ok_or_else(|| "usage: srs task logs <task-id>".to_string())?
+        .ok_or_else(|| "usage: srs task logs <task-id> [--follow]".to_string())?
         .clone();
+    let follow = flags.switch("follow");
     let mut client = AgentClient::connect()?;
-    let id = client.request(protocol::METHOD_TASK_LOGS, json!({ "id": task_id }))?;
+    // An omitted `follow` stays omitted: the bridge answers the snapshot it
+    // always has, so `srs-mcp` and older readers keep their one-shot contract.
+    let params = if follow {
+        json!({ "id": task_id, "follow": true })
+    } else {
+        json!({ "id": task_id })
+    };
+    let id = client.request(protocol::METHOD_TASK_LOGS, params)?;
     loop {
         let envelope = client.read_for(&id)?;
         match envelope.event {
             Event::Stdout { data } => write_stream(out, &data)?,
-            Event::Exit { .. } => return Ok(0),
+            Event::Exit {
+                code,
+                signal,
+                timed_out,
+                cancelled,
+            } => {
+                if !follow {
+                    // The snapshot has no stream to follow and has always
+                    // answered 0; `task status` is where the record is read.
+                    return Ok(0);
+                }
+                if cancelled {
+                    emit_line(err, "srs: task cancelled")?;
+                    return Ok(EXIT_CANCELLED);
+                }
+                if let Some(signal) = signal {
+                    emit_line(
+                        err,
+                        &format!("srs: remote command terminated by signal {signal}"),
+                    )?;
+                }
+                if timed_out {
+                    emit_line(err, "srs: command timed out")?;
+                }
+                return Ok(exit_code_of(code, timed_out));
+            }
+            Event::Notice { message } => emit_line(err, &format!("srs: {message}"))?,
             Event::Error { code, message } => return Err(format!("{message} ({code})")),
             _ => {}
         }
@@ -791,8 +911,7 @@ fn agent_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Resul
     )?;
     if !flags.rest.is_empty() {
         return Err(
-            "unexpected positional arguments; pass the prompt through --prompt-file <path>"
-                .into(),
+            "unexpected positional arguments; pass the prompt through --prompt-file <path>".into(),
         );
     }
     let host = flags.required("host")?.to_string();
@@ -891,8 +1010,9 @@ fn stream_agent_run(
                     })?;
                     emit_line(
                         out,
-                        &serde_json::to_string_pretty(&record)
-                            .map_err(|error| format!("could not encode the task record: {error}"))?,
+                        &serde_json::to_string_pretty(&record).map_err(|error| {
+                            format!("could not encode the task record: {error}")
+                        })?,
                     )?;
                 }
                 // A cancelled task wins over a missing status and over a timeout
@@ -902,7 +1022,10 @@ fn stream_agent_run(
                     return Ok(EXIT_CANCELLED);
                 }
                 if let Some(signal) = signal {
-                    emit_line(err, &format!("srs: remote command terminated by signal {signal}"))?;
+                    emit_line(
+                        err,
+                        &format!("srs: remote command terminated by signal {signal}"),
+                    )?;
                 }
                 if timed_out {
                     emit_line(err, "srs: command timed out")?;
@@ -1008,7 +1131,11 @@ fn approvals_list(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
     emit_line(out, "ID\tMETHOD\tHOST\tREQUEST\tCWD\tTTL\tCREATED")?;
     for item in &pending {
         let host = clean(item.host.trim());
-        let host = if host.is_empty() { "-".to_string() } else { host };
+        let host = if host.is_empty() {
+            "-".to_string()
+        } else {
+            host
+        };
         let cwd = item
             .cwd
             .as_deref()
@@ -1211,7 +1338,11 @@ fn summarise(text: &str) -> String {
     let mut width = 0usize;
     let mut last_was_space = false;
     for character in text.chars() {
-        let character = if character.is_whitespace() { ' ' } else { character };
+        let character = if character.is_whitespace() {
+            ' '
+        } else {
+            character
+        };
         if character == ' ' {
             if last_was_space || summary.is_empty() {
                 continue;
@@ -1520,7 +1651,10 @@ mod tests {
     #[test]
     fn command_summaries_stay_on_one_bounded_line() {
         assert_eq!(summarise("  echo   ok  "), "echo ok");
-        assert_eq!(summarise("line one\nline two\tthree"), "line one line two three");
+        assert_eq!(
+            summarise("line one\nline two\tthree"),
+            "line one line two three"
+        );
         assert_eq!(summarise("   "), "-");
         let long = "x".repeat(200);
         let summary = summarise(&long);
@@ -1610,7 +1744,10 @@ mod tests {
         let summary = request_summary(&item);
         assert!(summary.contains("Fix the failing parser"), "{summary}");
         assert!(summary.contains("cmd: my-agent --print"), "{summary}");
-        assert!(summary.contains("Remote agent `custom` on Prod"), "{summary}");
+        assert!(
+            summary.contains("Remote agent `custom` on Prod"),
+            "{summary}"
+        );
     }
 
     #[test]
@@ -1719,7 +1856,13 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let error = run(
-            &args(&["approvals", "deny", "apr-1-1", "--reason", at_budget.as_str()]),
+            &args(&[
+                "approvals",
+                "deny",
+                "apr-1-1",
+                "--reason",
+                at_budget.as_str(),
+            ]),
             &mut out,
             &mut err,
         )
@@ -1781,10 +1924,7 @@ mod tests {
         use std::io::{BufRead as _, Write as _};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener must bind");
-        let address = listener
-            .local_addr()
-            .expect("loopback address")
-            .to_string();
+        let address = listener.local_addr().expect("loopback address").to_string();
         let handle = std::thread::spawn(move || {
             let mut requests = Vec::new();
             for script in scripts {
@@ -1879,7 +2019,12 @@ mod tests {
         let usage = String::from_utf8(out).expect("usage must be UTF-8");
         let flat = usage.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(usage.contains("srs agent run"), "{usage}");
-        assert!(flat.contains("task run and agent run"), "{usage}");
+        // The read-only refusal lists every command it stops, `task retry`
+        // included: a retry re-runs a command, so it is a write like `task run`.
+        assert!(
+            flat.contains("refuses ssh exec, net open, task run, task retry and agent run"),
+            "{usage}"
+        );
         assert!(flat.contains("srs_agent_run"), "{usage}");
     }
 
@@ -1912,14 +2057,7 @@ mod tests {
                 "--agent must be pi, codex or custom, got `claude`",
             ),
             (
-                vec![
-                    "agent",
-                    "run",
-                    "--host",
-                    "web",
-                    "--agent",
-                    "pi",
-                ],
+                vec!["agent", "run", "--host", "web", "--agent", "pi"],
                 "--prompt-file is required",
             ),
             (
@@ -2041,8 +2179,8 @@ mod tests {
         let mut err = Vec::new();
         let error = run(&args(&["agent"]), &mut out, &mut err).expect_err("subcommand required");
         assert!(error.contains("agent run"), "{error}");
-        let error = run(&args(&["agent", "spawn"]), &mut out, &mut err)
-            .expect_err("unknown subcommand");
+        let error =
+            run(&args(&["agent", "spawn"]), &mut out, &mut err).expect_err("unknown subcommand");
         assert!(error.contains("agent spawn"), "{error}");
     }
 
@@ -2094,18 +2232,18 @@ mod tests {
                 "\"".repeat(32700).into_bytes(),
                 "once JSON-escaped",
             ),
-            (
-                "not-utf8",
-                vec![0xff, 0xfe, 0x00],
-                "is not valid UTF-8",
-            ),
+            ("not-utf8", vec![0xff, 0xfe, 0x00], "is not valid UTF-8"),
         ] {
             let path = dir.join(format!("{name}.md"));
             fs::write(&path, contents).expect("prompt file");
             let (result, out) = agent_run(&path, false);
             let error = result.expect_err("an unusable prompt must be refused");
             assert!(error.contains(needle), "{name}: {error}");
-            assert!(out.is_empty(), "{name}: {:?}", String::from_utf8_lossy(&out));
+            assert!(
+                out.is_empty(),
+                "{name}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
         }
 
         // A missing file names the option so the typo is visible.
@@ -2486,5 +2624,288 @@ mod tests {
         assert!(usage.contains("srs task cancel <task-id>"), "{usage}");
         assert!(flat.contains("and task cancel"), "{usage}");
         assert!(flat.contains("task cancel is never parked"), "{usage}");
+    }
+
+    // --------------------------------- task retry / followed logs (M1b-7)
+
+    /// A retry is a new run of the recorded command, so it streams exactly like
+    /// `task run`: the fresh id once on stderr, stdout/stderr verbatim, and the
+    /// same exit mapping (130 cancelled, 124 timed out, else the remote status).
+    /// The request names the original task and nothing else.
+    #[test]
+    fn task_retry_sends_the_task_id_and_streams_the_new_run() {
+        let _env = env_guard();
+        let mut new_task = agent_task("running", None);
+        new_task["id"] = json!("task-9");
+        let (address, server) = fake_bridge(vec![
+            // A failed retry keeps the remote status and both output streams.
+            vec![
+                json!({ "event": "task", "task": new_task.clone() }),
+                json!({ "event": "stdout", "data": encoded("retried\n") }),
+                json!({ "event": "stderr", "data": encoded("warn\n") }),
+                json!({ "event": "task", "task": agent_task("failed", Some(3)) }),
+                json!({ "event": "exit", "code": 3, "signal": null, "timedOut": false, "cancelled": false }),
+            ],
+            vec![
+                json!({ "event": "task", "task": new_task.clone() }),
+                json!({ "event": "exit", "code": 0, "signal": null, "timedOut": false, "cancelled": true }),
+            ],
+            vec![
+                json!({ "event": "task", "task": new_task.clone() }),
+                json!({ "event": "exit", "code": null, "signal": null, "timedOut": true, "cancelled": false }),
+            ],
+            // A record that may not be retried answers its own code.
+            vec![json!({
+                "event": "error",
+                "code": protocol::CODE_TASK_NOT_RETRYABLE,
+                "message": "Task task-7 is still running, so it cannot be retried; only a finished task can be re-run",
+            })],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["task", "retry", "task-7"]), &mut out, &mut err)
+            .expect("a retried task still answers");
+        assert_eq!(code, 3, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8_lossy(&out), "retried\n");
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        // The *new* id is the one a caller can follow, not the retried record.
+        assert!(stderr.contains("task: task-9"), "{stderr}");
+        assert!(stderr.contains("warn"), "{stderr}");
+
+        // A cancel wins over any status and the timeout marker.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["task", "retry", "task-7"]), &mut out, &mut err)
+            .expect("a cancelled retry still answers");
+        assert_eq!(code, EXIT_CANCELLED);
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        assert!(stderr.contains("srs: task cancelled"), "{stderr}");
+        assert!(!stderr.contains("timed out"), "{stderr}");
+
+        // A bridge timeout is 124, whether or not a status came with it.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["task", "retry", "task-7"]), &mut out, &mut err)
+            .expect("a timed out retry still answers");
+        assert_eq!(code, 124);
+        assert!(String::from_utf8_lossy(&err).contains("timed out"));
+
+        // A refused retry is a bridge error naming its code and message.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["task", "retry", "task-7"]), &mut out, &mut err)
+            .expect_err("a refused retry must be an error");
+        assert!(error.contains("task_not_retryable"), "{error}");
+        assert!(error.contains("is still running"), "{error}");
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        for request in &requests {
+            assert_eq!(request["method"], protocol::METHOD_TASK_RETRY);
+            // The retry carries only the id: the bridge reads the command, cwd,
+            // shell and timeout from the record it is re-running.
+            assert_eq!(request["params"], json!({ "id": "task-7" }));
+        }
+    }
+
+    /// `task logs` without `--follow` stays the one-shot snapshot every caller
+    /// has always got (only the id on the wire, always exit 0); `--follow` asks
+    /// for the streamed form and reports the task's own end.
+    #[test]
+    fn task_logs_is_a_snapshot_and_follow_reports_the_task_end() {
+        let _env = env_guard();
+        let (address, server) = fake_bridge(vec![
+            // A snapshot of a *failed* task still exits 0; `task status` is
+            // where the record is read.
+            vec![
+                json!({ "event": "stdout", "data": encoded("old line\n") }),
+                json!({ "event": "exit", "code": 7, "signal": null, "timedOut": false, "cancelled": false }),
+            ],
+            // --follow: the existing log, then what the task appends, then its
+            // own exit status.
+            vec![
+                json!({ "event": "stdout", "data": encoded("first\n") }),
+                json!({ "event": "stdout", "data": encoded("more\n") }),
+                json!({ "event": "task", "task": agent_task("failed", Some(5)) }),
+                json!({ "event": "exit", "code": 5, "signal": null, "timedOut": false, "cancelled": false }),
+            ],
+            // A followed task that was cancelled exits 130 and says so.
+            vec![
+                json!({ "event": "exit", "code": 0, "signal": null, "timedOut": false, "cancelled": true }),
+            ],
+            // A followed task the bridge timed out exits 124.
+            vec![
+                json!({ "event": "exit", "code": null, "signal": null, "timedOut": true, "cancelled": false }),
+            ],
+            // An unknown id is a bridge error, followed or not.
+            vec![json!({
+                "event": "error",
+                "code": protocol::CODE_NOT_FOUND,
+                "message": "Task task-7 was not found",
+            })],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["task", "logs", "task-7"]), &mut out, &mut err)
+            .expect("a snapshot must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8_lossy(&out), "old line\n");
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&["task", "logs", "task-7", "--follow"]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a followed log must succeed");
+        assert_eq!(code, 5, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8_lossy(&out), "first\nmore\n");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&["task", "logs", "task-7", "--follow"]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a cancelled follow still answers");
+        assert_eq!(code, EXIT_CANCELLED);
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        assert!(stderr.contains("srs: task cancelled"), "{stderr}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&["task", "logs", "task-7", "--follow"]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a timed out follow still answers");
+        assert_eq!(code, 124);
+        assert!(String::from_utf8_lossy(&err).contains("timed out"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(
+            &args(&["task", "logs", "task-7", "--follow"]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("an unknown task must be an error");
+        assert!(error.contains("not_found"), "{error}");
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        for request in &requests {
+            assert_eq!(request["method"], protocol::METHOD_TASK_LOGS);
+        }
+        // The default request is the historical one: no `follow` key at all, so
+        // a bridge that predates it answers the same snapshot.
+        assert_eq!(requests[0]["params"], json!({ "id": "task-7" }));
+        assert!(
+            requests[0]["params"].get("follow").is_none(),
+            "{}",
+            requests[0]
+        );
+        for request in &requests[1..] {
+            assert_eq!(request["params"], json!({ "id": "task-7", "follow": true }));
+        }
+    }
+
+    /// Both new spellings are in the help the CLI already points at, and a
+    /// mistyped argument is refused before anything reaches the bridge.
+    #[test]
+    fn task_retry_and_following_logs_are_documented_and_validated() {
+        let _env = env_guard();
+        for argv in [
+            vec!["task", "retry", "--help"],
+            vec!["task", "logs", "--help"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(&args(&argv), &mut out, &mut err).expect("help must be reachable");
+            assert_eq!(code, 0);
+            let help = String::from_utf8(out).expect("help output must be UTF-8");
+            let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(help.contains("srs task retry <task-id>"), "{help}");
+            assert!(
+                help.contains("srs task logs <task-id> [--follow]"),
+                "{help}"
+            );
+            assert!(flat.contains("retryOf"), "{help}");
+            assert!(flat.contains("task_not_retryable"), "{help}");
+            assert!(flat.contains("`--follow` keeps the stream open"), "{help}");
+        }
+
+        // `srs --help` lists both, with the exit status --follow reports.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(&args(&["--help"]), &mut out, &mut err).expect("usage");
+        let usage = String::from_utf8(out).expect("usage must be UTF-8");
+        let flat = usage.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(usage.contains("srs task retry <task-id>"), "{usage}");
+        assert!(
+            usage.contains("srs task logs <task-id> [--follow]"),
+            "{usage}"
+        );
+        assert!(flat.contains("--follow"), "{usage}");
+
+        // A retry takes no host/command (they come from the record) and exactly
+        // one task id; an unknown option is still a local error.
+        for (argv, needle) in [
+            (vec!["task", "retry"], "usage: srs task retry <task-id>"),
+            (
+                vec!["task", "retry", "task-7", "task-8"],
+                "usage: srs task retry <task-id>",
+            ),
+            (
+                vec!["task", "retry", "task-7", "--host", "web"],
+                "unknown option --host",
+            ),
+            (
+                vec!["task", "retry", "task-7", "--command", "ls"],
+                "unknown option --command",
+            ),
+            (
+                vec!["task", "logs"],
+                "usage: srs task logs <task-id> [--follow]",
+            ),
+            (
+                vec!["task", "logs", "task-7", "task-8"],
+                "usage: srs task logs <task-id> [--follow]",
+            ),
+            (
+                vec!["task", "logs", "task-7", "--verbose"],
+                "unknown option --verbose",
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let error = run(&args(&argv), &mut out, &mut err).expect_err("a usage error");
+            assert!(error.contains(needle), "{argv:?}: {error}");
+            assert!(
+                out.is_empty(),
+                "{argv:?}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+
+        // The group's own errors name retry as one of the subcommands.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["task"]), &mut out, &mut err).expect_err("usage error");
+        assert!(error.contains("run|status|logs|cancel|retry"), "{error}");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["task", "again"]), &mut out, &mut err).expect_err("usage error");
+        assert!(error.contains("`task retry`"), "{error}");
     }
 }

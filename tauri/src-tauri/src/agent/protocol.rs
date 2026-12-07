@@ -34,6 +34,10 @@ pub const METHOD_TASK_LOGS: &str = "task.logs";
 /// at once with `{id, status: "cancel_requested"}`; the task itself ends its
 /// SSH channel and closes its record as `cancelled`.
 pub const METHOD_TASK_CANCEL: &str = "task.cancel";
+/// Re-run one finished ordinary task from its own record (M1b-7). Streams the
+/// same `task`/stdout/stderr/exit events as `task.run`; the new record carries
+/// `retryOf`. An agent task is refused because its prompt is never persisted.
+pub const METHOD_TASK_RETRY: &str = "task.retry";
 /// Run one prompt through a `codex`/`pi`/custom CLI on a saved remote host
 /// (M1b-5a). Streams the same `task`/stdout/stderr/exit events as `task.run`.
 pub const METHOD_AGENT_RUN: &str = "agent.run";
@@ -49,6 +53,11 @@ pub const CODE_NOT_READY: &str = "not_ready";
 /// `task.cancel`: the record exists but no task is running under that id in
 /// this bridge process (it finished, or a previous process left it `running`).
 pub const CODE_TASK_NOT_RUNNING: &str = "task_not_running";
+/// `task.retry`: the record exists but cannot be re-run. A plain task is only
+/// retryable once it ended `failed`, `cancelled`, `timeout`, `error` or
+/// `interrupted`; an agent task is never retryable from its record because the
+/// prompt was deliberately not persisted.
+pub const CODE_TASK_NOT_RETRYABLE: &str = "task_not_retryable";
 pub const CODE_AUTHENTICATION: &str = "authentication";
 pub const CODE_TIMEOUT: &str = "ETIMEDOUT";
 /// The command produced more output than the bridge's budget allows. The
@@ -194,6 +203,19 @@ pub struct TaskIdParams {
     pub id: String,
 }
 
+/// One `task.logs` request. `follow` (M1b-7) keeps the stream open: the existing
+/// log is written first, then everything the still-running task appends, and
+/// the stream ends when the record reaches a final status. Omitted means the
+/// one-shot snapshot every caller has always got (the MCP tool sends no
+/// `follow`), so an older reader is unaffected.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskLogsParams {
+    pub id: String,
+    #[serde(default)]
+    pub follow: bool,
+}
+
 /// One `agent.run` request (M1b-5a). Validation happens in
 /// [`super::adapters`]: `agent` is one of `pi`/`codex`/`custom`, `custom`
 /// requires `customCommand` and pi/codex refuse it, `sandbox` is
@@ -229,6 +251,13 @@ pub struct AgentRunParams {
 /// `exit_code`: none of those values is something the remote command produced.
 /// `cancelled` is final: only a task that is still `running` in a live bridge
 /// process can be stopped.
+///
+/// The request parameters a task was started with are kept beside the command
+/// (M1b-7): `shell`, `timeout_sec` and, for an agent task, `model`/`sandbox`/
+/// `custom_command`. They are what `task.retry` needs to rebuild the same
+/// remote command; the agent *prompt* is never part of a record. Every one of
+/// them is optional and defaults, so a record written by an older build still
+/// parses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
@@ -246,6 +275,29 @@ pub struct TaskRecord {
     /// page can tell agent tasks from ordinary ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Shell that runs the `cwd` prefix: `posix`, `cmd` or `powershell`. Absent
+    /// on older records means `posix`, which is the `task.run` default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// `timeoutSec` as the caller sent it. Absent means the bridge default and
+    /// `0` means no limit, so the original request is reproduced exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_sec: Option<u64>,
+    /// `agent.run` model. Never a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// `agent.run` sandbox level (`read-only`/`workspace-write`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+    /// `agent.run --agent custom` command; it holds no prompt text (the prompt
+    /// reaches it through the remote prompt file). `task.retry` refuses agent
+    /// tasks regardless, because that prompt file is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_command: Option<String>,
+    /// Id of the task this record was created from by `task.retry`. `None` for
+    /// a task started from scratch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
     pub status: String,
     #[serde(default)]
     pub exit_code: Option<i32>,
@@ -426,6 +478,12 @@ mod tests {
             command: "echo ok".into(),
             cwd: None,
             agent: Some("custom".into()),
+            shell: Some("posix".into()),
+            timeout_sec: Some(120),
+            model: Some("gpt-5".into()),
+            sandbox: Some("read-only".into()),
+            custom_command: Some("my-agent --print".into()),
+            retry_of: Some("task-0".into()),
             status: "succeeded".into(),
             exit_code: Some(0),
             signal: None,
@@ -440,6 +498,64 @@ mod tests {
         let parsed: TaskRecord = serde_json::from_str(&text).expect("record must parse");
         assert_eq!(parsed, record);
         assert_eq!(parsed.agent.as_deref(), Some("custom"));
+        assert_eq!(parsed.shell.as_deref(), Some("posix"));
+        assert_eq!(parsed.timeout_sec, Some(120));
+        assert_eq!(parsed.retry_of.as_deref(), Some("task-0"));
+        assert_eq!(parsed.custom_command.as_deref(), Some("my-agent --print"));
+    }
+
+    /// M1b-7: a record written before the parameter fields existed has none of
+    /// them and must still parse; an absent value stays absent on the way out
+    /// instead of becoming a null the renderer has to special-case.
+    #[test]
+    fn a_record_without_retry_fields_is_still_a_valid_task() {
+        let legacy = r#"{
+            "id": "task-1",
+            "hostId": "conn-1",
+            "host": "web",
+            "command": "echo ok",
+            "cwd": "/srv/app",
+            "status": "failed",
+            "exitCode": 1,
+            "startedAt": 1,
+            "finishedAt": 2,
+            "stdoutPath": "a",
+            "stderrPath": "b",
+            "logPath": "c"
+        }"#;
+        let parsed: TaskRecord = serde_json::from_str(legacy).expect("legacy record must parse");
+        assert_eq!(parsed.shell, None);
+        assert_eq!(parsed.timeout_sec, None);
+        assert_eq!(parsed.model, None);
+        assert_eq!(parsed.sandbox, None);
+        assert_eq!(parsed.custom_command, None);
+        assert_eq!(parsed.retry_of, None);
+
+        let text = serde_json::to_string(&parsed).expect("record must serialize");
+        for key in [
+            "\"shell\"",
+            "\"timeoutSec\"",
+            "\"model\"",
+            "\"sandbox\"",
+            "\"customCommand\"",
+            "\"retryOf\"",
+        ] {
+            assert!(!text.contains(key), "{key} must stay absent: {text}");
+        }
+    }
+
+    /// `task.logs` is a snapshot unless the caller asks to follow, so an older
+    /// request line without the flag keeps its one-shot meaning.
+    #[test]
+    fn task_logs_params_default_to_a_snapshot() {
+        let snapshot: TaskLogsParams =
+            serde_json::from_str(r#"{"id":"task-1"}"#).expect("snapshot params must parse");
+        assert_eq!(snapshot.id, "task-1");
+        assert!(!snapshot.follow);
+
+        let follow: TaskLogsParams = serde_json::from_str(r#"{"id":"task-1","follow":true}"#)
+            .expect("follow params must parse");
+        assert!(follow.follow);
     }
 
     /// Records written by an older build (or by `task.run`) have no `agent`

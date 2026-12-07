@@ -657,6 +657,14 @@ class TestSshServer {
       stream.once('close', () => clearTimeout(timer));
       return;
     }
+    // Output first, then hold the channel open: `task.logs --follow` uses this
+    // to prove a quiet running task's bytes are visible before it ends.
+    if ((match = /^emit-then-hold\s+(\d+(?:\.\d+)?)\s+([\s\S]+)$/.exec(cmd))) {
+      try { stream.write(`${match[2]}\n`); } catch {}
+      const timer = setTimeout(() => exit(0), Math.round(Number(match[1]) * 1000));
+      stream.once('close', () => clearTimeout(timer));
+      return;
+    }
     if ((match = /^yes\s+(\d+)$/.exec(cmd))) {
       const size = Math.min(Number(match[1]), 16 * 1024 * 1024);
       const data = Buffer.alloc(size);

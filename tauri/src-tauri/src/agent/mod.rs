@@ -55,8 +55,8 @@
 //! exists so a local process cannot turn the bridge into an unbounded read,
 //! write or channel producer.
 
-pub mod approvals;
 mod adapters;
+pub mod approvals;
 pub mod cli;
 pub mod client;
 pub mod daemon;
@@ -85,7 +85,7 @@ use crate::store::Store;
 use policy::{AuditEntry, Policy, PolicyContext};
 use protocol::{
     AgentRunParams, Envelope, Event, ExecParams, HostSummary, NetOpenParams, Request, TaskIdParams,
-    TaskRunParams,
+    TaskLogsParams, TaskRunParams,
 };
 use tasks::{JsonTaskRepository, TaskDraft, TaskRepository};
 
@@ -353,7 +353,12 @@ fn acquire_instance_lock(agent_dir: &Path) -> Result<fs::File, String> {
         .write(true)
         .truncate(false)
         .open(&path)
-        .map_err(|error| format!("Could not open the agent bridge lock {}: {error}", path.display()))?;
+        .map_err(|error| {
+            format!(
+                "Could not open the agent bridge lock {}: {error}",
+                path.display()
+            )
+        })?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(file),
         Err(error) => Err(format!(
@@ -505,7 +510,10 @@ enum Flow {
 /// bytes of it. `BufReader::lines()` cannot do this: it grows its `String`
 /// until a newline shows up, which is exactly what a hostile peer would avoid
 /// sending.
-async fn read_request_line(reader: &mut RequestReader, limit: usize) -> Result<Option<String>, LineError> {
+async fn read_request_line(
+    reader: &mut RequestReader,
+    limit: usize,
+) -> Result<Option<String>, LineError> {
     let mut line: Vec<u8> = Vec::new();
     loop {
         let available = match reader.fill_buf().await {
@@ -652,7 +660,12 @@ async fn handle_connection(
             Ok(request) => request,
             Err(error) => {
                 failures += 1;
-                send_error(&tx, "", protocol::CODE_BAD_REQUEST, format!("Request is not valid JSON: {error}"));
+                send_error(
+                    &tx,
+                    "",
+                    protocol::CODE_BAD_REQUEST,
+                    format!("Request is not valid JSON: {error}"),
+                );
                 if failures >= MAX_PARSE_FAILURES {
                     break;
                 }
@@ -681,9 +694,17 @@ async fn handle_connection(
             );
             break;
         }
-        let flow =
-            dispatch(&state, &repository, &policy, &cancel, &tx, &mut reader, limits, request)
-                .await;
+        let flow = dispatch(
+            &state,
+            &repository,
+            &policy,
+            &cancel,
+            &tx,
+            &mut reader,
+            limits,
+            request,
+        )
+        .await;
         if flow == Flow::Close || cancel_only {
             break;
         }
@@ -726,7 +747,10 @@ async fn dispatch(
             Some(host) => entry.with_host(&host),
             None => entry,
         };
-        let entry = if request.method == protocol::METHOD_TASK_CANCEL {
+        let entry = if matches!(
+            request.method.as_str(),
+            protocol::METHOD_TASK_CANCEL | protocol::METHOD_TASK_RETRY
+        ) {
             match requested_task(&request) {
                 Some(task) => entry.with_task(&task),
                 None => entry,
@@ -784,16 +808,7 @@ async fn dispatch(
                 None => return Flow::Continue,
             };
             run_task(
-                state,
-                repository,
-                context,
-                &policy,
-                cancel,
-                tx,
-                &id,
-                reader,
-                limits,
-                params,
+                state, repository, context, &policy, cancel, tx, &id, reader, limits, params,
             )
             .await;
             Flow::Continue
@@ -804,16 +819,7 @@ async fn dispatch(
                 None => return Flow::Continue,
             };
             run_agent(
-                state,
-                repository,
-                context,
-                &policy,
-                cancel,
-                tx,
-                &id,
-                reader,
-                limits,
-                params,
+                state, repository, context, &policy, cancel, tx, &id, reader, limits, params,
             )
             .await;
             Flow::Continue
@@ -830,6 +836,17 @@ async fn dispatch(
             cancel_task(repository, context, &policy, cancel, tx, &id, params);
             Flow::Continue
         }
+        protocol::METHOD_TASK_RETRY => {
+            let params: TaskIdParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            retry_task(
+                state, repository, context, &policy, cancel, tx, &id, reader, limits, params,
+            )
+            .await;
+            Flow::Continue
+        }
         protocol::METHOD_TASK_STATUS => {
             let params: TaskIdParams = match parse_params(&request, tx, &id) {
                 Some(params) => params,
@@ -840,7 +857,8 @@ async fn dispatch(
                     // A task id is not a policy bypass: the record names the
                     // host it ran on, so the host rules decide whether its
                     // status is readable at all.
-                    let entry = AuditEntry::request(&request.method, &id).with_host(&record.host_id);
+                    let entry =
+                        AuditEntry::request(&request.method, &id).with_host(&record.host_id);
                     if let Err(denial) = policy.check_task_host(&record.host_id, &record.host) {
                         audit(context, &policy, &entry.denied(denial.reason()));
                         send_denial(tx, &id, &denial);
@@ -854,7 +872,7 @@ async fn dispatch(
             Flow::Continue
         }
         protocol::METHOD_TASK_LOGS => {
-            let params: TaskIdParams = match parse_params(&request, tx, &id) {
+            let params: TaskLogsParams = match parse_params(&request, tx, &id) {
                 Some(params) => params,
                 None => return Flow::Continue,
             };
@@ -862,13 +880,28 @@ async fn dispatch(
                 Ok(record) => {
                     // The log can name the remote host and its files, so it is
                     // gated exactly like the status record.
-                    let entry = AuditEntry::request(&request.method, &id).with_host(&record.host_id);
+                    let entry =
+                        AuditEntry::request(&request.method, &id).with_host(&record.host_id);
                     if let Err(denial) = policy.check_task_host(&record.host_id, &record.host) {
                         audit(context, &policy, &entry.denied(denial.reason()));
                         send_denial(tx, &id, &denial);
                     } else {
                         audit(context, &policy, &entry.allowed(policy::REASON_ALLOWED));
-                        stream_task_logs_record(tx, &id, &record).await;
+                        if params.follow {
+                            // The one-shot snapshot is what every existing
+                            // caller gets; `follow` keeps the stream open.
+                            stream_task_logs_follow(
+                                repository,
+                                tx,
+                                &id,
+                                &record,
+                                reader,
+                                limits.max_request_bytes,
+                            )
+                            .await;
+                        } else {
+                            stream_task_logs_record(tx, &id, &record).await;
+                        }
                     }
                 }
                 Err(message) => send_error(tx, &id, classify(&message), message),
@@ -925,7 +958,10 @@ impl CancelRegistration {
     /// cancel can never name an id nobody has seen yet.
     fn register(registry: &CancelRegistry, id: &str) -> (Self, oneshot::Receiver<()>) {
         let (sender, receiver) = oneshot::channel();
-        registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id.to_string(), sender);
+        registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string(), sender);
         (
             Self {
                 registry: Arc::clone(registry),
@@ -955,7 +991,9 @@ fn cancel_active_task(registry: &CancelRegistry, id: &str) -> bool {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(id);
-    sender.map(|sender| sender.send(()).is_ok()).unwrap_or(false)
+    sender
+        .map(|sender| sender.send(()).is_ok())
+        .unwrap_or(false)
 }
 
 /// The task stream's stop signal. Only an explicit send resolves it: when the
@@ -1328,7 +1366,13 @@ fn approval_reason_text(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .trim()
         .chars()
-        .map(|character| if character.is_control() { ' ' } else { character })
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
         .take(200)
         .collect();
     let cleaned = cleaned.trim();
@@ -1351,9 +1395,9 @@ fn requested_host(request: &Request) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The raw `id` parameter of `task.cancel`, for the pre-parse read-only denial.
-/// A denied stop still names the task it tried to stop, even though the request
-/// is refused before its payload is deserialized.
+/// The raw `id` parameter of `task.cancel`/`task.retry`, for the pre-parse
+/// read-only denial. A denied stop or retry still names the task it was about,
+/// even though the request is refused before its payload is deserialized.
 fn requested_task(request: &Request) -> Option<String> {
     request
         .params
@@ -1513,7 +1557,12 @@ async fn run_exec(
     params: ExecParams,
 ) -> Flow {
     if params.command.trim().is_empty() {
-        send_error(tx, id, protocol::CODE_VALIDATION, "Command must not be empty".into());
+        send_error(
+            tx,
+            id,
+            protocol::CODE_VALIDATION,
+            "Command must not be empty".into(),
+        );
         return Flow::Continue;
     }
     let profile = match resolve_host(state, &params.host, tx, id) {
@@ -1881,7 +1930,12 @@ async fn run_task(
     params: TaskRunParams,
 ) {
     if params.command.trim().is_empty() {
-        send_error(tx, id, protocol::CODE_VALIDATION, "Command must not be empty".into());
+        send_error(
+            tx,
+            id,
+            protocol::CODE_VALIDATION,
+            "Command must not be empty".into(),
+        );
         return;
     }
     let shell = match RemoteShell::parse(params.shell.as_deref()) {
@@ -1945,6 +1999,22 @@ async fn run_task(
         send_error(tx, id, classify(&message), message);
         return;
     }
+    let draft = TaskDraft {
+        host_id: profile.id.clone(),
+        host: params.host.trim().to_string(),
+        command: params.command,
+        cwd: params.cwd,
+        // A plain `task.run` is not an agent task; the record says so.
+        agent: None,
+        // The parameters are persisted so `task.retry` can rebuild exactly this
+        // run; the shell is stored canonical even when it was the default.
+        shell: Some(shell.as_str().to_string()),
+        timeout_sec: params.timeout_sec,
+        model: None,
+        sandbox: None,
+        custom_command: None,
+        retry_of: None,
+    };
     run_task_stream(
         state,
         repository,
@@ -1953,12 +2023,7 @@ async fn run_task(
         cancel,
         tx,
         id,
-        &profile.id,
-        params.host.trim(),
-        params.command,
-        params.cwd,
-        // A plain `task.run` is not an agent task; the record says so.
-        None,
+        draft,
         &remote_command,
         timeout_of(params.timeout_sec),
         &entry,
@@ -1966,10 +2031,217 @@ async fn run_task(
     .await;
 }
 
+/// Statuses an ordinary task may be retried from (M1b-7). `running` is not
+/// final and has no result to re-run; `succeeded` needs no retry at all, because
+/// an ordinary task is not a job that is "run again" once it worked. Anything
+/// else (an unknown status written by a future build) is refused too: the
+/// bridge only re-runs a record it can justify re-running.
+fn is_retryable_status(status: &str) -> bool {
+    matches!(
+        status,
+        "failed" | "cancelled" | "timeout" | "error" | "interrupted"
+    )
+}
+
+/// `task.retry` (M1b-7): re-run one finished **ordinary** task from its own
+/// record.
+///
+/// A retry is a new run, not a restart of the old record: a fresh id, a fresh
+/// log directory and `retryOf` pointing at the original, which is left exactly
+/// as it was. The command, cwd, shell and timeout come from the record, so the
+/// request the caller originally made is what runs again.
+///
+/// It is *not* a policy bypass: the record's host must pass the host rules
+/// (reported without naming a host the policy hides, like `task.cancel`), the
+/// host must still exist (`not_found` otherwise), and the same host/command
+/// rules, `mode: "ask"` approval and audit trail as a fresh `task.run` apply.
+///
+/// An agent task is refused: the prompt was deliberately never persisted, so
+/// re-running the recorded command would hand an empty or missing prompt file
+/// to the remote agent. The message says to re-enter the prompt in the UI.
+async fn retry_task(
+    state: &Arc<AppState>,
+    repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    policy: &Policy,
+    cancel: &CancelRegistry,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    reader: &mut RequestReader,
+    limits: Limits,
+    params: TaskIdParams,
+) {
+    let task_id = params.id.trim().to_string();
+    let record = match repository.get(&task_id) {
+        Ok(record) => record,
+        Err(message) => {
+            send_error(tx, id, classify(&message), message);
+            return;
+        }
+    };
+    // A task id is not a policy bypass. The refusal neither names the host nor
+    // its id: the caller only presented a task id.
+    let entry = AuditEntry::request(protocol::METHOD_TASK_RETRY, id)
+        .with_host(&record.host_id)
+        .with_task(&record.id)
+        // Only the digest and the length are audited, exactly like `task.run`.
+        .with_command(&record.command)
+        .with_cwd(record.cwd.as_deref());
+    if let Err(denial) = policy.check_task_host(&record.host_id, &record.host) {
+        audit(context, policy, &entry.denied(denial.reason()));
+        send_denial(tx, id, &denial);
+        return;
+    }
+    if let Some(agent) = record.agent.as_deref() {
+        audit(
+            context,
+            policy,
+            &entry
+                .clone()
+                .with_agent(agent)
+                .denied(policy::REASON_AGENT_TASK_NOT_RETRYABLE),
+        );
+        send_error(
+            tx,
+            id,
+            protocol::CODE_TASK_NOT_RETRYABLE,
+            format!(
+                "Task {} is an agent task ({agent}) and cannot be retried from its record: an agent prompt is never persisted, so the run would have no prompt. Enter the prompt again in the app's Agents page",
+                record.id
+            ),
+        );
+        return;
+    }
+    if !is_retryable_status(&record.status) {
+        audit(
+            context,
+            policy,
+            &entry.denied(policy::REASON_TASK_NOT_RETRYABLE),
+        );
+        let message = match record.status.as_str() {
+            "running" => format!(
+                "Task {} is still running, so it cannot be retried; only a finished task can be re-run. Stop it first with `srs task cancel {}`",
+                record.id, record.id
+            ),
+            "succeeded" => format!(
+                "Task {} succeeded and needs no retry: an ordinary task offers no \"run again\". Start a new task with `srs task run`",
+                record.id
+            ),
+            other => format!(
+                "Task {} ended as {other}, which is not a retryable state; only failed, cancelled, timeout, error and interrupted tasks can be retried",
+                record.id
+            ),
+        };
+        send_error(tx, id, protocol::CODE_TASK_NOT_RETRYABLE, message);
+        return;
+    }
+    // The record is rebuilt with the same quoting rules the original run used;
+    // an old record without a shell is the documented `posix` default.
+    let shell = match RemoteShell::parse(record.shell.as_deref()) {
+        Ok(shell) => shell,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    if record.command.trim().is_empty() {
+        send_error(
+            tx,
+            id,
+            protocol::CODE_VALIDATION,
+            "Command must not be empty".into(),
+        );
+        return;
+    }
+    let remote_command = match with_working_dir(record.cwd.as_deref(), &record.command, shell) {
+        Ok(command) => command,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    // The saved host must still exist; `resolve_host` reports `not_found`
+    // without listing the other hosts, which a policy may be hiding.
+    let profile = match resolve_host(state, &record.host_id, tx, id) {
+        Some(profile) => profile,
+        None => return,
+    };
+    if !check_host_and_command(context, policy, tx, &entry, &profile, &record.command) {
+        return;
+    }
+    // A retry waits for a person exactly like its first run: `mode: "ask"` uses
+    // the method name, so `task.retry` is parked again instead of inheriting the
+    // approval the original run got.
+    let approval = request_approval(
+        context,
+        policy,
+        tx,
+        &entry,
+        &profile,
+        Some(&record.command),
+        record.cwd.as_deref(),
+        None,
+        None,
+        None,
+        wait_for_disconnect(reader, limits.max_request_bytes),
+    )
+    .await;
+    if approval != Approval::Approved {
+        return;
+    }
+    audit(
+        context,
+        policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
+    if let Err(message) = ensure_connected(state, &profile.id).await {
+        audit(
+            context,
+            policy,
+            &AuditEntry::completion(&entry).with_reason(classify(&message)),
+        );
+        send_error(tx, id, classify(&message), message);
+        return;
+    }
+    let draft = TaskDraft {
+        host_id: profile.id.clone(),
+        // The original display text is kept so the new record reads like the
+        // one it came from.
+        host: record.host.clone(),
+        command: record.command.clone(),
+        cwd: record.cwd.clone(),
+        agent: None,
+        shell: Some(shell.as_str().to_string()),
+        timeout_sec: record.timeout_sec,
+        model: None,
+        sandbox: None,
+        custom_command: None,
+        retry_of: Some(record.id.clone()),
+    };
+    run_task_stream(
+        state,
+        repository,
+        context,
+        policy,
+        cancel,
+        tx,
+        id,
+        draft,
+        &remote_command,
+        timeout_of(record.timeout_sec),
+        &entry,
+    )
+    .await;
+}
+
 /// The shared task body (M1b-5a): persist a `running` record, stream the remote
 /// command into the task logs and the caller's events, close the record out and
-/// write the completion audit line. `task.run` and `agent.run` both end here, so
-/// a bridged agent task is inspectable exactly like any other task.
+/// write the completion audit line. `task.run`, `agent.run` and `task.retry`
+/// all end here, so a bridged task is inspectable exactly like any other task.
+///
+/// `draft` is the record to create: its command/cwd/parameters are what
+/// `task.retry` reads later, while `remote_command` is what actually runs (the
+/// command with its `cwd` prefix, or the agent command naming its prompt file).
 ///
 /// The task registers in [`CancelRegistry`] between its record and its first
 /// `task` event (M1b-6), so an explicit `task.cancel` can stop the SSH channel
@@ -1983,23 +2255,12 @@ async fn run_task_stream(
     cancel: &CancelRegistry,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
-    profile_id: &str,
-    host_text: &str,
-    command: String,
-    cwd: Option<String>,
-    // `pi`/`codex`/`custom` for an `agent.run` task; `None` for `task.run`.
-    agent: Option<&str>,
+    draft: TaskDraft,
     remote_command: &str,
     timeout: Option<Duration>,
     entry: &AuditEntry,
 ) {
-    let draft = TaskDraft {
-        host_id: profile_id.to_string(),
-        host: host_text.to_string(),
-        command,
-        cwd,
-        agent: agent.map(str::to_string),
-    };
+    let profile_id = draft.host_id.clone();
     let mut record = match repository.create(draft) {
         Ok(record) => record,
         Err(message) => {
@@ -2048,7 +2309,7 @@ async fn run_task_stream(
     // log files nor the event queue can grow without bound.
     let result = commands::exec_streaming(
         state,
-        profile_id,
+        &profile_id,
         remote_command,
         timeout,
         Some(TASK_OUTPUT_BUDGET),
@@ -2060,6 +2321,10 @@ async fn run_task_stream(
                 stdout_log.write(chunk);
             }
             combined_log.write(chunk);
+            // `task.logs --follow` reads this file through a second handle, so
+            // the buffered tail must become visible while the task runs, not
+            // only at `finish` (M1b-7).
+            combined_log.flush();
             send_event(
                 tx,
                 Envelope {
@@ -2084,10 +2349,14 @@ async fn run_task_stream(
 
     // A buffered tail only reports a full disk here, so the flush result is part
     // of the record: a task must never be "succeeded" with incomplete logs.
-    let io_error = [stdout_log.finish(), stderr_log.finish(), combined_log.finish()]
-        .into_iter()
-        .flatten()
-        .next();
+    let io_error = [
+        stdout_log.finish(),
+        stderr_log.finish(),
+        combined_log.finish(),
+    ]
+    .into_iter()
+    .flatten()
+    .next();
     let limit_message = format!(
         "Task output exceeded the {} MiB agent limit; the remote command was stopped",
         TASK_OUTPUT_BUDGET / (1024 * 1024)
@@ -2352,7 +2621,25 @@ async fn run_agent(
     );
     // The prompt path is part of the recorded command, so `task status`/`task
     // logs` show which file the CLI read; the prompt text stays out of the
-    // record and the log.
+    // record and the log. The adapter's own parameters are persisted beside it
+    // so the Agents page's "run again" can put them back into the compose form;
+    // they are not enough for a retry, because the prompt itself is deliberately
+    // never written to a record.
+    let draft = TaskDraft {
+        host_id: profile.id.clone(),
+        host: params.host.trim().to_string(),
+        command: body,
+        cwd: request.cwd,
+        // The record names the adapter so the Agents page can tell its own
+        // tasks from the ordinary ones.
+        agent: Some(request.kind.as_str().to_string()),
+        shell: Some(request.shell.as_str().to_string()),
+        timeout_sec: request.timeout_sec,
+        model: request.model.clone(),
+        sandbox: Some(request.sandbox.as_str().to_string()),
+        custom_command: request.custom_command.clone(),
+        retry_of: None,
+    };
     run_task_stream(
         state,
         repository,
@@ -2361,13 +2648,7 @@ async fn run_agent(
         cancel,
         tx,
         id,
-        &profile.id,
-        params.host.trim(),
-        body,
-        request.cwd,
-        // The record names the adapter so the Agents page can tell its own
-        // tasks from the ordinary ones.
-        Some(request.kind.as_str()),
+        draft,
         &remote_command,
         timeout_of(request.timeout_sec),
         &entry,
@@ -2493,7 +2774,30 @@ impl LogFile {
                 true
             }
             Err(error) => {
-                self.error = Some(format!("Could not write the task log {}: {error}", self.path));
+                self.error = Some(format!(
+                    "Could not write the task log {}: {error}",
+                    self.path
+                ));
+                false
+            }
+        }
+    }
+
+    /// Make what has been written readable through another handle without
+    /// closing the file. A follower reads the log while the task runs, so a
+    /// quiet task's line must not stay in the buffer until the task ends
+    /// (M1b-7); the first failure is kept for [`Self::finish`].
+    fn flush(&mut self) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        match self.file.flush() {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some(format!(
+                    "Could not flush the task log {}: {error}",
+                    self.path
+                ));
                 false
             }
         }
@@ -2503,7 +2807,10 @@ impl LogFile {
     fn finish(&mut self) -> Option<String> {
         if let Err(error) = self.file.flush() {
             if self.error.is_none() {
-                self.error = Some(format!("Could not flush the task log {}: {error}", self.path));
+                self.error = Some(format!(
+                    "Could not flush the task log {}: {error}",
+                    self.path
+                ));
             }
         }
         self.error.take()
@@ -2528,6 +2835,16 @@ impl RemoteShell {
             other => Err(format!(
                 "--shell must be posix, cmd or powershell, got `{other}`"
             )),
+        }
+    }
+
+    /// Canonical name, as it is persisted in a task record and sent back by
+    /// `task.retry`.
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Posix => "posix",
+            Self::Cmd => "cmd",
+            Self::PowerShell => "powershell",
         }
     }
 }
@@ -2565,9 +2882,7 @@ fn shell_quote(value: &str) -> String {
 /// of silently running the command in the wrong directory.
 pub(crate) fn cmd_quote(value: &str) -> Result<String, String> {
     if value.contains('"') || value.contains('%') || value.contains(['\r', '\n']) {
-        return Err(
-            "--cwd must not contain `\"`, `%` or newlines for --shell cmd".into(),
-        );
+        return Err("--cwd must not contain `\"`, `%` or newlines for --shell cmd".into());
     }
     Ok(format!("\"{value}\""))
 }
@@ -2629,6 +2944,130 @@ async fn stream_task_logs_record(
                 signal: None,
                 timed_out: false,
                 cancelled: false,
+            },
+        },
+    );
+}
+
+/// How often `task logs --follow` looks for more bytes. The log is a local file
+/// the bridge appends to, so polling is enough; the interval only bounds how
+/// late a follower sees the end.
+const TASK_FOLLOW_POLL: Duration = Duration::from_millis(120);
+
+/// Copy everything the log holds right now to the client. Returns the I/O
+/// message on failure so the caller can report it in the request's own words.
+async fn drain_task_log(
+    file: &mut tokio::fs::File,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    buffer: &mut [u8],
+) -> Result<(), String> {
+    loop {
+        match file.read(buffer).await {
+            Ok(0) => return Ok(()),
+            Ok(read) => send_event(
+                tx,
+                Envelope {
+                    id: id.to_string(),
+                    event: Event::Stdout {
+                        data: encode_chunk(&buffer[..read]),
+                    },
+                },
+            ),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+/// `task.logs` with `follow: true` (M1b-7): print what the log already holds,
+/// then keep printing the bytes a still-running task appends. The stream ends
+/// when the record reaches a final status, and the closing `Exit` event carries
+/// that record's outcome, so a caller maps it exactly like `task run`'s ending
+/// (cancelled 130, timeout 124, otherwise the remote exit code).
+///
+/// A viewer that disconnects stops the follow; the task itself keeps running,
+/// because a task is a persistent job and `task logs` is only watching it.
+async fn stream_task_logs_follow(
+    repository: &Arc<dyn TaskRepository>,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    record: &protocol::TaskRecord,
+    reader: &mut RequestReader,
+    max_request_bytes: usize,
+) {
+    let mut file = match tokio::fs::File::open(&record.log_path).await {
+        Ok(file) => file,
+        Err(error) => {
+            send_error(
+                tx,
+                id,
+                protocol::CODE_INTERNAL,
+                format!("Could not read {}: {error}", record.log_path),
+            );
+            return;
+        }
+    };
+    let mut buffer = vec![0u8; 32 * 1024];
+    let final_record = loop {
+        if let Err(error) = drain_task_log(&mut file, tx, id, &mut buffer).await {
+            send_error(
+                tx,
+                id,
+                protocol::CODE_INTERNAL,
+                format!("Could not read {}: {error}", record.log_path),
+            );
+            return;
+        }
+        match repository.get(&record.id) {
+            Ok(current) if current.status != "running" => {
+                // The bridge flushes the logs before it saves a final record, so
+                // one last drain after seeing the final status cannot miss the
+                // tail (the bytes may have landed between the read and the get).
+                if let Err(error) = drain_task_log(&mut file, tx, id, &mut buffer).await {
+                    send_error(
+                        tx,
+                        id,
+                        protocol::CODE_INTERNAL,
+                        format!("Could not read {}: {error}", record.log_path),
+                    );
+                    return;
+                }
+                break current;
+            }
+            Ok(_) => {}
+            Err(message) => {
+                // A record that cannot be re-read is no longer followable; the
+                // bytes already sent stay sent.
+                send_error(tx, id, classify(&message), message);
+                return;
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(TASK_FOLLOW_POLL) => {}
+            _ = wait_for_disconnect(reader, max_request_bytes) => {
+                // The viewer is gone; the task keeps running.
+                return;
+            }
+        }
+    };
+    let (code, signal, timed_out) = if final_record.status == "cancelled" {
+        (None, None, false)
+    } else {
+        (
+            final_record.exit_code,
+            final_record.signal.clone(),
+            final_record.status == "timeout",
+        )
+    };
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Exit {
+                code,
+                signal,
+                timed_out,
+                cancelled: final_record.status == "cancelled",
             },
         },
     );
@@ -2826,9 +3265,8 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     {
         use std::os::unix::fs::PermissionsExt;
 
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            format!("Could not restrict {}: {error}", dir.display())
-        })?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Could not restrict {}: {error}", dir.display()))?;
     }
     Ok(())
 }
@@ -2916,7 +3354,11 @@ pub fn data_dir_candidates() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         if let Some(local) = env_value("LOCALAPPDATA") {
-            candidates.push(PathBuf::from(&local).join("SSH Remote Studio").join("startup-data"));
+            candidates.push(
+                PathBuf::from(&local)
+                    .join("SSH Remote Studio")
+                    .join("startup-data"),
+            );
             candidates.push(
                 PathBuf::from(&local)
                     .join("Programs")
@@ -3059,9 +3501,12 @@ fn resolve_token_file(endpoint_path: &Path, token_file: &str) -> Result<PathBuf,
             endpoint_path.display()
         ));
     }
-    let directory = endpoint_path
-        .parent()
-        .ok_or_else(|| format!("Agent endpoint {} has no directory", endpoint_path.display()))?;
+    let directory = endpoint_path.parent().ok_or_else(|| {
+        format!(
+            "Agent endpoint {} has no directory",
+            endpoint_path.display()
+        )
+    })?;
     let directory = fs::canonicalize(directory).map_err(|error| {
         format!(
             "Could not resolve the agent endpoint directory {}: {error}",
@@ -3082,8 +3527,12 @@ fn resolve_token_file(endpoint_path: &Path, token_file: &str) -> Result<PathBuf,
             directory.display()
         ));
     }
-    let metadata = fs::metadata(&resolved)
-        .map_err(|error| format!("Could not read the agent token {}: {error}", resolved.display()))?;
+    let metadata = fs::metadata(&resolved).map_err(|error| {
+        format!(
+            "Could not read the agent token {}: {error}",
+            resolved.display()
+        )
+    })?;
     if !metadata.is_file() {
         return Err(format!(
             "Agent token {} is not a regular file",
@@ -3231,7 +3680,10 @@ pub(crate) mod tests {
         let event = client.next_for(&id).await;
         assert_eq!(event["event"], "error");
         assert_eq!(event["code"], protocol::CODE_UNAUTHORIZED);
-        assert!(client.next().await.is_none(), "unauthenticated peer must be disconnected");
+        assert!(
+            client.next().await.is_none(),
+            "unauthenticated peer must be disconnected"
+        );
 
         // Wrong token is rejected the same way.
         let mut client = Client::connect(&handle).await;
@@ -3248,7 +3700,11 @@ pub(crate) mod tests {
         // The right token reaches the service layer.
         let mut client = Client::connect(&handle).await;
         let id = client
-            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), handle.token())
+            .send(
+                protocol::METHOD_HOSTS_LIST,
+                serde_json::json!({}),
+                handle.token(),
+            )
             .await;
         let event = client.next_for(&id).await;
         assert_eq!(event["event"], "result", "{event}");
@@ -3260,8 +3716,8 @@ pub(crate) mod tests {
     }
 
     /// A bare TCP client that speaks the wire protocol by hand, so the connection
-/// level rules (line ceiling, concurrent cap, first-request deadline) can be
-/// exercised without the `Client` helper's assumptions.
+    /// level rules (line ceiling, concurrent cap, first-request deadline) can be
+    /// exercised without the `Client` helper's assumptions.
     struct RawClient {
         reader: tokio::io::BufReader<TcpStream>,
     }
@@ -3323,7 +3779,10 @@ pub(crate) mod tests {
         assert_eq!(event["event"], "error", "{event}");
         assert_eq!(event["code"], protocol::CODE_BAD_REQUEST);
         assert!(
-            event["message"].as_str().unwrap_or_default().contains("limit"),
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("limit"),
             "{event}"
         );
         assert!(
@@ -3552,7 +4011,11 @@ pub(crate) mod tests {
         let handle = start(Arc::clone(&state), &dir).expect("agent must start");
         let mut client = Client::connect(&handle).await;
         let id = client
-            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), handle.token())
+            .send(
+                protocol::METHOD_HOSTS_LIST,
+                serde_json::json!({}),
+                handle.token(),
+            )
             .await;
         let event = client.next_for(&id).await;
         let hosts = event["data"]["hosts"].as_array().expect("hosts array");
@@ -3618,7 +4081,10 @@ pub(crate) mod tests {
 
     async fn wait_for_audit(dir: &Path, predicate: impl Fn(&Value) -> bool) -> Value {
         for _ in 0..100 {
-            if let Some(entry) = audit_entries(dir).into_iter().find(|entry| predicate(entry)) {
+            if let Some(entry) = audit_entries(dir)
+                .into_iter()
+                .find(|entry| predicate(entry))
+            {
                 return entry;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3646,6 +4112,7 @@ pub(crate) mod tests {
                 command: "echo done".into(),
                 cwd: None,
                 agent: None,
+                ..TaskDraft::default()
             })
             .expect("task record");
         fs::write(&record.log_path, "done from a task\n").expect("log file");
@@ -3859,7 +4326,10 @@ pub(crate) mod tests {
             let message = event["message"].as_str().unwrap_or_default();
             assert!(message.contains("Host not found"), "{message}");
             assert!(message.contains("hosts.list"), "{message}");
-            assert!(!message.contains("Hidden"), "the message must not name hidden hosts: {message}");
+            assert!(
+                !message.contains("Hidden"),
+                "the message must not name hidden hosts: {message}"
+            );
             assert!(
                 !message.contains("conn-hidden"),
                 "the message must not name hidden ids: {message}"
@@ -3896,6 +4366,7 @@ pub(crate) mod tests {
                 command: "echo beta".into(),
                 cwd: None,
                 agent: None,
+                ..TaskDraft::default()
             })
             .expect("task record");
         fs::write(&from_beta.log_path, "beta secret output\n").expect("log file");
@@ -3910,6 +4381,7 @@ pub(crate) mod tests {
                 command: "echo alpha".into(),
                 cwd: None,
                 agent: None,
+                ..TaskDraft::default()
             })
             .expect("task record");
         fs::write(&from_alpha.log_path, "alpha output\n").expect("log file");
@@ -3931,7 +4403,11 @@ pub(crate) mod tests {
                 .send(method, serde_json::json!({"id": from_beta.id}), &token)
                 .await;
             let event = next_error(&mut client, &id).await;
-            assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{method}: {event}");
+            assert_eq!(
+                event["code"],
+                policy::CODE_POLICY_DENIED,
+                "{method}: {event}"
+            );
             let message = event["message"].as_str().unwrap_or_default();
             // The refusal names the rule, never the host the policy hides: the
             // caller only presented a task id.
@@ -4009,6 +4485,7 @@ pub(crate) mod tests {
                 command: "echo done".into(),
                 cwd: None,
                 agent: None,
+                ..TaskDraft::default()
             })
             .expect("task record");
         finished.status = "succeeded".into();
@@ -4024,6 +4501,7 @@ pub(crate) mod tests {
                 command: "sleep 1".into(),
                 cwd: None,
                 agent: None,
+                ..TaskDraft::default()
             })
             .expect("task record");
         drop(repository);
@@ -4104,7 +4582,11 @@ pub(crate) mod tests {
             .await;
         let event = client.next_for(&id).await;
         assert_eq!(event["event"], "result", "{event}");
-        assert_eq!(event["data"]["ttlSec"], policy::DEFAULT_NET_TTL_SEC, "{event}");
+        assert_eq!(
+            event["data"]["ttlSec"],
+            policy::DEFAULT_NET_TTL_SEC,
+            "{event}"
+        );
         let forward_id = event["data"]["forwardId"]
             .as_str()
             .expect("forward id must be reported")
@@ -4162,7 +4644,10 @@ pub(crate) mod tests {
         .await;
         assert_eq!(entry["host"], "conn-fixture");
         assert_eq!(entry["cwd"], "/srv/app");
-        assert_eq!(entry["commandSha256"], policy::command_digest("echo cwd-check"));
+        assert_eq!(
+            entry["commandSha256"],
+            policy::command_digest("echo cwd-check")
+        );
         drop(client);
 
         cleanup_fixture(&fixture, &dir, handle);
@@ -4268,7 +4753,10 @@ pub(crate) mod tests {
         let event = next_error(&mut client, &id).await;
         assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
         let message = event["message"].as_str().unwrap_or_default();
-        assert!(message.contains("maxTtlSec") && message.contains("60"), "{message}");
+        assert!(
+            message.contains("maxTtlSec") && message.contains("60"),
+            "{message}"
+        );
         let entry = wait_for_audit(&dir, |entry| {
             entry["method"] == protocol::METHOD_NET_OPEN
                 && entry["decision"] == "deny"
@@ -4382,10 +4870,8 @@ pub(crate) mod tests {
             assert!(message.contains("refused"), "{message}");
         }
 
-        let entry = wait_for_audit(&dir, |entry| {
-            entry["reason"] == policy::REASON_POLICY_ERROR
-        })
-        .await;
+        let entry =
+            wait_for_audit(&dir, |entry| entry["reason"] == policy::REASON_POLICY_ERROR).await;
         assert_eq!(entry["decision"], "deny");
 
         // Fixing the file takes effect on the next request, without a restart.
@@ -4438,10 +4924,8 @@ pub(crate) mod tests {
         assert_eq!(deny["commandSha256"], policy::command_digest(command));
         assert!(deny["ts"].as_u64().unwrap_or(0) > 0, "{deny}");
 
-        let list = wait_for_audit(&dir, |entry| {
-            entry["method"] == protocol::METHOD_HOSTS_LIST
-        })
-        .await;
+        let list =
+            wait_for_audit(&dir, |entry| entry["method"] == protocol::METHOD_HOSTS_LIST).await;
         assert_eq!(list["decision"], "allow");
         assert_eq!(list["reason"], policy::REASON_LISTED);
 
@@ -4451,7 +4935,10 @@ pub(crate) mod tests {
             .expect("audit file must exist");
         assert!(!text.contains("SUPER-SECRET-VALUE"), "{text}");
         assert!(!text.contains("API_TOKEN"), "{text}");
-        assert!(!text.contains(&token), "the endpoint token must never be audited");
+        assert!(
+            !text.contains(&token),
+            "the endpoint token must never be audited"
+        );
 
         handle.stop();
         let _ = fs::remove_dir_all(&dir);
@@ -4510,7 +4997,10 @@ pub(crate) mod tests {
         );
         // Shell selection is explicit and validated.
         assert_eq!(RemoteShell::parse(None).unwrap(), RemoteShell::Posix);
-        assert_eq!(RemoteShell::parse(Some("posix")).unwrap(), RemoteShell::Posix);
+        assert_eq!(
+            RemoteShell::parse(Some("posix")).unwrap(),
+            RemoteShell::Posix
+        );
         assert_eq!(RemoteShell::parse(Some("cmd")).unwrap(), RemoteShell::Cmd);
         assert_eq!(
             RemoteShell::parse(Some("powershell")).unwrap(),
@@ -4556,7 +5046,10 @@ pub(crate) mod tests {
 
     #[test]
     fn timeout_arguments_map_to_documented_bounds() {
-        assert_eq!(timeout_of(None), Some(Duration::from_secs(DEFAULT_TIMEOUT_SEC)));
+        assert_eq!(
+            timeout_of(None),
+            Some(Duration::from_secs(DEFAULT_TIMEOUT_SEC))
+        );
         assert_eq!(timeout_of(Some(0)), None);
         assert_eq!(timeout_of(Some(15)), Some(Duration::from_secs(15)));
         assert_eq!(
@@ -4614,7 +5107,11 @@ pub(crate) mod tests {
         fs::create_dir_all(dir.join(AGENT_DIR)).expect("agent dir");
         fs::write(dir.join(AGENT_DIR).join(TOKEN_FILE), "secret\n").expect("token file");
 
-        for address in ["203.0.113.10:4000", "[2001:db8::1]:4000", "[::ffff:8.8.8.8]:53"] {
+        for address in [
+            "203.0.113.10:4000",
+            "[2001:db8::1]:4000",
+            "[::ffff:8.8.8.8]:53",
+        ] {
             let path = write_endpoint(&dir, address, TOKEN_FILE);
             let error = read_endpoint(&path).expect_err("non-loopback must be refused");
             assert!(error.contains("loopback"), "{address}: {error}");
@@ -4719,7 +5216,8 @@ pub(crate) mod tests {
         );
         assert!(!candidates
             .iter()
-            .any(|dir| dir.join(AGENT_DIR).join(ENDPOINT_FILE) == forged.join(AGENT_DIR).join(ENDPOINT_FILE)));
+            .any(|dir| dir.join(AGENT_DIR).join(ENDPOINT_FILE)
+                == forged.join(AGENT_DIR).join(ENDPOINT_FILE)));
     }
 
     #[test]
@@ -4829,8 +5327,8 @@ pub(crate) mod tests {
     }
 
     /// Remove a host-key pin left by an earlier fixture run on a recycled
-/// 127.0.0.1 port. The fixture generates a fresh key each time, so a stale TOFU
-/// pin would otherwise reject the new server before the test reaches its code.
+    /// 127.0.0.1 port. The fixture generates a fresh key each time, so a stale TOFU
+    /// pin would otherwise reject the new server before the test reaches its code.
     fn clear_fixture_hostkey(host: &str, port: u16) {
         if let Ok(name) = crate::hostkeys::credential_name(host, port) {
             if let Ok(secret) = crate::credential_store::hostkey_secret(&name) {
@@ -4840,8 +5338,7 @@ pub(crate) mod tests {
     }
 
     fn start_fixture() -> Option<Fixture> {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../test/agent-fixture.js");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/agent-fixture.js");
         let mut child = match Command::new("node")
             .arg(&script)
             .stdin(Stdio::piped())
@@ -4873,13 +5370,17 @@ pub(crate) mod tests {
             read > 0,
             "agent fixture exited before writing its JSON line"
         );
-        let value: Value = serde_json::from_str(line.trim())
-            .unwrap_or_else(|error| panic!("agent fixture JSON must parse: {error}; line={line:?}"));
+        let value: Value = serde_json::from_str(line.trim()).unwrap_or_else(|error| {
+            panic!("agent fixture JSON must parse: {error}; line={line:?}")
+        });
         let fixture = Fixture {
             child,
             host: value["host"].as_str().expect("fixture host").to_string(),
             port: value["port"].as_u64().expect("fixture port") as u16,
-            username: value["username"].as_str().expect("fixture username").to_string(),
+            username: value["username"]
+                .as_str()
+                .expect("fixture username")
+                .to_string(),
             private_key: value["userPrivateKey"]
                 .as_str()
                 .expect("fixture userPrivateKey")
@@ -5007,8 +5508,14 @@ pub(crate) mod tests {
             event["data"].get("agent").is_none(),
             "the persisted task.run record must stay an ordinary task: {event}"
         );
-        let log_path = event["data"]["logPath"].as_str().expect("log path").to_string();
-        assert_eq!(fs::read_to_string(&log_path).expect("log file"), "task-ok\n");
+        let log_path = event["data"]["logPath"]
+            .as_str()
+            .expect("log path")
+            .to_string();
+        assert_eq!(
+            fs::read_to_string(&log_path).expect("log file"),
+            "task-ok\n"
+        );
 
         let id = client
             .send(
@@ -5068,7 +5575,9 @@ pub(crate) mod tests {
         assert!(endpoint.starts_with("127.0.0.1:"), "{endpoint}");
 
         // The listener really carries bytes to the remote side.
-        let mut tunnel = TcpStream::connect(&endpoint).await.expect("tunnel must accept");
+        let mut tunnel = TcpStream::connect(&endpoint)
+            .await
+            .expect("tunnel must accept");
         tunnel.write_all(b"ping").await.expect("tunnel write");
         let mut echoed = [0u8; 4];
         tokio::time::timeout(Duration::from_secs(10), tunnel.read_exact(&mut echoed))
@@ -5077,7 +5586,10 @@ pub(crate) mod tests {
             .expect("echo must be readable");
         assert_eq!(&echoed, b"ping");
         drop(tunnel);
-        assert!(!state.tunnels.lock().await.is_empty(), "forward must be live");
+        assert!(
+            !state.tunnels.lock().await.is_empty(),
+            "forward must be live"
+        );
 
         // The UI (or an SSH disconnect) tearing the forward down must end the
         // stream instead of leaving the CLI waiting forever. `tunnel_stop`
@@ -5116,7 +5628,10 @@ pub(crate) mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(reaped, "the forward must stop when its IPC connection closes");
+        assert!(
+            reaped,
+            "the forward must stop when its IPC connection closes"
+        );
 
         // An agent-driven session must not become a persisted session, or the
         // next app start would reconnect (and restore forwards for) a host the
@@ -5142,7 +5657,9 @@ pub(crate) mod tests {
 
     /// Shared setup for the agent-side behaviour tests and the `srs-mcp` tests:
     /// a fixture SSH server, a saved profile and a started bridge.
-    pub(crate) async fn start_fixture_bridge(label: &str) -> Option<(Fixture, PathBuf, Arc<AppState>, AgentHandle, String)> {
+    pub(crate) async fn start_fixture_bridge(
+        label: &str,
+    ) -> Option<(Fixture, PathBuf, Arc<AppState>, AgentHandle, String)> {
         let fixture = start_fixture()?;
         let dir = test_dir(label);
         let state = test_state(&dir);
@@ -5178,7 +5695,8 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn exec_output_is_budgeted_and_reported() {
-        let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("budget").await else {
+        let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("budget").await
+        else {
             eprintln!("skipping agent budget test: node fixture unavailable");
             return;
         };
@@ -5352,7 +5870,8 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_task_keeps_running_after_its_client_disconnects() {
-        let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("task-persist").await
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("task-persist").await
         else {
             eprintln!("skipping agent task persistence test: node fixture unavailable");
             return;
@@ -5391,7 +5910,10 @@ pub(crate) mod tests {
                 )
                 .await;
             let event = probe.next_for(&probe_id).await;
-            let status = event["data"]["status"].as_str().unwrap_or_default().to_string();
+            let status = event["data"]["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
             if status != "running" {
                 finished = Some(status);
                 break;
@@ -5405,10 +5927,7 @@ pub(crate) mod tests {
         );
 
         // The record and its log survived the viewer.
-        let log_path = dir
-            .join(TASKS_DIR)
-            .join(&task_id)
-            .join(tasks::OUTPUT_LOG);
+        let log_path = dir.join(TASKS_DIR).join(&task_id).join(tasks::OUTPUT_LOG);
         assert!(log_path.is_file(), "the task log must exist");
         let stored = JsonTaskRepository::new(dir.join(TASKS_DIR))
             .expect("repository must open")
@@ -5457,12 +5976,9 @@ pub(crate) mod tests {
         let (guard, signal) = CancelRegistration::register(&registry, "task-3");
         drop(guard);
         assert!(
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                task_cancel_signal(signal)
-            )
-            .await
-            .is_err(),
+            tokio::time::timeout(Duration::from_millis(100), task_cancel_signal(signal))
+                .await
+                .is_err(),
             "a dropped sender must map to a pending future, not a cancel"
         );
         assert!(!cancel_active_task(&registry, "task-3"));
@@ -5474,8 +5990,7 @@ pub(crate) mod tests {
     /// status.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_task_can_be_cancelled_from_another_connection() {
-        let Some((fixture, dir, _state, handle, token)) =
-            start_fixture_bridge("task-cancel").await
+        let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("task-cancel").await
         else {
             eprintln!("skipping agent task cancel test: node fixture unavailable");
             return;
@@ -5572,7 +6087,10 @@ pub(crate) mod tests {
         assert_eq!(stored.signal, None);
         assert!(stored.finished_at.is_some());
         assert_eq!(stored.error, None);
-        assert!(Path::new(&stored.log_path).is_file(), "the log must survive");
+        assert!(
+            Path::new(&stored.log_path).is_file(),
+            "the log must survive"
+        );
 
         // The audit pairs the admission with the task it stopped, and the
         // completion line says how it ended.
@@ -5587,9 +6105,893 @@ pub(crate) mod tests {
         })
         .await;
         assert_eq!(completed["reason"], policy::REASON_CANCELLED);
-        assert!(!completed.as_object().expect("object").contains_key("exitCode"));
+        assert!(!completed
+            .as_object()
+            .expect("object")
+            .contains_key("exitCode"));
 
         cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    // ------------------------------------------------------- task.retry (M1b-7)
+
+    /// Persist one task record without running anything, so the retry tests can
+    /// name a record the bridge only reads. A `running` record must be created
+    /// after the bridge opened its store: `JsonTaskRepository::new` closes every
+    /// leftover `running` record it finds as `interrupted`, so the helper is
+    /// called last in a test that needs one still marked running.
+    fn save_task_record(
+        dir: &Path,
+        host_id: &str,
+        host: &str,
+        command: &str,
+        cwd: Option<&str>,
+        agent: Option<&str>,
+        status: &str,
+    ) -> protocol::TaskRecord {
+        let repository = JsonTaskRepository::new(dir.join(TASKS_DIR)).expect("task repository");
+        let mut record = repository
+            .create(TaskDraft {
+                host_id: host_id.into(),
+                host: host.into(),
+                command: command.into(),
+                cwd: cwd.map(str::to_string),
+                agent: agent.map(str::to_string),
+                ..TaskDraft::default()
+            })
+            .expect("task record");
+        fs::write(&record.log_path, "original output\n").expect("log file");
+        if status != "running" {
+            record.status = status.into();
+            record.exit_code = Some(if status == "succeeded" { 0 } else { 1 });
+            record.finished_at = Some(record.started_at + 1);
+        }
+        repository.save(&record).expect("record must save");
+        record
+    }
+
+    /// The persisted record file of one task (what `task.retry` must leave
+    /// untouched).
+    fn task_meta_path(record: &protocol::TaskRecord) -> PathBuf {
+        Path::new(&record.log_path)
+            .parent()
+            .expect("the log lives in the task directory")
+            .join("meta.json")
+    }
+
+    /// How many task records exist, so a refused retry can prove it created none.
+    fn task_record_count(dir: &Path) -> usize {
+        fs::read_dir(dir.join(TASKS_DIR))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_type().map(|file| file.is_dir()).unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// M1b-7: a failed ordinary record is re-run as a *new* task whose record
+    /// names the original through `retryOf`; the original record is not
+    /// rewritten. The retry is a normal `task.run` again — same host, command,
+    /// cwd, shell and timeout rules — with its own log and its own admission and
+    /// completion audit lines, neither of which carries the command text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retrying_a_failed_task_runs_a_new_task_and_keeps_the_original() {
+        let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("task-retry").await
+        else {
+            eprintln!("skipping agent task retry test: node fixture unavailable");
+            return;
+        };
+        write_policy(&dir, r#"{"audit": true}"#);
+
+        let original = save_task_record(
+            &dir,
+            "conn-fixture",
+            "Fixture",
+            "echo retry-marker",
+            Some("/srv/app"),
+            None,
+            "failed",
+        );
+        let original_meta = fs::read(task_meta_path(&original)).expect("the original record");
+
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RETRY,
+                serde_json::json!({"id": original.id}),
+                &token,
+            )
+            .await;
+        let mut started = Value::Null;
+        let mut final_task = Value::Null;
+        let mut stdout = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(60), client.next())
+                .await
+                .expect("the retry stream must not hang")
+                .expect("the retry stream must not end early");
+            if event["id"] != id {
+                continue;
+            }
+            match event["event"].as_str().unwrap_or_default() {
+                "task" => {
+                    if started.is_null() {
+                        started = event["task"].clone();
+                    }
+                    if event["task"]["status"] != "running" {
+                        final_task = event["task"].clone();
+                    }
+                }
+                "stdout" => stdout.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(event["data"].as_str().expect("stdout data"))
+                        .expect("stdout must be base64"),
+                ),
+                "stderr" | "notice" => {}
+                "exit" => break,
+                "error" => panic!("the retry must be admitted: {event}"),
+                other => panic!("unexpected task.retry event {other}: {event}"),
+            }
+        }
+        let retried_id = started["id"].as_str().expect("the new task id").to_string();
+        assert_ne!(retried_id, original.id, "a retry is a new task: {started}");
+        assert_eq!(started["retryOf"], original.id, "{started}");
+        assert_eq!(started["command"], "echo retry-marker", "{started}");
+        assert_eq!(started["cwd"], "/srv/app", "{started}");
+        assert_eq!(started["hostId"], "conn-fixture", "{started}");
+        assert!(
+            started.get("agent").is_none(),
+            "a retried ordinary task stays ordinary: {started}"
+        );
+
+        // The rebuilt command really ran, `cwd` prefix included: the fixture
+        // echoes the text it executed.
+        let expected = "executed: cd '/srv/app' && echo retry-marker\n";
+        assert_eq!(String::from_utf8_lossy(&stdout), expected);
+        assert_eq!(final_task["id"], retried_id, "{final_task}");
+        assert_eq!(final_task["status"], "succeeded", "{final_task}");
+        assert_eq!(final_task["exitCode"], 0, "{final_task}");
+        let new_log = final_task["logPath"]
+            .as_str()
+            .expect("the new log path")
+            .to_string();
+        assert_ne!(new_log, original.log_path, "the retry writes its own log");
+        assert_eq!(fs::read_to_string(&new_log).expect("the new log"), expected);
+
+        // The original record was only read.
+        assert_eq!(
+            fs::read(task_meta_path(&original)).expect("the original record"),
+            original_meta,
+            "a retry must not rewrite the record it came from"
+        );
+
+        // Audit: the admission names the task it read, the completion the task
+        // it created. Neither line carries the command text.
+        let admitted = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RETRY
+                && entry["phase"] == "request"
+                && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(admitted["host"], "conn-fixture");
+        assert_eq!(admitted["task"], original.id);
+        assert_eq!(admitted["reason"], policy::REASON_ALLOWED);
+        assert_eq!(admitted["cwd"], "/srv/app");
+        assert_eq!(
+            admitted["commandSha256"],
+            policy::command_digest("echo retry-marker")
+        );
+        let completed = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RETRY && entry["phase"] == "completion"
+        })
+        .await;
+        assert_eq!(completed["task"], retried_id);
+        assert_eq!(completed["exitCode"], 0);
+        assert_eq!(completed["timedOut"], false);
+        let trail = fs::read_to_string(dir.join(policy::AUDIT_DIR).join(policy::AUDIT_FILE))
+            .expect("the audit file");
+        assert!(
+            !trail.contains("retry-marker"),
+            "the audit must not carry the command text: {trail}"
+        );
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// M1b-7: only a finished ordinary task can be re-run. A `running` record no
+    /// live bridge streams any more, a `succeeded` one, an agent task (whose
+    /// prompt is deliberately never persisted) and an unknown id are each
+    /// refused with their documented code and an audit reason; none of them
+    /// creates a task.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retrying_a_running_succeeded_or_agent_task_is_refused() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("task-retry-refused").await
+        else {
+            eprintln!("skipping agent task retry refusal test: node fixture unavailable");
+            return;
+        };
+        write_policy(&dir, r#"{"audit": true}"#);
+        let succeeded = save_task_record(
+            &dir,
+            "conn-fixture",
+            "Fixture",
+            "echo done",
+            None,
+            None,
+            "succeeded",
+        );
+        let agent = save_task_record(
+            &dir,
+            "conn-fixture",
+            "Fixture",
+            "export SRS_AGENT_PROMPT_FILE='/tmp/prompt'; run-agent",
+            None,
+            Some("custom"),
+            "failed",
+        );
+        // A record whose saved host is gone: the retry can only re-run it if the
+        // host still exists.
+        let gone = save_task_record(
+            &dir,
+            "conn-deleted",
+            "Deleted",
+            "echo gone",
+            None,
+            None,
+            "failed",
+        );
+        // Created last: every helper call opens a repository, and a repository
+        // closes the `running` records it finds as `interrupted` (which *is*
+        // retryable). This one must stay `running` for the refusal under test.
+        let running = save_task_record(
+            &dir,
+            "conn-fixture",
+            "Fixture",
+            "sleep 30",
+            None,
+            None,
+            "running",
+        );
+        let before = task_record_count(&dir);
+
+        let mut client = Client::connect(&handle).await;
+        for (task, needle, reason) in [
+            (&running, "still running", policy::REASON_TASK_NOT_RETRYABLE),
+            (&succeeded, "succeeded", policy::REASON_TASK_NOT_RETRYABLE),
+            (
+                &agent,
+                "agent task",
+                policy::REASON_AGENT_TASK_NOT_RETRYABLE,
+            ),
+        ] {
+            let id = client
+                .send(
+                    protocol::METHOD_TASK_RETRY,
+                    serde_json::json!({"id": task.id}),
+                    &token,
+                )
+                .await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(
+                event["code"],
+                protocol::CODE_TASK_NOT_RETRYABLE,
+                "{}: {event}",
+                task.id
+            );
+            assert!(
+                event["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{}: {event}",
+                task.id
+            );
+            let entry = wait_for_audit(&dir, |entry| {
+                entry["method"] == protocol::METHOD_TASK_RETRY
+                    && entry["decision"] == "deny"
+                    && entry["task"] == task.id
+            })
+            .await;
+            assert_eq!(entry["reason"], reason, "{}: {entry}", task.id);
+        }
+
+        // The agent refusal names the adapter and says why the record cannot be
+        // re-run: the prompt is gone, so the caller has to enter it again.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RETRY,
+                serde_json::json!({"id": agent.id}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_TASK_NOT_RETRYABLE, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("custom"), "{message}");
+        assert!(message.contains("prompt"), "{message}");
+        let refused = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RETRY && entry["agent"] == "custom"
+        })
+        .await;
+        assert_eq!(refused["reason"], policy::REASON_AGENT_TASK_NOT_RETRYABLE);
+
+        // An unknown id keeps the repository's not_found path.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RETRY,
+                serde_json::json!({"id": "task-404"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+
+        // A retryable record whose host was deleted is `not_found` too, and the
+        // message never enumerates the saved hosts.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RETRY,
+                serde_json::json!({"id": gone.id}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("Host not found"), "{message}");
+        assert!(!message.contains("Fixture"), "{message}");
+
+        assert_eq!(
+            task_record_count(&dir),
+            before,
+            "a refused retry must not create a task"
+        );
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// M1b-7: a retry is a write, so read-only refuses it before the record is
+    /// even read and creates no task; the record's host still has to pass the
+    /// host rules, and that refusal names neither the host nor its id.
+    #[tokio::test]
+    async fn a_read_only_policy_and_a_denied_host_refuse_a_retry() {
+        let dir = test_dir("retry-policy");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        save_host(&state, "conn-hidden", "Hidden", "127.0.0.1", 1);
+        let failed = save_task_record(
+            &dir,
+            "conn-alpha",
+            "Alpha",
+            "echo blocked",
+            None,
+            None,
+            "failed",
+        );
+        let hidden = save_task_record(
+            &dir,
+            "conn-hidden",
+            "Hidden",
+            "echo hidden",
+            None,
+            None,
+            "failed",
+        );
+        let before = task_record_count(&dir);
+
+        write_policy(&dir, r#"{"mode": "read-only", "audit": true}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RETRY,
+                serde_json::json!({"id": failed.id}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("read-only"),
+            "{event}"
+        );
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RETRY && entry["decision"] == "deny"
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_READ_ONLY);
+        assert_eq!(entry["task"], failed.id);
+
+        // The host rules read the record's host (the id is the only clue the
+        // caller had) and the refusal does not name what the policy hides.
+        write_policy(&dir, r#"{"hosts": {"deny": ["Hidden"]}, "audit": true}"#);
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RETRY,
+                serde_json::json!({"id": hidden.id}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(message.contains("hosts.list"), "{message}");
+        assert!(!message.contains("Hidden"), "{message}");
+        assert!(!message.contains("conn-hidden"), "{message}");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RETRY
+                && entry["decision"] == "deny"
+                && entry["task"] == hidden.id
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_HOST_DENIED);
+        assert_eq!(entry["host"], "conn-hidden");
+
+        assert_eq!(
+            task_record_count(&dir),
+            before,
+            "a refused retry must not create a task"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------- task.logs follow (M1b-7)
+
+    /// Read one `task.logs` stream to its end, returning the decoded chunks in
+    /// arrival order and the closing `exit` event.
+    async fn collect_log_stream(client: &mut Client, id: &str) -> (Vec<String>, Value) {
+        let mut chunks = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(60), client.next())
+                .await
+                .expect("the log stream must not hang")
+                .expect("the log stream must not end early");
+            if event["id"] != id {
+                continue;
+            }
+            match event["event"].as_str().unwrap_or_default() {
+                "stdout" => chunks.push(
+                    String::from_utf8(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(event["data"].as_str().expect("log data"))
+                            .expect("log must be base64"),
+                    )
+                    .expect("the test log is UTF-8"),
+                ),
+                "exit" => return (chunks, event),
+                "error" => panic!("task.logs failed: {event}"),
+                other => panic!("unexpected task.logs event {other}: {event}"),
+            }
+        }
+    }
+
+    /// Append one line to a running task's log: the bytes a chatty remote
+    /// command would have written. The log is the bridge's own append-only file,
+    /// so this is how a test makes output arrive *after* a follower subscribed
+    /// without teaching the SSH fixture a new command.
+    fn append_task_log(path: &str, text: &str) {
+        use std::io::Write as _;
+
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("the task log must open for append");
+        file.write_all(text.as_bytes())
+            .expect("the log line must be written");
+        file.flush().expect("the log line must be flushed");
+    }
+
+    /// M1b-7: `follow: true` prints what the log already holds, then everything a
+    /// still-running task appends, and ends with the task's own `exit`. A caller
+    /// that does not follow keeps the one-shot snapshot, and read-only mode still
+    /// allows watching a log because that is a read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_logs_follow_streams_new_output_and_ends_with_the_task() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("task-logs-follow").await
+        else {
+            eprintln!("skipping agent task logs follow test: node fixture unavailable");
+            return;
+        };
+        write_policy(&dir, r#"{"audit": true}"#);
+
+        // A real task that holds its SSH channel open for a few seconds.
+        let mut viewer = Client::connect(&handle).await;
+        let run_id = viewer
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "Fixture", "command": "sleep 6", "timeoutSec": 30}),
+                &token,
+            )
+            .await;
+        let event = tokio::time::timeout(Duration::from_secs(10), viewer.next_for(&run_id))
+            .await
+            .expect("the task id must arrive");
+        assert_eq!(event["task"]["status"], "running", "{event}");
+        let task_id = event["task"]["id"].as_str().expect("task id").to_string();
+        let log_path = event["task"]["logPath"]
+            .as_str()
+            .expect("log path")
+            .to_string();
+        // Watching a task never owns it: the original viewer may leave.
+        drop(viewer);
+
+        // Bytes the task already produced when the follower arrives…
+        append_task_log(&log_path, "before-follow\n");
+
+        let mut follower = Client::connect(&handle).await;
+        let follow_id = follower
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({"id": task_id, "follow": true}),
+                &token,
+            )
+            .await;
+        // …and bytes that arrive while it follows.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+            append_task_log(&log_path, "after-follow\n");
+        });
+        let (chunks, exit) = collect_log_stream(&mut follower, &follow_id).await;
+        assert_eq!(
+            chunks[0], "before-follow\n",
+            "the snapshot comes first: {chunks:?}"
+        );
+        assert!(
+            chunks.len() >= 2,
+            "the snapshot and the later bytes must arrive separately: {chunks:?}"
+        );
+        assert_eq!(
+            chunks.concat(),
+            "before-follow\nafter-follow\n",
+            "{chunks:?}"
+        );
+        assert_eq!(exit["code"], 0, "{exit}");
+        assert_eq!(exit["timedOut"], false, "{exit}");
+        assert_eq!(exit["cancelled"], false, "{exit}");
+
+        // The finished record still answers a plain `task.logs` with one
+        // snapshot: it prints the log once and ends instead of waiting.
+        let mut snapshot = Client::connect(&handle).await;
+        let snap_id = snapshot
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({"id": task_id}),
+                &token,
+            )
+            .await;
+        let (snap_chunks, snap_exit) = collect_log_stream(&mut snapshot, &snap_id).await;
+        assert_eq!(snap_chunks.concat(), "before-follow\nafter-follow\n");
+        assert_eq!(snap_exit["code"], 0, "{snap_exit}");
+        let ping = snapshot
+            .send(protocol::METHOD_PING, serde_json::json!({}), &token)
+            .await;
+        let event = snapshot.next_for(&ping).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), snapshot.next())
+                .await
+                .is_err(),
+            "a snapshot must not keep the stream open"
+        );
+        drop(snapshot);
+
+        // Read-only allows a follow: watching a log changes nothing remote.
+        write_policy(&dir, r#"{"mode": "read-only", "audit": true}"#);
+        let mut read_only = Client::connect(&handle).await;
+        let read_only_id = read_only
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({"id": task_id, "follow": true}),
+                &token,
+            )
+            .await;
+        let (read_only_chunks, read_only_exit) =
+            collect_log_stream(&mut read_only, &read_only_id).await;
+        assert_eq!(read_only_chunks.concat(), "before-follow\nafter-follow\n");
+        assert_eq!(read_only_exit["code"], 0, "{read_only_exit}");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_LOGS && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["host"], "conn-fixture");
+        assert_eq!(entry["reason"], policy::REASON_ALLOWED);
+
+        // The record ended normally: following it never turned it into a cancel.
+        let record = JsonTaskRepository::new(dir.join(TASKS_DIR))
+            .expect("repository")
+            .get(&task_id)
+            .expect("the record must be readable");
+        assert_eq!(record.status, "succeeded");
+        assert_eq!(record.exit_code, Some(0));
+
+        drop(read_only);
+        drop(follower);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// M1b-7 regression: the task log is buffered, and a follower reads the
+    /// file through its own handle. The writer must flush while the task runs,
+    /// or a quiet task looks silent until its end and the follow is a snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_followed_quiet_task_shows_its_line_before_it_ends() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("task-logs-live").await
+        else {
+            eprintln!("skipping agent task logs live test: node fixture unavailable");
+            return;
+        };
+        write_policy(&dir, r#"{"audit": true}"#);
+
+        let mut viewer = Client::connect(&handle).await;
+        let run_id = viewer
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "command": "emit-then-hold 3 follow-now",
+                    "timeoutSec": 30
+                }),
+                &token,
+            )
+            .await;
+        let event = tokio::time::timeout(Duration::from_secs(10), viewer.next_for(&run_id))
+            .await
+            .expect("the task id must arrive");
+        assert_eq!(event["task"]["status"], "running", "{event}");
+        let task_id = event["task"]["id"].as_str().expect("task id").to_string();
+        let log_path = event["task"]["logPath"]
+            .as_str()
+            .expect("log path")
+            .to_string();
+        drop(viewer);
+
+        let mut follower = Client::connect(&handle).await;
+        let follow_id = follower
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({"id": task_id, "follow": true}),
+                &token,
+            )
+            .await;
+        // The task holds for three seconds: getting the line well before that
+        // is only possible if the running writer flushed it.
+        let first =
+            tokio::time::timeout(Duration::from_millis(1500), follower.next_for(&follow_id))
+                .await
+                .expect("a running task's flushed line must arrive before it ends");
+        assert_eq!(first["event"], "stdout", "{first}");
+        let text = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(first["data"].as_str().expect("follow line"))
+                .expect("follow line must be base64"),
+        )
+        .expect("the follow line is UTF-8");
+        assert_eq!(text, "follow-now\n");
+        // Read the raw record: `JsonTaskRepository::new` would itself close a
+        // leftover `running` record as `interrupted`. The task is still running,
+        // so this was not the final snapshot.
+        let meta_path = Path::new(&log_path)
+            .parent()
+            .expect("the log lives in the task directory")
+            .join("meta.json");
+        let meta: Value = serde_json::from_str(
+            &fs::read_to_string(&meta_path).expect("the running record must be readable"),
+        )
+        .expect("the running record must be JSON");
+        assert_eq!(
+            meta["status"], "running",
+            "the output arrived only after the task had ended"
+        );
+
+        let (rest, exit) = collect_log_stream(&mut follower, &follow_id).await;
+        assert_eq!(rest.concat(), "", "{rest:?}");
+        assert_eq!(exit["code"], 0, "{exit}");
+
+        drop(follower);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// M1b-7: a follower is only a viewer. Dropping it stops the follow and must
+    /// leave the task running to its own end — a task is a persistent job.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_follower_disconnect_stops_the_follow_but_not_the_task() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("task-logs-follow-gone").await
+        else {
+            eprintln!("skipping agent task logs disconnect test: node fixture unavailable");
+            return;
+        };
+
+        let mut viewer = Client::connect(&handle).await;
+        let run_id = viewer
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "Fixture", "command": "sleep 2", "timeoutSec": 30}),
+                &token,
+            )
+            .await;
+        let event = tokio::time::timeout(Duration::from_secs(10), viewer.next_for(&run_id))
+            .await
+            .expect("the task id must arrive");
+        let task_id = event["task"]["id"].as_str().expect("task id").to_string();
+        drop(viewer);
+
+        let mut follower = Client::connect(&handle).await;
+        let _follow_id = follower
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({"id": task_id, "follow": true}),
+                &token,
+            )
+            .await;
+        // Let the bridge enter its poll loop, then leave.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(follower);
+
+        let mut finished = None;
+        for _ in 0..100 {
+            let mut probe = Client::connect(&handle).await;
+            let probe_id = probe
+                .send(
+                    protocol::METHOD_TASK_STATUS,
+                    serde_json::json!({"id": task_id}),
+                    &token,
+                )
+                .await;
+            let event = probe.next_for(&probe_id).await;
+            let status = event["data"]["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if status != "running" {
+                finished = Some(status);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            finished.as_deref(),
+            Some("succeeded"),
+            "a follower leaving must not stop the task"
+        );
+
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// M1b-7: a retry is parked for a human exactly like its first run — the
+    /// approval is per request, so a retry never inherits the decision the
+    /// original run got. A denial runs nothing and creates no task.
+    #[tokio::test]
+    async fn a_retry_is_approved_again_in_ask_mode() {
+        let dir = test_dir("retry-ask");
+        let state = test_state(&dir);
+        save_host(&state, "conn-alpha", "Alpha", "127.0.0.1", 1);
+        let failed = save_task_record(
+            &dir,
+            "conn-alpha",
+            "Alpha",
+            "deploy-retry",
+            Some("/srv/app"),
+            None,
+            "failed",
+        );
+        write_policy(
+            &dir,
+            r#"{"mode": "ask", "approvalTimeoutSec": 30, "audit": true}"#,
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RETRY,
+                serde_json::json!({"id": failed.id}),
+                &token,
+            )
+            .await;
+        assert_eq!(client.next_for(&id).await["message"], APPROVAL_NOTICE);
+
+        // The human is asked about the retry itself, with the stored command and
+        // cwd, and nothing ran while it waits.
+        let queue = approvals::Queue::new(&dir);
+        let pending = pending_request(&dir).await;
+        assert_eq!(pending.method, protocol::METHOD_TASK_RETRY);
+        assert_eq!(pending.host_id, "conn-alpha");
+        assert_eq!(pending.command.as_deref(), Some("deploy-retry"));
+        assert_eq!(pending.cwd.as_deref(), Some("/srv/app"));
+        assert_eq!(
+            task_record_count(&dir),
+            1,
+            "a parked retry must not create a task"
+        );
+
+        queue
+            .decide(
+                &pending.id,
+                false,
+                Some("not now"),
+                approvals::DECIDED_BY_UI,
+            )
+            .expect("the denial must be accepted");
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("denied"),
+            "{event}"
+        );
+        assert_eq!(
+            task_record_count(&dir),
+            1,
+            "a denied retry must not create a task"
+        );
+        let requested = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_REQUESTED
+        })
+        .await;
+        assert_eq!(requested["method"], protocol::METHOD_TASK_RETRY);
+        assert_eq!(requested["task"], failed.id);
+        assert_eq!(
+            requested["commandSha256"],
+            policy::command_digest("deploy-retry")
+        );
+
+        // A second attempt is parked again and, once approved, reaches the host.
+        // The dial to 127.0.0.1:1 fails, which is what proves the approval
+        // released the retry instead of a policy refusal ending it.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RETRY,
+                serde_json::json!({"id": failed.id}),
+                &token,
+            )
+            .await;
+        assert_eq!(client.next_for(&id).await["message"], APPROVAL_NOTICE);
+        let pending = pending_request(&dir).await;
+        queue
+            .decide(&pending.id, true, None, approvals::DECIDED_BY_UI)
+            .expect("the approval must be accepted");
+        let event = next_error(&mut client, &id).await;
+        assert_ne!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert_ne!(event["code"], policy::CODE_APPROVAL_TIMEOUT, "{event}");
+        let granted = wait_for_audit(&dir, |entry| {
+            entry["reason"] == policy::REASON_APPROVAL_GRANTED
+                && entry["method"] == protocol::METHOD_TASK_RETRY
+        })
+        .await;
+        assert_eq!(granted["decidedBy"], approvals::DECIDED_BY_UI);
+        wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RETRY
+                && entry["phase"] == "request"
+                && entry["reason"] == policy::REASON_ALLOWED
+        })
+        .await;
+        assert_eq!(
+            task_record_count(&dir),
+            1,
+            "a failed dial must not create a task"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // ------------------------------------------------------- agent.run (M1b-5a)
@@ -5996,8 +7398,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn agent_run_static_denial_never_connects_or_uploads() {
-        let Some((fixture, dir, state, handle, token)) =
-            start_fixture_bridge("agent-deny").await
+        let Some((fixture, dir, state, handle, token)) = start_fixture_bridge("agent-deny").await
         else {
             eprintln!("skipping agent deny test: node fixture unavailable");
             return;
@@ -6078,7 +7479,12 @@ pub(crate) mod tests {
         );
 
         approvals::Queue::new(&dir)
-            .decide(&pending.id, false, Some("not now"), approvals::DECIDED_BY_UI)
+            .decide(
+                &pending.id,
+                false,
+                Some("not now"),
+                approvals::DECIDED_BY_UI,
+            )
             .expect("the denial must be accepted");
         let event = next_error(&mut client, &id).await;
         assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
@@ -6212,7 +7618,10 @@ pub(crate) mod tests {
         let event = next_error(&mut client, &id).await;
         assert_ne!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
         assert_ne!(event["code"], policy::CODE_APPROVAL_TIMEOUT, "{event}");
-        assert!(!queue.pending_path(&approval_id).exists(), "the bridge owns cleanup");
+        assert!(
+            !queue.pending_path(&approval_id).exists(),
+            "the bridge owns cleanup"
+        );
         assert!(!queue.decision_path(&approval_id).exists());
 
         let requested = wait_for_audit(&dir, |entry| {
@@ -6442,7 +7851,11 @@ pub(crate) mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("{method} must not wait for an approval"));
             assert_ne!(event["event"], "notice", "{method}: {event}");
-            assert_ne!(event["code"], policy::CODE_APPROVAL_TIMEOUT, "{method}: {event}");
+            assert_ne!(
+                event["code"],
+                policy::CODE_APPROVAL_TIMEOUT,
+                "{method}: {event}"
+            );
         }
         assert!(
             approvals::Queue::new(&dir)
@@ -6572,10 +7985,7 @@ pub(crate) mod tests {
         // its self-reported writer, but it is still not executed.
         assert_eq!(decided["decision"], "allow");
         assert_eq!(decided["decidedBy"], approvals::DECIDED_BY_UI);
-        assert_eq!(
-            decided["commandSha256"],
-            policy::command_digest("echo old")
-        );
+        assert_eq!(decided["commandSha256"], policy::command_digest("echo old"));
 
         let abandoned = wait_for_audit(&dir, |entry| {
             entry["reason"] == policy::REASON_APPROVAL_ABANDONED
@@ -6755,7 +8165,10 @@ pub(crate) mod tests {
         assert_eq!(record["status"], "succeeded");
         assert_eq!(record["exitCode"], 0);
         let log_path = record["logPath"].as_str().expect("log path").to_string();
-        assert_eq!(fs::read_to_string(&log_path).expect("log file"), "cli-task\n");
+        assert_eq!(
+            fs::read_to_string(&log_path).expect("log file"),
+            "cli-task\n"
+        );
 
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -6812,7 +8225,8 @@ pub(crate) mod tests {
         .expect("task run with --shell cmd must succeed");
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(
-            String::from_utf8_lossy(&out).contains(r#"executed: cd /d "C:\Program Files\App" && dir"#),
+            String::from_utf8_lossy(&out)
+                .contains(r#"executed: cd /d "C:\Program Files\App" && dir"#),
             "stdout: {}",
             String::from_utf8_lossy(&out)
         );
@@ -6849,7 +8263,14 @@ pub(crate) mod tests {
         let mut err = Vec::new();
         let code = cli::run(
             &args(&[
-                "ssh", "exec", "--host", "Fixture", "--timeout", "1", "--", "sleep 5",
+                "ssh",
+                "exec",
+                "--host",
+                "Fixture",
+                "--timeout",
+                "1",
+                "--",
+                "sleep 5",
             ]),
             &mut out,
             &mut err,
@@ -6876,7 +8297,9 @@ pub(crate) mod tests {
         .expect("net open must succeed");
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(
-            String::from_utf8_lossy(&out).trim().starts_with("127.0.0.1:"),
+            String::from_utf8_lossy(&out)
+                .trim()
+                .starts_with("127.0.0.1:"),
             "stdout: {}",
             String::from_utf8_lossy(&out)
         );
@@ -6997,8 +8420,8 @@ pub(crate) mod tests {
         let _env = env_guard();
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = cli::run(&args(&["--version"]), &mut out, &mut err)
-            .expect("--version must succeed");
+        let code =
+            cli::run(&args(&["--version"]), &mut out, &mut err).expect("--version must succeed");
         assert_eq!(code, 0);
         let text = String::from_utf8(out).expect("version output must be UTF-8");
         assert_eq!(text.trim(), format!("srs {}", env!("CARGO_PKG_VERSION")));
@@ -7098,13 +8521,7 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = cli::run(
-            &args(&[
-                "approvals",
-                "deny",
-                &pending.id,
-                "--reason",
-                "not now",
-            ]),
+            &args(&["approvals", "deny", &pending.id, "--reason", "not now"]),
             &mut out,
             &mut err,
         )
@@ -7149,8 +8566,8 @@ pub(crate) mod tests {
         ] {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let error = cli::run(&args(&argv), &mut out, &mut err)
-                .expect_err("a usage error must fail");
+            let error =
+                cli::run(&args(&argv), &mut out, &mut err).expect_err("a usage error must fail");
             assert!(!error.is_empty(), "{argv:?}");
         }
 

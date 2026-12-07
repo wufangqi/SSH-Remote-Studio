@@ -40,7 +40,12 @@ pub const MIN_LOG_TAIL: usize = 4096;
 pub const MAX_LOG_TAIL: usize = 1024 * 1024;
 
 /// Everything the service layer knows before a command starts.
-#[derive(Debug, Clone)]
+///
+/// Besides what the command is, a draft carries the request parameters the task
+/// was started with (M1b-7): they are persisted with the record so `task.retry`
+/// can rebuild the same remote command without asking the caller again. The
+/// agent prompt is not among them and never reaches a record.
+#[derive(Debug, Clone, Default)]
 pub struct TaskDraft {
     pub host_id: String,
     pub host: String,
@@ -48,6 +53,19 @@ pub struct TaskDraft {
     pub cwd: Option<String>,
     /// `pi`/`codex`/`custom` for an `agent.run` task, `None` for `task.run`.
     pub agent: Option<String>,
+    /// `posix`/`cmd`/`powershell` that runs the `cwd` prefix.
+    pub shell: Option<String>,
+    /// `timeoutSec` as the caller sent it (`0` means no limit, `None` the
+    /// bridge default).
+    pub timeout_sec: Option<u64>,
+    /// `agent.run` model.
+    pub model: Option<String>,
+    /// `agent.run` sandbox level.
+    pub sandbox: Option<String>,
+    /// `agent.run --agent custom` command (no prompt text).
+    pub custom_command: Option<String>,
+    /// Id of the task this one retries, for a `task.retry` record.
+    pub retry_of: Option<String>,
 }
 
 /// Persistence port. `JsonTaskRepository` is the M0 implementation; a future
@@ -141,6 +159,12 @@ impl TaskRepository for JsonTaskRepository {
             command: draft.command,
             cwd: draft.cwd,
             agent: draft.agent,
+            shell: draft.shell,
+            timeout_sec: draft.timeout_sec,
+            model: draft.model,
+            sandbox: draft.sandbox,
+            custom_command: draft.custom_command,
+            retry_of: draft.retry_of,
             status: "running".into(),
             exit_code: None,
             signal: None,
@@ -162,14 +186,9 @@ impl TaskRepository for JsonTaskRepository {
 
     fn get(&self, id: &str) -> Result<TaskRecord, String> {
         let path = self.task_dir(id)?.join(META_FILE);
-        let bytes =
-            fs::read(&path).map_err(|error| format!("Task not found: {id} ({error})"))?;
-        serde_json::from_slice(&bytes).map_err(|error| {
-            format!(
-                "Task record {} is not readable: {error}",
-                path.display()
-            )
-        })
+        let bytes = fs::read(&path).map_err(|error| format!("Task not found: {id} ({error})"))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Task record {} is not readable: {error}", path.display()))
     }
 }
 
@@ -280,8 +299,8 @@ pub fn read_task_log(root: &Path, id: &str, max_bytes: usize) -> Result<(String,
     validate_task_id(id)?;
     let max_bytes = max_bytes.clamp(MIN_LOG_TAIL, MAX_LOG_TAIL);
     let path = root.join(id).join(OUTPUT_LOG);
-    let mut file = fs::File::open(&path)
-        .map_err(|error| format!("Task log not found: {id} ({error})"))?;
+    let mut file =
+        fs::File::open(&path).map_err(|error| format!("Task log not found: {id} ({error})"))?;
     let length = file
         .metadata()
         .map_err(|error| format!("Could not read the task log {}: {error}", path.display()))?
@@ -315,12 +334,8 @@ fn write_record(path: &Path, record: &TaskRecord) -> Result<(), String> {
         file.flush()
             .map_err(|error| format!("Could not flush {}: {error}", temp.display()))?;
     }
-    fs::rename(&temp, path).map_err(|error| {
-        format!(
-            "Could not replace task record {}: {error}",
-            path.display()
-        )
-    })
+    fs::rename(&temp, path)
+        .map_err(|error| format!("Could not replace task record {}: {error}", path.display()))
 }
 
 fn new_task_id() -> String {
@@ -361,6 +376,7 @@ mod tests {
             command: "echo ok".into(),
             cwd: None,
             agent: None,
+            ..TaskDraft::default()
         }
     }
 
@@ -377,6 +393,12 @@ mod tests {
             command: "echo ok".into(),
             cwd: None,
             agent: agent.map(str::to_string),
+            shell: None,
+            timeout_sec: None,
+            model: None,
+            sandbox: None,
+            custom_command: None,
+            retry_of: None,
             status: "succeeded".into(),
             exit_code: Some(0),
             signal: None,
@@ -400,7 +422,9 @@ mod tests {
         let repository = JsonTaskRepository::new(&root).expect("repository must open");
         let mut agent_draft = draft();
         agent_draft.agent = Some("codex".into());
-        let record = repository.create(agent_draft).expect("task must be created");
+        let record = repository
+            .create(agent_draft)
+            .expect("task must be created");
         assert_eq!(record.agent.as_deref(), Some("codex"));
         let stored = repository.get(&record.id).expect("task must load");
         assert_eq!(stored.agent.as_deref(), Some("codex"));
@@ -411,6 +435,63 @@ mod tests {
         assert_eq!(plain.agent, None);
         let meta = fs::read_to_string(root.join(&plain.id).join(META_FILE)).expect("meta file");
         assert!(!meta.contains("\"agent\""), "{meta}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M1b-7: the request parameters a task was started with survive a save and
+    /// a reload, so `task.retry` can rebuild the same command. Nothing here is
+    /// prompt material: an agent record keeps the adapter's own parameters only.
+    #[test]
+    fn task_parameters_are_persisted_for_a_retry() {
+        let root = test_dir("draft-params");
+        let repository = JsonTaskRepository::new(&root).expect("repository must open");
+        let mut with_params = draft();
+        with_params.shell = Some("powershell".into());
+        with_params.timeout_sec = Some(0);
+        with_params.agent = Some("custom".into());
+        with_params.model = Some("gpt-5".into());
+        with_params.sandbox = Some("read-only".into());
+        with_params.custom_command = Some("my-agent --print".into());
+        let record = repository
+            .create(with_params)
+            .expect("task must be created");
+        assert_eq!(record.shell.as_deref(), Some("powershell"));
+        assert_eq!(record.timeout_sec, Some(0));
+        assert_eq!(record.model.as_deref(), Some("gpt-5"));
+        assert_eq!(record.sandbox.as_deref(), Some("read-only"));
+        assert_eq!(record.custom_command.as_deref(), Some("my-agent --print"));
+        assert_eq!(record.retry_of, None);
+
+        let stored = repository.get(&record.id).expect("task must load");
+        assert_eq!(stored, record);
+
+        // A retry record names the task it came from and keeps its own id.
+        let mut retried_draft = draft();
+        retried_draft.retry_of = Some(record.id.clone());
+        retried_draft.shell = Some("posix".into());
+        let retried = repository
+            .create(retried_draft)
+            .expect("retry task must be created");
+        assert_ne!(retried.id, record.id);
+        assert_eq!(retried.retry_of.as_deref(), Some(record.id.as_str()));
+        let stored = repository.get(&retried.id).expect("retry task must load");
+        assert_eq!(stored.retry_of.as_deref(), Some(record.id.as_str()));
+        // The original record is untouched by the retry.
+        assert_eq!(repository.get(&record.id).expect("original"), record);
+
+        // A plain record still writes no null for the absent parameters.
+        let plain = repository.create(draft()).expect("task must be created");
+        let meta = fs::read_to_string(root.join(&plain.id).join(META_FILE)).expect("meta file");
+        for key in [
+            "\"shell\"",
+            "\"timeoutSec\"",
+            "\"model\"",
+            "\"sandbox\"",
+            "\"customCommand\"",
+            "\"retryOf\"",
+        ] {
+            assert!(!meta.contains(key), "{key} must stay absent: {meta}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -460,12 +541,7 @@ mod tests {
         // 200 newer plain `task.run` records: a filter after the cap would hide
         // both agent tasks completely.
         for index in 0..200 {
-            write_task(
-                &root,
-                &format!("task-plain-{index:03}"),
-                1000 + index,
-                None,
-            );
+            write_task(&root, &format!("task-plain-{index:03}"), 1000 + index, None);
         }
 
         let agents = list_agent_task_records(&root, 50).expect("agent list must succeed");
@@ -478,7 +554,10 @@ mod tests {
         let one = list_agent_task_records(&root, 1).expect("agent list must succeed");
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].id, "task-agent-new");
-        assert_eq!(list_agent_task_records(&root, 0).expect("agent list").len(), 1);
+        assert_eq!(
+            list_agent_task_records(&root, 0).expect("agent list").len(),
+            1
+        );
 
         // The plain list is unchanged: the 200 newest records, all ordinary.
         let all = list_task_records(&root, MAX_LIST_LIMIT).expect("list must succeed");
@@ -577,9 +656,7 @@ mod tests {
 
         let stored = repository.get(&record.id).expect("task must load");
         assert_eq!(stored, record);
-        assert!(stored
-            .log_path
-            .starts_with(root.to_string_lossy().as_ref()));
+        assert!(stored.log_path.starts_with(root.to_string_lossy().as_ref()));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -602,7 +679,9 @@ mod tests {
     fn unknown_task_reports_not_found() {
         let root = test_dir("missing");
         let repository = JsonTaskRepository::new(&root).expect("repository must open");
-        let error = repository.get("task-404").expect_err("unknown task must fail");
+        let error = repository
+            .get("task-404")
+            .expect_err("unknown task must fail");
         assert!(error.contains("Task not found"), "{error}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -621,7 +700,10 @@ mod tests {
         let repository = JsonTaskRepository::new(&root).expect("repository must reopen");
         let record = repository.get(&record.id).expect("task must load");
         assert_eq!(record.status, "interrupted");
-        assert!(record.finished_at.is_some(), "the record must be closed out");
+        assert!(
+            record.finished_at.is_some(),
+            "the record must be closed out"
+        );
         assert!(record.error.is_some(), "the record must explain the gap");
         assert_eq!(record.exit_code, None);
         let _ = fs::remove_dir_all(&root);

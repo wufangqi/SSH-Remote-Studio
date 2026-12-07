@@ -11,6 +11,13 @@
 // approval decision either — the bridge applies the policy (read-only refuses,
 // ask does not park a cancel), so this page never decides anything.
 //
+// M1b-7 keeps the open task across a reload: only its id is stored (never the
+// prompt or any command text) under a prefixed key, and onShow restores that
+// selection when the record is still in the list. A terminal task offers "run
+// again", which only refills the compose form — host, agent, cwd and the
+// optional adapter fields — clears the prompt and focuses it. It never starts
+// a task on its own.
+//
 // Everything the backend returns (command, paths, error text, log tail) is
 // inserted with textContent only. Polling exists only while the page is
 // visible: onShow starts one interval, onHide clears it, and a hidden document
@@ -47,6 +54,34 @@
     return true;
   };
 
+  // M1b-7: remember which task is open. Only the task id is stored — never the
+  // prompt, the command text or any credential — so a reload or app restart can
+  // restore the detail view while the prompt is entered fresh. The key is
+  // prefixed to stay apart from the other pages' settings.
+  const SELECTION_KEY = 'srs.agents.selectedTask';
+  const storage = () => {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage) return localStorage;
+    } catch { /* storage disabled by the platform */ }
+    return null;
+  };
+  const readSelection = () => {
+    const store = storage();
+    if (!store) return null;
+    try {
+      const value = store.getItem(SELECTION_KEY);
+      return typeof value === 'string' && value ? value : null;
+    } catch { return null; }
+  };
+  const writeSelection = (id) => {
+    const store = storage();
+    if (!store) return;
+    try {
+      if (id) store.setItem(SELECTION_KEY, id);
+      else if (typeof store.removeItem === 'function') store.removeItem(SELECTION_KEY);
+    } catch { /* quota or disabled storage */ }
+  };
+
   const errorText = (error) => {
     if (typeof App.errFrom === 'function') {
       const detail = App.errFrom(error);
@@ -74,6 +109,8 @@
     if (characters.length <= max) return flat;
     return characters.slice(0, max).join('') + '…';
   };
+
+  const nonEmpty = (value) => (typeof value === 'string' && value ? value : null);
 
   const optionLabel = (connection) => {
     const user = connection.username || '';
@@ -124,6 +161,16 @@
       startedAt,
       finishedAt,
       error: typeof task.error === 'string' && task.error ? task.error : null,
+      // M1b-7: optional run parameters a "run again" can put back into the
+      // form. Records written before this milestone simply omit them, so each
+      // stays null and the form leaves that field alone. Both the camelCase the
+      // record uses and a snake_case spelling are accepted.
+      model: nonEmpty(task.model),
+      sandbox: nonEmpty(task.sandbox),
+      shell: nonEmpty(task.shell),
+      customCommand: nonEmpty(task.customCommand) || nonEmpty(task.custom_command),
+      timeoutSec: Number.isInteger(task.timeoutSec) ? task.timeoutSec
+        : Number.isInteger(task.timeout_sec) ? task.timeout_sec : null,
     };
   };
 
@@ -242,6 +289,81 @@
       this.updatePromptCount();
       const prompt = $('#agents-prompt');
       if (prompt && typeof prompt.focus === 'function') prompt.focus();
+    },
+
+    // ---------- selection persistence (M1b-7) ----------
+    // Only an id is persisted, so a reload/restart can reopen the same task
+    // without ever keeping a prompt or command text on disk.
+    restoreSelection() {
+      if (this.selectedId) return this.selectedId;
+      const stored = readSelection();
+      if (stored) this.selectedId = stored;
+      return this.selectedId;
+    },
+
+    persistSelection() {
+      writeSelection(this.selectedId);
+    },
+
+    // Put a finished record back into the compose form. The prompt is always
+    // cleared and focused: "run again" only re-arms the form, so the user
+    // reviews the old run and writes the next prompt themselves.
+    prefillForm(task) {
+      if (!task) return null;
+      const setValue = (id, value) => {
+        const node = $('#' + id);
+        if (node) node.value = value;
+      };
+      const hostSelect = $('#agents-host');
+      if (hostSelect) {
+        // `children` is an HTMLCollection in a real WebView, not an Array: it
+        // has no `.map`, so copy it before looking at the option values.
+        const options = Array.from(hostSelect.children || [], (option) => option && option.value)
+          .filter(Boolean);
+        // The form sends the connection id; an older record may only carry the
+        // text it stored. Keep the current host if neither resolves.
+        const wanted = [task.hostId, task.host].find((id) => id && options.includes(id));
+        if (wanted) hostSelect.value = wanted;
+        // The recorded host was deleted: leave the form without a host instead
+        // of silently arming whichever server happens to be selected. Starting
+        // then fails validation until the user picks one deliberately.
+        else if (task.hostId || task.host) hostSelect.value = '';
+      }
+      const agentSelect = $('#agents-agent');
+      if (agentSelect && AGENTS.includes(task.agent)) agentSelect.value = task.agent;
+      // Re-show the fields the chosen adapter owns before filling them.
+      this.renderAgentFields();
+      setValue('agents-cwd', task.cwd || '');
+      // Optional fields are only touched when the record carries them; an old
+      // record must never blank whatever the user already typed.
+      if (task.model) setValue('agents-model', task.model);
+      if (task.sandbox === 'workspace-write' || task.sandbox === 'read-only') {
+        setValue('agents-sandbox', task.sandbox);
+      }
+      if (task.customCommand) setValue('agents-custom-command', task.customCommand);
+      if (task.shell === 'posix' || task.shell === 'cmd' || task.shell === 'powershell') {
+        setValue('agents-shell', task.shell);
+      }
+      if (Number.isInteger(task.timeoutSec) && task.timeoutSec >= 0) {
+        setValue('agents-timeout', String(task.timeoutSec));
+      }
+      // A prompt is never carried over, and nothing is started here.
+      setValue('agents-prompt', '');
+      this.showError('');
+      const status = $('#agents-form-status');
+      if (status) status.textContent = '';
+      this.updatePromptCount();
+      const prompt = $('#agents-prompt');
+      if (prompt && typeof prompt.focus === 'function') prompt.focus();
+      return task;
+    },
+
+    rerunTask() {
+      const task = this.tasks.find((entry) => entry.id === this.selectedId);
+      // A task that can still be stopped is not finished; only terminal records
+      // (including succeeded) can be re-armed.
+      if (!task || task.status === 'running' || task.status === 'cancel_requested') return null;
+      return this.prefillForm(task);
     },
 
     // Build the backend request, or the first human-readable problem. The
@@ -402,7 +524,10 @@
         }
         this._listError = null;
         if (this.selectedId && !this.tasks.some((task) => task.id === this.selectedId)) {
+          // The open task fell out of the list (finished and pruned, or the
+          // bridge lost it): drop the selection and forget the stored id.
           this.selectedId = null;
+          this.persistSelection();
         }
       } catch (error) {
         this._listError = errorText(error);
@@ -510,6 +635,7 @@
       const detail = $('#agents-detail');
       if (!detail) return;
       const stop = $('#agents-stop');
+      const rerun = $('#agents-rerun');
       const task = this.tasks.find((entry) => entry.id === this.selectedId);
       if (!task) {
         detail.hidden = true;
@@ -522,11 +648,25 @@
           stop.textContent = t('agents.stop');
           stop.setAttribute('aria-busy', 'false');
         }
+        if (rerun) {
+          rerun.hidden = true;
+          rerun.disabled = false;
+          rerun.textContent = t('agents.rerun');
+        }
         const meta = $('#agents-detail-meta');
         if (meta) meta.innerHTML = '';
         return;
       }
       detail.hidden = false;
+      if (rerun) {
+        // Only a terminal record can be re-armed. A running task (and a cancel
+        // that is still in flight) shows Stop instead.
+        const terminal = task.status !== 'running' && task.status !== 'cancel_requested';
+        rerun.hidden = !terminal;
+        rerun.disabled = !terminal;
+        const rerunLabel = t('agents.rerun');
+        if (rerun.textContent !== rerunLabel) rerun.textContent = rerunLabel;
+      }
       if (stop) {
         // Only a task the bridge still reports as running can be stopped.
         const running = task.status === 'running';
@@ -609,6 +749,7 @@
       if (!id) return;
       const changed = this.selectedId !== id;
       this.selectedId = id;
+      this.persistSelection();
       if (changed) {
         // Do not leave the previous task's log or truncation notice on screen
         // while the new tail is loading. The cancel feedback belongs to one
@@ -685,8 +826,15 @@
       this.fillHosts();
       this.renderAgentFields();
       this.updatePromptCount();
+      // A reload/restart has no in-memory selection; reopen the stored task
+      // before the list refresh validates it and clears it when it is gone.
+      this.restoreSelection();
       await this.refreshTasks();
-      if (this.selectedId) await this.loadLog();
+      // Only follow a task that is actually in the list: a stale or failed
+      // refresh must not read a log the detail view cannot show.
+      if (this.selectedId && this.tasks.some((task) => task.id === this.selectedId)) {
+        await this.loadLog();
+      }
       // onHide may have run while the host/list refresh was in flight; never
       // leave an interval behind for a page that is already gone.
       if (this._active) this.startPolling();
@@ -769,6 +917,8 @@
       if (log) log.addEventListener('scroll', () => { this._logAtBottom = this._isAtBottom(log); });
       const stop = $('#agents-stop');
       if (stop) stop.addEventListener('click', () => this.stopTask());
+      const rerun = $('#agents-rerun');
+      if (rerun) rerun.addEventListener('click', () => this.rerunTask());
       document.addEventListener('visibilitychange', () => {
         if (this._active && pageVisible()) this.tick().catch(() => {});
       });
