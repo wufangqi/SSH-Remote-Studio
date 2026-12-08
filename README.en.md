@@ -207,8 +207,10 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | Contract tests | 4/4 |
 | Renderer unit tests | 409/409 (Agents/approvals/Transfer Station, image and PDF preview, JSON-CSV-hex read-only views, Markdown reading mode and code highlight, Mermaid zoom); `node --test tauri/test/*.test.js` totals 413/413 (including 4 contract tests) |
 | Rust tests | lib 362 passed + 1 ignored (the ignored one is the real PTY smoke); bridge host tests 8; srsd tests 8 |
-| CI (M1b-7) | run `47759720689`: all verify / package jobs succeeded |
-| Tri-platform install and acceptance | 2026-12-07: all three machines uninstalled the old build and installed 0.5.1; version and SHA256 checks matched, and launch plus sidecar report 0.5.1 on each. Windows additionally verified retry / log follow / Agents UI (M1b-7) |
+| CI (0.5.2 release) | run `48043865427`: verify (all platforms) / package (all platforms) / create prerelease / merge SHA256SUMS all succeeded |
+| 0.5.2 install (Windows) | 2026-12-08: silent install succeeded; installed EXE matches the NSIS payload hash (`96f02a72…`); shortcuts and launch verified |
+| Tri-platform install and acceptance (0.5.1) | 2026-12-07: all three machines uninstalled the old build and installed 0.5.1; version and SHA256 checks matched, and launch plus sidecar report 0.5.1 on each. Windows additionally verified retry / log follow / Agents UI (M1b-7) |
+| 0.5.2 macOS / Linux upgrade | Pending: test machines (10.100.9.167 / 10.100.9.60) were unreachable on 2026-12-08 |
 
 **Historical evidence (v0.5.0 release cycle, kept for reference and not the current branch)**
 
@@ -235,6 +237,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | Transfer Station (remote/local → cache → any remote) | Done (Windows), `tauri-v0.5.0` prerelease |
 | AI-native M0–M1b-7 (`srs`/`srs-mcp`/`srsd`, policy/approval/audit, Agents page, cancel/retry, live log follow) | Done, merged into `main` (`48fe0f5`) |
 | AI-native release gate 0.5.1 | Released: `tauri-v0.5.1` prerelease (2026-12-07) |
+| File-preview and terminal experience release gate 0.5.2 | Released: `tauri-v0.5.2` prerelease (2026-12-08; six assets plus merged `SHA256SUMS` verified) |
 | B6 macOS/Linux adaptation, signing and release gate | Beta / partial (CI native builds pass dmg/deb install-launch smoke; unsigned; no equivalent manual Windows UI acceptance) |
 
 Multi-tab terminals (8 per host, reconnect rebuild, rejection handling and zero-tab semantics) were merged and released as `tauri-v0.4.0` prerelease. The multi-host Transfer Station was merged and released as `tauri-v0.5.0` prerelease; AI-native M0–M1b-7 is merged but not yet released on its own, and 0.5.1 is its first prerelease.

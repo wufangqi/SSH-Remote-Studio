@@ -211,8 +211,10 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 契约测试 | 4/4 |
 | renderer 单元测试 | 409/409（含 Agents/审批/中转站/图片与 PDF 预览面板/JSON-CSV-hex 只读视图/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）；`node --test tauri/test/*.test.js` 合计 413/413（含契约 4 项） |
 | Rust 单元测试 | lib 362 passed + 1 ignored（ignored 为真实 PTY smoke）；bridge host 测试 8；srsd 测试 8 |
-| CI（M1b-7） | run `47759720689`：全部 verify / package job 成功 |
-| 三平台安装与验收 | 2026-12-07：三台机器卸载旧版后安装 0.5.1，版本号与 SHA256 校验一致，启动及 sidecar 均报告 0.5.1；Windows 另验证重试 / 日志跟随 / Agents UI（M1b-7） |
+| CI（0.5.2 发布） | run `48043865427`：verify（三平台）/ package（三平台）/ create prerelease / merge SHA256SUMS 全部成功 |
+| 0.5.2 安装（Windows） | 2026-12-08：静默安装成功，安装后 exe 与 NSIS payload 哈希一致（`96f02a72…`），快捷方式与启动正常 |
+| 三平台安装与验收（0.5.1） | 2026-12-07：三台机器卸载旧版后安装 0.5.1，版本号与 SHA256 校验一致，启动及 sidecar 均报告 0.5.1；Windows 另验证重试 / 日志跟随 / Agents UI（M1b-7） |
+| 0.5.2 macOS / Linux 升级 | 待执行：2026-12-08 部署时测试机（10.100.9.167 / 10.100.9.60）网络不可达 |
 
 **历史证据（v0.5.0 发布期，保留备查，不代表当前分支）**
 
@@ -239,6 +241,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 文件中转站（远端/本机 → 缓存 → 任意远端） | 已完成（Windows），`tauri-v0.5.0` prerelease |
 | AI-native M0–M1b-7（`srs`/`srs-mcp`/`srsd`、策略/审批/审计、Agents 页、取消/重试、日志跟随） | 已完成，合并入 `main`（`48fe0f5`） |
 | AI-native 发布门 0.5.1 | 已发布：`tauri-v0.5.1` prerelease（2026-12-07） |
+| 文件预览与终端体验发布门 0.5.2 | 已发布：`tauri-v0.5.2` prerelease（2026-12-08；六项产物与合并 `SHA256SUMS` 校验通过） |
 | B6 macOS / Linux 适配、签名与发布门 | beta / 部分完成（CI 原生构建并通过 dmg/deb 安装启动冒烟；未签名、未做 Windows 等价人工 UI 验收） |
 
 多标签终端（每主机 8 个、重连恢复、拒绝处理与 0 标签语义）已合并并以 `tauri-v0.4.0` prerelease 发布。多主机文件中转站已合并并以 `tauri-v0.5.0` prerelease 发布；AI-native M0–M1b-7 已合并但尚未单独发版，0.5.1 是它们的第一个 prerelease。
