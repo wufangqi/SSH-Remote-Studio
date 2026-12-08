@@ -627,7 +627,7 @@ App.terminal = {
       window.api.terminal.resize(pane.backendId, cols, rows).catch(() => {});
     });
     if (typeof term.attachCustomKeyEventHandler === 'function') {
-      term.attachCustomKeyEventHandler((event) => this.handleTerminalCopyKey(pane, event));
+      term.attachCustomKeyEventHandler((event) => this.handleTerminalKey(pane, event));
     }
     pane.term = term;
     pane.fit = fit;
@@ -650,12 +650,26 @@ App.terminal = {
     this.observe();
   },
 
-  // ---------- copy selection ----------
+  // ---------- copy selection / paste clipboard ----------
   // Returns false to stop xterm from sending the key to the shell.
-  handleTerminalCopyKey(pane, event) {
+  handleTerminalKey(pane, event) {
     if (!pane || !pane.term || !event) return true;
+    // xterm calls this for keydown, keyup and keypress; acting on all three
+    // would copy or paste twice for one keystroke.
+    if (event.type && event.type !== 'keydown') return true;
     const key = String(event.key || '').toLowerCase();
     const hasSelection = typeof pane.term.hasSelection === 'function' && pane.term.hasSelection();
+    // Ctrl+V / Ctrl+Shift+V / Shift+Insert paste from the system clipboard.
+    // xterm would otherwise encode Ctrl+V as ^V (0x16) and the remote shell
+    // would print it instead of pasting (e.g. `^V^V` at a bash prompt).
+    // AltGr arrives as Ctrl+Alt on Windows layouts, so keep Alt out.
+    const pasteShortcut = (key === 'v' && event.ctrlKey && !event.altKey)
+      || (key === 'insert' && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey);
+    if (pasteShortcut) {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      this.pasteFromClipboard(pane);
+      return false;
+    }
     const ctrlC = event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey && key === 'c';
     if (ctrlC && !hasSelection) return true; // plain Ctrl+C stays SIGINT
     const copyShortcut = (event.ctrlKey && event.shiftKey && key === 'c')
@@ -666,6 +680,30 @@ App.terminal = {
     if (typeof event.preventDefault === 'function') event.preventDefault();
     if (hasSelection) this.copyTerminalSelection(pane);
     return false;
+  },
+
+  // Clipboard reads are async and need the key press's user activation, so the
+  // read starts inside the key handler. `term.paste` is used instead of a raw
+  // write so bracketed-paste mode and newline handling stay xterm's job.
+  async pasteFromClipboard(pane) {
+    if (!pane || !pane.term || typeof pane.term.paste !== 'function') return;
+    let text = '';
+    let failed = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard
+        && typeof navigator.clipboard.readText === 'function') {
+        text = await navigator.clipboard.readText();
+      } else {
+        failed = true;
+      }
+    } catch { failed = true; }
+    if (this.panes.get(pane.localId) !== pane) return; // pane closed while reading
+    if (failed) {
+      if (App.toast) App.toast(t('terminal.pasteFailed'), { type: 'error', timeout: 3200 });
+      return;
+    }
+    if (typeof text !== 'string' || !text) return;
+    try { pane.term.paste(text); } catch { /* xterm refused the text */ }
   },
 
   // CSP-safe fallback: select the offscreen container with a Range instead of

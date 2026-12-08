@@ -763,10 +763,13 @@
       // the bridge exposes no approvals API (older backend / browser harness).
       if (App.approvals) App.approvals.start();
 
-      // Restore the SSH workspace first. Only when no SSH session claims the
-      // workspace do we open the local shell, so recovery cannot steal focus
-      // from a local terminal the user already started typing into.
+      // Launch lands on the local shell by default. Saved SSH sessions still
+      // reconnect in the background, but they no longer take the workspace at
+      // startup; startupWorkspace() stops waiting as soon as local is active.
       const resumeIds = await api.settings.get('activeSessions', []);
+      if (!App.ui.mini && !App.state.localActive && !App.state.activeId) {
+        try { await App.connections.activateLocal({ force: true }); } catch { /* non-fatal */ }
+      }
       await App.startupWorkspace({ resumeIds });
       App.state.legacyRestoreForwards = (await api.settings.get('restoreForwards', true)) !== false;
       App.syncRestoreForwards();

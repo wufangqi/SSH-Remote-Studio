@@ -22,9 +22,12 @@
     'pdf', 'zip', 'gz', 'tgz', 'bz2', 'xz', 'tar', '7z',
   ]);
 
-  const CANDIDATE = /(^|[\s"'`(\[{<])((?:~\/|\.{1,2}\/|\/)[^\s"'`<>|]+|[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?)/g;
+  // Bare tokens and path segments accept Unicode letters/digits/marks so
+  // `中文笔记.md` and `docs/中文笔记.md` stay clickable; tool output still
+  // gates them on a known extension.
+  const CANDIDATE = /(^|[\s"'`(\[{<])((?:~\/|\.{1,2}\/|\/)[^\s"'`<>|]+|[\p{L}\p{N}\p{M}_.-]+(?:\/[\p{L}\p{N}\p{M}_.-]+)*\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?)/gu;
   const LEADING = /^[(\[{<"'`]+/;
-  const TRAILING = /[.,;:!?)\]}>"'`]+$/;
+  const TRAILING = /[.,;:!?)\]}>"'`，。；：！？、）》】」』]+$/;
   const LINE_SUFFIX = /:(\d+)(?::(\d+))?$/;
   const CONTROL = /[\u0000-\u001f\u007f]/;
 

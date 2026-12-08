@@ -6,17 +6,17 @@
 
 跨平台桌面应用（**Windows 优先；macOS / Linux 为 beta**）。当前产品线基于 **Tauri 2（Rust 后端 + WebView2 / WKWebView / WebKitGTK 前端）**，前端为原生 HTML/CSS/JS（无打包器），终端使用本地打包的 `xterm.js`。本机终端依赖 Windows ConPTY，因此 **Windows 最低版本为 10 1809**（更早系统会在打开本机终端时返回明确错误）。
 
-> **当前发布（0.5.1）**：[`tauri-v0.5.1` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1)（AI-native M0–M1b-7 合并后发布；上一版为 [`tauri-v0.5.0`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.0)）。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
+> **当前发布（0.5.2）**：[`tauri-v0.5.2` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.2)（本地优先启动、终端粘贴与 Unicode 路径支持、预览性能优化；上一版为 [`tauri-v0.5.1`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1)）。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
 
 ## 下载
 
 | 平台 | 产物 |
 |---|---|
-| Windows | `SSH.Remote.Studio_0.5.1_x64-setup.exe`（NSIS 安装包） |
-| macOS | `SSH.Remote.Studio_0.5.1_aarch64.dmg`、`.app.zip`（未签名 beta） |
-| Linux | `SSH.Remote.Studio_0.5.1_amd64.AppImage`、`.deb`、`.rpm`（未签名 beta） |
+| Windows | `SSH.Remote.Studio_0.5.2_x64-setup.exe`（NSIS 安装包） |
+| macOS | `SSH.Remote.Studio_0.5.2_aarch64.dmg`、`.app.zip`（未签名 beta） |
+| Linux | `SSH.Remote.Studio_0.5.2_amd64.AppImage`、`.deb`、`.rpm`（未签名 beta） |
 
-所有产物与 `SHA256SUMS` 见 [tauri-v0.5.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1)。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
+所有产物与 `SHA256SUMS` 见 [tauri-v0.5.2 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.2)。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
 
 ## 产品定位
 
@@ -152,8 +152,8 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 405 项（含 Agents/审批/中转站/图片与 PDF 预览/JSON-CSV-hex/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）
-npm --prefix tauri test                  # renderer 405 + Rust 362 项（1 ignored）；不含契约测试
+npm --prefix tauri run test:renderer     # renderer 409 项（含 Agents/审批/中转站/图片与 PDF 预览/JSON-CSV-hex/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）
+npm --prefix tauri test                  # renderer 409 + Rust 362 项（1 ignored）；不含契约测试
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（v0.5.0 期 76 项，当前分支以运行输出为准）
 npm --prefix tauri run smoke:transfer    # 中转站 fetch/send/冲突/取消/断线/清空（v0.5.0 期 12 项）
 # 本机 PTY 真实 smoke（ignored，默认不跑；Windows 发布前手动执行）：
@@ -204,12 +204,12 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 
 ## 验证状态（Windows x64）
 
-**当前证据（AI-native M1b-7，2026-12-07）**
+**当前证据（0.5.2，2026-12-08）**
 
 | 检查 | 结果 |
 |---|---|
 | 契约测试 | 4/4 |
-| renderer 单元测试 | 405/405（含 Agents/审批/中转站/图片与 PDF 预览面板/JSON-CSV-hex 只读视图/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）；`node --test tauri/test/*.test.js` 合计 409/409（含契约 4 项） |
+| renderer 单元测试 | 409/409（含 Agents/审批/中转站/图片与 PDF 预览面板/JSON-CSV-hex 只读视图/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）；`node --test tauri/test/*.test.js` 合计 413/413（含契约 4 项） |
 | Rust 单元测试 | lib 362 passed + 1 ignored（ignored 为真实 PTY smoke）；bridge host 测试 8；srsd 测试 8 |
 | CI（M1b-7） | run `47759720689`：全部 verify / package job 成功 |
 | 三平台安装与验收 | 2026-12-07：三台机器卸载旧版后安装 0.5.1，版本号与 SHA256 校验一致，启动及 sidecar 均报告 0.5.1；Windows 另验证重试 / 日志跟随 / Agents UI（M1b-7） |

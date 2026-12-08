@@ -692,6 +692,44 @@ test('bridge exec forwards the command and camelCase limits to the backend', asy
   assert.deepEqual(calls[1], ['exec', { connectionId: 'conn-2', command: 'pwd' }]);
 });
 
+test('bridge base64 decoding keeps bytes and has a fast fallback path', async () => {
+  const text = '中文abc';
+  const encoded = Buffer.from(text, 'utf8').toString('base64');
+  const makeContext = (TypedArray) => {
+    const context = vm.createContext({
+      window: {
+        __TAURI_INTERNALS__: {
+          invoke: async (command) => (command === 'sftp_read'
+            ? { base64: encoded, bytes: 9, totalSize: 9, mtime: 1, mode: 0 }
+            : (command === 'local_fs_read' ? {} : {})),
+        },
+      },
+      TextEncoder,
+      TextDecoder,
+      Uint8Array: TypedArray,
+      atob,
+      btoa,
+    });
+    vm.runInContext(read('bridge.js'), context);
+    return context;
+  };
+
+  const native = makeContext(Uint8Array);
+  const result = await native.window.api.fs.read('conn-1', '/中文.md', {});
+  assert.equal(result.content, text);
+  assert.deepEqual(Array.from(native.window.SrsBase64.decode(encoded)), Array.from(Buffer.from(text, 'utf8')));
+
+  // WebViews without Uint8Array.fromBase64 take the plain assignment loop.
+  const Legacy = new Proxy(Uint8Array, {
+    get(target, property, receiver) {
+      if (property === 'fromBase64') return undefined;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  const legacy = makeContext(Legacy);
+  assert.deepEqual(Array.from(legacy.window.SrsBase64.decode(encoded)), Array.from(Buffer.from(text, 'utf8')));
+});
+
 test('bridge opens a terminal with Tauri channels and keeps raw bytes ordered', async () => {
   const calls = [];
   const callbacks = new Map();
@@ -831,6 +869,7 @@ function installTerminalLibrary(r) {
     hasSelection() { return !!this.selection; }
     getSelection() { return this.selectionText || ''; }
     write(data) { this.writes.push(data); }
+    paste(data) { this.pasted = this.pasted || []; this.pasted.push(data); }
     reset() { this.resetCount = (this.resetCount || 0) + 1; }
     focus() {}
     dispose() { this.disposed = true; }
@@ -2543,6 +2582,20 @@ test('remote-path extracts absolute, home and relative candidates without URLs',
   ]);
   // Windows-style tokens must not leak in as remote files.
   assert.equal(RemotePath.extract('C:\\\\tmp\\\\a.md').length, 0);
+});
+
+test('remote-path keeps CJK file names clickable without changing ASCII rules', () => {
+  const texts = (line) => RemotePath.extract(line).map((hit) => hit.text);
+  assert.deepEqual(texts('cat 中文笔记.md'), ['中文笔记.md']);
+  assert.deepEqual(texts('cat docs/中文笔记.md'), ['docs/中文笔记.md']);
+  assert.deepEqual(texts('cat 中文目录/笔记.txt'), ['中文目录/笔记.txt']);
+  assert.deepEqual(texts('/tmp/中文笔记.md ./中文笔记.md'), ['/tmp/中文笔记.md', './中文笔记.md']);
+  const suffixed = RemotePath.extract('cat 笔记.md:3');
+  assert.deepEqual(suffixed.map((hit) => [hit.text, hit.line]), [['笔记.md', 3]]);
+  // Adjacent CJK punctuation is stripped, not treated as part of the name.
+  assert.deepEqual(texts('cat 中文.md，然后'), ['中文.md']);
+  // URLs and Windows separators stay out.
+  assert.equal(RemotePath.extract('https://例子.测试/中文.md').length, 0);
 });
 
 test('local path extraction accepts Windows drives without changing SSH extraction', () => {
@@ -4442,20 +4495,47 @@ test('a clean same-path reopen reloads an externally changed file', async () => 
   const { files, App, api, node } = filesSandbox();
   let confirms = 0;
   let version = 'first\n';
+  let mtime = 1;
   App.confirm = async () => { confirms += 1; return true; };
+  api.fs.stat = async () => ({ type: 'file', size: Buffer.byteLength(version), mtime, mode: 0 });
   api.fs.read = async () => ({
     content: b64(version), size: version.length, totalSize: version.length, bytes: Buffer.byteLength(version),
-    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+    truncated: false, mtime, mode: 0, binary: false, bom: false,
   });
   const entry = { __target: 'conn-a', path: '/home/reload.txt', name: 'reload.txt', type: 'file', size: 6 };
   await files.openFile(entry);
   assert.equal(node('editor').value, 'first\n');
 
   version = 'second\n';
+  mtime = 2;
   await files.openFile(entry);
   assert.equal(node('editor').value, 'second\n');
   assert.equal(App.state.openFile.dirty, false);
   assert.equal(confirms, 0, 'a clean same-path reload does not ask to discard');
+});
+
+test('an unchanged same-path reopen does not re-read the file', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let reads = 0;
+  api.fs.stat = async () => ({ type: 'file', size: 5, mtime: 7, mode: 0 });
+  api.fs.read = async () => {
+    reads += 1;
+    return {
+      content: b64('same\n'), size: 5, totalSize: 5, bytes: 5,
+      truncated: false, mtime: 7, mode: 0, binary: false, bom: false,
+    };
+  };
+  const entry = { __target: 'conn-a', path: '/home/同.txt', name: '同.txt', type: 'file', size: 5 };
+  await files.openFile(entry);
+  await files.openFile(entry);
+  assert.equal(reads, 1, 're-clicking the same unchanged file must not re-read it');
+  assert.equal(node('editor').value, 'same\n');
+  assert.equal(App.state.openFile.path, '/home/同.txt');
+
+  // A failed stat falls back to the existing reload-to-pick-up-edits path.
+  api.fs.stat = async () => { throw new Error('stat failed'); };
+  await files.openFile(entry);
+  assert.equal(reads, 2);
 });
 
 test('cancelling the discard prompt in newFile creates no file', async () => {
@@ -5547,6 +5627,71 @@ test('terminal copy shortcuts copy selections without writing to the PTY', async
   assert.equal(term.customKeyHandler(ev({ ctrlKey: true, shiftKey: true })), false);
   await flush();
   assert.deepEqual(toasts, [r.text('terminal.copyFailed')]);
+});
+
+test('terminal paste shortcuts read the clipboard instead of sending ^V', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  const writes = [];
+  r.api.terminal = {
+    open: async (cols, rows) => ({
+      terminalId: 'term-paste', cols, rows,
+      onData: { cleanup() {} }, onControl: { cleanup() {} },
+    }),
+    write: async (...args) => { writes.push(args); },
+    resize: async () => {},
+    close: async () => {},
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+  const pane = r.App.terminal.createActive();
+  await flush();
+  const term = instances[0];
+  assert.equal(typeof term.customKeyHandler, 'function');
+
+  let prevented = 0;
+  const ev = (over = {}) => ({
+    type: 'keydown', key: 'v', ctrlKey: false, shiftKey: false, metaKey: false, altKey: false,
+    preventDefault() { prevented += 1; }, ...over,
+  });
+  r.context.navigator = { clipboard: { readText: async () => 'echo pasted\ntext' } };
+
+  // Ctrl+V must consume the key and hand the text to xterm's paste path; a raw
+  // write would bypass bracketed-paste handling, and letting the key through
+  // makes the shell print ^V.
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true })), false);
+  await flush();
+  assert.deepEqual(term.pasted, ['echo pasted\ntext']);
+  assert.deepEqual(writes, [], 'paste goes through term.paste, not a raw write');
+  assert.equal(prevented, 1);
+
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true, shiftKey: true })), false);
+  await flush();
+  assert.equal(term.customKeyHandler(ev({ key: 'insert', shiftKey: true })), false);
+  await flush();
+  assert.deepEqual(term.pasted, ['echo pasted\ntext', 'echo pasted\ntext', 'echo pasted\ntext']);
+
+  // xterm also asks about keyup/keypress; one keystroke must paste only once.
+  assert.equal(term.customKeyHandler(ev({ type: 'keyup', ctrlKey: true })), true);
+  await flush();
+  assert.equal(term.pasted.length, 3);
+
+  // AltGr arrives as Ctrl+Alt on Windows layouts and must stay a normal key.
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true, altKey: true })), true);
+
+  // An empty clipboard is a no-op; a denied read surfaces one localized toast.
+  r.context.navigator = { clipboard: { readText: async () => '' } };
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true })), false);
+  await flush();
+  assert.equal(term.pasted.length, 3);
+  const toasts = [];
+  r.App.toast = (message) => toasts.push(message);
+  r.context.navigator = { clipboard: { readText: async () => { throw new Error('denied'); } } };
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true })), false);
+  await flush();
+  assert.deepEqual(toasts, [r.text('terminal.pasteFailed')]);
 });
 
 test('link provider uses local Windows extraction without changing SSH providers', () => {

@@ -6,17 +6,17 @@
 
 Cross-platform desktop app (**Windows first; macOS / Linux beta**). Built on **Tauri 2** (Rust backend + WebView2 / WKWebView / WebKitGTK frontend), with native HTML/CSS/JS (no bundler) and a locally bundled `xterm.js`. The local terminal uses Windows ConPTY, so **Windows 10 1809 or newer is required** (older systems receive a clear error when opening a local terminal).
 
-> **Current release (0.5.1)**: [`tauri-v0.5.1` unsigned prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1) (published after the AI-native M0–M1b-7 merge; the previous release is [`tauri-v0.5.0`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.0)). Electron v0.3.1 is discontinued and kept only as a historical release (see [History and migration](#history-and-migration)).
+> **Current release (0.5.2)**: [`tauri-v0.5.2` unsigned prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.2) (local-first startup, terminal paste, Unicode paths and preview performance; the previous release is [`tauri-v0.5.1`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1)). Electron v0.3.1 is discontinued and kept only as a historical release (see [History and migration](#history-and-migration)).
 
 ## Download
 
 | Platform | Artifact |
 |---|---|
-| Windows | `SSH.Remote.Studio_0.5.1_x64-setup.exe` (NSIS installer) |
-| macOS | `SSH.Remote.Studio_0.5.1_aarch64.dmg`, `.app.zip` (unsigned beta) |
-| Linux | `SSH.Remote.Studio_0.5.1_amd64.AppImage`, `.deb`, `.rpm` (unsigned beta) |
+| Windows | `SSH.Remote.Studio_0.5.2_x64-setup.exe` (NSIS installer) |
+| macOS | `SSH.Remote.Studio_0.5.2_aarch64.dmg`, `.app.zip` (unsigned beta) |
+| Linux | `SSH.Remote.Studio_0.5.2_amd64.AppImage`, `.deb`, `.rpm` (unsigned beta) |
 
-All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
+All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.2 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.2). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
 
 ## Who it is for
 
@@ -148,8 +148,8 @@ The repository root contains only the Tauri app, README, LICENSE and CI; the roo
 npm --prefix tauri ci                    # Install Tauri CLI/API and ssh2 test deps only
 npm --prefix tauri run contract:check    # Contract snapshot check
 npm --prefix tauri run test:contract     # 4 contract tests
-npm --prefix tauri run test:renderer     # 145 renderer tests (Agents/approvals/Transfer Station)
-npm --prefix tauri test                  # 145 renderer + 4 contract (149 total) + 362 Rust tests (1 ignored)
+npm --prefix tauri run test:renderer     # 409 renderer tests (Agents/approvals/Transfer Station, file preview, Markdown and Mermaid)
+npm --prefix tauri test                  # 409 renderer + 4 contract (413 total) + 362 Rust tests (1 ignored)
 npm --prefix tauri run smoke             # Real SSH/SFTP/PTY smoke (76 checks as of v0.5.0; use the run output on this branch)
 npm --prefix tauri run smoke:transfer    # Transfer station fetch/send/conflict/cancel/disconnect/clear (12 checks as of v0.5.0)
 # Real local PTY smoke (ignored by default; run manually before Windows releases):
@@ -200,12 +200,12 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 
 ## Verification status (Windows x64)
 
-**Current evidence (AI-native M1b-7, 2026-12-07)**
+**Current evidence (0.5.2, 2026-12-08)**
 
 | Check | Result |
 |---|---|
 | Contract tests | 4/4 |
-| Renderer unit tests | 145/145 (Agents/approvals/Transfer Station panels); `node --test tauri/test/*.test.js` totals 149/149 |
+| Renderer unit tests | 409/409 (Agents/approvals/Transfer Station, image and PDF preview, JSON-CSV-hex read-only views, Markdown reading mode and code highlight, Mermaid zoom); `node --test tauri/test/*.test.js` totals 413/413 (including 4 contract tests) |
 | Rust tests | lib 362 passed + 1 ignored (the ignored one is the real PTY smoke); bridge host tests 8; srsd tests 8 |
 | CI (M1b-7) | run `47759720689`: all verify / package jobs succeeded |
 | Tri-platform install and acceptance | 2026-12-07: all three machines uninstalled the old build and installed 0.5.1; version and SHA256 checks matched, and launch plus sidecar report 0.5.1 on each. Windows additionally verified retry / log follow / Agents UI (M1b-7) |
