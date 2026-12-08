@@ -17,6 +17,21 @@ const SRC = path.join(__dirname, '..', 'src');
 const read = (name) => fs.readFileSync(path.join(SRC, name), 'utf8');
 // Objects created inside the vm realm have their own prototypes.
 const plain = (value) => JSON.parse(JSON.stringify(value));
+// The renderer now reads raw bytes; text fixtures become UTF-8 base64.
+const b64 = (value) => Buffer.from(String(value), 'utf8').toString('base64');
+const b64Bytes = (bytes) => Buffer.from(bytes).toString('base64');
+
+function loadTextCodec() {
+  const context = vm.createContext({
+    window: {},
+    console,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+  });
+  vm.runInContext(read('text-codec.js'), context);
+  return context.window.AppTextCodec;
+}
 
 const hasClass = (node, className) => String((node && node.className) || '').split(/\s+/).includes(className);
 const findByClass = (nodes, className) => nodes.filter((node) => hasClass(node, className));
@@ -146,10 +161,13 @@ function createRenderer() {
   const documentStub = {
     documentElement: { dataset: {}, lang: '' },
     body: { classList: { toggle() {}, add() {}, remove() {} } },
+    listeners: {},
     getElementById: (id) => node(id),
     querySelector: (selector) => (selector.startsWith('#') ? node(selector.slice(1)) : null),
     querySelectorAll: (selector) => (selector === '[data-i18n-title]' ? titled : []),
-    addEventListener() {},
+    addEventListener(type, handler) {
+      (this.listeners[type] = this.listeners[type] || []).push(handler);
+    },
     createElement: (tag) => makeEl(tag),
     createElementNS: (tag) => makeEl(tag),
     createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
@@ -243,6 +261,7 @@ function createRenderer() {
     node,
     context,
     created,
+    document: documentStub,
     modal: () => modal,
     // The connection form builds several text inputs; the key path is the one
     // carrying its own placeholder, and the newest form wins.
@@ -313,6 +332,25 @@ test('file toolbar operations stay enabled and show the localized base title', a
     assert.equal(button.disabled, false, id);
     assert.equal(button.title, r.text(key), id);
   }
+});
+
+test('read-only editor lets Tab move focus without inserting spaces', () => {
+  const r = createRenderer();
+  const editor = r.node('editor');
+  editor.value = 'fixed';
+  editor.readOnly = true;
+  editor.selectionStart = 2;
+  editor.selectionEnd = 2;
+  let inserted = false;
+  editor.setRangeText = () => { inserted = true; };
+  r.App.state.openFile = { readOnly: true, dirty: false, content: 'fixed', original: 'fixed' };
+
+  let prevented = false;
+  editor.listeners.keydown[0]({ key: 'Tab', preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, 'Tab must move focus out of a read-only editor');
+  assert.equal(inserted, false);
+  assert.equal(editor.value, 'fixed');
+  assert.equal(r.App.state.openFile.dirty, false);
 });
 
 test('manual reconnect banner shows for a dropped active session', () => {
@@ -1367,6 +1405,118 @@ test('bridge routes local fs operations to local_fs_* without an SSH id', async 
     assert.equal(Object.prototype.hasOwnProperty.call(call[1] || {}, 'connectionId'), false,
       `${call[0]} carries no SSH connection id`);
   }
+});
+
+test('bridge detects a UTF-8 BOM without changing binary or base64 reads', async () => {
+  const bomBytes = Buffer.from([0xef, 0xbb, 0xbf, 0x61, 0x62, 0x63]);
+  const binaryBytes = Buffer.from([0, 1, 2]);
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (command, args) => ({
+          bytes: 3,
+          mtime: 1,
+          mode: null,
+          base64: (args.path === '/bin.dat' ? binaryBytes : bomBytes).toString('base64'),
+        }),
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const fs = context.window.api.fs;
+
+  const text = await fs.read('conn-1', '/bom.txt');
+  assert.equal(text.content, 'abc');
+  assert.equal(text.binary, false);
+  assert.equal(text.bom, true);
+
+  const binary = await fs.read('conn-1', '/bin.dat');
+  assert.equal(binary.binary, true);
+
+  const raw = await fs.read('conn-1', '/bom.txt', { encoding: 'base64' });
+  assert.equal(raw.bom, false);
+  assert.equal(raw.encoding, 'base64');
+});
+
+test('bridge forwards truncate and maps total size, bytes and a cut UTF-8 tail', async () => {
+  const calls = [];
+  const cut = Buffer.from([0x41, 0xe4, 0xb8]).toString('base64');
+  const context = vm.createContext({
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (...args) => {
+          calls.push(plain(args));
+          if (args[0] === 'local_fs_read') {
+            return { bytes: 3, mtime: 1, mode: null, base64: 'YWJj' };
+          }
+          if (args[1].path === '/cut.txt') {
+            return {
+              bytes: 3,
+              totalSize: 100,
+              truncated: args[1].truncate === true,
+              mtime: 2,
+              mode: 0,
+              base64: cut,
+            };
+          }
+          return { bytes: 4, totalSize: 100, truncated: true, mtime: 2, mode: 0, base64: 'YWJjZA==' };
+        },
+      },
+    },
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    atob,
+    btoa,
+  });
+  vm.runInContext(read('bridge.js'), context);
+  const fs = context.window.api.fs;
+
+  const old = await fs.read('local', '/C:/old.txt', { maxBytes: 9, truncate: true });
+  assert.deepEqual(calls[0], ['local_fs_read', { path: '/C:/old.txt', maxBytes: 9, truncate: true }]);
+  assert.equal(old.size, 3, 'a legacy response without totalSize falls back to bytes');
+  assert.equal(old.totalSize, 3);
+  assert.equal(old.bytes, 3);
+  assert.equal(old.truncated, false);
+
+  const bounded = await fs.read('conn-1', '/big.txt', { maxBytes: 4, truncate: true });
+  assert.deepEqual(calls[1], ['sftp_read', {
+    connectionId: 'conn-1', path: '/big.txt', maxBytes: 4, truncate: true,
+  }]);
+  assert.equal(bounded.size, 100, 'size is the full opened file size');
+  assert.equal(bounded.totalSize, 100);
+  assert.equal(bounded.bytes, 4);
+  assert.equal(bounded.truncated, true);
+  assert.equal(bounded.content, 'abcd');
+
+  const raw = await fs.read('conn-1', '/big.txt', { encoding: 'base64', maxBytes: 4, truncate: true });
+  assert.deepEqual(calls[2], ['sftp_read', {
+    connectionId: 'conn-1', path: '/big.txt', maxBytes: 4, truncate: true,
+  }]);
+  assert.equal(raw.encoding, 'base64');
+  assert.equal(raw.size, 100);
+  assert.equal(raw.totalSize, 100);
+  assert.equal(raw.bytes, 4);
+  assert.equal(raw.truncated, true);
+  assert.equal(raw.content, 'YWJjZA==');
+
+  // A bounded read may end inside a multi-byte character: drop only the
+  // incomplete tail and keep the readable prefix instead of calling it binary.
+  const repaired = await fs.read('conn-1', '/cut.txt', { maxBytes: 3, truncate: true });
+  assert.equal(repaired.binary, false);
+  assert.equal(repaired.content, 'A');
+  assert.equal(repaired.truncatedChar, true);
+  assert.equal(repaired.size, 100);
+
+  // Without the truncate flag an invalid UTF-8 payload still stays binary.
+  const invalid = await fs.read('conn-1', '/cut.txt', { maxBytes: 3 });
+  assert.equal(invalid.binary, true);
 });
 
 test('bridge upload streams 1 MiB slices, reports progress and finishes', async () => {
@@ -2712,25 +2862,114 @@ test('directory link only changes cwd, focuses the files page and aborts on host
 });
 
 // ---------- files.js cwd guards ----------
-function filesSandbox() {
+function filesSandbox({ locale = false } = {}) {
   const toasts = [];
   const nodes = new Map();
+  const scripts = [];
   const makeNode = () => {
+    const classes = new Set();
     const created = {
       value: '', hidden: false, textContent: '', children: [], focused: false, _html: '',
-      append(...items) { this.children.push(...items); },
-      setAttribute() { this.attributes = true; },
-      getAttribute() { return null; },
-      removeAttribute() {},
-      classList: { add() {}, remove() {}, toggle() {} },
-      addEventListener() {}, remove() {}, querySelector() { return null; },
+      append(...items) {
+        for (const item of items) {
+          if (typeof item === 'string') this.textContent += item;
+          else if (item) {
+            this.children.push(item);
+            if (item.textContent) this.textContent += item.textContent;
+          }
+        }
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        this.textContent = '';
+        this.append(...items);
+      },
+      classList: {
+        add(name) { classes.add(name); },
+        remove(name) { classes.delete(name); },
+        toggle(name, force) {
+          const on = force === undefined ? !classes.has(name) : !!force;
+          if (on) classes.add(name);
+          else classes.delete(name);
+          return on;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      addEventListener() {}, remove() {}, querySelector(selector) {
+        const sel = String(selector || '');
+        const matches = (child) => {
+          if (!child || typeof child !== 'object') return false;
+          if (sel === 'span') return child.tagName === 'SPAN';
+          if (sel === 'use') return child.tagName === 'USE';
+          if (sel.startsWith('.')) {
+            return String(child.className || '').split(/\s+/).includes(sel.slice(1));
+          }
+          return false;
+        };
+        const walk = (root) => {
+          for (const child of root.children || []) {
+            if (matches(child)) return child;
+            const found = walk(child);
+            if (found) return found;
+          }
+          return null;
+        };
+        return walk(this);
+      },
       click() { this.clicked = (this.clicked || 0) + 1; },
       focus() { this.focused = true; },
     };
+    // A minimal attribute store, so an <img> behaves like the real element:
+    // `src` reflects the attribute (empty once it is removed), every `src`
+    // assignment is recorded, and every load/error handler that was ever
+    // attached is kept so a test can replay a late event from an older render.
+    const attrs = {};
+    const removedAttributes = [];
+    const srcAssignments = [];
+    const loadHandlers = [];
+    const errorHandlers = [];
+    created.setAttribute = (name, value) => { attrs[String(name)] = String(value); };
+    created.getAttribute = (name) => (Object.prototype.hasOwnProperty.call(attrs, String(name))
+      ? attrs[String(name)] : null);
+    created.removeAttribute = (name) => {
+      delete attrs[String(name)];
+      removedAttributes.push(String(name));
+    };
+    let onloadValue = null;
+    let onerrorValue = null;
+    Object.defineProperty(created, 'src', {
+      enumerable: false,
+      get() { return Object.prototype.hasOwnProperty.call(attrs, 'src') ? attrs.src : ''; },
+      set(value) {
+        srcAssignments.push(String(value));
+        attrs.src = String(value);
+      },
+    });
+    Object.defineProperty(created, 'onload', {
+      enumerable: false,
+      get() { return onloadValue; },
+      set(value) {
+        onloadValue = value;
+        if (typeof value === 'function') loadHandlers.push(value);
+      },
+    });
+    Object.defineProperty(created, 'onerror', {
+      enumerable: false,
+      get() { return onerrorValue; },
+      set(value) {
+        onerrorValue = value;
+        if (typeof value === 'function') errorHandlers.push(value);
+      },
+    });
     Object.defineProperty(created, 'innerHTML', {
       get() { return created._html; },
       set(value) { created._html = String(value); if (created._html === '') created.children = []; },
     });
+    Object.defineProperty(created, 'removedAttributes', { enumerable: false, get() { return removedAttributes; } });
+    Object.defineProperty(created, 'srcAssignments', { enumerable: false, get() { return srcAssignments; } });
+    Object.defineProperty(created, 'loadHandlers', { enumerable: false, get() { return loadHandlers; } });
+    Object.defineProperty(created, 'errorHandlers', { enumerable: false, get() { return errorHandlers; } });
+    created.attrs = attrs;
     return created;
   };
   const node = (id) => {
@@ -2755,24 +2994,83 @@ function filesSandbox() {
     },
     toast: (message) => toasts.push(message),
     errMsg: (error) => String((error && error.message) || error || ''),
+    errCode: (error) => (error && error.code) || null,
+    confirm: async () => true,
     setStatus() {}, setStatusRight() {},
   };
   const sandbox = {
     App, console, setTimeout, clearTimeout, Map, Promise, window: { api },
+    TextDecoder, TextEncoder, Uint8Array, ArrayBuffer, atob, URL,
+    document: {
+      documentElement: { lang: '', dataset: {} },
+      body: { classList: { contains: () => false, add() {}, remove() {} } },
+      querySelectorAll: () => [], addEventListener() {}, removeEventListener() {},
+      // Lazy vendor injection: scripts are recorded so a test can replay
+      // load/error exactly once, like the real <head> append.
+      createElement(tag) {
+        const created = makeNode();
+        created.tagName = String(tag || '').toUpperCase();
+        if (created.tagName === 'SCRIPT') scripts.push(created);
+        return created;
+      },
+      head: { append() {} },
+      // Mermaid SVG adoption imports a parsed node; the renderer test uses a
+      // fake parser, so a pass-through import is enough.
+      importNode: (node) => node,
+    },
   };
   sandbox.window.window = sandbox.window;
   sandbox.$ = (selector) => node(String(selector).replace(/^#/, ''));
   sandbox.$all = () => [];
-  sandbox.el = (tag) => Object.assign(makeNode(), { tagName: String(tag || '').toUpperCase() });
+  sandbox.el = (tag, attrs = {}, ...children) => {
+    const created = Object.assign(makeNode(), { tagName: String(tag || '').toUpperCase() });
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (key === 'class') created.className = String(value);
+      else if (key === 'style') created.style = { cssText: String(value) };
+      else if (value !== null && value !== undefined) created.setAttribute(key, value);
+    }
+    for (const child of children.flat()) {
+      if (child === null || child === undefined) continue;
+      created.append(child);
+    }
+    return created;
+  };
   sandbox.icon = () => ({});
-  sandbox.t = (key) => key;
+  sandbox.t = (key, params) => {
+    if (!params) return key;
+    return `${key} ${JSON.stringify(params)}`;
+  };
   sandbox.CSS = { escape: (value) => value };
   sandbox.getComputedStyle = () => ({ lineHeight: '20px' });
+  sandbox.fmtBytes = (n) => `${n} B`;
+  sandbox.fmtTime = (ms) => `t${ms}`;
+  // Mirror the static header markup: the view toggle owns one label and one
+  // sprite <use>, which syncFileViewButton() updates in place.
+  const viewToggle = node('btn-file-view');
+  viewToggle.append(sandbox.el('span'));
+  viewToggle.append(sandbox.el('use'));
   const context = vm.createContext(sandbox);
   vm.runInContext(read('remote-path.js'), context, { filename: 'remote-path.js' });
   sandbox.RemotePath = sandbox.window.RemotePath;
+  if (locale) {
+    vm.runInContext(read('i18n.js'), context, { filename: 'i18n.js' });
+    // i18n writes t/setLang onto `window`; files.js reads the global t.
+    sandbox.t = sandbox.window.t;
+  }
+  vm.runInContext(read('text-codec.js'), context, { filename: 'text-codec.js' });
+  sandbox.AppTextCodec = sandbox.window.AppTextCodec;
+  vm.runInContext(read('file-views.js'), context, { filename: 'file-views.js' });
+  sandbox.AppFileViews = sandbox.window.AppFileViews;
+  vm.runInContext(read('pdf-reading.js'), context, { filename: 'pdf-reading.js' });
+  sandbox.AppPdfReading = sandbox.window.AppPdfReading;
+  vm.runInContext(read('md-reading.js'), context, { filename: 'md-reading.js' });
+  sandbox.AppMdReading = sandbox.window.AppMdReading;
+  vm.runInContext(read('code-highlight.js'), context, { filename: 'code-highlight.js' });
+  sandbox.AppCodeHighlight = sandbox.window.AppCodeHighlight;
+  vm.runInContext(read('mermaid-zoom.js'), context, { filename: 'mermaid-zoom.js' });
+  sandbox.AppMermaidZoom = sandbox.window.AppMermaidZoom;
   vm.runInContext(read('files.js'), context, { filename: 'files.js' });
-  return { files: sandbox.App.files, App: sandbox.App, api, calls, node, toasts, sandbox };
+  return { files: sandbox.App.files, App: sandbox.App, api, calls, node, toasts, sandbox, scripts };
 }
 
 test('files cwd writes abort when the initiating connection is no longer active', async () => {
@@ -2844,6 +3142,1425 @@ test('markdown preview receives focus after switching to preview mode', () => {
   files.setMdMode('preview');
   assert.equal(node('markdown-preview').focused, true);
   assert.equal(node('markdown-preview').hidden, false);
+});
+
+// ---------- optional fenced-code highlighting ----------
+function highlightCode(text, lang) {
+  const classes = new Set();
+  const removed = [];
+  const code = {
+    tagName: 'CODE',
+    textContent: String(text),
+    isConnected: true,
+    _html: null,
+    classList: {
+      add(name) { classes.add(name); },
+      contains(name) { return classes.has(name); },
+    },
+    getAttribute(name) { return String(name) === 'data-md-lang' ? lang : null; },
+    removeAttribute(name) { removed.push(String(name)); },
+    closest() { return null; },
+  };
+  Object.defineProperty(code, 'innerHTML', {
+    get() { return this._html; },
+    set(value) { this._html = String(value); },
+  });
+  code.classes = classes;
+  code.removed = removed;
+  return code;
+}
+
+function codeBox(codes) {
+  return {
+    querySelectorAll: (selector) => (selector === 'pre > code[data-md-lang]' ? codes : []),
+  };
+}
+
+const flushHighlight = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function highlightLib(languages) {
+  return {
+    getLanguage: (language) => (languages.includes(language) ? { name: language } : undefined),
+    highlight: (text, options) => ({ value: `<span class="hljs-${options.language}">${text}</span>` }),
+  };
+}
+
+test('code highlighting: known languages are coloured in place, unknown stays plain', async () => {
+  const { files, App } = filesSandbox();
+  App.state.openFile = { path: '/a.md', markdown: true };
+  files._mdToken = 4;
+  files.loadCodeHighlight = () => Promise.resolve(highlightLib(['javascript', 'python']));
+
+  const js = highlightCode('const x = 1;', 'js');
+  const py = highlightCode('print(1)', 'py');
+  const unknown = highlightCode('???', 'mystery');
+  const unlabelled = highlightCode('no label', null);
+  files.enhanceCodeBlocks(codeBox([js, py, unknown, unlabelled]), 4);
+  await flushHighlight();
+
+  assert.equal(js._html, '<span class="hljs-javascript">const x = 1;</span>');
+  assert.equal(py._html, '<span class="hljs-python">print(1)</span>');
+  assert.ok(js.classes.has('hljs') && py.classes.has('hljs'));
+  assert.deepEqual(js.removed, ['data-md-lang']);
+  assert.equal(unknown._html, null, 'an unsupported language is left alone');
+  assert.deepEqual(unknown.removed, []);
+  assert.equal(unlabelled._html, null, 'a block without a label is never guessed');
+  assert.deepEqual(unlabelled.removed, []);
+});
+
+test('code highlighting: block and document budgets stop further colouring', async () => {
+  const { files, App } = filesSandbox();
+  App.state.openFile = { path: '/a.md', markdown: true };
+  files._mdToken = 5;
+  files.loadCodeHighlight = () => Promise.resolve(highlightLib(['javascript']));
+
+  // A single block over 64 KiB is skipped, but it does not stop later blocks.
+  const huge = highlightCode('x'.repeat(65537), 'js');
+  const afterHuge = highlightCode('after', 'js');
+  files.enhanceCodeBlocks(codeBox([huge, afterHuge]), 5);
+  await flushHighlight();
+  assert.equal(huge._html, null);
+  assert.deepEqual(huge.removed, []);
+  assert.notEqual(afterHuge._html, null, 'an oversized block is skipped on its own');
+
+  // Five 60k blocks: the first four fit the 256 KiB document budget, the fifth
+  // crosses it and stays plain.
+  const blocks = Array.from({ length: 5 }, () => highlightCode('y'.repeat(60000), 'js'));
+  files.enhanceCodeBlocks(codeBox(blocks), 5);
+  await flushHighlight();
+  for (const block of blocks.slice(0, 4)) assert.notEqual(block._html, null);
+  assert.equal(blocks[4]._html, null);
+  assert.deepEqual(blocks[4].removed, []);
+});
+
+test('code highlighting: a stale token or switched file never writes', async () => {
+  const { files, App } = filesSandbox();
+  const owner = { path: '/a.md', markdown: true };
+  App.state.openFile = owner;
+  files._mdToken = 7;
+  files.loadCodeHighlight = () => Promise.resolve(highlightLib(['javascript']));
+
+  const stale = highlightCode('const a = 1;', 'js');
+  files.enhanceCodeBlocks(codeBox([stale]), 7);
+  files._mdToken = 8; // a newer render owns the preview now
+  await flushHighlight();
+  assert.equal(stale._html, null);
+  assert.deepEqual(stale.removed, []);
+
+  const fresh = highlightCode('const b = 2;', 'js');
+  files.enhanceCodeBlocks(codeBox([fresh]), 8);
+  await flushHighlight();
+  assert.notEqual(fresh._html, null);
+
+  const switched = highlightCode('const c = 3;', 'js');
+  App.state.openFile = owner;
+  files.enhanceCodeBlocks(codeBox([switched]), 8);
+  App.state.openFile = { path: '/b.md', markdown: true };
+  await flushHighlight();
+  assert.equal(switched._html, null, 'a switched file must not receive old output');
+});
+
+test('code highlighting: the vendor script is injected once and its load is cached', async () => {
+  const { files, sandbox, scripts } = filesSandbox();
+  assert.equal(scripts.length, 0);
+  const first = files.loadCodeHighlight();
+  const second = files.loadCodeHighlight();
+  assert.equal(first, second, 'concurrent renders share one promise');
+  assert.equal(scripts.length, 1);
+  assert.equal(scripts[0].src, 'vendor/highlight/highlight.min.js');
+  assert.equal(scripts[0].async, true);
+
+  const lib = highlightLib(['javascript']);
+  sandbox.window.hljs = lib;
+  scripts[0].onload();
+  assert.equal(await first, lib);
+  assert.equal(await files.loadCodeHighlight(), lib, 'a loaded library is reused');
+  assert.equal(scripts.length, 1);
+});
+
+test('code highlighting: a failed vendor load keeps plain text and never retries', async () => {
+  const { files, App, scripts } = filesSandbox();
+  App.state.openFile = { path: '/a.md', markdown: true };
+  files._mdToken = 11;
+
+  const code = highlightCode('const x = 1;', 'js');
+  files.enhanceCodeBlocks(codeBox([code]), 11);
+  assert.equal(scripts.length, 1);
+  scripts[0].onerror();
+  await flushHighlight();
+  assert.equal(code._html, null, 'the escaped source stays as-is');
+  assert.deepEqual(code.removed, []);
+
+  files.enhanceCodeBlocks(codeBox([code]), 11);
+  await flushHighlight();
+  assert.equal(scripts.length, 1, 'a failed load is cached, not retried');
+  assert.equal(code._html, null);
+});
+
+test('text codec detects UTF-8, UTF-16 and UTF-32 byte order marks', () => {
+  const codec = loadTextCodec();
+  const utf8 = codec.decode(new TextEncoder().encode('中文'));
+  assert.equal(utf8.text, '中文');
+  assert.equal(utf8.encoding, 'utf-8');
+  assert.equal(utf8.bom, false);
+  assert.equal(utf8.binary, false);
+  assert.equal(utf8.supported, true);
+  assert.equal(utf8.truncatedChar, false);
+  assert.equal(utf8.unsupported, false);
+
+  const withBom = codec.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69]));
+  assert.equal(withBom.text, 'hi');
+  assert.equal(withBom.bom, true);
+  assert.equal(withBom.encoding, 'utf-8');
+
+  // Only the detected BOM is removed; a second one stays as text.
+  const twice = codec.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x68]));
+  assert.equal(twice.text, '\uFEFFh');
+  assert.equal(twice.bom, true);
+
+  const le = codec.decode(new Uint8Array([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]));
+  assert.equal(le.text, 'Hi');
+  assert.equal(le.encoding, 'utf-16le');
+  assert.equal(le.bom, false);
+  assert.notEqual(le.text.charCodeAt(0), 0xfeff);
+  assert.equal(le.supported, true);
+
+  const be = codec.decode(new Uint8Array([0xfe, 0xff, 0x00, 0x48, 0x00, 0x69]));
+  assert.equal(be.text, 'Hi');
+  assert.equal(be.encoding, 'utf-16be');
+  assert.equal(be.bom, false);
+
+  const guessedLe = codec.decode(new Uint8Array([0x48, 0x00, 0x69, 0x00, 0x21, 0x00]));
+  assert.equal(guessedLe.text, 'Hi!');
+  assert.equal(guessedLe.encoding, 'utf-16le');
+  const guessedBe = codec.decode(new Uint8Array([0x00, 0x48, 0x00, 0x69, 0x00, 0x21]));
+  assert.equal(guessedBe.text, 'Hi!');
+  assert.equal(guessedBe.encoding, 'utf-16be');
+
+  for (const utf32 of [
+    [0xff, 0xfe, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00],
+    [0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 0x00, 0x41],
+  ]) {
+    const decoded = codec.decode(new Uint8Array(utf32));
+    assert.equal(decoded.encoding, 'unknown');
+    assert.equal(decoded.unsupported, true);
+    assert.equal(decoded.binary, false);
+  }
+
+  const empty = codec.decode(new Uint8Array(0));
+  assert.equal(empty.text, '');
+  assert.equal(empty.encoding, 'utf-8');
+  assert.equal(empty.binary, false);
+});
+
+test('text codec keeps GB18030 manual, flags binary and truncated UTF-8', () => {
+  const codec = loadTextCodec();
+  const supported = codec.supportedEncodings();
+  for (const encoding of ['utf-8', 'utf-16le', 'utf-16be', 'gb18030']) {
+    assert.equal(typeof supported[encoding], 'boolean', `${encoding} support is probed`);
+  }
+  assert.equal(supported['utf-8'], true);
+
+  // A WebView without TextDecoder must report no support instead of throwing.
+  const bareContext = vm.createContext({ window: {}, Uint8Array, ArrayBuffer });
+  vm.runInContext(read('text-codec.js'), bareContext);
+  const bareCodec = bareContext.window.AppTextCodec;
+  assert.equal(bareCodec.supportedEncodings()['utf-8'], false);
+  const bare = bareCodec.decode(new Uint8Array([0x41]));
+  assert.equal(bare.encoding, 'unknown');
+  assert.equal(bare.supported, false);
+
+  const gbBytes = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]);
+  const manual = codec.decode(gbBytes, { encoding: 'gb18030' });
+  assert.equal(manual.encoding, 'gb18030');
+  if (supported['gb18030']) {
+    assert.equal(manual.text, '中文');
+    assert.equal(manual.supported, true);
+  } else {
+    assert.equal(manual.supported, false);
+    assert.equal(manual.unsupported, true);
+  }
+  // Automatic detection must not guess GB18030 from invalid UTF-8 bytes.
+  const automatic = codec.decode(gbBytes);
+  assert.equal(automatic.encoding, 'unknown');
+  assert.notEqual(automatic.text, '中文');
+  assert.equal(automatic.binary, false);
+
+  // NUL-heavy bytes are binary even if their parity could look like UTF-16.
+  const binary = codec.decode(new Uint8Array([0x00, 0x01, 0x00, 0x02]));
+  assert.equal(binary.binary, true);
+  assert.equal(binary.text, '');
+
+  const broken = codec.decode(new Uint8Array([0x80, 0x81, 0x82]));
+  assert.equal(broken.encoding, 'unknown');
+  assert.equal(broken.binary, false);
+  assert.equal(broken.supported, false);
+  assert.equal(broken.unsupported, true);
+
+  // The same incomplete tail is only repairable when the read itself was
+  // truncated. A complete file must not drop those bytes as "truncated".
+  const incomplete = new Uint8Array([0x41, 0xe4, 0xb8]);
+  const completeRead = codec.decode(incomplete);
+  assert.equal(completeRead.encoding, 'unknown');
+  assert.equal(completeRead.binary, false);
+  assert.equal(completeRead.lossy, true);
+  assert.equal(completeRead.unsupported, true);
+  assert.equal(completeRead.truncatedChar, false);
+  assert.notEqual(completeRead.text, 'A', 'a complete read must not silently drop its tail');
+  assert.match(completeRead.text, /\uFFFD/);
+
+  const truncated = codec.decode(incomplete, { truncated: true });
+  assert.equal(truncated.text, 'A');
+  assert.equal(truncated.encoding, 'utf-8');
+  assert.equal(truncated.binary, false);
+  assert.equal(truncated.lossy, false);
+  assert.equal(truncated.truncatedChar, true);
+});
+
+test('text codec honours manual encodings, lossy flags and empty input', () => {
+  const codec = loadTextCodec();
+  const supported = codec.supportedEncodings();
+
+  const utf8Bom = codec.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69]), { encoding: 'utf-8' });
+  assert.equal(utf8Bom.text, 'hi');
+  assert.equal(utf8Bom.encoding, 'utf-8');
+  assert.equal(utf8Bom.bom, true);
+  assert.equal(utf8Bom.lossy, false);
+
+  // Explicit UTF-8 must not silently fall back to another encoding.
+  const brokenUtf8 = codec.decode(new Uint8Array([0x80, 0x81]), { encoding: 'utf-8' });
+  assert.equal(brokenUtf8.encoding, 'utf-8');
+  assert.equal(brokenUtf8.lossy, true);
+  assert.equal(brokenUtf8.binary, false);
+
+  // NUL is valid UTF-8, so explicit UTF-8 needs a binary guard of its own.
+  const nulUtf8 = codec.decode(new Uint8Array([0x41, 0x00, 0x42]), { encoding: 'utf-8' });
+  assert.equal(nulUtf8.binary, true);
+  assert.equal(nulUtf8.lossy, true);
+  assert.equal(nulUtf8.unsupported, true);
+  assert.equal(nulUtf8.text, '');
+
+  const le = codec.decode(new Uint8Array([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]), { encoding: 'utf-16le' });
+  assert.equal(le.text, 'Hi');
+  assert.equal(le.encoding, 'utf-16le');
+  assert.equal(le.bom, false);
+  assert.equal(le.lossy, false);
+  assert.equal(le.supported, supported['utf-16le']);
+
+  const be = codec.decode(new Uint8Array([0xfe, 0xff, 0x00, 0x48, 0x00, 0x69]), { encoding: 'utf-16be' });
+  assert.equal(be.text, 'Hi');
+  assert.equal(be.encoding, 'utf-16be');
+  assert.equal(be.lossy, false);
+
+  const gbBytes = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]);
+  const gb = codec.decode(gbBytes, { encoding: 'gb18030' });
+  assert.equal(gb.encoding, 'gb18030');
+  if (supported['gb18030']) {
+    assert.equal(gb.text, '中文');
+    assert.equal(gb.lossy, false);
+  } else {
+    assert.equal(gb.lossy, true);
+    assert.equal(gb.unsupported, true);
+  }
+
+  const emptyAuto = codec.decode(new Uint8Array(0));
+  assert.equal(emptyAuto.encoding, 'utf-8');
+  assert.equal(emptyAuto.text, '');
+  assert.equal(emptyAuto.lossy, false);
+  const emptyLe = codec.decode(new Uint8Array(0), { encoding: 'utf-16le' });
+  assert.equal(emptyLe.encoding, 'utf-16le');
+  assert.equal(emptyLe.lossy, false);
+  const emptyGb = codec.decode(new Uint8Array(0), { encoding: 'gb18030' });
+  assert.equal(emptyGb.encoding, 'gb18030');
+
+  // Binary and undetectable bytes never claim a clean decode.
+  assert.equal(codec.decode(new Uint8Array([0x00, 0x01, 0x00, 0x02])).lossy, true);
+  const utf32 = codec.decode(new Uint8Array([0xff, 0xfe, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00]));
+  assert.equal(utf32.encoding, 'unknown');
+  assert.equal(utf32.unsupported, true);
+  assert.equal(utf32.lossy, false);
+});
+
+test('text preview preserves the dominant EOL and UTF-8 BOM on save', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const reads = [];
+  const writes = [];
+  const bodies = {
+    '/home/crlf.txt': { content: b64('\uFEFFone\r\ntwo\r\n'), size: 8, bom: true },
+    '/home/lf.txt': { content: b64('one\ntwo\n'), size: 8, bom: false },
+    '/home/cr.txt': { content: b64('one\rtwo\r'), size: 8, bom: false },
+  };
+  api.fs.read = async (id, path) => {
+    reads.push([id, path]);
+    return { ...bodies[path], mtime: 7, mode: 0, binary: false };
+  };
+  api.fs.write = async (...args) => {
+    writes.push(args);
+    return { size: args[2].length, mtime: 9, mode: 0 };
+  };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/crlf.txt', name: 'crlf.txt', type: 'file' });
+  assert.equal(node('editor').value, 'one\ntwo\n');
+  assert.equal(App.state.openFile.dirty, false);
+  assert.equal(App.state.openFile.eol, 'crlf');
+  assert.equal(App.state.openFile.mixedEol, false);
+  assert.equal(App.state.openFile.bom, true);
+  assert.equal(App.state.openFile.encoding, 'utf-8');
+  assert.equal(App.state.openFile.encodingSource, 'bom');
+  assert.equal(node('editor-encoding').value, 'auto');
+  assert.match(node('editor-info').textContent, /files\.encoding\.utf8 BOM · CRLF$/);
+
+  node('editor').value = 'one\ntwo\nthree\n';
+  files.onEditorInput();
+  assert.equal(App.state.openFile.dirty, true);
+  await files.save();
+  assert.deepEqual(writes[0].slice(0, 3), ['conn-a', '/home/crlf.txt', '\uFEFFone\r\ntwo\r\nthree\r\n']);
+  assert.equal(App.state.openFile.original, 'one\ntwo\nthree\n');
+  assert.equal(App.state.openFile.dirty, false);
+  assert.equal(App.state.openFile.bom, true);
+  assert.equal(App.state.openFile.eol, 'crlf');
+
+  await files.openFile({ __target: 'conn-a', path: '/home/lf.txt', name: 'lf.txt', type: 'file' });
+  assert.equal(App.state.openFile.eol, 'lf');
+  assert.equal(node('editor').value, 'one\ntwo\n');
+  node('editor').value = 'one\ntwo\nthree\n';
+  files.onEditorInput();
+  await files.save();
+  assert.equal(writes[1][2], 'one\ntwo\nthree\n');
+  assert.match(node('editor-info').textContent, /files\.encoding\.utf8 · LF$/);
+
+  await files.openFile({ __target: 'conn-a', path: '/home/cr.txt', name: 'cr.txt', type: 'file' });
+  assert.equal(App.state.openFile.eol, 'cr');
+  assert.equal(node('editor').value, 'one\ntwo\n');
+  node('editor').value = 'one\ntwo\nthree\n';
+  files.onEditorInput();
+  await files.save();
+  assert.equal(writes[2][2], 'one\rtwo\rthree\r');
+  assert.match(node('editor-info').textContent, /files\.encoding\.utf8 · CR$/);
+
+  const crlfInfo = files.detectEol('a\r\nb\r\nc\n');
+  assert.equal(crlfInfo.eol, 'crlf');
+  assert.equal(crlfInfo.mixedEol, true);
+  assert.equal(files.serializeText('a\r\nb\r', { eol: 'lf', bom: true }), '\uFEFFa\nb\n');
+});
+
+test('opening another file guards unsaved changes and reloads only after confirmation', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const reads = [];
+  let confirms = 0;
+  let mode = 'cancel';
+  let readFails = false;
+  App.confirm = async () => {
+    confirms += 1;
+    if (mode === 'switch') App.state.activeId = 'conn-b';
+    return mode !== 'cancel';
+  };
+  api.fs.read = async (id, path) => {
+    reads.push([id, path]);
+    if (readFails) throw new Error('boom');
+    return { content: b64('fresh\n'), size: 6, mtime: 2, mode: 0, binary: false, bom: false };
+  };
+  const old = {
+    __target: 'conn-a', path: '/home/a.txt', content: 'old\n', original: 'old\n',
+    eol: 'lf', bom: false, mixedEol: false, dirty: true, binary: false, markdown: false,
+  };
+  App.state.openFile = old;
+  node('editor').value = 'old edited\n';
+
+  await files.openFile({ __target: 'conn-a', path: '/home/b.txt', name: 'b.txt', type: 'file' });
+  assert.equal(confirms, 1);
+  assert.equal(App.state.openFile, old, 'cancel keeps the current document');
+  assert.equal(node('editor').value, 'old edited\n');
+  assert.deepEqual(reads, [], 'the new file is not read before confirmation');
+
+  await files.openFile({ __target: 'conn-a', path: '/home/a.txt', name: 'a.txt', type: 'file' });
+  assert.equal(confirms, 1, 'reopening the same dirty file does not prompt');
+  assert.deepEqual(reads, []);
+
+  readFails = true;
+  mode = 'ok';
+  await files.openFile({ __target: 'conn-a', path: '/home/b.txt', name: 'b.txt', type: 'file' });
+  assert.equal(confirms, 2);
+  assert.deepEqual(reads, [['conn-a', '/home/b.txt']]);
+  assert.equal(App.state.openFile, old, 'a failed read keeps the old document');
+  assert.equal(node('editor').value, 'old edited\n');
+
+  readFails = false;
+  reads.length = 0;
+  mode = 'switch';
+  await files.openFile({ __target: 'conn-a', path: '/home/b.txt', name: 'b.txt', type: 'file' });
+  assert.equal(confirms, 3);
+  assert.equal(App.state.activeId, 'conn-b');
+  assert.deepEqual(reads, [], 'a target switch during confirmation aborts the open');
+  assert.equal(App.state.openFile, old);
+  App.state.activeId = 'conn-a';
+
+  mode = 'ok';
+  await files.openFile({ __target: 'conn-a', path: '/home/b.txt', name: 'b.txt', type: 'file' });
+  assert.equal(confirms, 4);
+  assert.deepEqual(reads, [['conn-a', '/home/b.txt']]);
+  assert.equal(App.state.openFile.path, '/home/b.txt');
+  assert.equal(node('editor').value, 'fresh\n');
+});
+
+test('large files open a bounded read-only preview with a full-size banner', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const reads = [];
+  const downloads = [];
+  files.download = (payload) => downloads.push(payload);
+  api.fs.read = async (id, path, options) => {
+    reads.push([id, path, options]);
+    return {
+      content: b64('prefix\n'),
+      size: 9 * 1024 * 1024,
+      totalSize: 9 * 1024 * 1024,
+      bytes: 2 * 1024 * 1024,
+      truncated: true,
+      mtime: 5,
+      mode: 0,
+      binary: false,
+      bom: false,
+    };
+  };
+  await files.openFile({
+    __target: 'conn-a', path: '/home/big.txt', name: 'big.txt', type: 'file',
+    size: 9 * 1024 * 1024,
+  });
+
+  assert.deepEqual(plain(reads[0][2]), {
+    encoding: 'base64', maxBytes: 2 * 1024 * 1024, truncate: true,
+  });
+  const f = App.state.openFile;
+  assert.equal(f.readOnly, true);
+  assert.equal(f.truncated, true);
+  assert.equal(f.totalSize, 9 * 1024 * 1024);
+  assert.equal(f.size, 9 * 1024 * 1024);
+  assert.equal(f.bytes, 2 * 1024 * 1024);
+  assert.equal(f.encoding, 'utf-8');
+  assert.equal(f.lossy, false);
+  assert.equal(f.unsupported, false);
+  assert.ok(f.rawBytes instanceof Uint8Array);
+  assert.equal(node('editor').readOnly, true);
+  assert.equal(node('editor').disabled, false, 'readOnly keeps selection/copy available');
+  assert.equal(node('editor').focused, false, 'a read-only preview must not steal focus');
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('btn-md-mode').hidden, true);
+  assert.equal(node('editor-encoding').hidden, false);
+  assert.equal(node('editor-encoding').value, 'auto');
+  assert.equal(node('editor-banner').hidden, false);
+  assert.equal(node('editor-banner').title, 'files.truncated.title');
+  assert.match(node('editor-banner-text').textContent, /9437184 B/);
+  assert.match(node('editor-banner-text').textContent, /2097152 B/);
+  assert.equal(node('editor-banner-download').hidden, false);
+  node('editor-banner-download').onclick();
+  assert.deepEqual(plain(downloads), [{
+    __target: 'conn-a', path: '/home/big.txt', name: 'big.txt', type: 'file',
+  }]);
+  assert.match(node('editor-info').textContent, /files\.readOnly/);
+
+  // The text lives in the status span; the action is a static sibling.
+  const html = read('index.html');
+  assert.doesNotMatch(html, /id="editor-banner"[^>]*role="status"/);
+  assert.match(html, /<span id="editor-banner-text" role="status"><\/span>/);
+  assert.match(html, /<button id="editor-banner-download"[^>]*\bhidden\b/);
+});
+
+test('small files stay editable and hide the truncation banner', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const reads = [];
+  api.fs.read = async (id, path, options) => {
+    reads.push([id, path, options]);
+    return {
+      content: b64('small\n'), size: 1024, totalSize: 1024, bytes: 6,
+      truncated: false, mtime: 3, mode: 0, binary: false, bom: false,
+    };
+  };
+  await files.openFile({
+    __target: 'conn-a', path: '/home/small.txt', name: 'small.txt', type: 'file', size: 1024,
+  });
+
+  assert.deepEqual(plain(reads[0][2]), {
+    encoding: 'base64', maxBytes: 8 * 1024 * 1024, truncate: true,
+  });
+  const f = App.state.openFile;
+  assert.equal(f.readOnly, false);
+  assert.equal(f.truncated, false);
+  assert.equal(f.size, 1024);
+  assert.equal(f.encoding, 'utf-8');
+  assert.equal(node('editor').readOnly, false);
+  assert.equal(node('editor').focused, true);
+  assert.equal(node('btn-save').hidden, false);
+  assert.equal(node('editor-banner').hidden, true);
+  assert.equal(node('editor-banner-download').hidden, true);
+  assert.equal(node('editor-encoding').hidden, false);
+  assert.equal(node('editor-encoding').value, 'auto');
+  assert.doesNotMatch(node('editor-info').textContent, /files\.readOnly/);
+});
+
+test('openFile asks stat when the entry has no size and falls back to 8 MiB on failure', async () => {
+  const { files, api } = filesSandbox();
+  const reads = [];
+  api.fs.read = async (id, path, options) => {
+    reads.push([id, path, options]);
+    return { content: b64(''), size: 1, totalSize: 1, bytes: 0, truncated: false, binary: false };
+  };
+  api.fs.stat = async () => ({ type: 'file', size: 9 * 1024 * 1024 });
+  await files.openFile({ __target: 'conn-a', path: '/home/stat.txt', name: 'stat.txt', type: 'file' });
+  assert.deepEqual(plain(reads[0][2]), {
+    encoding: 'base64', maxBytes: 2 * 1024 * 1024, truncate: true,
+  });
+
+  api.fs.stat = async () => { throw new Error('stat failed'); };
+  await files.openFile({ __target: 'conn-a', path: '/home/unknown.txt', name: 'unknown.txt', type: 'file' });
+  assert.deepEqual(plain(reads[1][2]), {
+    encoding: 'base64', maxBytes: 8 * 1024 * 1024, truncate: true,
+  });
+});
+
+test('read-only preview keeps Save hidden in both Markdown modes and close clears it', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let writes = 0;
+  api.fs.read = async () => ({
+    content: b64('# big\n'),
+    size: 9 * 1024 * 1024,
+    totalSize: 9 * 1024 * 1024,
+    bytes: 2 * 1024 * 1024,
+    truncated: true,
+    mtime: 4,
+    mode: 0,
+    binary: false,
+    bom: false,
+  });
+  api.fs.write = async () => { writes += 1; return { size: 1, mtime: 5, mode: 0 }; };
+  files.renderMarkdownPreview = () => {};
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/big.md', name: 'big.md', type: 'file',
+    size: 9 * 1024 * 1024,
+  });
+  const f = App.state.openFile;
+  assert.equal(App.state.openFile.mdMode, 'preview');
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('btn-md-mode').hidden, false);
+  assert.equal(node('editor-banner').hidden, false);
+
+  files.setMdMode('edit');
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-banner').hidden, false);
+  files.setMdMode('preview');
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-banner').hidden, false);
+
+  node('editor').value = '# changed\n';
+  files.onEditorInput();
+  await files.save();
+  assert.equal(writes, 0, 'Ctrl+S on a truncated preview must not overwrite the file');
+
+  files.closeEditor();
+  assert.equal(App.state.openFile, null);
+  assert.equal(f.rawBytes, null);
+  assert.equal(f.saving, false);
+  assert.equal(node('editor-banner').hidden, true);
+  assert.equal(node('editor-banner-download').hidden, true);
+  assert.equal(node('editor-encoding').hidden, true);
+  assert.equal(node('editor-encoding').value, 'auto');
+  assert.equal(node('editor').readOnly, false);
+  assert.equal(node('btn-save').hidden, true);
+});
+
+test('UTF-8 BOM opens editable and saves the BOM back', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const writes = [];
+  api.fs.read = async () => ({
+    content: b64('\uFEFFhello\n'), size: 9, totalSize: 9, bytes: 9,
+    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  api.fs.write = async (...args) => {
+    writes.push(args);
+    return { size: args[2].length, mtime: 2, mode: 0 };
+  };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/bom.txt', name: 'bom.txt', type: 'file', size: 9 });
+  const f = App.state.openFile;
+  assert.equal(node('editor').value, 'hello\n');
+  assert.equal(f.encoding, 'utf-8');
+  assert.equal(f.encodingSource, 'bom');
+  assert.equal(f.bom, true);
+  assert.equal(f.lossy, false);
+  assert.equal(f.readOnly, false);
+  assert.equal(node('btn-save').hidden, false);
+  assert.equal(node('editor-banner').hidden, true);
+  assert.equal(node('editor-encoding').value, 'auto');
+  assert.match(node('editor-info').textContent, /files\.encoding\.utf8 BOM/);
+
+  node('editor').value = 'hello\nworld\n';
+  files.onEditorInput();
+  await files.save();
+  assert.equal(writes[0][2], '\uFEFFhello\nworld\n');
+  assert.equal(f.rawBytes[0], 0xef);
+  assert.equal(f.rawBytes[1], 0xbb);
+  assert.equal(f.rawBytes[2], 0xbf);
+});
+
+test('UTF-16 BOM files stay read-only and expose the detected encoding', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const bodies = {
+    '/home/le.txt': b64Bytes([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]),
+    '/home/be.txt': b64Bytes([0xfe, 0xff, 0x00, 0x48, 0x00, 0x69]),
+  };
+  let reads = 0;
+  let writes = 0;
+  api.fs.read = async (id, path, options) => {
+    reads += 1;
+    return {
+      content: bodies[path], size: 6, totalSize: 6, bytes: 6,
+      truncated: false, mtime: 1, mode: 0, binary: false, bom: false, options,
+    };
+  };
+  api.fs.write = async () => { writes += 1; return { size: 1, mtime: 2, mode: 0 }; };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/le.txt', name: 'le.txt', type: 'file', size: 6 });
+  let f = App.state.openFile;
+  assert.equal(node('editor').value, 'Hi');
+  assert.equal(f.encoding, 'utf-16le');
+  assert.equal(f.encodingSource, 'bom');
+  assert.equal(f.readOnly, true);
+  assert.equal(f.lossy, false);
+  assert.equal(f.unsupported, false);
+  assert.equal(node('editor').readOnly, true);
+  assert.equal(node('editor').focused, false, 'read-only decoding must not steal focus');
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-encoding').hidden, false);
+  assert.equal(node('editor-encoding').value, 'auto', 'automatic decoding displays auto');
+  assert.match(node('editor-info').textContent, /files\.encoding\.utf16le/);
+  assert.match(node('editor-info').textContent, /files\.readOnly/);
+  assert.equal(node('editor-banner').hidden, false);
+  assert.match(node('editor-banner-text').textContent, /files\.encoding\.readOnly/);
+  assert.match(node('editor-banner-text').textContent, /utf16le/);
+  assert.equal(node('editor-banner-download').hidden, true, 'only truncated reads show the banner action');
+
+  node('editor').value = 'changed\n';
+  files.onEditorInput();
+  await files.save();
+  assert.equal(writes, 0, 'UTF-16 must never be written back');
+
+  await files.setEditorEncoding('utf-16le');
+  assert.equal(reads, 1, 'changing encoding must not re-read the file');
+  f = App.state.openFile;
+  assert.equal(f.encoding, 'utf-16le');
+  assert.equal(f.encodingSource, 'manual');
+  assert.equal(node('editor-encoding').value, 'utf-16le');
+  assert.equal(node('editor').value, 'Hi');
+  assert.equal(f.readOnly, true);
+
+  await files.openFile({ __target: 'conn-a', path: '/home/be.txt', name: 'be.txt', type: 'file', size: 6 });
+  f = App.state.openFile;
+  assert.equal(node('editor').value, 'Hi');
+  assert.equal(f.encoding, 'utf-16be');
+  assert.equal(f.encodingSource, 'bom');
+  assert.equal(f.readOnly, true);
+  assert.equal(node('editor-encoding').value, 'auto');
+  await files.setEditorEncoding('utf-16be');
+  assert.equal(node('editor-encoding').value, 'utf-16be');
+  assert.equal(reads, 2);
+});
+
+test('language changes refresh the open editor banner and info', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox({ locale: true });
+  api.fs.read = async () => ({
+    content: b64Bytes([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]),
+    size: 6, totalSize: 6, bytes: 6,
+    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  await files.openFile({ __target: 'conn-a', path: '/home/le.txt', name: 'le.txt', type: 'file', size: 6 });
+  assert.equal(App.state.openFile.encoding, 'utf-16le');
+  assert.match(node('editor-banner-text').textContent, /只读预览/);
+  assert.match(node('editor-info').textContent, /只读/);
+
+  sandbox.window.setLang('en');
+  files.onLocaleChanged();
+  assert.match(node('editor-banner-text').textContent, /read-only/);
+  assert.match(node('editor-info').textContent, /read-only/);
+  assert.doesNotMatch(node('editor-info').textContent, /只读/);
+
+  sandbox.window.setLang('zh');
+  files.onLocaleChanged();
+  assert.match(node('editor-banner-text').textContent, /只读预览/);
+  assert.match(node('editor-info').textContent, /只读/);
+});
+
+test('App.setLang notifies the open editor locale hook', async () => {
+  const r = createRenderer();
+  let calls = 0;
+  r.App.files.onLocaleChanged = () => { calls += 1; };
+  await r.App.setLang('en');
+  assert.equal(calls, 1);
+  await r.App.setLang('zh');
+  assert.equal(calls, 2);
+});
+
+test('undetectable Markdown opens as read-only source and hides preview', async () => {
+  const { files, App, api, node } = filesSandbox();
+  api.fs.read = async () => ({
+    content: b64Bytes([0xd6, 0xd0, 0xce, 0xc4]), size: 4, totalSize: 4, bytes: 4,
+    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+
+  await files.openFile({ __target: 'conn-a', path: '/home/gbk.md', name: 'gbk.md', type: 'file', size: 4 });
+  const f = App.state.openFile;
+  assert.equal(f.encoding, 'unknown');
+  assert.equal(f.lossy, true);
+  assert.equal(f.unsupported, true);
+  assert.equal(f.readOnly, true);
+  assert.equal(f.mdMode, 'edit');
+  assert.equal(node('btn-md-mode').hidden, true);
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-wrap').hidden, false);
+  assert.equal(node('markdown-preview').hidden, true);
+  assert.equal(node('editor').readOnly, true);
+  assert.equal(node('editor').focused, false);
+  assert.equal(node('editor-banner').hidden, false);
+  assert.equal(node('editor-banner').title, 'files.readOnly');
+  assert.match(node('editor-banner-text').textContent, /files\.encoding\.unknown/);
+  assert.match(node('editor-info').textContent, /files\.encoding\.unknownLabel/);
+  assert.equal(node('editor-encoding').value, 'auto');
+
+  // Even a direct mode switch cannot preview bytes the decoder did not trust.
+  files.setMdMode('preview');
+  assert.equal(f.mdMode, 'edit');
+  assert.equal(node('editor-wrap').hidden, false);
+});
+
+test('UTF-32 BOM is read-only with an unsupported-encoding banner', async () => {
+  const { files, App, api, node } = filesSandbox();
+  api.fs.read = async () => ({
+    content: b64Bytes([0xff, 0xfe, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00]),
+    size: 8, totalSize: 8, bytes: 8,
+    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+
+  await files.openFile({ __target: 'conn-a', path: '/home/u32.txt', name: 'u32.txt', type: 'file', size: 8 });
+  const f = App.state.openFile;
+  assert.equal(f.encoding, 'unknown');
+  assert.equal(f.unsupported, true);
+  assert.equal(f.lossy, false);
+  assert.equal(f.readOnly, true);
+  assert.equal(node('editor').readOnly, true);
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-banner').hidden, false);
+  assert.match(node('editor-banner-text').textContent, /files\.encoding\.unsupported/);
+  assert.match(node('editor-banner-text').textContent, /files\.encoding\.unknownLabel/);
+  assert.match(node('editor-info').textContent, /files\.encoding\.unknownLabel/);
+  assert.equal(node('editor-encoding').value, 'auto');
+});
+
+test('manual GB18030 re-decodes in memory, stays read-only and auto restores', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox();
+  const gbSupported = sandbox.AppTextCodec.supportedEncodings()['gb18030'];
+  let reads = 0;
+  api.fs.read = async () => {
+    reads += 1;
+    return {
+      content: b64Bytes([0xd6, 0xd0, 0xce, 0xc4]), size: 4, totalSize: 4, bytes: 4,
+      truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+    };
+  };
+  api.fs.write = async () => { throw new Error('read-only files must not write'); };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/gbk.txt', name: 'gbk.txt', type: 'file', size: 4 });
+  const f = App.state.openFile;
+  const autoContent = f.content;
+  assert.equal(f.encoding, 'unknown');
+  assert.equal(f.lossy, true);
+
+  files.setEditorEncoding('gb18030');
+  assert.equal(reads, 1, 'manual decoding never re-reads');
+  assert.equal(f.encoding, 'gb18030');
+  assert.equal(f.encodingSource, 'manual');
+  assert.equal(f.readOnly, true);
+  assert.equal(node('editor-encoding').value, 'gb18030');
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-banner').hidden, false);
+  if (gbSupported) {
+    assert.equal(node('editor').value, '中文');
+    assert.equal(f.lossy, false);
+  } else {
+    assert.equal(f.unsupported, true);
+    assert.match(node('editor-banner-text').textContent, /files\.encoding\.unsupported/);
+  }
+
+  files.setEditorEncoding('auto');
+  assert.equal(reads, 1);
+  assert.equal(f.encoding, 'unknown');
+  assert.equal(f.encodingSource, 'detected');
+  assert.equal(f.lossy, true);
+  assert.equal(f.readOnly, true);
+  assert.equal(node('editor-encoding').value, 'auto');
+  assert.equal(node('editor').value, autoContent);
+  assert.equal(f.dirty, false);
+});
+
+test('dirty encoding switches confirm before discarding edits', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let reads = 0;
+  const prompts = [];
+  let answer = false;
+  api.fs.read = async () => {
+    reads += 1;
+    return {
+      content: b64('hello\n'), size: 6, totalSize: 6, bytes: 6,
+      truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+    };
+  };
+  App.confirm = async (options) => { prompts.push(options); return answer; };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/edit.txt', name: 'edit.txt', type: 'file', size: 6 });
+  let f = App.state.openFile;
+  node('editor').value = 'edited\n';
+  files.onEditorInput();
+  assert.equal(f.dirty, true);
+  assert.equal(node('editor-modified').hidden, false);
+
+  // Cancel: the document, dirty flag and selector all stay as they were.
+  assert.equal(await files.setEditorEncoding('utf-16le'), false);
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].title, 'files.encoding.switchTitle');
+  assert.match(prompts[0].message, /files\.encoding\.switchMsg/);
+  assert.equal(prompts[0].danger, true);
+  assert.equal(node('editor').value, 'edited\n');
+  assert.equal(f.dirty, true);
+  assert.equal(node('editor-modified').hidden, false);
+  assert.equal(node('editor-encoding').value, 'auto');
+  assert.equal(f.encoding, 'utf-8');
+  assert.equal(reads, 1);
+
+  // Confirm: the bytes are re-decoded and the unsaved text is gone.
+  answer = true;
+  assert.equal(await files.setEditorEncoding('utf-16le'), true);
+  assert.equal(prompts.length, 2);
+  f = App.state.openFile;
+  assert.equal(f.encoding, 'utf-16le');
+  assert.equal(f.encodingSource, 'manual');
+  assert.equal(f.dirty, false);
+  assert.equal(f.readOnly, true);
+  assert.equal(node('editor-modified').hidden, true);
+  assert.equal(node('editor').readOnly, true);
+  assert.equal(node('editor-encoding').value, 'utf-16le');
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(reads, 1, 'switching encoding never re-reads the file');
+
+  // A clean document switches without another prompt and restores auto.
+  assert.equal(await files.setEditorEncoding('auto'), true);
+  assert.equal(prompts.length, 2);
+  assert.equal(f.encoding, 'utf-8');
+  assert.equal(f.encodingSource, 'detected');
+  assert.equal(f.dirty, false);
+  assert.equal(f.readOnly, false);
+  assert.equal(node('editor-encoding').value, 'auto');
+  assert.equal(node('editor').value, 'hello\n');
+  assert.equal(node('btn-save').hidden, false);
+  assert.equal(reads, 1);
+});
+
+test('encoding changes are blocked while a save is in flight', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let reads = 0;
+  let resolveWrite;
+  const writes = [];
+  api.fs.read = async () => {
+    reads += 1;
+    return {
+      content: b64('hello\n'), size: 6, totalSize: 6, bytes: 6,
+      truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+    };
+  };
+  api.fs.write = async (...args) => {
+    writes.push(args);
+    return new Promise((resolve) => { resolveWrite = resolve; });
+  };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/saving.txt', name: 'saving.txt', type: 'file', size: 6 });
+  const f = App.state.openFile;
+  node('editor').value = 'edited\n';
+  files.onEditorInput();
+  const saving = files.save();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(f.saving, true);
+  assert.equal(node('editor-encoding').disabled, true, 'the selector is locked during a write');
+  assert.equal(await files.setEditorEncoding('utf-16le'), false);
+  assert.equal(node('editor-encoding').value, 'auto', 'the selector snaps back to the saved view');
+  assert.equal(node('editor').value, 'edited\n');
+  assert.equal(f.dirty, true);
+  assert.equal(f.encoding, 'utf-8');
+  assert.equal(reads, 1);
+  assert.equal(writes.length, 1);
+
+  resolveWrite({ size: 7, mtime: 9, mode: 0 });
+  await saving;
+  assert.equal(f.saving, false);
+  assert.equal(node('editor-encoding').disabled, false);
+  assert.equal(f.original, 'edited\n');
+  assert.equal(f.content, 'edited\n');
+  assert.equal(new TextDecoder().decode(f.rawBytes), 'edited\n');
+  assert.equal(node('editor').value, 'edited\n');
+  assert.equal(f.dirty, false);
+  assert.equal(writes[0][2], 'edited\n');
+});
+
+test('a second save while the first write is in flight is ignored', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const writes = [];
+  let resolveWrite;
+  let confirms = 0;
+  App.confirm = async () => { confirms += 1; return true; };
+  api.fs.read = async () => ({
+    content: b64('hello\n'), size: 6, totalSize: 6, bytes: 6,
+    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  api.fs.write = async (...args) => {
+    writes.push(args);
+    return new Promise((resolve) => { resolveWrite = resolve; });
+  };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/racing.txt', name: 'racing.txt', type: 'file', size: 6 });
+  const f = App.state.openFile;
+  node('editor').value = 'edited\n';
+  files.onEditorInput();
+  const saving = files.save();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(f.saving, true);
+  assert.equal(node('btn-save').hidden, true, 'Save is hidden while the write is in flight');
+  assert.equal(node('editor-encoding').disabled, true);
+
+  // The second Ctrl+S returns immediately: no write, no conflict prompt.
+  await files.save();
+  assert.equal(writes.length, 1, 'a second save must not start another write');
+  assert.equal(confirms, 0, 'the ignored save must not ask about a conflict');
+  assert.equal(f.saving, true);
+
+  resolveWrite({ size: 7, mtime: 9, mode: 0 });
+  await saving;
+  assert.equal(f.saving, false);
+  assert.equal(f.dirty, false);
+  assert.equal(node('btn-save').hidden, false, 'Save returns after the write settles');
+  assert.equal(writes.length, 1, 'the ignored save never reached the backend');
+  assert.equal(writes[0][2], 'edited\n');
+});
+
+test('typing during a save keeps the document dirty and persists on the next save', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const writes = [];
+  const resolvers = [];
+  api.fs.read = async () => ({
+    content: b64('hello\n'), size: 6, totalSize: 6, bytes: 6,
+    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  api.fs.write = async (...args) => {
+    writes.push(args);
+    return new Promise((resolve) => { resolvers.push(resolve); });
+  };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/typing.txt', name: 'typing.txt', type: 'file', size: 6 });
+  const f = App.state.openFile;
+  node('editor').value = 'edited\n';
+  files.onEditorInput();
+  const first = files.save();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(writes.length, 1);
+
+  // Type while the first write is still pending. The response only describes
+  // the text captured at write time, so the new line must remain dirty.
+  node('editor').value = 'edited\nmore\n';
+  files.onEditorInput();
+  resolvers[0]({ size: 7, mtime: 9, mode: 0 });
+  await first;
+
+  assert.equal(f.saving, false);
+  assert.equal(f.dirty, true);
+  assert.equal(node('editor-modified').hidden, false, 'the typed tail keeps the modified marker');
+  assert.equal(node('editor').value, 'edited\nmore\n', 'typing is never rolled back');
+  assert.equal(f.original, 'edited\n', 'original is the text the backend accepted');
+  assert.equal(f.content, 'edited\n');
+  assert.equal(f.mtime, 9, 'the next save must use the new mtime');
+  assert.equal(node('btn-save').hidden, false);
+
+  const second = files.save();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1][2], 'edited\nmore\n', 'the next save persists the typed tail');
+  assert.equal(writes[1][3].expectedMtime, 9);
+  resolvers[1]({ size: 12, mtime: 10, mode: 0 });
+  await second;
+
+  assert.equal(f.dirty, false);
+  assert.equal(node('editor-modified').hidden, true);
+  assert.equal(f.original, 'edited\nmore\n');
+  assert.equal(f.mtime, 10);
+});
+
+test('non-truncated incomplete UTF-8 opens read-only and cannot save', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const body = b64Bytes([0x41, 0xe4, 0xb8]);
+  let writes = 0;
+  api.fs.read = async (id, path) => ({
+    content: body,
+    size: path === '/home/cut.txt' ? 100 : 3,
+    totalSize: path === '/home/cut.txt' ? 100 : 3,
+    bytes: 3,
+    truncated: path === '/home/cut.txt',
+    mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  api.fs.write = async () => { writes += 1; return { size: 1, mtime: 2, mode: 0 }; };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/full.txt', name: 'full.txt', type: 'file', size: 3 });
+  let f = App.state.openFile;
+  assert.equal(f.encoding, 'unknown', 'a complete read must not claim clean UTF-8');
+  assert.equal(f.lossy, true);
+  assert.equal(f.unsupported, true);
+  assert.equal(f.truncatedChar, false);
+  assert.equal(f.readOnly, true);
+  assert.notEqual(node('editor').value, 'A', 'the incomplete tail must not disappear silently');
+  assert.match(node('editor').value, /\uFFFD/);
+  assert.equal(node('editor').readOnly, true);
+  assert.equal(node('btn-save').hidden, true);
+  assert.match(node('editor-banner-text').textContent, /files\.encoding\.unknown/);
+
+  node('editor').value = 'A changed\n';
+  files.onEditorInput();
+  await files.save();
+  assert.equal(writes, 0, 'a complete read with a broken tail must never be written back');
+
+  // The same bytes are safe only when the caller says the read was truncated.
+  await files.openFile({ __target: 'conn-a', path: '/home/cut.txt', name: 'cut.txt', type: 'file', size: 100 });
+  f = App.state.openFile;
+  assert.equal(f.encoding, 'utf-8');
+  assert.equal(f.lossy, false);
+  assert.equal(f.truncated, true);
+  assert.equal(f.truncatedChar, true);
+  assert.equal(f.readOnly, true);
+  assert.equal(node('editor').value, 'A');
+  assert.equal(node('btn-save').hidden, true);
+  assert.match(node('editor-banner-text').textContent, /files\.truncated\.banner/);
+});
+
+test('manual UTF-8 on NUL bytes is refused and stays read-only', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox();
+  const utf16le = new Uint8Array([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]);
+  const manual = sandbox.AppTextCodec.decode(utf16le, { encoding: 'utf-8' });
+  assert.equal(manual.binary, true, 'explicit UTF-8 must not accept NUL-laden bytes');
+  assert.equal(manual.text, '');
+
+  let reads = 0;
+  let writes = 0;
+  api.fs.read = async () => {
+    reads += 1;
+    return {
+      content: b64Bytes(Array.from(utf16le)), size: 6, totalSize: 6, bytes: 6,
+      truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+    };
+  };
+  api.fs.write = async () => { writes += 1; return { size: 1, mtime: 2, mode: 0 }; };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/nul.txt', name: 'nul.txt', type: 'file', size: 6 });
+  const f = App.state.openFile;
+  assert.equal(f.encoding, 'utf-16le');
+  assert.equal(f.readOnly, true);
+  assert.equal(node('editor-encoding').value, 'auto');
+
+  assert.equal(await files.setEditorEncoding('utf-8'), false);
+  assert.equal(f.encoding, 'utf-16le', 'a refused decode leaves the document untouched');
+  assert.equal(f.encodingSource, 'bom');
+  assert.equal(f.readOnly, true);
+  assert.equal(node('editor-encoding').value, 'auto', 'the selector is restored after refusal');
+  assert.equal(reads, 1, 'the refusal does not re-read the file');
+
+  node('editor').value = 'changed\n';
+  files.onEditorInput();
+  await files.save();
+  assert.equal(writes, 0, 'read-only UTF-16 bytes must never be saved as UTF-8');
+  assert.equal(node('btn-save').hidden, true);
+});
+
+test('manual UTF-8 with invalid bytes shows the invalid-UTF-8 banner', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let writes = 0;
+  api.fs.read = async () => ({
+    content: b64Bytes([0xd6, 0xd0, 0xce, 0xc4]), size: 4, totalSize: 4, bytes: 4,
+    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  api.fs.write = async () => { writes += 1; return { size: 1, mtime: 2, mode: 0 }; };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/gbk.txt', name: 'gbk.txt', type: 'file', size: 4 });
+  assert.equal(App.state.openFile.encoding, 'unknown');
+  assert.equal(await files.setEditorEncoding('utf-8'), true);
+
+  const f = App.state.openFile;
+  assert.equal(f.encoding, 'utf-8');
+  assert.equal(f.encodingSource, 'manual');
+  assert.equal(f.lossy, true);
+  assert.equal(f.unsupported, false);
+  assert.equal(f.readOnly, true);
+  assert.equal(node('btn-save').hidden, true);
+  assert.match(node('editor-banner-text').textContent, /files\.encoding\.invalidUtf8/);
+  assert.doesNotMatch(node('editor-banner-text').textContent, /files\.encoding\.unknown/);
+
+  await files.save();
+  assert.equal(writes, 0);
+});
+
+test('unsupported encoding options are disabled without throwing', () => {
+  const { files, node, sandbox } = filesSandbox();
+  const select = node('editor-encoding');
+  const auto = { tagName: 'OPTION', value: 'auto', disabled: false };
+  const utf8 = { tagName: 'OPTION', value: 'utf-8', disabled: false };
+  const gb = { tagName: 'OPTION', value: 'gb18030', disabled: false };
+  select.children = [auto, utf8, gb];
+  sandbox.AppTextCodec = Object.assign({}, sandbox.AppTextCodec, {
+    supportedEncodings: () => ({
+      'utf-8': true, 'utf-16le': false, 'utf-16be': false, gb18030: false,
+    }),
+  });
+  assert.doesNotThrow(() => files.syncEncodingOptions());
+  assert.equal(auto.disabled, false);
+  assert.equal(utf8.disabled, false);
+  assert.equal(gb.disabled, true);
+});
+
+test('truncated UTF-8 and UTF-16 prefixes open read-only without crashing', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const bodies = {
+    '/home/tr.txt': b64Bytes([0x41, 0xe4, 0xb8]),
+    '/home/tr16.txt': b64Bytes([0xff, 0xfe, 0x48, 0x00, 0x69]),
+  };
+  api.fs.read = async (id, path) => ({
+    content: bodies[path], size: 100, totalSize: 100, bytes: 3,
+    truncated: true, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+
+  await files.openFile({ __target: 'conn-a', path: '/home/tr.txt', name: 'tr.txt', type: 'file', size: 100 });
+  let f = App.state.openFile;
+  assert.equal(node('editor').value, 'A');
+  assert.equal(f.encoding, 'utf-8');
+  assert.equal(f.truncatedChar, true);
+  assert.equal(f.lossy, false);
+  assert.equal(f.readOnly, true);
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-banner').hidden, false);
+  assert.match(node('editor-banner-text').textContent, /files\.truncated\.banner/);
+
+  await files.openFile({ __target: 'conn-a', path: '/home/tr16.txt', name: 'tr16.txt', type: 'file', size: 100 });
+  f = App.state.openFile;
+  assert.equal(f.encoding, 'utf-16le');
+  assert.equal(f.readOnly, true);
+  assert.match(node('editor').value, /^H/);
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-banner').hidden, false);
+});
+
+test('binary files open a read-only hex view instead of a toast', async () => {
+  const { files, App, api, node, toasts } = filesSandbox();
+  api.fs.read = async () => ({
+    content: b64Bytes([0x00, 0x01, 0x00, 0x02]), size: 4, totalSize: 4, bytes: 4,
+    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+
+  await files.openFile({ __target: 'conn-a', path: '/home/bin.dat', name: 'bin.dat', type: 'file', size: 4 });
+  const f = App.state.openFile;
+  assert.equal(f.binary, true);
+  assert.equal(f.viewMode, 'hex');
+  assert.equal(f.readOnly, true);
+  assert.equal(node('structured-view').hidden, false);
+  assert.equal(node('editor-wrap').hidden, true);
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-encoding').hidden, true);
+  assert.equal(node('btn-md-mode').hidden, true);
+  assert.equal(node('btn-file-view').hidden, true);
+  assert.equal(toasts.length, 0, 'binary files no longer stop at a toast');
+});
+
+test('a stale read cannot replace a newer opened document', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let resolveA;
+  api.fs.read = async (id, path) => {
+    if (path === '/home/a.txt') return new Promise((resolve) => { resolveA = resolve; });
+    return {
+      content: b64('B\n'), size: 2, totalSize: 2, bytes: 2,
+      truncated: false, mtime: 2, mode: 0, binary: false, bom: false,
+    };
+  };
+  const openingA = files.openFile({
+    __target: 'conn-a', path: '/home/a.txt', name: 'a.txt', type: 'file', size: 1,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await files.openFile({
+    __target: 'conn-a', path: '/home/b.txt', name: 'b.txt', type: 'file', size: 1,
+  });
+  assert.equal(App.state.openFile.path, '/home/b.txt');
+
+  resolveA({
+    content: b64('A\n'), size: 1, totalSize: 1, bytes: 1,
+    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  await openingA;
+  assert.equal(App.state.openFile.path, '/home/b.txt', 'the stale read must not win');
+  assert.equal(node('editor').value, 'B\n');
+});
+
+test('typing in the old document while a read is in flight blocks the stale result', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let resolveRead;
+  api.fs.read = () => new Promise((resolve) => { resolveRead = resolve; });
+  const old = {
+    __target: 'conn-a', path: '/home/old.txt', content: 'old\n', original: 'old\n',
+    eol: 'lf', bom: false, mixedEol: false, dirty: false, binary: false, markdown: false,
+    size: 4, mtime: 1, mode: 0,
+  };
+  App.state.openFile = old;
+  node('editor').value = 'old\n';
+
+  const opening = files.openFile({
+    __target: 'conn-a', path: '/home/new.txt', name: 'new.txt', type: 'file', size: 5,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  node('editor').value = 'old edited\n';
+  files.onEditorInput();
+  assert.equal(old.dirty, true);
+
+  resolveRead({
+    content: b64('fresh\n'), size: 6, totalSize: 6, bytes: 6,
+    truncated: false, mtime: 2, mode: 0, binary: false, bom: false,
+  });
+  await opening;
+  assert.equal(App.state.openFile, old, 'the dirty document must stay open');
+  assert.equal(node('editor').value, 'old edited\n');
+  assert.equal(old.dirty, true);
+});
+
+test('a clean same-path reopen reloads an externally changed file', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let confirms = 0;
+  let version = 'first\n';
+  App.confirm = async () => { confirms += 1; return true; };
+  api.fs.read = async () => ({
+    content: b64(version), size: version.length, totalSize: version.length, bytes: Buffer.byteLength(version),
+    truncated: false, mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  const entry = { __target: 'conn-a', path: '/home/reload.txt', name: 'reload.txt', type: 'file', size: 6 };
+  await files.openFile(entry);
+  assert.equal(node('editor').value, 'first\n');
+
+  version = 'second\n';
+  await files.openFile(entry);
+  assert.equal(node('editor').value, 'second\n');
+  assert.equal(App.state.openFile.dirty, false);
+  assert.equal(confirms, 0, 'a clean same-path reload does not ask to discard');
+});
+
+test('cancelling the discard prompt in newFile creates no file', async () => {
+  const { files, App, api, calls } = filesSandbox();
+  let writes = 0;
+  App.prompt = async () => 'new.txt';
+  App.guard = async (_title, fn) => fn();
+  App.confirm = async () => false;
+  App.state.openFile = {
+    __target: 'conn-a', path: '/home/old.txt', content: 'old\n', original: 'old\n',
+    dirty: true, binary: false,
+  };
+  api.fs.write = async () => { writes += 1; };
+
+  await files.newFile();
+  assert.equal(writes, 0);
+  assert.equal(calls.some((entry) => entry[0] === 'list'), false);
+});
+
+test('download uses an explicitly supplied entry instead of the tree selection', async () => {
+  const { files, App, api } = filesSandbox();
+  const downloads = [];
+  api.fs.download = async (id, path, options) => {
+    downloads.push([id, path, options]);
+    return { localPath: 'C:\\downloads\\big.txt', size: 9, dir: 'C:\\downloads' };
+  };
+  App.state.selectedEntry = {
+    __target: 'conn-a', path: '/home/other.txt', name: 'other.txt', type: 'file',
+  };
+  await files.download({
+    __target: 'conn-a', path: '/home/big.txt', name: 'big.txt', type: 'file',
+  });
+  assert.deepEqual(plain(downloads), [['conn-a', '/home/big.txt', { fileName: 'big.txt', overwrite: false }]]);
+  assert.equal(App.state.selectedEntry.path, '/home/other.txt');
+});
+
+test('mixed line endings require one confirmation before normalizing on save', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const writes = [];
+  const prompts = [];
+  let answer = false;
+  App.confirm = async (options) => { prompts.push(options); return answer; };
+  api.fs.read = async () => ({
+    content: b64('a\r\nb\nc\r\n'), size: 10, totalSize: 10, bytes: 9,
+    mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  api.fs.write = async (...args) => {
+    writes.push(args);
+    return { size: args[2].length, mtime: 2, mode: 0 };
+  };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/mixed.txt', name: 'mixed.txt', type: 'file' });
+  assert.equal(App.state.openFile.eol, 'crlf');
+  assert.equal(App.state.openFile.mixedEol, true);
+  assert.equal(node('editor').value, 'a\nb\nc\n');
+  assert.equal(App.state.openFile.dirty, false);
+
+  node('editor').value = 'a\nb\nc\nd\n';
+  files.onEditorInput();
+  await files.save();
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].title, 'files.mixedEol.title');
+  assert.match(prompts[0].message, /CRLF/);
+  assert.deepEqual(writes, [], 'cancelling the prompt must not write');
+
+  answer = true;
+  await files.save();
+  assert.equal(prompts.length, 2);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][2], 'a\r\nb\r\nc\r\nd\r\n');
+  assert.equal(App.state.openFile.mixedEol, false);
+  assert.equal(App.state.openFile.eol, 'crlf');
+  assert.equal(App.state.openFile.dirty, false);
+});
+
+test('saving an unmodified file does not write, and preview keeps the save button', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let writes = 0;
+  api.fs.read = async () => ({
+    content: b64('same\n'), size: 5, totalSize: 5, bytes: 5,
+    mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  api.fs.write = async () => { writes += 1; return { size: 5, mtime: 2, mode: 0 }; };
+
+  await files.openFile({ __target: 'conn-a', path: '/home/same.txt', name: 'same.txt', type: 'file' });
+  assert.equal(App.state.openFile.dirty, false);
+  await files.save();
+  assert.equal(writes, 0);
+
+  files.renderMarkdownPreview = () => {};
+  App.state.openFile = {
+    __target: 'conn-a', path: '/a.md', content: 'same\n', original: 'same\n',
+    eol: 'lf', bom: false, mixedEol: false, dirty: true, binary: false, markdown: true,
+    mdMode: 'edit', mode: 0, mtime: 1,
+    encoding: 'utf-8', encodingSource: 'detected', lossy: false, unsupported: false,
+    truncated: false, readOnly: false, rawBytes: new TextEncoder().encode('same\n'),
+  };
+  node('editor').value = 'same\n\n';
+  node('btn-save').hidden = true;
+  files.setMdMode('preview');
+  assert.equal(node('btn-save').hidden, false);
+  assert.equal(node('editor-wrap').hidden, true);
+  await files.save();
+  assert.equal(writes, 1, 'preview mode can save without leaving the preview');
+  assert.equal(App.state.openFile.dirty, false);
 });
 
 test('link columns count NULL cells (TAB gaps / erased cells) as one column', () => {
@@ -3064,14 +4781,13 @@ test('terminal is the first and default tab, and activation lands there', async 
   assert.equal(terminalView.hidden, false, 'activation defaults to the terminal');
 });
 
-test('application menu opens from both triggers, lists themes and syncs aria-expanded', () => {
+test('titlebar menu opens the body-level menu and syncs aria-expanded', () => {
   const r = createRenderer();
   const press = (node, type = 'click') => {
     for (const handler of node.listeners[type] || []) handler({ stopPropagation() {}, target: node });
   };
   const menu = r.node('app-menu');
-  const footerTrigger = r.node('app-menu-btn');
-  const railTrigger = r.node('app-menu-btn-rail');
+  const trigger = r.node('app-menu-btn');
   const themeMenu = r.node('theme-menu');
 
   // The shim does not parse HTML attributes; mirror hidden on both layers.
@@ -3080,25 +4796,19 @@ test('application menu opens from both triggers, lists themes and syncs aria-exp
   assert.equal(menu.hidden, true);
   assert.equal(themeMenu.hidden, true);
 
-  press(footerTrigger);
+  press(trigger);
   assert.equal(menu.hidden, false);
-  assert.equal(footerTrigger.attrs['aria-expanded'], 'true');
-  assert.equal(railTrigger.attrs['aria-expanded'], 'false');
+  assert.equal(trigger.attrs['aria-expanded'], 'true');
   assert.equal(themeMenu.hidden, false, 'opening the menu reveals the theme choices');
   assert.equal(themeMenu.children.length, 4);
   assert.match(themeMenu.children[0].className, /theme-option/);
 
-  press(footerTrigger);
+  press(trigger);
   assert.equal(menu.hidden, true);
-  assert.equal(footerTrigger.attrs['aria-expanded'], 'false');
-
-  // The rail trigger opens the same body-level menu and owns the expanded flag.
-  press(railTrigger);
-  assert.equal(menu.hidden, false);
-  assert.equal(railTrigger.attrs['aria-expanded'], 'true');
-  assert.equal(footerTrigger.attrs['aria-expanded'], 'false');
+  assert.equal(trigger.attrs['aria-expanded'], 'false');
 
   // The theme row collapses just the theme list, not the whole menu.
+  press(trigger);
   press(r.node('theme-btn'));
   assert.equal(themeMenu.hidden, true);
   assert.equal(menu.hidden, false);
@@ -3115,14 +4825,15 @@ test('application menu owns theme, language, mini and version; follow moved to f
   const menuStart = html.indexOf('id="app-menu"');
   assert.ok(menuStart > 0, 'body-level application menu exists');
   const menu = html.slice(menuStart, html.indexOf('id="mini"', menuStart));
-  for (const id of ['theme-btn', 'theme-menu', 'theme-swatch', 'theme-name', 'lang-switch', 'btn-mini', 'app-version']) {
+  for (const id of ['theme-btn', 'theme-menu', 'theme-swatch', 'theme-name', 'lang-switch', 'menu-settings', 'btn-mini', 'app-version']) {
     assert.ok(menu.includes('id="' + id + '"'), id + ' lives in the application menu');
   }
   assert.match(menu, /id="lang-switch"[\s\S]*data-lang="zh"[\s\S]*data-lang="en"/);
 
-  // Both triggers: expanded footer and rail footer.
-  assert.match(html, /id="app-menu-btn"[\s\S]*aria-haspopup="menu"/);
-  assert.match(html, /id="app-menu-btn-rail"[\s\S]*aria-haspopup="menu"/);
+  // UI option A: one trigger in the custom titlebar; the rail keeps its
+  // add/import shortcuts but no longer carries a menu button.
+  assert.match(html, /id="titlebar"[\s\S]*id="app-menu-btn"[\s\S]*aria-haspopup="menu"/);
+  assert.doesNotMatch(html, /id="app-menu-btn-rail"/);
   assert.match(html, /id="btn-add-conn-rail"/);
   assert.match(html, /id="btn-import-sshconfig-rail"/);
 
@@ -4104,4 +5815,3171 @@ test('local Unix bash/zsh follow injects OSC7 without exec; other shells stay un
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(writes.length, 3);
   assert.equal(execs, 0);
+});
+
+test('titlebar option A, rail badge removal and Agent service settings stay wired', () => {
+  const html = read('index.html');
+  const css = read('styles.css');
+
+  // Custom titlebar owns the menu and the three window actions; no native
+  // decoration means the drag region must stay marked.
+  const titlebar = html.slice(html.indexOf('id="titlebar"'), html.indexOf('<div id="app">'));
+  assert.ok(titlebar.length > 0, 'titlebar markup exists');
+  assert.match(titlebar, /data-tauri-drag-region/);
+  for (const id of ['app-menu-btn', 'win-min', 'win-max', 'win-close', 'tb-conn']) {
+    assert.ok(titlebar.includes(`id="${id}"`), `${id} lives in the titlebar`);
+  }
+  // Every <use> in the titlebar must resolve to a sprite symbol; a missing
+  // symbol renders as an empty button (regression: minimized/maximize glyphs).
+  for (const [, symbol] of titlebar.matchAll(/<use href="#([\w-]+)"\/>/g)) {
+    assert.ok(html.includes(`id="${symbol}"`), `${symbol} symbol exists`);
+  }
+  assert.match(css, /#app\s*\{\s*display:\s*flex;\s*height:\s*calc\(100vh - var\(--titlebar-h\) - var\(--statusbar-h\)\)/);
+
+  // Rail: icon-only, so the forwarding counter is hidden; the expanded list
+  // keeps rendering it.
+  assert.match(css, /#sidebar\.rail \.conn-fwd-chip\s*\{\s*display:\s*none/);
+  assert.match(read('connections.js'), /conn-fwd-chip/);
+
+  // Settings → Agent service: status, auto-start and one stop/start action.
+  for (const id of ['settings-dialog', 'settings-scrim', 'menu-settings', 'svc-card',
+    'svc-state', 'svc-owner', 'svc-address', 'svc-pid', 'svc-auto', 'svc-action',
+    'svc-confirm', 'svc-confirm-stop']) {
+    assert.ok(html.includes(`id="${id}"`), `${id} is present`);
+  }
+  assert.match(html, /id="svc-auto" class="svc-switch" role="switch" aria-checked="true"/);
+  assert.match(html, /id="svc-action"[^>]*class="svc-action danger"/);
+  assert.ok(html.indexOf('src="settings.js"') > 0);
+  assert.ok(html.indexOf('src="settings.js"') < html.indexOf('src="app.js"'));
+  const settings = read('settings.js');
+  assert.match(settings, /agentService\.status\(\)/);
+  assert.match(settings, /agentAutoStart/);
+  assert.match(settings, /setInterval\(refresh, 2000\)/);
+});
+
+// ---------- Standalone image preview (batch 3) ----------
+const IMAGE_LIMIT = 20 * 1024 * 1024;
+
+test('image preview panel, styles and both locale dictionaries are wired', () => {
+  const html = read('index.html');
+  const css = read('styles.css');
+  const start = html.indexOf('<div id="image-preview"');
+  const end = html.indexOf('<div id="editor-empty"');
+  assert.ok(start > 0, 'the panel sits after #markdown-preview');
+  assert.ok(end > start, 'the panel sits before #editor-empty');
+  const panel = html.slice(start, end);
+  assert.match(html, /<div id="image-preview" class="image-preview fit" hidden>/);
+  assert.match(panel, /<span class="spacer"><\/span>/);
+  for (const id of ['image-preview-info', 'image-preview-stage', 'image-preview-img',
+    'image-preview-state', 'image-fit', 'image-original', 'image-download']) {
+    assert.ok(panel.includes(`id="${id}"`), `${id} is present`);
+  }
+  assert.match(panel, /id="image-preview-stage" class="image-preview-stage fit"/);
+  assert.match(panel, /<img id="image-preview-img" alt="" decoding="async" \/>/);
+  assert.match(panel, /id="image-preview-state" class="image-preview-state" role="status" hidden/);
+  for (const [id, key] of [['image-fit', 'files.image.fit'],
+    ['image-original', 'files.image.original'], ['image-download', 'files.image.download']]) {
+    assert.match(panel, new RegExp(`id="${id}"[^>]*data-i18n="${key}"`));
+    assert.match(panel, new RegExp(`id="${id}"[^>]*type="button"`));
+  }
+  assert.doesNotMatch(panel, /\sstyle=/, 'no inline styles');
+  assert.doesNotMatch(panel, /\son(?:click|load|error)=/, 'no inline handlers');
+
+  assert.match(css, /\.image-preview-stage\.fit img\s*\{[^}]*max-width:\s*100%;[^}]*max-height:\s*100%;[^}]*object-fit:\s*contain/);
+  assert.match(css, /\.image-preview-stage\.original\s*\{[^}]*overflow:\s*auto/);
+  assert.match(css, /\.image-preview-stage\.original img\s*\{[^}]*max-width:\s*none;[^}]*max-height:\s*none/);
+
+  const { sandbox } = filesSandbox({ locale: true });
+  const zh = {
+    'files.image.dimensions': '{w} × {h}',
+    'files.image.tooLarge': '图片过大，无法预览：{name}（{size}，上限 {limit}）',
+    'files.image.readFailed': '读取图片失败：{name}（{message}）',
+    'files.image.decodeFailed': '无法解码图片：{name}',
+    'files.image.fit': '适应窗口',
+    'files.image.original': '原始尺寸',
+    'files.image.download': '下载',
+  };
+  for (const [key, text] of Object.entries(zh)) assert.equal(sandbox.window.t(key), text);
+  assert.equal(sandbox.window.t('files.image.tooLarge', { name: 'a.png', size: '1 B', limit: '2 B' }),
+    '图片过大，无法预览：a.png（1 B，上限 2 B）');
+  assert.equal(sandbox.window.t('files.image.dimensions', { w: 800, h: 600 }), '800 × 600');
+
+  sandbox.window.setLang('en');
+  const en = {
+    'files.image.dimensions': '{w} × {h}',
+    'files.image.tooLarge': 'Image too large to preview: {name} ({size}, limit {limit})',
+    'files.image.readFailed': 'Failed to read image: {name} ({message})',
+    'files.image.decodeFailed': 'Unable to decode image: {name}',
+    'files.image.fit': 'Fit to window',
+    'files.image.original': 'Actual size',
+    'files.image.download': 'Download',
+  };
+  for (const [key, text] of Object.entries(en)) {
+    const value = sandbox.window.t(key);
+    assert.notEqual(value, key, `${key} does not fall back to the key`);
+    assert.equal(value, text);
+  }
+});
+
+test('png files open as a read-only image panel with one bounded base64 read', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const reads = [];
+  api.fs.read = async (id, path, options) => {
+    reads.push([id, path, options]);
+    return { content: 'iVBORw0KGgo=', size: 1024, totalSize: 1024, bytes: 8, mtime: 5, mode: 0 };
+  };
+  await files.openFile({ path: '/home/pic.png', name: 'pic.png', type: 'file', size: 1024 });
+
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0][0], 'conn-a');
+  assert.equal(reads[0][1], '/home/pic.png');
+  assert.deepEqual(plain(reads[0][2]), { encoding: 'base64', maxBytes: IMAGE_LIMIT });
+  assert.equal(Object.prototype.hasOwnProperty.call(reads[0][2], 'truncate'), false,
+    'a truncated image is not decodable, so truncate must not be sent');
+
+  const f = App.state.openFile;
+  assert.equal(f.isImage, true);
+  assert.equal(f.readOnly, true);
+  assert.equal(f.totalSize, 1024);
+  assert.equal(node('image-preview').hidden, false);
+  assert.equal(node('image-preview-stage').hidden, false);
+  assert.equal(node('editor-wrap').hidden, true);
+  assert.equal(node('markdown-preview').hidden, true);
+  assert.equal(node('editor-empty').hidden, true);
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-encoding').hidden, true);
+  assert.equal(node('btn-md-mode').hidden, true);
+  assert.equal(node('editor').readOnly, true);
+  assert.equal(node('editor').value, '');
+  assert.ok(node('image-preview-img').src.startsWith('data:image/png;base64,'),
+    'the read bytes become a png data URL');
+  assert.equal(node('image-preview-img').alt, 'pic.png');
+  assert.equal(node('image-preview-state').hidden, true);
+});
+
+test('image load reports dimensions in both the panel info line and the header', async () => {
+  const { files, api, node } = filesSandbox();
+  api.fs.read = async () => ({
+    content: 'iVBORw0KGgo=', size: 2048, totalSize: 2048, bytes: 8, mtime: 5, mode: 0,
+  });
+  await files.openFile({ path: '/home/pic.png', name: 'pic.png', type: 'file', size: 2048 });
+  const img = node('image-preview-img');
+  img.naturalWidth = 800;
+  img.naturalHeight = 600;
+  img.onload();
+
+  assert.match(node('image-preview-info').textContent, /pic\.png · 2048 B/);
+  assert.match(node('image-preview-info').textContent, /files\.image\.dimensions/);
+  assert.match(node('image-preview-info').textContent, /800/);
+  assert.match(node('image-preview-info').textContent, /600/);
+  assert.equal(node('editor-info').textContent, node('image-preview-info').textContent);
+});
+
+test('fit and actual-size toggles only swap the className', async () => {
+  const { files, api, node } = filesSandbox();
+  api.fs.read = async () => ({
+    content: 'iVBORw0KGgo=', size: 1024, totalSize: 1024, bytes: 8, mtime: 5, mode: 0,
+  });
+  await files.openFile({ path: '/home/pic.png', name: 'pic.png', type: 'file', size: 1024 });
+  const panel = node('image-preview');
+  const stage = node('image-preview-stage');
+  assert.equal(panel.className, 'image-preview fit');
+  assert.equal(stage.className, 'image-preview-stage fit');
+
+  node('image-original').onclick();
+  assert.equal(panel.className, 'image-preview original');
+  assert.equal(stage.className, 'image-preview-stage original');
+  node('image-fit').onclick();
+  assert.equal(panel.className, 'image-preview fit');
+  assert.equal(stage.className, 'image-preview-stage fit');
+
+  // Layout mode is carried entirely by the class names; no inline styles.
+  assert.equal(panel.style, undefined);
+  assert.equal(stage.style, undefined);
+});
+
+test('oversize images open as an error state without reading bytes and stay downloadable', async () => {
+  const { files, api, node } = filesSandbox();
+  const reads = [];
+  api.fs.read = async (...args) => { reads.push(args); return { content: '', size: 0 }; };
+  const downloads = [];
+  files.download = (payload) => downloads.push(payload);
+  const size = IMAGE_LIMIT + 1;
+  await files.openFile({ path: '/home/huge.png', name: 'huge.png', type: 'file', size });
+
+  assert.deepEqual(reads, [], 'an oversize image is rejected before any SFTP read');
+  assert.equal(node('image-preview').hidden, false);
+  assert.equal(node('image-preview-stage').hidden, true);
+  assert.equal(node('image-preview-state').hidden, false);
+  const state = node('image-preview-state').textContent;
+  assert.match(state, /files\.image\.tooLarge/);
+  assert.match(state, /huge\.png/);
+  assert.match(state, new RegExp(`${size} B`));
+  assert.match(state, new RegExp(`${IMAGE_LIMIT} B`));
+  assert.equal(node('image-fit').hidden, true);
+  assert.equal(node('image-original').hidden, true);
+  assert.equal(node('image-download').hidden, false);
+
+  node('image-download').onclick();
+  assert.deepEqual(plain(downloads), [{
+    __target: 'conn-a', path: '/home/huge.png', name: 'huge.png', type: 'file',
+  }]);
+});
+
+test('undecodable image bytes clear the element and surface a decode error', async () => {
+  const { files, api, node } = filesSandbox();
+  const downloads = [];
+  files.download = (payload) => downloads.push(payload);
+  api.fs.read = async () => ({
+    content: 'AAAA', size: 4, totalSize: 4, bytes: 4, mtime: 1, mode: 0,
+  });
+  await files.openFile({ path: '/home/broken.png', name: 'broken.png', type: 'file', size: 4 });
+  const img = node('image-preview-img');
+  assert.ok(img.src.startsWith('data:image/png;base64,'));
+  img.onerror();
+
+  assert.equal(img.src, '');
+  assert.equal(node('image-preview-stage').hidden, true);
+  assert.equal(node('image-preview-state').hidden, false);
+  assert.match(node('image-preview-state').textContent, /files\.image\.decodeFailed/);
+  assert.match(node('image-preview-state').textContent, /broken\.png/);
+  assert.equal(node('image-fit').hidden, true);
+  assert.equal(node('image-download').hidden, false);
+  node('image-download').onclick();
+  assert.deepEqual(plain(downloads), [{
+    __target: 'conn-a', path: '/home/broken.png', name: 'broken.png', type: 'file',
+  }]);
+});
+
+test('closing an image restores the text editor and image saves never write', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const writes = [];
+  api.fs.write = async (...args) => { writes.push(args); return { size: 0, mtime: 0, mode: 0 }; };
+  api.fs.read = async () => ({
+    content: 'iVBORw0KGgo=', size: 1024, totalSize: 1024, bytes: 8, mtime: 5, mode: 0,
+  });
+  await files.openFile({ path: '/home/pic.png', name: 'pic.png', type: 'file', size: 1024 });
+  assert.equal(App.state.openFile.isImage, true);
+
+  await files.save();
+  assert.deepEqual(writes, [], 'Ctrl+S on an image must not reach fs.write');
+
+  files.closeEditor();
+  assert.equal(App.state.openFile, null);
+  assert.equal(node('image-preview').hidden, true);
+  assert.equal(node('image-preview-img').src, '');
+  assert.equal(node('editor-empty').hidden, false);
+  assert.equal(node('editor-header').hidden, true);
+
+  api.fs.read = async () => ({
+    content: b64('hello\n'), size: 6, totalSize: 6, bytes: 6, truncated: false,
+    mtime: 7, mode: 0, binary: false, bom: false,
+  });
+  await files.openFile({ path: '/home/note.txt', name: 'note.txt', type: 'file', size: 6 });
+  assert.equal(node('image-preview').hidden, true);
+  assert.equal(node('editor-wrap').hidden, false);
+  assert.equal(node('editor').readOnly, false);
+  assert.equal(node('editor').value, 'hello\n');
+  assert.equal(node('btn-save').hidden, false);
+  assert.equal(node('editor-encoding').hidden, false);
+});
+
+test('language switches re-render the image panel state and info', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox({ locale: true });
+  api.fs.read = async () => ({ content: '', size: 0 });
+  await files.openFile({ path: '/home/big.png', name: 'big.png', type: 'file', size: IMAGE_LIMIT + 1 });
+  assert.equal(App.state.openFile.imageError, 'tooLarge');
+  assert.match(node('image-preview-state').textContent, /图片过大/);
+  assert.match(node('image-preview-state').textContent, /big\.png/);
+  assert.match(node('image-preview-info').textContent, /big\.png/);
+
+  // Blank both lines: only applyImageFileChrome() can bring them back.
+  node('image-preview-info').textContent = '';
+  node('editor-info').textContent = '';
+
+  sandbox.window.setLang('en');
+  files.onLocaleChanged();
+  assert.match(node('image-preview-state').textContent, /Image too large to preview/);
+  assert.doesNotMatch(node('image-preview-state').textContent, /图片过大/);
+  assert.match(node('image-preview-info').textContent, /big\.png/);
+  assert.match(node('editor-info').textContent, /big\.png/);
+
+  sandbox.window.setLang('zh');
+  files.onLocaleChanged();
+  assert.match(node('image-preview-state').textContent, /图片过大/);
+});
+
+// ---------- Late load/error events must never rewrite an error state ----------
+// A real WebView2 fires `error` asynchronously when an <img> src is dropped.
+// Assigning `img.src = ''` used to request the document URL and overwrite an
+// oversize/read error with 'decode', which no sandbox test could see.
+
+test('an oversize image keeps its error state when a late error event arrives', async () => {
+  const { files, App, api, node } = filesSandbox();
+  api.fs.read = async () => ({
+    content: 'iVBORw0KGgo=', size: 1024, totalSize: 1024, bytes: 8, mtime: 5, mode: 0,
+  });
+  // A healthy image first: these are the handlers a late event would carry.
+  await files.openFile({ path: '/home/pic.png', name: 'pic.png', type: 'file', size: 1024 });
+  const img = node('image-preview-img');
+  assert.equal(typeof img.onload, 'function');
+  assert.equal(typeof img.onerror, 'function');
+
+  await files.openFile({ path: '/home/huge.png', name: 'huge.png', type: 'file', size: IMAGE_LIMIT + 1 });
+  const f = App.state.openFile;
+  assert.equal(f.imageError, 'tooLarge');
+  // No handler at all for a document that never gets a data URL, and no src.
+  assert.equal(img.onload, null);
+  assert.equal(img.onerror, null);
+  assert.equal(img.getAttribute('src'), null);
+  assert.equal(img.src, '');
+
+  // Replay every handler this element ever had, the way a queued event would.
+  for (const handler of [...img.errorHandlers, ...img.loadHandlers]) handler();
+  assert.equal(f.imageError, 'tooLarge', 'a late event must not rewrite the state');
+  assert.match(node('image-preview-state').textContent, /files\.image\.tooLarge/);
+  assert.doesNotMatch(node('image-preview-state').textContent, /decodeFailed/);
+  assert.equal(node('image-preview-stage').hidden, true);
+  assert.equal(img.getAttribute('src'), null);
+});
+
+test('a failed image read keeps its error state and attaches no handlers', async () => {
+  const { files, App, api, node } = filesSandbox();
+  api.fs.read = async () => ({
+    content: 'iVBORw0KGgo=', size: 1024, totalSize: 1024, bytes: 8, mtime: 5, mode: 0,
+  });
+  await files.openFile({ path: '/home/pic.png', name: 'pic.png', type: 'file', size: 1024 });
+  const img = node('image-preview-img');
+
+  api.fs.read = async () => {
+    const error = new Error('sftp read failed');
+    error.code = 'EIO';
+    throw error;
+  };
+  await files.openFile({ path: '/home/lost.png', name: 'lost.png', type: 'file', size: 1024 });
+  let f = App.state.openFile;
+  assert.equal(f.imageError, 'read');
+  assert.equal(f.imageErrorMessage, 'sftp read failed');
+  assert.equal(img.onload, null);
+  assert.equal(img.onerror, null);
+  assert.equal(img.getAttribute('src'), null);
+  assert.match(node('image-preview-state').textContent, /files\.image\.readFailed/);
+  for (const handler of [...img.errorHandlers, ...img.loadHandlers]) handler();
+  assert.equal(f.imageError, 'read', 'a late event must not rewrite a read failure');
+  assert.match(node('image-preview-state').textContent, /files\.image\.readFailed/);
+
+  api.fs.read = async () => {
+    const error = new Error('file is too large');
+    error.code = 'ETOOLARGE';
+    throw error;
+  };
+  await files.openFile({ path: '/home/big.png', name: 'big.png', type: 'file', size: 1024 });
+  f = App.state.openFile;
+  assert.equal(f.imageError, 'tooLarge', 'ETOOLARGE from the backend maps to tooLarge');
+  assert.equal(img.onload, null);
+  assert.equal(img.onerror, null);
+  assert.equal(img.getAttribute('src'), null);
+  for (const handler of [...img.errorHandlers, ...img.loadHandlers]) handler();
+  assert.equal(f.imageError, 'tooLarge');
+  assert.match(node('image-preview-state').textContent, /files\.image\.tooLarge/);
+});
+
+test('clearing the image preview removes the src attribute and never assigns an empty one', async () => {
+  const { files, App, api, node } = filesSandbox();
+  api.fs.read = async () => ({
+    content: 'AAAA', size: 4, totalSize: 4, bytes: 4, mtime: 1, mode: 0,
+  });
+  await files.openFile({ path: '/home/broken.png', name: 'broken.png', type: 'file', size: 4 });
+  const img = node('image-preview-img');
+  img.onerror();
+  assert.equal(App.state.openFile.imageError, 'decode');
+
+  await files.openFile({ path: '/home/huge.png', name: 'huge.png', type: 'file', size: IMAGE_LIMIT + 1 });
+  assert.equal(App.state.openFile.imageError, 'tooLarge');
+  files.closeEditor();
+
+  assert.ok(img.srcAssignments.length > 0, 'the data URL assignments are recorded');
+  assert.deepEqual(img.srcAssignments.filter((value) => value === ''), [],
+    'an empty src assignment would fire a late error event in a real browser');
+  for (const value of img.srcAssignments) assert.match(value, /^data:image\//);
+  assert.ok(img.removedAttributes.includes('src'), 'the attribute is removed instead');
+  assert.equal(img.getAttribute('src'), null);
+  assert.equal(img.src, '');
+});
+
+test('a stale handler from a previous image cannot touch the current document', async () => {
+  const { files, App, api, node } = filesSandbox();
+  api.fs.read = async () => ({
+    content: 'iVBORw0KGgo=', size: 1024, totalSize: 1024, bytes: 8, mtime: 5, mode: 0,
+  });
+  await files.openFile({ path: '/home/a.png', name: 'a.png', type: 'file', size: 1024 });
+  const img = node('image-preview-img');
+  const staleError = img.onerror;
+  const staleLoad = img.onload;
+
+  await files.openFile({ path: '/home/b.png', name: 'b.png', type: 'file', size: 1024 });
+  const f = App.state.openFile;
+  assert.equal(f.path, '/home/b.png');
+  assert.notEqual(staleError, img.onerror);
+
+  img.naturalWidth = 800;
+  img.naturalHeight = 600;
+  staleError();
+  assert.equal(f.imageError, null, 'the previous document error must not land on the new one');
+  assert.equal(img.getAttribute('src'), f.imageDataUrl);
+  staleLoad();
+  assert.equal(f.imageWidth, 0, 'the previous document load must not write dimensions');
+  assert.equal(f.imageHeight, 0);
+
+  // The current document's own handlers still work.
+  img.onload();
+  assert.equal(f.imageWidth, 800);
+  assert.equal(f.imageHeight, 600);
+});
+
+test('a stale image handler cannot touch a text document opened afterwards', async () => {
+  const { files, App, api, node } = filesSandbox();
+  api.fs.read = async () => ({
+    content: 'iVBORw0KGgo=', size: 1024, totalSize: 1024, bytes: 8, mtime: 5, mode: 0,
+  });
+  await files.openFile({ path: '/home/pic.png', name: 'pic.png', type: 'file', size: 1024 });
+  const img = node('image-preview-img');
+  const staleError = img.onerror;
+
+  api.fs.read = async () => ({
+    content: b64('hello\n'), size: 6, totalSize: 6, bytes: 6, truncated: false,
+    mtime: 7, mode: 0, binary: false, bom: false,
+  });
+  await files.openFile({ path: '/home/note.txt', name: 'note.txt', type: 'file', size: 6 });
+  const f = App.state.openFile;
+  assert.equal(f.isImage, undefined);
+  assert.equal(img.onload, null);
+  assert.equal(img.onerror, null);
+
+  staleError();
+  assert.equal(f.imageError, undefined, 'a text document has no image state to rewrite');
+  assert.equal(node('image-preview').hidden, true);
+  assert.equal(node('editor').value, 'hello\n');
+  assert.equal(img.getAttribute('src'), null);
+  assert.deepEqual(img.srcAssignments.filter((value) => value === ''), []);
+});
+
+// ---------- Narrow-pane overflow regressions (file header + image toolbar) ----------
+// At the default window width the docked transfer panel leaves #editor-pane
+// only ~201px, less than the header/toolbar contents need. Both rows used to
+// spill to the right, where the transfer panel (z-index: 4) painted over
+// #btn-close-file so a real mouse click never reached it. These static checks
+// pin the fix: the rows wrap, shrinkable text gives way, buttons keep their
+// size, and nothing clips the buttons or their focus rings.
+const cssRule = (css, selector) => {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`).exec(css);
+  assert.ok(match, `${selector} rule exists`);
+  return match[1];
+};
+
+test('narrow file header wraps instead of overflowing and never clips its buttons', () => {
+  const css = read('styles.css');
+
+  const header = cssRule(css, '#editor-header');
+  assert.match(header, /flex-wrap:\s*wrap/, 'the header row wraps');
+  assert.match(header, /row-gap:\s*6px/);
+  assert.match(header, /min-width:\s*0/);
+  assert.doesNotMatch(header, /overflow:\s*(?:hidden|clip)/,
+    'clipping the header would cut off the buttons and their focus rings');
+
+  const path = cssRule(css, '.editor-path');
+  assert.match(path, /flex:\s*1 1 120px/, 'the path absorbs the free space');
+  assert.match(path, /min-width:\s*0/);
+  assert.match(path, /text-overflow:\s*ellipsis/);
+
+  const info = cssRule(css, '.editor-info');
+  assert.match(info, /min-width:\s*0/, 'the info chip may shrink');
+  assert.match(info, /overflow:\s*hidden/);
+  assert.match(info, /text-overflow:\s*ellipsis/);
+  assert.match(info, /white-space:\s*nowrap/);
+
+  const encoding = cssRule(css, '.editor-encoding');
+  assert.match(encoding, /min-width:\s*0/);
+  assert.match(encoding, /flex:\s*0 1 auto/);
+
+  // Save / Markdown toggle / close stay rigid: they wrap onto the next row
+  // instead of being squeezed or painted over.
+  const rigid = [...css.matchAll(/([^{}]*#editor-header[^{}]*)\{([^}]*)\}/g)]
+    .filter(([, , body]) => /flex:\s*0 0 auto/.test(body))
+    .map(([, selector]) => selector)
+    .join(' ');
+  for (const cls of ['.icon-btn', '.primary', '.ghost']) {
+    assert.match(rigid, new RegExp(`#editor-header\\s*>\\s*${cls.replace('.', '\\.')}\\b`),
+      `${cls} buttons inside the header never shrink`);
+  }
+});
+
+test('image preview toolbar wraps and keeps its three buttons on one line each', () => {
+  const css = read('styles.css');
+
+  const toolbar = cssRule(css, '.image-preview-toolbar');
+  assert.match(toolbar, /flex-wrap:\s*wrap/, 'the toolbar wraps');
+  assert.match(toolbar, /row-gap:\s*6px/);
+
+  const button = cssRule(css, '.image-preview-toolbar .ghost.small');
+  assert.match(button, /white-space:\s*nowrap/, 'labels never stack vertically');
+  assert.match(button, /flex:\s*0 0 auto/);
+
+  const info = cssRule(css, '.image-preview-info');
+  assert.match(info, /min-width:\s*0/);
+  assert.match(info, /text-overflow:\s*ellipsis/);
+});
+
+// ---------- Structured JSON/CSV and hex previews (batch 3, part 2) ----------
+const walkNodes = (root, visit) => {
+  for (const child of root.children || []) {
+    visit(child);
+    walkNodes(child, visit);
+  }
+};
+
+test('structured preview markup, styles, script order and locales are wired', () => {
+  const html = read('index.html');
+  const css = read('styles.css');
+  for (const id of ['btn-file-view', 'structured-view', 'structured-info',
+    'structured-body', 'structured-state', 'structured-download']) {
+    assert.ok(html.includes(`id="${id}"`), `${id} is present`);
+  }
+  assert.ok(html.indexOf('id="btn-file-view"') < html.indexOf('id="btn-md-mode"'),
+    'the view toggle sits before the Markdown toggle');
+  assert.ok(html.indexOf('src="file-views.js"') < html.indexOf('src="files.js"'));
+  assert.ok(html.indexOf('src="text-codec.js"') < html.indexOf('src="file-views.js"'));
+  const panelStart = html.indexOf('<div id="structured-view"');
+  const panelEnd = html.indexOf('<div id="editor-empty"', panelStart);
+  assert.ok(panelStart > 0 && panelEnd > panelStart, 'the panel sits before #editor-empty');
+  const panel = html.slice(panelStart, panelEnd);
+  assert.match(panel, /<div id="structured-body" class="structured-body" tabindex="0"><\/div>/);
+  assert.match(panel, /id="structured-state" class="structured-state" role="status" hidden/);
+  assert.ok(panel.indexOf('id="structured-state"') < panel.indexOf('id="structured-body"'),
+    'the structured state message sits above the body inside #structured-view');
+  assert.doesNotMatch(panel, /\sstyle=/, 'no inline styles');
+  assert.doesNotMatch(panel, /\son(?:click|load|error)=/, 'no inline handlers');
+
+  assert.match(cssRule(css, '.structured-view'), /flex:\s*1[^}]*min-height:\s*0/);
+  assert.match(cssRule(css, '.structured-toolbar'), /flex-wrap:\s*wrap/);
+  assert.match(cssRule(css, '.structured-toolbar .ghost.small'), /white-space:\s*nowrap/);
+  assert.match(cssRule(css, '.structured-body'), /overflow:\s*auto/);
+  assert.match(cssRule(css, '.structured-body'), /user-select:\s*text/,
+    'structured content can be selected even though the page body cannot');
+  assert.match(cssRule(css, '.structured-body:focus-visible'),
+    /outline:\s*2px solid var\(--accent\)[^}]*outline-offset:\s*-2px/);
+  assert.match(cssRule(css, '.json-tree summary'), /user-select:\s*none/);
+  assert.match(cssRule(css, '.json-tree'), /font-family:\s*var\(--mono\)/);
+  assert.match(cssRule(css, '.csv-table thead th'), /position:\s*sticky;[^}]*top:\s*0/);
+  assert.match(cssRule(css, '.csv-table .csv-rownum'), /position:\s*sticky;[^}]*left:\s*0/);
+  assert.match(cssRule(css, '.hex-dump'), /white-space:\s*pre/);
+
+  const { sandbox } = filesSandbox({ locale: true });
+  const keys = [
+    'files.view.toggle', 'files.view.preview', 'files.view.source', 'files.view.json',
+    'files.view.csv', 'files.view.jsonError', 'files.view.jsonErrorAt', 'files.view.empty',
+    'files.view.tooDeep', 'files.view.tooComplex', 'files.view.treeCapped',
+    'files.view.csvInfo', 'files.view.rowsCapped', 'files.view.colsCapped',
+    'files.view.cellsCapped', 'files.view.delimiterComma', 'files.view.delimiterSemicolon',
+    'files.view.delimiterTab', 'files.view.hintToSource', 'files.hex.info',
+    'files.hex.infoTruncated', 'files.hex.download', 'files.hex.empty',
+  ];
+  const zh = {};
+  for (const key of keys) {
+    zh[key] = sandbox.window.t(key);
+    assert.notEqual(zh[key], key, `${key} exists in zh`);
+  }
+  sandbox.window.setLang('en');
+  for (const key of keys) {
+    const en = sandbox.window.t(key);
+    assert.notEqual(en, key, `${key} exists in en`);
+    assert.notEqual(en, zh[key], `${key} differs between locales`);
+  }
+});
+
+test('structured kinds dispatch by extension and only for clean UTF-8', () => {
+  const { files } = filesSandbox();
+  assert.equal(files.structuredKind('/home/a.json'), 'json');
+  assert.equal(files.structuredKind('/home/A.JSON'), 'json');
+  assert.equal(files.structuredKind('/home/a.csv'), 'csv');
+  assert.equal(files.structuredKind('/home/a.tsv'), 'csv');
+  assert.equal(files.structuredKind('/home/a.txt'), null);
+  assert.equal(files.structuredKind('/home/json'), null);
+
+  const base = { path: '/home/a.json', encoding: 'utf-8' };
+  assert.equal(files.canStructure(base), true);
+  for (const patch of [{ truncated: true }, { lossy: true }, { unsupported: true },
+    { truncatedChar: true }, { encoding: 'utf-16le' }, { binary: true }, { isImage: true }]) {
+    assert.equal(files.canStructure({ ...base, ...patch }), false, JSON.stringify(patch));
+  }
+  assert.equal(files.canStructure({ ...base, path: '/home/a.txt' }), false);
+});
+
+test('json files open read-only as a tree and toggling keeps the live editor text', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const source = '{"a":[1,true,null,"x"],"b":{"c":"d"}}';
+  api.fs.read = async () => ({
+    content: b64(source), size: source.length, totalSize: source.length,
+    bytes: source.length, truncated: false, mtime: 2, mode: 0, binary: false, bom: false,
+  });
+  await files.openFile({
+    __target: 'conn-a', path: '/home/data.json', name: 'data.json', type: 'file', size: source.length,
+  });
+
+  const f = App.state.openFile;
+  assert.equal(f.viewMode, 'json');
+  assert.equal(node('structured-view').hidden, false);
+  assert.equal(node('structured-view').className, 'structured-view json');
+  assert.equal(node('editor-wrap').hidden, true);
+  assert.equal(node('markdown-preview').hidden, true);
+  assert.equal(node('btn-file-view').hidden, false);
+  assert.equal(node('btn-file-view').querySelector('span').textContent, 'files.view.source');
+  assert.equal(node('btn-file-view').querySelector('use').attrs.href, '#i-edit');
+  assert.equal(node('btn-save').hidden, true, 'a clean preview does not offer Save');
+  assert.equal(node('editor-encoding').hidden, true);
+  assert.equal(node('editor').readOnly, false, 'the hidden textarea stays editable');
+
+  const body = node('structured-body');
+  const tree = body.children[0];
+  assert.equal(tree.tagName, 'UL');
+  assert.equal(tree.className, 'json-tree');
+  const branches = [];
+  const classes = new Set();
+  walkNodes(tree, (child) => {
+    if (child.tagName === 'DETAILS') branches.push(child);
+    for (const name of String(child.className || '').split(/\s+/)) {
+      if (name.startsWith('json-')) classes.add(name);
+    }
+  });
+  assert.ok(branches.length >= 2, 'objects and arrays become details');
+  assert.ok('open' in branches[0].attrs, 'the first level is expanded');
+  assert.ok('open' in branches[1].attrs, 'the second level is expanded');
+  for (const name of ['json-key', 'json-string', 'json-number', 'json-boolean', 'json-null']) {
+    assert.ok(classes.has(name), `${name} is rendered`);
+  }
+  assert.match(body.textContent, /"x"/);
+
+  // Source toggle: the textarea is restored untouched and gains focus.
+  node('btn-file-view').onclick();
+  assert.equal(f.viewMode, 'source');
+  assert.equal(node('structured-view').hidden, true);
+  assert.equal(node('editor-wrap').hidden, false);
+  assert.equal(node('editor').value, source);
+  assert.equal(f.dirty, false);
+  assert.equal(node('btn-file-view').querySelector('span').textContent, 'files.view.preview');
+  assert.equal(node('btn-file-view').querySelector('use').attrs.href, '#i-eye');
+  assert.equal(node('btn-save').hidden, false);
+
+  // Editing in source then previewing renders the new value, not the old one.
+  node('editor').value = '{"fresh": 42}';
+  files.onEditorInput();
+  assert.equal(f.dirty, true);
+  node('btn-file-view').onclick();
+  assert.equal(f.viewMode, 'json');
+  assert.match(node('structured-body').textContent, /fresh: 42/);
+  assert.doesNotMatch(node('structured-body').textContent, /a: \[/);
+  assert.equal(node('btn-save').hidden, false, 'a dirty preview can still be saved');
+
+  // Returning to source keeps the edited text.
+  node('btn-file-view').onclick();
+  assert.equal(node('editor').value, '{"fresh": 42}');
+});
+
+test('invalid json shows a located error and clears the previous tree', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const bodies = {
+    '/home/ok.json': '{"ok":1}',
+    '/home/bad.json': '{"a":1,}',
+    '/home/empty.json': '',
+  };
+  api.fs.read = async (id, path) => {
+    const text = bodies[path];
+    return {
+      content: b64(text), size: text.length, totalSize: text.length, bytes: text.length,
+      truncated: false, mtime: 2, mode: 0, binary: false, bom: false,
+    };
+  };
+  await files.openFile({
+    __target: 'conn-a', path: '/home/ok.json', name: 'ok.json', type: 'file', size: 9,
+  });
+  assert.equal(node('structured-body').children.length, 1);
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/bad.json', name: 'bad.json', type: 'file', size: 9,
+  });
+  assert.equal(App.state.openFile.viewMode, 'json');
+  assert.equal(node('structured-body').children.length, 0, 'the old tree is gone');
+  assert.equal(node('structured-state').hidden, false);
+  assert.match(node('structured-state').textContent, /files\.view\.jsonErrorAt/);
+  assert.match(node('structured-state').textContent, /"line":1/);
+  assert.match(node('structured-state').textContent, /"column":8/);
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/empty.json', name: 'empty.json', type: 'file', size: 0,
+  });
+  assert.equal(node('structured-state').textContent, 'files.view.empty');
+});
+
+test('csv and tsv files render a header row, line numbers and sniffed delimiters', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const bodies = {
+    '/home/table.csv': 'name,age\n"a,b",3\nc,4\n',
+    '/home/table.tsv': 'x\ty\n1\t2\n',
+    '/home/comma.tsv': 'a,b\n1,2\n',
+    '/home/semi.csv': 'a;b\n1;2\n',
+  };
+  api.fs.read = async (id, path) => {
+    const text = bodies[path];
+    return {
+      content: b64(text), size: text.length, totalSize: text.length, bytes: text.length,
+      truncated: false, mtime: 2, mode: 0, binary: false, bom: false,
+    };
+  };
+  await files.openFile({
+    __target: 'conn-a', path: '/home/table.csv', name: 'table.csv', type: 'file', size: 20,
+  });
+  assert.equal(App.state.openFile.viewMode, 'csv');
+  const table = node('structured-body').children[0];
+  assert.equal(table.tagName, 'TABLE');
+  assert.equal(table.className, 'csv-table');
+  const headRow = table.children[0].children[0];
+  assert.equal(headRow.children[0].textContent, '1', 'the header row is line 1');
+  assert.equal(headRow.children[1].textContent, 'name');
+  assert.equal(headRow.children[2].textContent, 'age');
+  const rows = table.children[1].children;
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].children[0].textContent, '2');
+  assert.equal(rows[0].children[1].textContent, 'a,b', 'quoted delimiters stay inside the cell');
+  assert.equal(rows[1].children[0].textContent, '3');
+  assert.match(node('structured-info').textContent, /files\.view\.csvInfo/);
+  assert.match(node('structured-info').textContent, /files\.view\.delimiterComma/);
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/table.tsv', name: 'table.tsv', type: 'file', size: 10,
+  });
+  assert.match(node('structured-info').textContent, /files\.view\.delimiterTab/);
+
+  // A .tsv stays tab-separated even when its contents would sniff as comma.
+  await files.openFile({
+    __target: 'conn-a', path: '/home/comma.tsv', name: 'comma.tsv', type: 'file', size: 10,
+  });
+  assert.match(node('structured-info').textContent, /files\.view\.delimiterTab/);
+  assert.match(node('structured-info').textContent, /"cols":1/);
+  const commaHead = node('structured-body').children[0].children[0].children[0];
+  assert.equal(commaHead.children[1].textContent, 'a,b', 'the comma stays inside the cell');
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/semi.csv', name: 'semi.csv', type: 'file', size: 10,
+  });
+  assert.match(node('structured-info').textContent, /files\.view\.delimiterSemicolon/);
+});
+
+test('truncated, lossy and non-UTF-8 documents keep the source path without a toggle', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const bodies = {
+    '/home/trunc.json': {
+      content: b64('{"a":1}'), size: 100, totalSize: 100, bytes: 7,
+      truncated: true, binary: false, bom: false,
+    },
+    '/home/lossy.json': {
+      content: b64Bytes([0x7b, 0xff, 0x7d]), size: 3, totalSize: 3, bytes: 3,
+      truncated: false, binary: false, bom: false,
+    },
+    '/home/u16.json': {
+      content: b64Bytes(Buffer.from('\uFEFF{"a":1}', 'utf16le')), size: 16,
+      totalSize: 16, bytes: 16, truncated: false, binary: false, bom: false,
+    },
+  };
+  api.fs.read = async (id, path) => ({ ...bodies[path], mtime: 1, mode: 0 });
+  for (const path of Object.keys(bodies)) {
+    await files.openFile({
+      __target: 'conn-a', path, name: path.split('/').pop(), type: 'file', size: bodies[path].size,
+    });
+    assert.equal(App.state.openFile.viewMode, 'source', path);
+    assert.equal(node('btn-file-view').hidden, true, path);
+    assert.equal(node('structured-view').hidden, true, path);
+    assert.equal(node('editor-wrap').hidden, false, path);
+    assert.equal(node('btn-save').hidden, true, path);
+  }
+});
+
+test('binary files render a bounded hex dump with a working download', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const downloads = [];
+  files.download = (payload) => downloads.push(payload);
+  const bytes = Uint8Array.from([0x00, 0x01, 0x41, 0x7f, 0x80, 0xff]);
+  api.fs.read = async () => ({
+    content: b64Bytes(bytes), size: 6, totalSize: 6, bytes: 6, truncated: false,
+    mtime: 3, mode: 0, binary: false, bom: false,
+  });
+  await files.openFile({
+    __target: 'conn-a', path: '/home/blob.bin', name: 'blob.bin', type: 'file', size: 6,
+  });
+  const f = App.state.openFile;
+  assert.equal(f.binary, true);
+  assert.equal(f.viewMode, 'hex');
+  assert.equal(f.encoding, 'binary');
+  assert.equal(node('structured-view').className, 'structured-view hex');
+  assert.equal(node('structured-body').children.length, 1);
+  const pre = node('structured-body').children[0];
+  assert.equal(pre.tagName, 'PRE');
+  assert.equal(pre.className, 'hex-dump');
+  assert.ok(pre.textContent.startsWith('00000000  00 01 41 7f 80 ff'), pre.textContent);
+  assert.match(pre.textContent, /\|\.\.A\.\.\.\|/);
+  assert.match(node('structured-info').textContent, /files\.hex\.info/);
+  assert.match(node('structured-info').textContent, /6 B/);
+  assert.equal(node('editor-info').textContent, node('structured-info').textContent);
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-encoding').hidden, true);
+  assert.equal(node('btn-md-mode').hidden, true);
+  assert.equal(node('btn-file-view').hidden, true);
+  assert.equal(node('structured-download').hidden, false);
+  node('structured-download').onclick();
+  assert.deepEqual(plain(downloads), [{
+    __target: 'conn-a', path: '/home/blob.bin', name: 'blob.bin', type: 'file',
+  }]);
+
+  // A larger file whose read was already truncated reports only what is shown.
+  api.fs.read = async () => ({
+    content: b64Bytes(bytes), size: 100000, totalSize: 100000, bytes: 6,
+    truncated: true, mtime: 3, mode: 0, binary: false, bom: false,
+  });
+  await files.openFile({
+    __target: 'conn-a', path: '/home/big.bin', name: 'big.bin', type: 'file', size: 100000,
+  });
+  assert.match(node('structured-info').textContent, /files\.hex\.infoTruncated/);
+  assert.match(node('structured-info').textContent, /6 B/);
+
+  await files.openHexFile(
+    { path: '/home/empty.bin', name: 'empty.bin' }, 'conn-a', new Uint8Array(0), { totalSize: 0 },
+  );
+  assert.equal(node('structured-body').children.length, 0);
+  assert.equal(node('structured-state').hidden, false);
+  assert.equal(node('structured-state').textContent, 'files.hex.empty');
+});
+
+test('binary extensions open hex even when the bytes decode as text', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const text = 'plain text, no NUL bytes\n';
+  api.fs.read = async () => ({
+    content: b64(text), size: text.length, totalSize: text.length, bytes: text.length,
+    truncated: false, mtime: 2, mode: 0, binary: false, bom: false,
+  });
+  await files.openFile({
+    __target: 'conn-a', path: '/home/random.bin', name: 'random.bin', type: 'file', size: text.length,
+  });
+  const f = App.state.openFile;
+  assert.equal(f.binary, true);
+  assert.equal(f.viewMode, 'hex');
+  const pre = node('structured-body').children[0];
+  assert.equal(pre.tagName, 'PRE');
+  assert.equal(pre.className, 'hex-dump');
+  assert.ok(pre.textContent.startsWith('00000000  70 6c 61 69 6e 20 74 65 78 74 2c 20 6e 6f 20 4e'),
+    pre.textContent);
+
+  // A 0-byte .bin opens the hex empty state instead of an empty editor.
+  api.fs.read = async () => ({
+    content: '', size: 0, totalSize: 0, bytes: 0, truncated: false,
+    mtime: 2, mode: 0, binary: false, bom: false,
+  });
+  await files.openFile({
+    __target: 'conn-a', path: '/home/empty.bin', name: 'empty.bin', type: 'file', size: 0,
+  });
+  assert.equal(App.state.openFile.viewMode, 'hex');
+  assert.equal(node('structured-body').children.length, 0);
+  assert.equal(node('structured-state').textContent, 'files.hex.empty');
+
+  // The info line uses totalSize, so a truncated read still reports the file
+  // size rather than the length of the prefix in memory.
+  api.fs.read = async () => ({
+    content: b64(text), size: 9000000, totalSize: 9000000, bytes: text.length,
+    truncated: true, mtime: 2, mode: 0, binary: false, bom: false,
+  });
+  await files.openFile({
+    __target: 'conn-a', path: '/home/BIG.BIN', name: 'BIG.BIN', type: 'file', size: 9000000,
+  });
+  assert.equal(App.state.openFile.viewMode, 'hex');
+  assert.match(node('structured-info').textContent, /files\.hex\.infoTruncated/);
+  assert.match(node('structured-info').textContent, /9000000 B/);
+});
+
+test('structured views cap rows, columns, cells and nodes with explicit notices', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const rows = ['h1,h2'];
+  for (let i = 0; i < 501; i += 1) rows.push(`${i},x`);
+  const bodies = {
+    '/home/rows.csv': rows.join('\n') + '\n',
+    '/home/wide.csv': `${Array.from({ length: 51 }, (_, i) => `c${i}`).join(',')}\n${'y'.repeat(2001)}\n`,
+    '/home/big.json': `[${Array.from({ length: 6000 }, (_, i) => i).join(',')}]`,
+  };
+  api.fs.read = async (id, path) => {
+    const text = bodies[path];
+    return {
+      content: b64(text), size: text.length, totalSize: text.length, bytes: text.length,
+      truncated: false, mtime: 2, mode: 0, binary: false, bom: false,
+    };
+  };
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/rows.csv', name: 'rows.csv', type: 'file', size: 1,
+  });
+  assert.match(node('structured-state').textContent, /files\.view\.rowsCapped/);
+  assert.match(node('structured-state').textContent, /"n":500/);
+  assert.match(node('structured-state').textContent, /"total":502/);
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/wide.csv', name: 'wide.csv', type: 'file', size: 1,
+  });
+  assert.match(node('structured-state').textContent, /files\.view\.colsCapped/);
+  assert.match(node('structured-state').textContent, /files\.view\.cellsCapped/);
+  const wideTable = node('structured-body').children[0];
+  const wideHead = wideTable.children[0].children[0];
+  assert.equal(wideHead.children.length, 51, '50 columns plus the line-number cell');
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/big.json', name: 'big.json', type: 'file', size: 1,
+  });
+  const body = node('structured-body');
+  assert.equal(body.children.length, 2, 'the tree plus the capped notice');
+  assert.equal(body.children[1].className, 'structured-note');
+  assert.match(body.children[1].textContent, /files\.view\.treeCapped/);
+  let rendered = 0;
+  walkNodes(body.children[0], (child) => { if (child.tagName === 'LI') rendered += 1; });
+  assert.equal(rendered, 5000);
+});
+
+test('the JSON node cap only warns when a node was actually dropped', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const array = (length) => `[${Array.from({ length }, (_, i) => i).join(',')}]`;
+  const bodies = {
+    '/home/exact.json': array(4999),
+    '/home/over.json': array(5000),
+  };
+  api.fs.read = async (id, path) => {
+    const text = bodies[path];
+    return {
+      content: b64(text), size: text.length, totalSize: text.length, bytes: text.length,
+      truncated: false, mtime: 2, mode: 0, binary: false, bom: false,
+    };
+  };
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/exact.json', name: 'exact.json', type: 'file', size: 1,
+  });
+  // Root array plus 4999 leaves is exactly 5000 rendered nodes: no notice.
+  assert.equal(App.state.openFile.path, '/home/exact.json');
+  assert.equal(node('structured-body').children.length, 1,
+    'exactly 5000 nodes fit without a capped notice');
+  let rendered = 0;
+  walkNodes(node('structured-body').children[0], (child) => {
+    if (child.tagName === 'LI') rendered += 1;
+  });
+  assert.equal(rendered, 5000);
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/over.json', name: 'over.json', type: 'file', size: 1,
+  });
+  const body = node('structured-body');
+  assert.equal(body.children.length, 2, 'one dropped node adds the capped notice');
+  assert.equal(body.children[1].className, 'structured-note');
+  assert.match(body.children[1].textContent, /files\.view\.treeCapped/);
+  assert.match(body.children[1].textContent, /"n":5000/);
+  rendered = 0;
+  walkNodes(body.children[0], (child) => { if (child.tagName === 'LI') rendered += 1; });
+  assert.equal(rendered, 5000);
+});
+
+test('locale switches re-render structured labels and content, and close clears it', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox({ locale: true });
+  api.fs.read = async (id, path) => {
+    const text = path.endsWith('.csv') ? 'a,b\n1,2\n' : (path.endsWith('.bin') ? '\u0000\u0001' : '{"a":1}');
+    return {
+      content: b64(text), size: text.length, totalSize: text.length, bytes: text.length,
+      truncated: false, mtime: 2, mode: 0, binary: false, bom: false,
+    };
+  };
+  await files.openFile({
+    __target: 'conn-a', path: '/home/locale.json', name: 'locale.json', type: 'file', size: 7,
+  });
+  assert.equal(node('structured-info').textContent, 'JSON 只读视图');
+  assert.equal(node('btn-file-view').querySelector('span').textContent, '源码');
+
+  sandbox.window.setLang('en');
+  files.onLocaleChanged();
+  assert.equal(node('structured-info').textContent, 'JSON read-only view');
+  assert.equal(node('btn-file-view').querySelector('span').textContent, 'Source');
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/locale.csv', name: 'locale.csv', type: 'file', size: 8,
+  });
+  assert.match(node('structured-info').textContent, /2 rows × 2 columns/);
+  sandbox.window.setLang('zh');
+  files.onLocaleChanged();
+  assert.match(node('structured-info').textContent, /2 行 × 2 列/);
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/locale.bin', name: 'locale.bin', type: 'file', size: 2,
+  });
+  assert.match(node('structured-info').textContent, /二进制文件/);
+  sandbox.window.setLang('en');
+  files.onLocaleChanged();
+  assert.match(node('structured-info').textContent, /Binary file/);
+
+  files.closeEditor();
+  assert.equal(node('structured-view').hidden, true);
+  assert.equal(node('structured-body').children.length, 0);
+  assert.equal(node('structured-info').textContent, '');
+  assert.equal(node('structured-state').textContent, '');
+  assert.equal(node('btn-file-view').hidden, true);
+});
+
+test('saving from a dirty structured preview rewrites and re-renders the tree', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const writes = [];
+  api.fs.read = async () => ({
+    content: b64('{"a":1}'), size: 7, totalSize: 7, bytes: 7, truncated: false,
+    mtime: 1, mode: 0, binary: false, bom: false,
+  });
+  api.fs.write = async (...args) => {
+    writes.push(args);
+    return { size: args[2].length, mtime: 2, mode: 0 };
+  };
+  await files.openFile({
+    __target: 'conn-a', path: '/home/save.json', name: 'save.json', type: 'file', size: 7,
+  });
+  assert.equal(node('btn-save').hidden, true, 'a clean preview has no Save');
+
+  node('editor').value = '{"a": 2}';
+  files.onEditorInput();
+  assert.equal(node('btn-save').hidden, false, 'a dirty preview can be saved in place');
+  assert.equal(node('editor-encoding').hidden, true);
+
+  await files.save();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][2], '{"a": 2}');
+  assert.match(node('structured-body').textContent, /a: 2/);
+  assert.equal(App.state.openFile.dirty, false);
+  assert.equal(node('btn-save').hidden, true);
+});
+
+test('opening an image or a plain text file clears a previous structured panel', async () => {
+  const { files, api, node } = filesSandbox();
+  api.fs.read = async (id, path) => {
+    if (path.endsWith('.png')) {
+      return { content: 'iVBORw0KGgo=', size: 8, totalSize: 8, bytes: 8, mtime: 1, mode: 0 };
+    }
+    if (path.endsWith('.json')) {
+      const text = '{"a":1}';
+      return {
+        content: b64(text), size: 7, totalSize: 7, bytes: 7, truncated: false,
+        mtime: 1, mode: 0, binary: false, bom: false,
+      };
+    }
+    return {
+      content: b64('hi\n'), size: 3, totalSize: 3, bytes: 3, truncated: false,
+      mtime: 1, mode: 0, binary: false, bom: false,
+    };
+  };
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/a.json', name: 'a.json', type: 'file', size: 7,
+  });
+  assert.equal(node('structured-view').hidden, false);
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/pic.png', name: 'pic.png', type: 'file', size: 8,
+  });
+  assert.equal(node('structured-view').hidden, true, 'the hex/structured panel never overlaps an image');
+  assert.equal(node('image-preview').hidden, false);
+  assert.equal(node('btn-file-view').hidden, true);
+  assert.equal(node('structured-info').textContent, '');
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/a.json', name: 'a.json', type: 'file', size: 7,
+  });
+  assert.equal(node('structured-view').hidden, false);
+
+  await files.openFile({
+    __target: 'conn-a', path: '/home/note.txt', name: 'note.txt', type: 'file', size: 3,
+  });
+  assert.equal(node('structured-view').hidden, true);
+  assert.equal(node('structured-body').children.length, 0);
+  assert.equal(node('structured-info').textContent, '');
+  assert.equal(node('editor-wrap').hidden, false);
+  assert.equal(node('editor').value, 'hi\n');
+});
+
+
+
+test('markdown frontmatter card and in-site file links have themed styles', () => {
+  const css = read('styles.css');
+
+  const card = cssRule(css, '#markdown-preview .md-frontmatter');
+  assert.match(card, /border:\s*1px solid var\(--border\)/);
+  assert.match(card, /background:\s*var\(--surface-2\)/);
+  assert.match(card, /border-radius/);
+
+  const row = cssRule(css, '#markdown-preview .md-fm-row');
+  assert.match(row, /display:\s*grid/, 'key/value rows line up without inline styles');
+
+  const key = cssRule(css, '#markdown-preview .md-fm-key');
+  assert.match(key, /font-family:\s*var\(--mono\)/);
+  assert.match(key, /color:\s*var\(--accent-2\)/);
+
+  const val = cssRule(css, '#markdown-preview .md-fm-val');
+  assert.match(val, /color:\s*var\(--fg\)/);
+  assert.match(val, /overflow-wrap:\s*anywhere/);
+
+  const link = cssRule(css, '#markdown-preview .md-file-link');
+  assert.match(link, /color:\s*var\(--accent-2\)/);
+  assert.match(link, /cursor:\s*pointer/);
+});
+
+test('markdown renderer never emits a script-bearing link', () => {
+  const src = read('markdown.js');
+  assert.doesNotMatch(src, /href\s*=\s*["'`]\s*javascript:/i);
+  assert.match(src, /class="md-file-link" data-md-href="\$\{escapeHtml\(link\.target\)\}"/);
+  assert.match(src, /class="md-inpage-link"/);
+  assert.match(src, /function classifyLink/);
+});
+
+test('code highlighting is lazy, ordered after the outline and before mermaid', () => {
+  const html = read('index.html');
+  assert.doesNotMatch(html, /vendor\/highlight\/highlight\.min\.js/,
+    'the vendor bundle must be injected by files.js, not loaded with the page');
+  const lib = html.indexOf('src="code-highlight.js"');
+  const filesScript = html.indexOf('src="files.js"');
+  assert.ok(lib > 0 && filesScript > lib, 'code-highlight.js loads before files.js');
+
+  const src = read('files.js');
+  const render = src.indexOf('renderMarkdownPreview() {');
+  const outline = src.indexOf('this.buildOutline(box);', render);
+  const enhance = src.indexOf('this.enhanceCodeBlocks(box, token);', render);
+  const mermaid = src.indexOf('this.renderMermaid(box, token);', render);
+  assert.ok(render > 0 && outline > render && enhance > outline && mermaid > enhance,
+    'highlighting runs after the outline and never blocks mermaid');
+  assert.match(src, /vendor\/highlight\/highlight\.min\.js/);
+  assert.match(src, /pre > code\[data-md-lang\]/);
+  assert.match(src, /App\.state\.openFile === owner/);
+  assert.match(src, /removeAttribute\('data-md-lang'\)/);
+  assert.match(src, /api\.withinLimits/);
+  assert.match(src, /api\.highlightWith/);
+});
+
+test('code highlighting styles are scoped, themed and inline-style free', () => {
+  const css = read('styles.css');
+  const cssBlockFor = (selector) => {
+    const start = css.indexOf(selector);
+    assert.ok(start >= 0, `${selector} exists`);
+    const open = css.indexOf('{', start);
+    const close = css.indexOf('}', open);
+    return css.slice(open + 1, close);
+  };
+  const pairs = [
+    ['.hljs-comment', /var\(--fg-dim\)/],
+    ['.hljs-keyword', /var\(--accent\)/],
+    ['.hljs-string', /var\(--ok\)/],
+    ['.hljs-number', /var\(--warn\)/],
+    ['.hljs-built_in', /var\(--info\)/],
+    ['.hljs-variable', /var\(--accent-2\)/],
+    ['.hljs-meta', /var\(--fg-muted\)/],
+    ['.hljs-section', /var\(--accent-2\)/],
+    ['.hljs-addition', /var\(--ok\)/],
+    ['.hljs-deletion', /var\(--danger\)/],
+    ['.hljs-emphasis', /font-style:\s*italic/],
+    ['.hljs-strong', /font-weight:\s*700/],
+    ['.hljs-link', /text-decoration:\s*underline/],
+  ];
+  for (const [selector, expected] of pairs) {
+    const block = cssBlockFor(`#markdown-preview ${selector}`);
+    assert.match(block, expected, selector);
+    assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b|rgba?\(/i, `${selector} uses theme tokens only`);
+  }
+  for (const cls of ['comment', 'quote', 'keyword', 'selector-tag', 'literal', 'string',
+    'attr', 'selector-attr', 'regexp', 'number', 'symbol', 'bullet', 'built_in', 'type',
+    'title', 'class_', 'function_', 'variable', 'template-variable', 'params', 'property',
+    'meta', 'doctag', 'section', 'name', 'tag', 'addition', 'deletion', 'emphasis',
+    'strong', 'link']) {
+    assert.ok(css.includes(`.hljs-${cls}`), `.hljs-${cls} is covered`);
+  }
+});
+
+test('preview click and keyboard both route in-site links', () => {
+  const src = read('files.js');
+  const clickStart = src.indexOf('  onPreviewClick(e) {');
+  const keyStart = src.indexOf('  onPreviewKeyDown(e) {');
+  const keyEnd = src.indexOf('  async writeClipboard(', keyStart);
+  assert.ok(clickStart > 0 && keyStart > clickStart && keyEnd > keyStart);
+
+  const click = src.slice(clickStart, keyStart);
+  assert.match(click, /a\.md-inpage-link/);
+  assert.match(click, /a\.md-file-link/);
+
+  const keyboard = src.slice(keyStart, keyEnd);
+  assert.match(keyboard, /a\.md-file-link/);
+  assert.match(keyboard, /openMarkdownFileLink/);
+
+  const navStart = src.indexOf('  scrollPreviewToId(rawId) {');
+  const navEnd = src.indexOf('  openImagePreview(', navStart);
+  assert.ok(navStart > keyEnd && navEnd > navStart);
+  const nav = src.slice(navStart, navEnd);
+  assert.match(nav, /resolveRemoteImage\(f\.path, pathPart\)/);
+  assert.match(nav, /opened\.__target !== target \|\| opened\.path !== path/,
+    'a late open must not steal the fragment scroll');
+});
+
+test('in-preview anchor scrolling only matches ids inside the preview', () => {
+  const { files, node } = filesSandbox();
+  const box = node('markdown-preview');
+  box.id = 'markdown-preview';
+  const heading = { id: 'editor', hits: 0, scrollIntoView() { this.hits += 1; } };
+  const outside = { id: 'outside', hits: 0, scrollIntoView() { this.hits += 1; } };
+  // Simulate a collision: the preview holds a heading whose id equals the
+  // editor's, and the pane itself is returned first. The global id must not
+  // win, and neither the pane nor an out-of-preview node may be scrolled.
+  box.querySelectorAll = (selector) => (selector === '[id]' ? [box, outside, heading] : []);
+  box.contains = (el) => el === heading;
+
+  assert.equal(files.scrollPreviewToId('editor'), true);
+  assert.equal(heading.hits, 1);
+  assert.equal(outside.hits, 0);
+  assert.equal(files.scrollPreviewToId('markdown-preview'), false,
+    'the preview container itself is never a scroll target');
+  assert.equal(files.scrollPreviewToId('missing'), false);
+});
+// ---------- Markdown reading layer (batch 5) ----------
+const READING_KEYS = [
+  'md.reading.tools', 'md.outline', 'md.outline.title', 'md.outline.close',
+  'md.outline.empty', 'md.outline.untitled', 'md.outline.capped',
+  'md.find.title', 'md.find.placeholder', 'md.find.prev',
+  'md.find.next', 'md.find.close', 'md.find.none', 'md.find.capped',
+  'md.find.noHighlight',
+];
+
+test('markdown reading toolbar is static, accessible and CSP-safe', () => {
+  const html = read('index.html');
+  const start = html.indexOf('id="markdown-host"');
+  const end = html.indexOf('id="image-preview"', start);
+  assert.ok(start > 0 && end > start);
+  const host = html.slice(start, end);
+
+  for (const id of ['markdown-host', 'md-reading-toolbar', 'btn-md-outline', 'btn-md-find',
+    'md-findbar', 'md-find-input', 'md-find-count', 'md-find-prev', 'md-find-next',
+    'md-find-close', 'markdown-preview', 'md-outline', 'md-outline-list',
+    'md-outline-empty', 'md-outline-capped']) {
+    assert.match(host, new RegExp(`id="${id}"`), id);
+  }
+  assert.match(host, /id="markdown-host" class="markdown-host" hidden/);
+  assert.match(host, /id="md-outline".*aria-labelledby="md-outline-title"/);
+  assert.match(host, /id="btn-md-outline"[^>]*aria-expanded="false"[^>]*aria-controls="md-outline"/);
+  assert.match(host, /id="btn-md-find"[^>]*aria-expanded="false"[^>]*aria-controls="md-findbar"/);
+  assert.match(host, /id="md-find-input"[^>]*aria-controls="markdown-preview"/);
+  assert.match(host, /data-i18n-aria="md\.reading\.tools"/);
+  assert.match(host, /data-i18n-placeholder="md\.find\.placeholder"/);
+  assert.doesNotMatch(host, /\sstyle\s*=|\son[a-z]+\s*=/i, 'no inline style or handlers');
+
+  const md = html.indexOf('src="markdown.js"');
+  const reading = html.indexOf('src="md-reading.js"');
+  const filesScript = html.indexOf('src="files.js"');
+  assert.ok(md > 0 && reading > md && filesScript > reading,
+    'md-reading loads after markdown.js and before files.js');
+});
+
+test('markdown reading styles keep the toolbar, drawer and highlights external', () => {
+  const css = read('styles.css');
+  assert.match(css, /\.markdown-host\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column/);
+  assert.match(css, /\.md-reading-toolbar\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(css, /\.md-outline\s*\{[^}]*position:\s*absolute[^}]*inset:\s*0[^}]*width:\s*min\(280px,\s*100%\)/);
+  assert.match(css, /\.md-outline-item\[aria-current="location"\]/);
+  assert.match(css, /::highlight\(md-find\)/);
+  assert.match(css, /::highlight\(md-find-current\)/);
+  assert.match(css, /\.markdown-host\.find-open #btn-md-outline/);
+  assert.match(css, /\.markdown-host\.find-open #btn-md-find/);
+  const host = cssRule(css, '.markdown-host');
+  assert.match(host, /position:\s*relative/);
+
+  const findbar = cssRule(css, '.md-findbar');
+  assert.match(findbar, /flex-wrap:\s*wrap/);
+  assert.match(findbar, /row-gap:\s*4px/);
+  const count = cssRule(css, '.md-find-count');
+  assert.match(count, /order:\s*10/, 'the count wraps after the controls');
+  assert.match(count, /flex:\s*0 1 auto/);
+  assert.match(count, /max-width:\s*100%/);
+  assert.match(count, /white-space:\s*normal/);
+  assert.match(count, /overflow-wrap:\s*anywhere/);
+  assert.doesNotMatch(count, /flex:\s*0 0 auto/);
+  assert.doesNotMatch(count, /max-width:\s*none/);
+  const input = cssRule(css, '.md-findbar input');
+  assert.match(input, /flex:\s*1 1 40px/);
+  assert.match(input, /min-width:\s*0/);
+  const controls = cssRule(css, '.md-findbar .icon-btn');
+  assert.match(controls, /flex:\s*0 0 auto/);
+  const cell = cssRule(css, '.md-outline-cell');
+  assert.match(cell, /list-style:\s*none/);
+});
+
+test('markdown reading i18n keys exist symmetrically in zh and en', () => {
+  const c = createUiContext();
+  c.setLang('zh');
+  const zh = READING_KEYS.map((key) => {
+    assert.equal(c.hasText(key), true, key);
+    const text = c.t(key);
+    assert.notEqual(text, key, key);
+    return text;
+  });
+  c.setLang('en');
+  const en = READING_KEYS.map((key) => {
+    assert.equal(c.hasText(key), true, key);
+    const text = c.t(key);
+    assert.notEqual(text, key, key);
+    return text;
+  });
+  for (let i = 0; i < READING_KEYS.length; i += 1) {
+    assert.notEqual(zh[i], en[i], `${READING_KEYS[i]} must be translated in both locales`);
+  }
+  assert.match(en[0], /Reading tools/i);
+  assert.match(en[6], /\{n\}/);
+});
+
+function fakeRafSandbox(sandbox) {
+  let seq = 0;
+  const queue = new Map();
+  sandbox.window.requestAnimationFrame = (callback) => {
+    seq += 1;
+    queue.set(seq, callback);
+    return seq;
+  };
+  sandbox.window.cancelAnimationFrame = (id) => { queue.delete(id); };
+  return {
+    flush() {
+      const pending = [...queue.values()];
+      queue.clear();
+      for (const callback of pending) callback();
+    },
+    count: () => queue.size,
+  };
+}
+
+test('host and preview visibility stay in sync and hiding tears down find', () => {
+  const { files, App, node } = filesSandbox();
+  files.renderMarkdownPreview = () => {};
+  App.state.openFile = {
+    __target: 'conn-a', path: '/a.md', markdown: true, mdMode: 'edit',
+    content: '', binary: false, encoding: 'utf-8', readOnly: false, viewMode: 'source',
+  };
+  files.setMdMode('preview');
+  assert.equal(node('markdown-host').hidden, false);
+  assert.equal(node('markdown-preview').hidden, false);
+
+  files.openFind();
+  assert.equal(node('md-findbar').hidden, false);
+  assert.ok(files._mdFind, 'find state is created when the bar opens');
+  files.closeFind(false);
+
+  files.setMdMode('edit');
+  assert.equal(node('markdown-host').hidden, true);
+  assert.equal(node('markdown-preview').hidden, true);
+  assert.equal(node('md-findbar').hidden, true);
+  assert.equal(files._mdFind, null);
+});
+
+test('outline extracts headings, normalizes indents and caps at 500', () => {
+  const { files, node } = filesSandbox();
+  const box = node('markdown-preview');
+  const makeHeading = (tag, id, text, top = 0) => {
+    const heading = {
+      id,
+      tagName: tag.toUpperCase(),
+      textContent: text,
+      top,
+      cloneNode() {
+        return { textContent: text, querySelectorAll: () => [] };
+      },
+      getBoundingClientRect() { return { top: heading.top }; },
+    };
+    return heading;
+  };
+  const headings = [
+    makeHeading('h1', 'one', 'One', -200),
+    makeHeading('h3', 'two', 'Two', -10),
+  ];
+  box.getBoundingClientRect = () => ({ top: 0 });
+  box.querySelectorAll = (selector) => (selector === 'h1,h2,h3,h4,h5,h6' ? headings : []);
+
+  files.buildOutline(box);
+  assert.equal(files._mdOutlineItems.length, 2);
+  assert.equal(files._mdOutlineItems[0].indent, 0);
+  assert.equal(files._mdOutlineItems[1].indent, 2);
+  assert.equal(files._mdOutlineItems[1].text, 'Two');
+  const list = node('md-outline-list');
+  assert.equal(list.children.length, 2);
+  assert.equal(list.children[0].className, 'md-outline-cell', 'li wraps the button');
+  assert.equal(list.children[0].children[0], files._mdOutlineItems[0].button);
+  assert.equal(node('md-outline-empty').hidden, true);
+  assert.equal(node('md-outline-capped').hidden, true);
+  assert.equal(files._mdOutlineItems[1].button.attrs['aria-current'], 'location',
+    'the last heading above the viewport is active');
+
+  const many = [];
+  for (let i = 0; i < 501; i += 1) many.push(makeHeading('h2', `h${i}`, `H ${i}`));
+  const bigBox = node('markdown-preview-big');
+  bigBox.getBoundingClientRect = () => ({ top: 0 });
+  bigBox.querySelectorAll = (selector) => (selector === 'h1,h2,h3,h4,h5,h6' ? many : []);
+  files.buildOutline(bigBox);
+  assert.equal(files._mdOutlineItems.length, 500);
+  assert.equal(node('md-outline-capped').hidden, false);
+  assert.match(node('md-outline-capped').textContent, /md\.outline\.capped/);
+
+  const emptyBox = node('markdown-preview-empty');
+  emptyBox.getBoundingClientRect = () => ({ top: 0 });
+  emptyBox.querySelectorAll = () => [];
+  files.buildOutline(emptyBox);
+  assert.equal(files._mdOutlineItems.length, 0);
+  assert.equal(node('md-outline-empty').hidden, false);
+});
+
+test('find counts matches per block, cycles and clears on Escape', () => {
+  const { files, App, node, sandbox } = filesSandbox();
+  const box = node('markdown-preview');
+  const textNode = (value) => ({ nodeType: 3, nodeValue: value, textContent: value });
+  const block = (tag, value) => {
+    const b = { nodeType: 1, tagName: tag, parentElement: box, childNodes: [] };
+    b.childNodes.push(textNode(value));
+    return b;
+  };
+  const blocks = [block('P', 'alpha beta alpha'), block('P', 'beta alpha')];
+  box.querySelectorAll = (selector) => (selector === 'p,li,td,th,h1,h2,h3,h4,h5,h6,pre,dt,dd,.md-fm-row' ? blocks : []);
+  box.getBoundingClientRect = () => ({ top: 0 });
+  box.clientHeight = 300;
+  box.scrollTop = 0;
+  box.hidden = false;
+  const host = node('markdown-host');
+  host.hidden = false;
+  App.state.openFile = { markdown: true, mdMode: 'preview', path: '/a.md' };
+
+  const highlights = new Map();
+  sandbox.CSS.highlights = {
+    set: (key, value) => highlights.set(key, value),
+    delete: (key) => highlights.delete(key),
+    get: (key) => highlights.get(key),
+  };
+  sandbox.Highlight = function Highlight(...ranges) { this.ranges = ranges; };
+  sandbox.document.createRange = () => ({
+    setStart(nodeArg, offset) { this.node = nodeArg; this.start = offset; },
+    setEnd(nodeArg, offset) { this.end = offset; },
+    getBoundingClientRect: () => ({ top: 20 }),
+  });
+
+  files.openFind();
+  node('md-find-input').value = 'alpha';
+  files.runMarkdownFind('alpha');
+  assert.equal(files._mdFind.matches.length, 3);
+  assert.equal(node('md-find-count').textContent, '1/3');
+  assert.equal(highlights.get('md-find').ranges.length, 2, 'current match is excluded from md-find');
+  assert.equal(highlights.get('md-find-current').ranges.length, 1);
+
+  files.stepFind(1);
+  files.stepFind(1);
+  assert.equal(node('md-find-count').textContent, '3/3');
+  files.stepFind(1);
+  assert.equal(node('md-find-count').textContent, '1/3', 'next wraps');
+  files.onFindKeyDown({ key: 'Enter', shiftKey: true, preventDefault() {}, stopPropagation() {} });
+  assert.equal(node('md-find-count').textContent, '3/3', 'Shift+Enter goes backwards');
+
+  // Without the Custom Highlight API the count and navigation still work and
+  // the title explains why nothing is painted.
+  highlights.clear();
+  delete sandbox.CSS.highlights;
+  files.runMarkdownFind('alpha');
+  assert.equal(node('md-find-count').textContent, '1/3');
+  assert.match(node('md-find-count').title, /md\.find\.noHighlight/);
+  assert.equal(highlights.size, 0, 'no highlight registration is attempted');
+
+  files.onFindKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(node('md-findbar').hidden, true);
+  assert.equal(node('md-find-count').textContent, '');
+  assert.equal(node('md-find-input').value, '');
+  assert.equal(highlights.size, 0);
+  assert.equal(files._mdFind.query, '');
+});
+
+test('scroll ratios are captured, restored and cancellable', () => {
+  const { files, App, node, sandbox } = filesSandbox();
+  const raf = fakeRafSandbox(sandbox);
+  App.state.openFile = { path: '/a.md', markdown: true, mdMode: 'preview' };
+  const editor = node('editor');
+  const box = node('markdown-preview');
+  box.querySelectorAll = () => [];
+  box.hidden = false;
+  editor.scrollTop = 100;
+  editor.scrollHeight = 1000;
+  editor.clientHeight = 200;
+  box.scrollTop = 400;
+  box.scrollHeight = 1000;
+  box.clientHeight = 200;
+
+  files.captureSourceScroll();
+  files.capturePreviewScroll();
+  assert.equal(App.state.openFile.mdScroll.sourceRatio, 0.125);
+  assert.equal(App.state.openFile.mdScroll.previewRatio, 0.5);
+
+  editor.scrollTop = 100;
+  files.restoreEditorScroll();
+  assert.equal(raf.count(), 1);
+  files.cancelScrollRestore();
+  raf.flush();
+  assert.equal(editor.scrollTop, 100, 'a cancelled restore must not move the editor');
+
+  files.restoreEditorScroll();
+  raf.flush();
+  assert.equal(editor.scrollTop, 400);
+});
+
+test('lazy images load only when visible, with concurrency capped at three', async () => {
+  const { files, App, node, sandbox, api } = filesSandbox();
+  const box = node('markdown-preview');
+  const images = [];
+  const makeImage = (raw) => {
+    const attrs = { 'data-md-src': raw };
+    const img = {
+      attrs,
+      src: '',
+      isConnected: true,
+      getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      setAttribute: (name, value) => { attrs[name] = String(value); },
+      removeAttribute: (name) => { delete attrs[name]; },
+    };
+    images.push(img);
+    return img;
+  };
+  for (let i = 0; i < 5; i += 1) makeImage(`img${i}.png`);
+  box.querySelectorAll = (selector) => (selector === 'img[data-md-src]' ? images : []);
+  App.state.openFile = { __target: 'conn-a', path: '/docs/a.md', markdown: true, mdMode: 'preview' };
+
+  let observer = null;
+  class FakeObserver {
+    constructor(callback) { this.callback = callback; observer = this; }
+    observe(img) { this.observed = (this.observed || []).concat(img); }
+    unobserve() {}
+    disconnect() {}
+  }
+  sandbox.window.IntersectionObserver = FakeObserver;
+
+  const pending = [];
+  api.fs.read = (id, path) => new Promise((resolve) => {
+    pending.push({ path, resolve });
+  });
+
+  files.loadMarkdownImages(box, files._mdToken);
+  assert.equal(observer.observed.length, 5);
+  observer.callback([{ isIntersecting: false, target: images[0] }]);
+  assert.equal(pending.length, 0, 'offscreen images are not read');
+
+  observer.callback(images.map((img) => ({ isIntersecting: true, target: img })));
+  assert.equal(pending.length, 3, 'at most three reads run at once');
+
+  pending[0].resolve({ content: 'QUJD' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pending.length, 4, 'a finished read starts the next queued one');
+
+  for (const item of pending.slice(1)) item.resolve({ content: 'QUJD' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.match(images[0].src, /^data:image\/png;base64,QUJD$/);
+  assert.equal(images[0].attrs['data-md-src'], undefined);
+});
+
+test('a stale lazy-image token discards the read', async () => {
+  const { files, App, node, sandbox, api } = filesSandbox();
+  const box = node('markdown-preview');
+  const attrs = { 'data-md-src': 'a.png' };
+  const img = {
+    attrs,
+    src: '',
+    isConnected: true,
+    getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+    setAttribute: (name, value) => { attrs[name] = String(value); },
+    removeAttribute: (name) => { delete attrs[name]; },
+  };
+  box.querySelectorAll = (selector) => (selector === 'img[data-md-src]' ? [img] : []);
+  App.state.openFile = { __target: 'conn-a', path: '/docs/a.md', markdown: true, mdMode: 'preview' };
+  sandbox.window.IntersectionObserver = undefined;
+  let resolveRead;
+  api.fs.read = () => new Promise((resolve) => { resolveRead = resolve; });
+
+  files.loadMarkdownImages(box, files._mdToken);
+  assert.equal(typeof resolveRead, 'function',
+    'without IntersectionObserver the image is queued immediately');
+  files._mdToken += 1; // a newer render invalidated this batch
+  resolveRead({ content: 'QUJD' });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(img.src, '');
+  assert.equal(attrs['data-md-src'], 'a.png', 'the source stays for the newer render');
+});
+
+test('source-to-preview restores the source ratio once', () => {
+  const { files, App, node } = filesSandbox();
+  const box = node('markdown-preview');
+  box.scrollHeight = 1000;
+  box.clientHeight = 200;
+  box.querySelectorAll = () => [];
+  box.getBoundingClientRect = () => ({ top: 0 });
+  App.state.openFile = {
+    path: '/a.md', markdown: true, mdMode: 'preview',
+    mdScroll: { fromSource: true, sourceRatio: 0.5, previewRatio: 0.1, anchorId: 'heading' },
+  };
+
+  box.scrollTop = 0;
+  files.restorePreviewScroll();
+  assert.equal(box.scrollTop, 400, 'sourceRatio wins on the first preview restore');
+  assert.equal(Object.prototype.hasOwnProperty.call(App.state.openFile.mdScroll, 'fromSource'), false,
+    'the one-shot source flag is cleared');
+
+  App.state.openFile.mdScroll = { fromSource: false, previewRatio: 0.25 };
+  box.scrollTop = 0;
+  files.restorePreviewScroll();
+  assert.equal(box.scrollTop, 200, 'previewRatio is the fallback');
+
+  const heading = { id: 'heading', getBoundingClientRect: () => ({ top: 100 }) };
+  box.querySelectorAll = (selector) => (selector === '[id]' ? [heading] : []);
+  box.contains = (target) => target === heading;
+  App.state.openFile.mdScroll = {
+    fromSource: false, sourceRatio: 0.5, previewRatio: 0.25, anchorId: 'heading', anchorOffset: 20,
+  };
+  box.scrollTop = 0;
+  files.restorePreviewScroll();
+  assert.equal(box.scrollTop, 72, 'anchor offset beats both ratios');
+});
+
+test('reading host Escape closes find/outline and the lightbox blocks shortcuts', () => {
+  const { files, App, node, sandbox } = filesSandbox();
+  App.state.openFile = { path: '/a.md', markdown: true, mdMode: 'preview' };
+  const box = node('markdown-preview');
+  box.hidden = false;
+  node('markdown-host').hidden = false;
+  node('md-lightbox').hidden = true;
+  const highlights = new Map();
+  sandbox.CSS.highlights = {
+    set: (key, value) => highlights.set(key, value),
+    delete: (key) => highlights.delete(key),
+    get: (key) => highlights.get(key),
+  };
+  sandbox.Highlight = function Highlight() {};
+  highlights.set('md-find', {});
+  highlights.set('md-find-current', {});
+
+  files.openFind();
+  assert.equal(node('md-findbar').hidden, false);
+  files.onReadingHostKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(node('md-findbar').hidden, true);
+  assert.equal(highlights.size, 0, 'Escape clears both highlight registrations');
+  assert.equal(node('btn-md-find').focused, true, 'focus returns to the find button');
+
+  files.openOutline();
+  const outline = node('md-outline');
+  const outlineBtn = node('btn-md-outline');
+  assert.equal(outline.hidden, false);
+  assert.equal(outlineBtn.attrs['aria-expanded'], 'true');
+  files.onReadingHostKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(outline.hidden, true);
+  assert.equal(outlineBtn.attrs['aria-expanded'], 'false');
+  assert.equal(outlineBtn.focused, true);
+
+  // A visible lightbox owns the shortcuts; the find bar must stay closed.
+  node('md-lightbox').hidden = false;
+  node('md-findbar').hidden = true;
+  files.onReadingShortcut({ key: 'f', ctrlKey: true, preventDefault() {}, stopPropagation() {} });
+  assert.equal(node('md-findbar').hidden, true, 'no find bar behind the lightbox');
+  node('md-lightbox').hidden = true;
+  files.onReadingShortcut({ key: 'f', ctrlKey: true, preventDefault() {}, stopPropagation() {} });
+  assert.equal(node('md-findbar').hidden, false, 'the shortcut works once the lightbox closes');
+});test('IME composition never steps, closes or starts a search', () => {
+  const { files, App, node } = filesSandbox();
+  App.state.openFile = { path: '/a.md', markdown: true, mdMode: 'preview' };
+  node('markdown-preview').hidden = false;
+  node('view-files').hidden = false;
+  node('md-lightbox').hidden = true;
+  files._mdFind = {
+    query: 'x', matches: [{ ranges: [] }], current: 0, token: 0, timer: 0,
+    cappedReason: null, queryTooLong: false, noHighlight: false,
+  };
+  let stepped = 0;
+  let closed = 0;
+  let ran = 0;
+  files.stepFind = () => { stepped += 1; };
+  files.closeFind = () => { closed += 1; };
+  files.runMarkdownFind = () => { ran += 1; };
+
+  files.onFindKeyDown({ key: 'Enter', isComposing: true, preventDefault() {}, stopPropagation() {} });
+  files.onFindKeyDown({ key: 'Enter', keyCode: 229, preventDefault() {}, stopPropagation() {} });
+  assert.equal(stepped, 0);
+  files.onFindKeyDown({ key: 'Escape', isComposing: true, preventDefault() {}, stopPropagation() {} });
+  files.onReadingHostKeyDown({ key: 'Escape', keyCode: 229, preventDefault() {}, stopPropagation() {} });
+  assert.equal(closed, 0);
+
+  files.onFindInput({ isComposing: true });
+  files.onFindInput({ keyCode: 229 });
+  assert.equal(files._mdFind.timer, 0, 'composing input schedules no debounce');
+  assert.equal(ran, 0);
+});
+
+test('find reports long queries and scan caps explicitly', () => {
+  const { files, App, node, sandbox } = filesSandbox();
+  App.state.openFile = { path: '/a.md', markdown: true, mdMode: 'preview' };
+  node('markdown-preview').hidden = false;
+  node('view-files').hidden = false;
+  node('md-lightbox').hidden = true;
+  const box = node('markdown-preview');
+  box.querySelectorAll = () => [];
+  sandbox.document.createRange = () => ({
+    setStart() {}, setEnd() {}, getBoundingClientRect: () => ({ top: 20 }),
+  });
+
+  files.runMarkdownFind('x'.repeat(201));
+  assert.equal(node('md-find-count').textContent, 'md.find.queryTooLong');
+
+  // A scan cap with zero hits is "incomplete", not "no matches".
+  files._mdFind = {
+    query: 'abc', matches: [], current: -1, token: 0, timer: 0,
+    cappedReason: 'nodes', queryTooLong: false, noHighlight: false,
+  };
+  files.setFindCount();
+  assert.equal(node('md-find-count').textContent, 'md.find.scanCapped');
+
+  files._mdFind.matches = [{ ranges: [], node: {} }];
+  files._mdFind.current = 0;
+  files.setFindCount();
+  assert.equal(node('md-find-count').textContent, '1/1');
+  assert.equal(node('md-find-count').title, 'md.find.scanCapped');
+
+  files._mdFind.matches = [{ ranges: [] }, { ranges: [] }];
+  files._mdFind.current = 0;
+  files._mdFind.cappedReason = 'matches';
+  files.setFindCount();
+  assert.equal(node('md-find-count').textContent, '1/2+');
+  assert.match(node('md-find-count').title, /md\.find\.capped/);
+});
+
+test('hidden views and zero-sized panes neither shortcut nor overwrite scroll state', () => {
+  const { files, App, node } = filesSandbox();
+  App.state.openFile = { path: '/a.md', markdown: true, mdMode: 'preview' };
+  const box = node('markdown-preview');
+  box.hidden = false;
+  node('markdown-host').hidden = false;
+  node('md-lightbox').hidden = true;
+  const view = node('view-files');
+  view.hidden = false;
+  assert.equal(files.isPreviewVisible(), true);
+  view.hidden = true;
+  assert.equal(files.isPreviewVisible(), false);
+  let opened = 0;
+  files.openFind = () => { opened += 1; };
+  files.onReadingShortcut({ key: 'f', ctrlKey: true, preventDefault() {}, stopPropagation() {} });
+  assert.equal(opened, 0, 'Ctrl+F on another view is not swallowed');
+
+  view.hidden = false;
+  const f = App.state.openFile;
+  box.querySelectorAll = () => [];
+  box.scrollTop = 100;
+  box.scrollHeight = 1000;
+  box.clientHeight = 0;
+  f.mdScroll = { previewRatio: 0.5, anchorId: 'h' };
+  files.capturePreviewScroll();
+  assert.equal(f.mdScroll.previewRatio, 0.5, 'a zero-height pane does not record a fake ratio');
+  assert.equal(f.mdScroll.anchorId, 'h');
+  box.clientHeight = 200;
+  box.offsetParent = null;
+  files.capturePreviewScroll();
+  assert.equal(f.mdScroll.previewRatio, 0.5, 'a hidden pane (offsetParent null) is skipped');
+
+  const editor = node('editor');
+  editor.scrollTop = 50;
+  editor.scrollHeight = 1000;
+  editor.clientHeight = 0;
+  f.mdScroll = { sourceRatio: 0.2 };
+  files.captureSourceScroll();
+  assert.equal(f.mdScroll.sourceRatio, 0.2, 'a zero-height editor does not record a fake ratio');
+});
+
+test('Enter searches the pending input value instead of stepping stale results', () => {
+  const { files, App, node, sandbox } = filesSandbox();
+  App.state.openFile = { path: '/a.md', markdown: true, mdMode: 'preview' };
+  node('markdown-preview').hidden = false;
+  node('view-files').hidden = false;
+  node('md-lightbox').hidden = true;
+  const box = node('markdown-preview');
+  const textNode = (value) => ({ nodeType: 3, nodeValue: value, textContent: value });
+  const block = (value) => {
+    const b = { nodeType: 1, tagName: 'P', parentElement: box, childNodes: [textNode(value)] };
+    return b;
+  };
+  const blocks = [block('alpha beta alpha'), block('beta alpha')];
+  box.querySelectorAll = (selector) => (selector === 'p,li,td,th,h1,h2,h3,h4,h5,h6,pre,dt,dd,.md-fm-row' ? blocks : []);
+  box.getBoundingClientRect = () => ({ top: 0 });
+  box.clientHeight = 300;
+  sandbox.document.createRange = () => ({
+    setStart() {}, setEnd() {}, getBoundingClientRect: () => ({ top: 20 }),
+  });
+
+  files.openFind();
+  const input = node('md-find-input');
+  input.value = 'alpha';
+  files.runMarkdownFind('alpha');
+  files.stepFind(1);
+  files.stepFind(1);
+  assert.equal(node('md-find-count').textContent, '3/3');
+
+  input.value = 'beta';
+  files.onFindKeyDown({
+    key: 'Enter', target: { id: 'md-find-input' }, preventDefault() {}, stopPropagation() {},
+  });
+  assert.equal(files._mdFind.query, 'beta');
+  assert.equal(node('md-find-count').textContent, '1/2',
+    'the new query runs from its first match, not a step of the old set');
+
+  files.stepFind(1);
+  assert.equal(node('md-find-count').textContent, '2/2');
+  files.openFind();
+  assert.equal(files._mdFind.current, 1, 'reopening with the same query keeps the current match');
+  assert.equal(node('md-find-count').textContent, '2/2');
+});
+
+test('resolved image data URLs are reused per open document', async () => {
+  const { files, App, node, sandbox, api } = filesSandbox();
+  const box = node('markdown-preview');
+  const makeImage = (raw) => {
+    const attrs = { 'data-md-src': raw };
+    return {
+      attrs,
+      src: '',
+      isConnected: true,
+      getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      setAttribute: (name, value) => { attrs[name] = String(value); },
+      removeAttribute: (name) => { delete attrs[name]; },
+    };
+  };
+  const first = makeImage('a.png');
+  box.querySelectorAll = (selector) => (selector === 'img[data-md-src]' ? [first] : []);
+  App.state.openFile = {
+    __target: 'conn-a', path: '/docs/a.md', markdown: true, mdMode: 'preview', mdImageCache: new Map(),
+  };
+  sandbox.window.IntersectionObserver = undefined;
+  let reads = 0;
+  api.fs.read = async () => {
+    reads += 1;
+    return { content: 'QUJD' };
+  };
+
+  files.loadMarkdownImages(box, files._mdToken);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(reads, 1);
+  assert.match(first.src, /^data:image\/png;base64,QUJD$/);
+  assert.equal(App.state.openFile.mdImageCache.size, 1);
+
+  const second = makeImage('a.png');
+  const miss = makeImage('b.png');
+  box.querySelectorAll = (selector) => (selector === 'img[data-md-src]' ? [second, miss] : []);
+  files.loadMarkdownImages(box, files._mdToken);
+  assert.equal(second.attrs['data-md-src'], undefined, 'cache hit paints immediately');
+  assert.equal(second.src, first.src);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(reads, 2, 'cache misses still read');
+  assert.match(miss.src, /^data:image\/png;base64,QUJD$/);
+});
+
+// ---------- Mermaid diagram zoom lightbox ----------
+function mermaidFixture() {
+  const r = filesSandbox();
+  const { files, App, node } = r;
+  const parent = {
+    children: [],
+    insertBefore(child, ref) {
+      const at = ref ? this.children.indexOf(ref) : -1;
+      if (at >= 0) this.children.splice(at, 0, child);
+      else this.children.push(child);
+      child.parentNode = this;
+    },
+  };
+  const svg = {
+    attrs: { viewBox: '0 0 800 400' },
+    parentNode: parent,
+    nextSibling: null,
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    },
+    removeAttribute(name) { delete this.attrs[name]; },
+  };
+  parent.children.push(svg);
+  const view = node('mermaid-view-1');
+  view.hidden = false;
+  view.querySelector = (selector) => (selector === 'svg' ? svg : null);
+  const stage = node('md-mermaid-stage');
+  stage.clientWidth = 800;
+  stage.clientHeight = 600;
+  stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+  const preview = node('markdown-preview');
+  const replaceChildren = stage.replaceChildren.bind(stage);
+  // Moving the SVG out of the preview can shrink its range and clamp
+  // scrollTop in WebView2; mimic that so the capture timing is exercised.
+  stage.replaceChildren = (...items) => {
+    replaceChildren(...items);
+    if (items.length) preview.scrollTop = 0;
+  };
+  node('md-lightbox').hidden = true;
+  node('md-mermaid-dialog').hidden = true;
+  App.state.openFile = { path: '/a.md', markdown: true, mdMode: 'preview' };
+  files._mdToken = 7;
+  return { ...r, view, svg, parent, stage };
+}
+
+test('mermaid viewer markup, styles and script order stay CSP-safe', () => {
+  const html = read('index.html');
+  const css = read('styles.css');
+  const start = html.indexOf('id="md-mermaid-dialog"');
+  const end = html.indexOf('<div id="toasts"', start);
+  assert.ok(start > 0 && end > start, 'the dialog sits before the toast layer');
+  const dialog = html.slice(start, end);
+
+  assert.match(dialog,
+    /id="md-mermaid-dialog" hidden role="dialog" aria-modal="true" aria-labelledby="md-mermaid-title"/);
+  for (const id of ['md-mermaid-title', 'md-mermaid-stage', 'md-mermaid-zoom-out',
+    'md-mermaid-percent', 'md-mermaid-zoom-in', 'md-mermaid-fit', 'md-mermaid-actual',
+    'md-mermaid-reset', 'md-mermaid-close']) {
+    assert.match(dialog, new RegExp(`id="${id}"`), id);
+  }
+  assert.match(dialog, /id="md-mermaid-stage"[^>]*tabindex="0"/);
+  assert.match(dialog, /href="#i-minus"/);
+  assert.match(dialog, /href="#i-plus"/);
+  assert.match(dialog, /href="#i-x"/);
+  assert.match(dialog, /data-i18n-aria="md\.mermaidStage"/);
+  assert.match(dialog, /id="md-mermaid-percent"[^>]*data-i18n-title="md\.mermaidPercentHint"/);
+  assert.doesNotMatch(dialog, /\sstyle\s*=|\son[a-z]+\s*=/i, 'no inline styles or handlers');
+
+  const { sandbox } = filesSandbox({ locale: true });
+  const keys = ['md.mermaidView', 'md.mermaidStage', 'md.mermaidZoom', 'md.mermaidTools',
+    'md.mermaidZoomIn', 'md.mermaidZoomOut', 'md.mermaidFit', 'md.mermaidActual',
+    'md.mermaidReset', 'md.mermaidClose', 'md.mermaidPercentHint'];
+  const zh = {};
+  for (const key of keys) {
+    zh[key] = sandbox.window.t(key);
+    assert.notEqual(zh[key], key, `${key} exists in zh`);
+  }
+  sandbox.window.setLang('en');
+  for (const key of keys) {
+    const en = sandbox.window.t(key);
+    assert.notEqual(en, key, `${key} exists in en`);
+    assert.notEqual(en, zh[key], `${key} differs between locales`);
+  }
+
+  assert.ok(html.indexOf('id="md-lightbox"') < start, 'the diagram layer renders after the image layer');
+  const reading = html.indexOf('src="md-reading.js"');
+  const zoom = html.indexOf('src="mermaid-zoom.js"');
+  const filesScript = html.indexOf('src="files.js"');
+  assert.ok(reading > 0 && zoom > reading && filesScript > zoom,
+    'mermaid-zoom loads after md-reading and before files.js');
+
+  assert.match(cssRule(css, '#md-mermaid-dialog'), /z-index:\s*1010/);
+  assert.match(cssRule(css, '#md-lightbox'), /z-index:\s*1000/,
+    'the diagram dialog paints above the image lightbox');
+  const panel = cssRule(css, '.md-mermaid-panel');
+  assert.match(panel, /width:\s*92vw/);
+  assert.match(panel, /height:\s*86vh/);
+  assert.match(cssRule(css, '.md-mermaid-toolbar'), /flex-wrap:\s*wrap/);
+  assert.match(cssRule(css, '.md-mermaid-percent'), /font-family:\s*var\(--mono\)/);
+  const stage = cssRule(css, '.md-mermaid-stage');
+  assert.match(stage, /overflow:\s*hidden/);
+  assert.match(stage, /cursor:\s*grab/);
+  assert.match(stage, /touch-action:\s*none/);
+  assert.match(cssRule(css, '.md-mermaid-stage.is-grabbing'), /cursor:\s*grabbing/);
+  assert.match(cssRule(css, '.md-mermaid-stage:focus-visible'),
+    /outline:\s*2px solid var\(--accent\)/);
+  const svgRule = cssRule(css, '.md-mermaid-stage svg');
+  assert.match(svgRule, /width:\s*100%/);
+  assert.match(svgRule, /height:\s*100%/);
+  assert.match(svgRule, /max-width:\s*none/);
+  assert.match(cssRule(css, '#markdown-preview .md-mermaid-view.md-mermaid-zoomable'),
+    /cursor:\s*zoom-in/);
+
+  assert.doesNotMatch(read('files.js'), /setAttribute\(\s*['"]style['"]/,
+    'the viewer never writes a style attribute');
+});
+
+test('adoptMermaidSvg keeps scoped ids, rewrites markers and drops active content', () => {
+  const r = filesSandbox();
+  const make = (localName, attrs = {}, children = []) => {
+    const el = {
+      localName,
+      children,
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value: String(value) })),
+      textContent: '',
+      parentNode: null,
+      setAttribute(name, value) {
+        const attr = this.attributes.find((candidate) => candidate.name === name);
+        if (attr) attr.value = String(value);
+        else this.attributes.push({ name, value: String(value) });
+      },
+      getAttribute(name) {
+        const attr = this.attributes.find((candidate) => candidate.name === name);
+        return attr ? attr.value : null;
+      },
+      removeAttribute(name) {
+        this.attributes = this.attributes.filter((candidate) => candidate.name !== name);
+      },
+      remove() {
+        if (this.parentNode) {
+          this.parentNode.children = this.parentNode.children.filter((child) => child !== this);
+        }
+        this.parentNode = null;
+      },
+    };
+    for (const child of children) child.parentNode = el;
+    return el;
+  };
+  const attr = (el, name) => {
+    const found = el.attributes.find((candidate) => candidate.name === name);
+    return found ? found.value : null;
+  };
+  const style = make('style');
+  style.textContent = '#mmd9x0 .node rect{fill:#112233;background:url(https://evil.example/bg.png)} #A text{fill:url(#grad)}';
+  const marker = make('marker', { id: 'arrow' }, [make('path', { d: 'M0 0L10 5' })]);
+  const gradient = make('linearGradient', { id: 'grad' }, [make('stop', { offset: '0' })]);
+  const defs = make('defs', {}, [marker, gradient]);
+  const label = make('text', { id: 'label', fill: 'url(#grad)' });
+  const node = make('g', { id: 'A', class: 'node' }, [
+    make('rect', { fill: 'url(#grad)', style: 'stroke:url(#grad)' }),
+    label,
+  ]);
+  const edge = make('path', { id: 'edge', 'marker-end': 'url(#arrow)', onclick: 'alert(1)' });
+  const use = make('use', { href: '#A' });
+  const link = make('a', { 'xlink:href': '#label' });
+  const image = make('image', {
+    href: 'https://evil.example/x.png',
+    'xlink:href': 'https://evil.example/x.png',
+  });
+  const script = make('script');
+  script.textContent = 'alert(1)';
+  const foreign = make('foreignObject');
+  const root = make('svg', { id: 'mmd9x0' }, [
+    style, defs, node, edge, use, link, image, script, foreign,
+  ]);
+  r.sandbox.DOMParser = class {
+    parseFromString() { return { documentElement: root, querySelector: () => null }; }
+  };
+
+  const out = r.files.adoptMermaidSvg('<svg/>', 'mmd7x0');
+
+  assert.equal(attr(out, 'id'), 'mmd9x0', 'the Mermaid root id stays as the style scope');
+  assert.equal(attr(marker, 'id'), 'mmd7x0--arrow');
+  assert.equal(attr(gradient, 'id'), 'mmd7x0--grad');
+  assert.equal(attr(node, 'id'), 'mmd7x0--A');
+  assert.equal(attr(label, 'id'), 'mmd7x0--label');
+  assert.equal(attr(edge, 'marker-end'), 'url(#mmd7x0--arrow)', 'the arrow keeps pointing at its marker');
+  assert.equal(attr(edge, 'onclick'), null, 'event handlers are removed');
+  assert.equal(attr(use, 'href'), '#mmd7x0--A');
+  assert.equal(attr(link, 'xlink:href'), '#mmd7x0--label');
+  assert.equal(attr(image, 'href'), null, 'external links are removed');
+  assert.equal(attr(image, 'xlink:href'), null);
+  assert.equal(attr(node.children[0], 'fill'), 'url(#mmd7x0--grad)');
+  assert.equal(attr(node.children[0], 'style'), 'stroke:url(#mmd7x0--grad)');
+
+  assert.match(style.textContent, /#mmd9x0 \.node rect/, 'the root selector is untouched');
+  assert.match(style.textContent, /#mmd7x0--A text/);
+  assert.match(style.textContent, /url\(#mmd7x0--grad\)/);
+  assert.doesNotMatch(style.textContent, /evil\.example/, 'external CSS urls are neutralized');
+
+  assert.equal(script.parentNode, null, 'scripts are dropped');
+  assert.equal(foreign.parentNode, null, 'foreignObject is dropped');
+  const all = [];
+  const collect = (el) => {
+    all.push(el);
+    for (const child of el.children) collect(child);
+  };
+  collect(out);
+  assert.equal(all.some((el) => el.localName.toLowerCase() === 'script'), false);
+  assert.equal(all.some((el) => el.localName.toLowerCase() === 'foreignobject'), false);
+  for (const el of all) {
+    for (const candidate of el.attributes) {
+      assert.equal(candidate.name.toLowerCase().startsWith('on'), false, `${candidate.name} is not an event handler`);
+    }
+  }
+  const ids = all.map((el) => attr(el, 'id')).filter(Boolean);
+  assert.equal(new Set(ids).size, ids.length, 'all ids in the adopted tree are unique');
+  assert.ok(ids.includes('mmd9x0') && ids.includes('mmd7x0--arrow') && ids.includes('mmd7x0--grad'));
+
+  // A second diagram reusing the same internal ids gets its own scope.
+  const secondNode = make('g', { id: 'A' });
+  const secondRoot = make('svg', { id: 'mmd8x0' }, [secondNode]);
+  r.sandbox.DOMParser = class {
+    parseFromString() {
+      return { documentElement: secondRoot, querySelector: () => null };
+    }
+  };
+  r.files.adoptMermaidSvg('<svg/>', 'mmd8x0');
+  assert.equal(attr(secondNode, 'id'), 'mmd8x0--A');
+  assert.notEqual(attr(secondNode, 'id'), attr(node, 'id'), 'two diagrams never share a descendant id');
+});
+
+test('mermaid viewer opens, fits, zooms, pans and restores the SVG in place', () => {
+  const r = mermaidFixture();
+  const { files, node, view, svg, parent, stage, sandbox } = r;
+  const percent = node('md-mermaid-percent');
+  const parse = sandbox.AppMermaidZoom.parseViewBox;
+  node('markdown-preview').scrollTop = 120;
+
+  files.openMermaidPreview(view);
+  assert.equal(node('md-mermaid-dialog').hidden, false);
+  assert.equal(stage.children[0], svg, 'the original SVG node is moved, not cloned');
+  assert.equal(svg.attrs.preserveAspectRatio, 'xMidYMid meet');
+  assert.equal(node('md-mermaid-close').focused, true, 'focus lands on the close button');
+  const fit = parse(svg.attrs.viewBox);
+  assert.ok(fit, 'a viewBox was written');
+  assert.equal(Math.round((800 / fit.w) * 100), 100, '800x400 in an 800x600 stage fits to 100%');
+  assert.equal(fit.w / fit.h, 800 / 600, 'the fitted window is stage-shaped');
+  assert.equal(percent.textContent, '100%');
+
+  files.zoomMermaid(1.25, 0.5, 0.5);
+  assert.equal(percent.textContent, '125%');
+  assert.equal(files._mmd.fit, false);
+
+  files.actualMermaidSize();
+  assert.equal(percent.textContent, '100%');
+  const actual = parse(svg.attrs.viewBox);
+  assert.equal(actual.w, 800, '1:1 keeps one viewBox unit per CSS pixel');
+  assert.equal(actual.h, 600);
+
+  files.onMermaidKey({ key: '+', preventDefault() {}, stopPropagation() {} });
+  assert.equal(percent.textContent, '125%');
+  files.onMermaidKey({ key: '0', preventDefault() {}, stopPropagation() {} });
+  assert.equal(percent.textContent, '100%', '0 resets to fit');
+
+  const wheelEvent = {
+    ctrlKey: true, deltaY: -1, clientX: 400, clientY: 300,
+    preventDefault() { wheelEvent.prevented = true; },
+  };
+  files.onMermaidWheel(wheelEvent);
+  assert.equal(wheelEvent.prevented, true);
+  assert.equal(percent.textContent, '110%', 'wheel zoom steps by ~1.1 at the pointer');
+
+  files.zoomMermaid(1.25, 0.5, 0.5);
+  const before = parse(svg.attrs.viewBox).x;
+  files.onMermaidPointerDown({
+    button: 0, pointerId: 3, clientX: 100, clientY: 100, preventDefault() {},
+  });
+  assert.equal(stage.classList.contains('is-grabbing'), true);
+  files.onMermaidPointerMove({ pointerId: 3, clientX: 0, clientY: 100 });
+  assert.ok(parse(svg.attrs.viewBox).x > before, 'dragging moves the visible window');
+  files.onMermaidPointerUp({ pointerId: 3 });
+  assert.equal(stage.classList.contains('is-grabbing'), false);
+
+  files.closeMermaidPreview(true);
+  assert.equal(node('md-mermaid-dialog').hidden, true);
+  assert.equal(stage.children.length, 0);
+  assert.equal(parent.children[0], svg, 'the SVG returns to its original slot');
+  assert.equal(svg.parentNode, parent);
+  assert.equal(svg.attrs.viewBox, '0 0 800 400', 'the authored viewBox is restored verbatim');
+  assert.equal(svg.getAttribute('preserveAspectRatio'), null, 'the injected PAR is removed again');
+  assert.equal(node('markdown-preview').scrollTop, 120, 'the reader keeps their place');
+  assert.equal(view.focused, true, 'focus returns to the diagram');
+  assert.equal(files._mmd, null);
+});
+
+test('mermaid close restores authored attributes so reopen keeps the same fit', () => {
+  const r = mermaidFixture();
+  const { files, node, view, svg, sandbox } = r;
+  svg.attrs.preserveAspectRatio = 'xMinYMin slice';
+  files.openMermaidPreview(view);
+  files.zoomMermaid(2, 0.5, 0.5);
+  files.closeMermaidPreview(false);
+  assert.equal(svg.attrs.viewBox, '0 0 800 400');
+  assert.equal(svg.attrs.preserveAspectRatio, 'xMinYMin slice',
+    'a pre-existing preserveAspectRatio returns byte-for-byte');
+
+  files.openMermaidPreview(view);
+  const again = sandbox.AppMermaidZoom.parseViewBox(svg.attrs.viewBox);
+  assert.equal(Math.round(sandbox.AppMermaidZoom.scaleOf(again, 800) * 100), 100,
+    'reopening starts from the authored base, not the zoomed view');
+  assert.equal(node('md-mermaid-percent').textContent, '100%');
+  files.closeMermaidPreview(false);
+});
+
+test('onViewHidden drops files layers without hiding the preview or moving focus', () => {
+  const r = mermaidFixture();
+  const { files, node, view } = r;
+  const preview = node('markdown-preview');
+  preview.scrollTop = 55;
+  files.openMermaidPreview(view);
+  node('md-findbar').hidden = false;
+  node('md-outline').hidden = false;
+  node('md-lightbox').hidden = false;
+  const trigger = { isConnected: true, focused: false, focus() { this.focused = true; } };
+  files.__mdLbTrigger = trigger;
+
+  files.onViewHidden();
+
+  assert.equal(node('md-mermaid-dialog').hidden, true);
+  assert.equal(node('md-lightbox').hidden, true);
+  assert.equal(node('md-findbar').hidden, true);
+  assert.equal(node('md-outline').hidden, true);
+  assert.equal(preview.hidden, false, 'the preview itself stays visible');
+  assert.equal(node('markdown-host').hidden, false);
+  assert.equal(r.App.state.openFile.mdMode, 'preview', 'reading mode is untouched');
+  assert.equal(preview.scrollTop, 55, 'the restored reading position is kept');
+  assert.equal(view.focused, false, 'closing for a tab switch does not steal focus');
+  assert.equal(trigger.focused, false, 'the image layer does not steal focus either');
+});
+
+test('mermaid key handler ignores a hidden viewer and mini mode', () => {
+  const r = mermaidFixture();
+  const { files, node, view, sandbox } = r;
+  let prevented = 0;
+  const press = (key) => {
+    files.onMermaidKey({
+      key,
+      preventDefault() { prevented += 1; },
+      stopPropagation() {},
+    });
+  };
+  files.openMermaidPreview(view);
+  const dialog = node('md-mermaid-dialog');
+  dialog.hidden = true;
+  press('Escape');
+  press('Tab');
+  assert.equal(prevented, 0, 'a hidden dialog must not swallow keys');
+  assert.ok(files._mmd, 'the viewer state is left alone');
+
+  dialog.hidden = false;
+  const body = sandbox.document.body;
+  sandbox.document.body = { classList: { contains: (name) => name === 'mini' } };
+  press('Escape');
+  press('Tab');
+  assert.equal(prevented, 0, 'mini mode must not swallow page keys');
+  assert.ok(files._mmd);
+
+  sandbox.document.body = body;
+  press('Escape');
+  assert.equal(prevented, 1, 'Escape is handled again once the viewer is real');
+  assert.equal(dialog.hidden, true);
+});
+
+test('mermaid viewer Escape outranks find and stale callbacks close it', () => {
+  const r = mermaidFixture();
+  const { files, App, node, view } = r;
+
+  files.openMermaidPreview(view);
+  node('md-findbar').hidden = false;
+  let stopped = false;
+  files.onReadingHostKeyDown({
+    key: 'Escape', preventDefault() {}, stopPropagation() { stopped = true; },
+  });
+  assert.equal(node('md-mermaid-dialog').hidden, true, 'the diagram closes first');
+  assert.equal(node('md-findbar').hidden, false, 'find stays open underneath');
+  assert.equal(stopped, true, 'the event does not reach the app menu');
+
+  // While open, reading shortcuts are ignored instead of opening tools behind.
+  files.openMermaidPreview(view);
+  node('md-findbar').hidden = true;
+  files.onReadingShortcut({
+    key: 'f', ctrlKey: true, preventDefault() {}, stopPropagation() {},
+  });
+  assert.equal(node('md-findbar').hidden, true, 'Ctrl+F is owned by the viewer');
+  files.onMermaidKey({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  files.onReadingShortcut({
+    key: 'f', ctrlKey: true, preventDefault() {}, stopPropagation() {},
+  });
+  assert.equal(node('md-findbar').hidden, false, 'shortcuts resume after closing');
+
+  // A re-render/open-file switch bumps the token; a late resize must not keep
+  // driving the old SVG.
+  files.openMermaidPreview(view);
+  files._mdToken += 1;
+  files.onMermaidResize();
+  assert.equal(files._mmd, null);
+  assert.equal(node('md-mermaid-dialog').hidden, true);
+
+  App.state.openFile = { path: '/b.md', markdown: true, mdMode: 'preview' };
+  files._mdToken += 1;
+  assert.equal(files.mermaidOwnerCurrent({ token: files._mdToken - 1, file: null }), false);
+  assert.equal(files.mermaidOwnerCurrent({ token: files._mdToken, file: App.state.openFile }), true);
+});
+
+test('mermaid resize fits again from the settled stage and coalesces bursts', () => {
+  const r = mermaidFixture();
+  const { files, node, svg, stage, sandbox } = r;
+  const raf = fakeRafSandbox(sandbox);
+  const originalFit = files.applyMermaidFit;
+  let fits = 0;
+  files.applyMermaidFit = function fitSpy() { fits += 1; return originalFit.call(this); };
+
+  files.openMermaidPreview(r.view);
+  assert.equal(fits, 1, 'opening fits once');
+
+  // The resize event fires while the stage still reports its old box; the
+  // deferred pass must read the settled width, not the stale one.
+  files.onMermaidResize();
+  files.onMermaidResize();
+  files.onMermaidResize();
+  assert.equal(raf.count(), 1, 'a burst coalesces into one pending frame chain');
+  stage.clientWidth = 1200;
+  stage.clientHeight = 600;
+  raf.flush();
+  assert.equal(raf.count(), 1, 'the second frame is still waiting for layout');
+  raf.flush();
+
+  assert.equal(fits, 2, 'the whole burst produces exactly one new fit');
+  const view = sandbox.AppMermaidZoom.parseViewBox(svg.attrs.viewBox);
+  assert.equal(Math.round((1200 / view.w) * 100), 150, 'the fit follows the 1200px stage');
+  assert.equal(view.w / view.h, 2, 'the fitted window is shaped like the new stage');
+  assert.equal(node('md-mermaid-percent').textContent, '150%');
+  files.closeMermaidPreview(false);
+});
+
+test('mermaid resize while zoomed keeps the viewBox and only refreshes the percent', () => {
+  const r = mermaidFixture();
+  const { files, node, svg, stage, sandbox } = r;
+  const raf = fakeRafSandbox(sandbox);
+  files.openMermaidPreview(r.view);
+  files.actualMermaidSize();
+  const before = svg.attrs.viewBox;
+  assert.equal(node('md-mermaid-percent').textContent, '100%');
+
+  files.onMermaidResize();
+  stage.clientWidth = 600;
+  stage.clientHeight = 600;
+  raf.flush();
+  raf.flush();
+
+  assert.equal(svg.attrs.viewBox, before, 'the zoomed window is not rewritten');
+  assert.equal(files._mmd.fit, false);
+  assert.equal(node('md-mermaid-percent').textContent, '75%', '600 / 800 viewBox units');
+  files.closeMermaidPreview(false);
+});
+
+test('mermaid pending resize work is cancelled on close and never writes for a stale owner', () => {
+  const r = mermaidFixture();
+  const { files, node, svg, stage, sandbox } = r;
+  const raf = fakeRafSandbox(sandbox);
+  const originalFit = files.applyMermaidFit;
+  let fits = 0;
+  files.applyMermaidFit = function fitSpy() { fits += 1; return originalFit.call(this); };
+
+  files.openMermaidPreview(r.view);
+  assert.equal(fits, 1);
+  stage.clientWidth = 1200;
+  files.onMermaidResize();
+  assert.equal(raf.count(), 1);
+  files.closeMermaidPreview(false);
+  assert.equal(raf.count(), 0, 'closing cancels the queued frame chain');
+  raf.flush();
+  assert.equal(files._mmd, null);
+  assert.equal(fits, 1, 'the cancelled pass never fits');
+  assert.equal(svg.attrs.viewBox, '0 0 800 400');
+  assert.equal(node('md-mermaid-percent').textContent, '100%');
+
+  files.openMermaidPreview(r.view);
+  assert.equal(fits, 2);
+  files.onMermaidResize();
+  files._mdToken += 1;
+  raf.flush();
+  assert.equal(fits, 2, 'a stale owner never reaches the fit');
+  raf.flush();
+  assert.equal(files._mmd, null, 'the stale viewer closes instead of writing');
+  assert.equal(node('md-mermaid-dialog').hidden, true);
+});
+
+test('mermaid and image viewers are mutually exclusive', () => {
+  const r = mermaidFixture();
+  const { files, node, view } = r;
+  node('md-lightbox').hidden = true;
+
+  files.openMermaidPreview(view);
+  assert.equal(node('md-mermaid-dialog').hidden, false);
+  const img = {
+    alt: '',
+    isConnected: true,
+    focus() {},
+    getAttribute: (name) => (name === 'src' ? 'data:image/png;base64,AA' : null),
+  };
+  files.openImagePreview(img);
+  assert.equal(node('md-mermaid-dialog').hidden, true, 'the picture closes the diagram');
+  assert.equal(node('md-lightbox').hidden, false);
+
+  files.openMermaidPreview(view);
+  assert.equal(node('md-lightbox').hidden, true, 'the diagram closes the picture');
+  assert.equal(node('md-mermaid-dialog').hidden, false);
+});
+
+test('failed diagrams expose no zoom entry', () => {
+  const { files, node } = filesSandbox();
+  const view = node('failed-mermaid');
+  files.markMermaidEntry(view);
+  assert.equal(view.attrs.tabindex, '0');
+  assert.equal(view.attrs.role, 'button');
+  assert.equal(view.classList.contains('md-mermaid-zoomable'), true);
+
+  const pre = node('failed-pre');
+  const err = node('failed-err');
+  const block = {
+    querySelector(selector) {
+      if (selector === '.md-mermaid-view') return view;
+      if (selector === 'pre') return pre;
+      if (selector === '.md-mermaid-error') return err;
+      return null;
+    },
+  };
+  files.showMermaidError(block);
+  assert.equal(view.hidden, true);
+  assert.equal(view.classList.contains('md-mermaid-zoomable'), false);
+  assert.equal(view.getAttribute('tabindex'), null);
+  assert.equal(view.getAttribute('role'), null);
+  assert.equal(err.hidden, false);
+  assert.equal(pre.hidden, false);
+});
+
+test('app drops files layers on tab/mini changes and skips shortcuts behind a zoom layer', async () => {
+  const r = createRenderer();
+  const hidden = [];
+  const shown = [];
+  r.App.files.onViewHidden = () => hidden.push('hidden');
+  r.App.files.onViewShown = () => shown.push('shown');
+
+  r.node('view-files').hidden = false;
+  r.App.switchTab('terminal');
+  assert.deepEqual(hidden, ['hidden'], 'leaving Files closes its layers');
+  assert.equal(r.node('view-files').hidden, true);
+  r.App.switchTab('ports');
+  assert.deepEqual(hidden, ['hidden'], 'switching between other tabs does not repeat it');
+  assert.deepEqual(shown, [], 'other tabs never wake the Files page');
+
+  r.App.switchTab('files');
+  assert.deepEqual(shown, ['shown'], 'entering Files asks it to repaint missed work');
+  r.App.switchTab('agents');
+  assert.deepEqual(hidden, ['hidden', 'hidden']);
+  assert.deepEqual(shown, ['shown']);
+
+  r.api.window.setMini = async () => ({ mini: true });
+  r.App.mini.enter = () => {};
+  await r.App.setMini(true);
+  assert.deepEqual(hidden, ['hidden', 'hidden', 'hidden'], 'mini mode closes them too');
+  assert.deepEqual(shown, ['shown'], 'entering mini is not a Files return');
+  r.api.window.setMini = async () => ({ mini: false });
+  await r.App.setMini(false);
+  assert.deepEqual(shown, ['shown', 'shown'], 'leaving mini counts as returning to the page');
+
+  const actions = [];
+  r.App.connections.openForm = () => actions.push('new');
+  r.App.files.followTerminal = false;
+  r.App.files.setFollowTerminal = (value) => {
+    actions.push(value ? 'follow-on' : 'follow-off');
+    r.App.files.followTerminal = value;
+  };
+  r.App.setMini = async (value) => { actions.push(value ? 'mini-on' : 'mini-off'); r.App.ui.mini = value; };
+  const fire = (key, extra = {}) => {
+    const event = {
+      key, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false,
+      target: null, prevented: false,
+      preventDefault() { this.prevented = true; },
+      ...extra,
+    };
+    for (const handler of r.document.listeners.keydown || []) handler(event);
+    return event;
+  };
+
+  const image = r.node('md-lightbox');
+  const diagram = r.node('md-mermaid-dialog');
+  image.hidden = true;
+  diagram.hidden = true;
+  assert.equal(fire('n', { ctrlKey: true }).prevented, true);
+  fire('m', { ctrlKey: true });
+  fire('F', { ctrlKey: true, shiftKey: true });
+  assert.deepEqual(actions, ['new', 'mini-on', 'follow-on'], 'closed layers leave shortcuts alone');
+
+  actions.length = 0;
+  image.hidden = false;
+  let event = fire('n', { ctrlKey: true });
+  assert.equal(event.prevented, false);
+  fire('m', { ctrlKey: true });
+  fire('F', { ctrlKey: true, shiftKey: true });
+  assert.deepEqual(actions, [], 'the image lightbox owns the shortcuts');
+  assert.equal(fire('F1').prevented, false, 'unrelated keys still pass through');
+
+  image.hidden = true;
+  diagram.hidden = false;
+  fire('n', { ctrlKey: true });
+  fire('m', { ctrlKey: true });
+  fire('F', { ctrlKey: true, shiftKey: true });
+  assert.deepEqual(actions, [], 'the diagram viewer owns the shortcuts');
+
+  diagram.hidden = true;
+  event = fire('n', { ctrlKey: true });
+  assert.deepEqual(actions, ['new']);
+  assert.equal(event.prevented, true, 'shortcuts resume when both layers are hidden');
+});
+// ---------- Read-only in-app PDF preview ----------
+const PDF_LIMIT = 20 * 1024 * 1024;
+
+function pdfFixture({
+  pages = 3, fail = null, password = false, pageWidth = 600, pageHeight = 800,
+} = {}) {
+  const calls = {
+    options: null, renders: [], getPages: [], cancels: 0, taskDestroys: 0, docDestroys: 0,
+  };
+  const module = {
+    GlobalWorkerOptions: {},
+    getDocument(options) {
+      calls.options = options;
+      const task = {
+        onPassword: null,
+        destroy() { calls.taskDestroys += 1; return Promise.resolve(); },
+      };
+      task.promise = Promise.resolve().then(() => {
+        if (password) {
+          if (typeof task.onPassword === 'function') task.onPassword(() => {}, 1);
+          const error = new Error('password required');
+          error.name = 'PasswordException';
+          throw error;
+        }
+        if (fail) throw fail;
+        return {
+          numPages: pages,
+          destroy() { calls.docDestroys += 1; return Promise.resolve(); },
+          getPage(page) {
+            calls.getPages.push(page);
+            return Promise.resolve({
+              getViewport({ scale }) {
+                return { width: pageWidth * scale, height: pageHeight * scale };
+              },
+              render({ canvasContext, viewport, transform }) {
+                calls.renders.push({ page, viewport, transform, canvasContext });
+                return { cancel() { calls.cancels += 1; }, promise: Promise.resolve() };
+              },
+            });
+          },
+        };
+      });
+      return task;
+    },
+  };
+  return { module, calls };
+}
+
+function preparePdfCanvas(node) {
+  const canvas = node('pdf-canvas');
+  canvas.style = {};
+  canvas.getContext = () => ({});
+  node('pdf-stage').clientWidth = 624;
+  return canvas;
+}
+
+test('pdf preview markup, styles, script order, locale symmetry and CSP are wired', () => {
+  const html = read('index.html');
+  const css = read('styles.css');
+  const start = html.indexOf('<div id="pdf-view"');
+  const end = html.indexOf('<div id="editor-empty"');
+  assert.ok(start > 0, 'the panel exists after #structured-view');
+  assert.ok(end > start, 'the panel sits before #editor-empty');
+  const panel = html.slice(start, end);
+  assert.match(panel, /<div id="pdf-view" class="pdf-view" hidden>/);
+  for (const id of ['pdf-info', 'pdf-prev', 'pdf-page', 'pdf-next', 'pdf-zoom-out',
+    'pdf-zoom', 'pdf-zoom-in', 'pdf-fit', 'pdf-actual', 'pdf-download',
+    'pdf-state', 'pdf-stage', 'pdf-canvas']) {
+    assert.ok(panel.includes(`id="${id}"`), `${id} is present`);
+  }
+  assert.match(panel, /id="pdf-state" class="pdf-state" role="status" hidden/);
+  assert.match(panel, /<canvas id="pdf-canvas" role="img"/);
+  assert.match(panel, /class="pdf-toolbar" role="toolbar"/);
+  for (const [id, key] of [['pdf-prev', 'pdf.prev'], ['pdf-next', 'pdf.next'],
+    ['pdf-zoom-out', 'pdf.zoomOut'], ['pdf-zoom-in', 'pdf.zoomIn']]) {
+    assert.match(panel, new RegExp(`id="${id}"[^>]*data-i18n-aria="${key}"`));
+    assert.match(panel, new RegExp(`id="${id}"[^>]*type="button"`));
+  }
+  assert.doesNotMatch(panel, /\sstyle=/, 'no inline styles');
+  assert.doesNotMatch(panel, /\son(?:click|load|error)=/, 'no inline handlers');
+
+  const pdfScript = html.indexOf('src="pdf-reading.js"');
+  assert.ok(html.indexOf('src="file-views.js"') < pdfScript, 'pdf-reading loads after file-views');
+  assert.ok(pdfScript < html.indexOf('src="files.js"'), 'pdf-reading loads before files');
+
+  assert.match(cssRule(css, '.pdf-view'), /flex:\s*1[^}]*min-height:\s*0/);
+  assert.match(cssRule(css, '.pdf-toolbar'), /flex-wrap:\s*wrap/);
+  assert.match(cssRule(css, '.pdf-toolbar .ghost.small'), /white-space:\s*nowrap/);
+  const pdfStage = cssRule(css, '.pdf-stage');
+  assert.match(pdfStage, /overflow:\s*auto/);
+  // `center` on a flex scroll container loses the negative start side in
+  // Chromium; safe centring keeps a page wider than the pane reachable.
+  assert.match(pdfStage, /justify-content:\s*flex-start/,
+    'older engines fall back to left alignment');
+  assert.match(pdfStage, /justify-content:\s*safe center/,
+    'newer engines centre only while the page fits');
+  assert.ok(pdfStage.indexOf('justify-content: flex-start')
+    < pdfStage.indexOf('justify-content: safe center'),
+    'the plain fallback must come before safe center');
+  assert.doesNotMatch(pdfStage, /margin:\s*auto/,
+    'margin:auto reintroduces the unreachable negative start side');
+  assert.match(cssRule(css, '.pdf-stage:focus-visible'), /outline:\s*2px solid var\(--accent\)/);
+  assert.match(cssRule(css, '.pdf-toolbar .icon-btn:disabled'), /opacity/);
+
+  const conf = JSON.parse(fs.readFileSync(path.join(SRC, '..', 'src-tauri', 'tauri.conf.json'), 'utf8'));
+  assert.equal(conf.app.security.csp,
+    "default-src 'self'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+    'the PDF preview needs no new CSP token');
+
+  const { sandbox } = filesSandbox({ locale: true });
+  const zh = {
+    'pdf.loading': '正在加载 PDF…', 'pdf.prev': '上一页', 'pdf.next': '下一页',
+    'pdf.fit': '适应宽度', 'pdf.actual': '100%', 'pdf.zoomIn': '放大', 'pdf.zoomOut': '缩小',
+    'pdf.download': '下载', 'pdf.canvas': 'PDF 页面',
+  };
+  for (const [key, text] of Object.entries(zh)) assert.equal(sandbox.window.t(key), text);
+  assert.equal(sandbox.window.t('pdf.page', { page: 2, total: 7 }), '第 2 / 7 页');
+  assert.equal(sandbox.window.t('pdf.tooLarge', { name: 'a.pdf', size: '1 B', limit: '2 B' }),
+    'PDF 过大，无法预览：a.pdf（1 B，上限 2 B）');
+  sandbox.window.setLang('en');
+  const en = {
+    'pdf.loading': 'Loading PDF…', 'pdf.prev': 'Previous page', 'pdf.next': 'Next page',
+    'pdf.fit': 'Fit width', 'pdf.actual': '100%', 'pdf.zoomIn': 'Zoom in', 'pdf.zoomOut': 'Zoom out',
+    'pdf.download': 'Download', 'pdf.canvas': 'PDF page',
+  };
+  for (const [key, text] of Object.entries(en)) assert.equal(sandbox.window.t(key), text);
+  assert.equal(sandbox.window.t('pdf.page', { page: 2, total: 7 }), 'Page 2 of 7');
+  assert.match(sandbox.window.t('pdf.password', { name: 'a.pdf' }), /password-protected/);
+});
+
+test('a pdf opens a canvas preview with one bounded read and no text controls', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox();
+  const reads = [];
+  api.fs.read = async (id, path, options) => {
+    reads.push([id, path, options]);
+    return { content: 'JVBERi0xLjc=', size: 9, totalSize: 9, bytes: 9, mtime: 5, mode: 0 };
+  };
+  const fixture = pdfFixture();
+  files.pdfImport = async () => fixture.module;
+  const canvas = preparePdfCanvas(node);
+  sandbox.window.devicePixelRatio = 2;
+
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+
+  assert.equal(reads.length, 1);
+  assert.deepEqual(plain(reads[0][2]), { encoding: 'base64', maxBytes: PDF_LIMIT });
+  assert.equal(Object.prototype.hasOwnProperty.call(reads[0][2], 'truncate'), false);
+  assert.match(fixture.calls.options.cMapUrl, /vendor\/pdfjs\/cmaps\/$/);
+  assert.match(fixture.calls.options.standardFontDataUrl, /vendor\/pdfjs\/standard_fonts\/$/);
+  assert.match(fixture.calls.options.wasmUrl, /vendor\/pdfjs\/wasm\/$/);
+  assert.equal(fixture.calls.options.useWasm, false);
+  assert.equal(fixture.calls.options.useWorkerFetch, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(fixture.calls.options, 'isEvalSupported'), false,
+    'v6 removed isEvalSupported');
+
+  const f = App.state.openFile;
+  assert.equal(f.isPdf, true);
+  assert.equal(f.viewMode, 'pdf');
+  assert.equal(f.readOnly, true);
+  assert.equal(f.totalPages, 3);
+  assert.equal(f.page, 1);
+  assert.equal(node('pdf-view').hidden, false);
+  assert.equal(node('pdf-stage').hidden, false);
+  assert.equal(node('pdf-state').hidden, true);
+  assert.equal(node('pdf-page').textContent, 'pdf.page {"page":1,"total":3}');
+  assert.equal(node('editor-wrap').hidden, true);
+  assert.equal(node('editor-empty').hidden, true);
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('editor-encoding').hidden, true);
+  assert.equal(node('btn-md-mode').hidden, true);
+  assert.equal(node('btn-file-view').hidden, true);
+  assert.equal(node('pdf-prev').disabled, true);
+  assert.equal(node('pdf-next').disabled, false);
+  assert.equal(canvas.width, 1200, 'DPR is capped at 2 for the backing store');
+  assert.equal(canvas.height, 1600);
+  assert.equal(canvas.style.width, '600px', 'CSS size stays at one CSS pixel per point');
+  assert.equal(fixture.calls.renders[0].transform[0], 2);
+  assert.match(canvas.attrs['aria-label'], /doc\.pdf/);
+});
+
+test('oversize pdfs never read bytes and stay downloadable', async () => {
+  const { files, api, node } = filesSandbox();
+  const reads = [];
+  api.fs.read = async (...args) => { reads.push(args); return { content: '' }; };
+  const downloads = [];
+  files.download = (payload) => downloads.push(payload);
+
+  await files.openFile({ path: '/home/huge.pdf', name: 'huge.pdf', type: 'file', size: PDF_LIMIT + 1 });
+
+  assert.deepEqual(reads, [], 'the cap is enforced before any SFTP read');
+  assert.equal(node('pdf-view').hidden, false);
+  assert.equal(node('pdf-stage').hidden, true);
+  assert.equal(node('pdf-state').hidden, false);
+  const state = node('pdf-state').textContent;
+  assert.match(state, /pdf\.tooLarge/);
+  assert.match(state, /huge\.pdf/);
+  assert.match(state, new RegExp(`${PDF_LIMIT} B`));
+  assert.match(state, /pdf\.downloadHint/);
+  assert.equal(node('pdf-prev').disabled, true);
+  assert.equal(node('pdf-next').disabled, true);
+  node('pdf-download').onclick();
+  assert.deepEqual(plain(downloads), [{
+    __target: 'conn-a', path: '/home/huge.pdf', name: 'huge.pdf', type: 'file',
+  }]);
+});
+
+test('pdf read failures and ETOOLARGE map to stable error states', async () => {
+  const first = filesSandbox();
+  first.api.fs.read = async () => {
+    const error = new Error('sftp read failed');
+    error.code = 'EIO';
+    throw error;
+  };
+  await first.files.openFile({ path: '/home/lost.pdf', name: 'lost.pdf', type: 'file', size: 10 });
+  assert.equal(first.App.state.openFile.pdfError, 'read');
+  assert.match(first.node('pdf-state').textContent, /pdf\.readFailed/);
+  assert.match(first.node('pdf-state').textContent, /sftp read failed/);
+  assert.equal(first.node('pdf-stage').hidden, true);
+
+  const second = filesSandbox();
+  second.api.fs.read = async () => {
+    const error = new Error('too large');
+    error.code = 'ETOOLARGE';
+    throw error;
+  };
+  await second.files.openFile({ path: '/home/big.pdf', name: 'big.pdf', type: 'file', size: 10 });
+  assert.equal(second.App.state.openFile.pdfError, 'tooLarge');
+  assert.match(second.node('pdf-state').textContent, /pdf\.tooLarge/);
+});
+
+test('password-protected and corrupt pdfs show an error instead of hanging', async () => {
+  const locked = filesSandbox();
+  locked.api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  const passwordFixture = pdfFixture({ password: true });
+  locked.files.pdfImport = async () => passwordFixture.module;
+  preparePdfCanvas(locked.node);
+  await locked.files.openFile({ path: '/home/locked.pdf', name: 'locked.pdf', type: 'file', size: 9 });
+  assert.equal(locked.App.state.openFile.pdfError, 'password');
+  assert.match(locked.node('pdf-state').textContent, /pdf\.password/);
+  assert.equal(locked.node('pdf-state').hidden, false);
+  assert.equal(locked.node('pdf-stage').hidden, true);
+
+  const broken = filesSandbox();
+  broken.api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  const brokenFixture = pdfFixture({ fail: new Error('Invalid PDF structure') });
+  broken.files.pdfImport = async () => brokenFixture.module;
+  preparePdfCanvas(broken.node);
+  await broken.files.openFile({ path: '/home/broken.pdf', name: 'broken.pdf', type: 'file', size: 9 });
+  assert.equal(broken.App.state.openFile.pdfError, 'invalid');
+  assert.match(broken.node('pdf-state').textContent, /pdf\.invalid/);
+
+  const empty = filesSandbox();
+  empty.api.fs.read = async () => ({ content: '', size: 0, totalSize: 0 });
+  await empty.files.openFile({ path: '/home/empty.pdf', name: 'empty.pdf', type: 'file', size: 0 });
+  assert.equal(empty.App.state.openFile.pdfError, 'invalid');
+});
+
+test('pdf error states release the previous canvas backing store', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox();
+  const fixture = pdfFixture();
+  const canvas = preparePdfCanvas(node);
+  const readOk = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+
+  const openGood = async (name = 'doc.pdf') => {
+    files.pdfImport = async () => fixture.module;
+    files._pdfModulePromise = null;
+    api.fs.read = readOk;
+    await files.openFile({ path: `/home/${name}`, name, type: 'file', size: 9 });
+    assert.equal(App.state.openFile.pdfError, null, 'the good render has no error');
+    assert.equal(canvas.width, 600, 'a normal render keeps its backing store');
+    assert.equal(canvas.height, 800);
+    assert.equal(canvas.style.width, '600px', 'a normal render keeps its CSS size');
+    assert.equal(canvas.style.height, '800px');
+  };
+  const expectCleared = (label, code) => {
+    assert.equal(canvas.width, 0, `${label}: backing-store width is released`);
+    assert.equal(canvas.height, 0, `${label}: backing-store height is released`);
+    assert.equal(canvas.style.width, '', `${label}: CSS width is cleared`);
+    assert.equal(canvas.style.height, '', `${label}: CSS height is cleared`);
+    assert.equal(node('pdf-stage').hidden, true, `${label}: the stage is hidden`);
+    assert.equal(node('pdf-state').hidden, false, `${label}: the error stays visible`);
+    assert.match(node('pdf-state').textContent, new RegExp(`pdf\\.${code}`));
+    assert.equal(node('pdf-download').hidden, false, `${label}: download stays offered`);
+  };
+
+  await openGood();
+  await files.openFile({ path: '/home/huge.pdf', name: 'huge.pdf', type: 'file', size: PDF_LIMIT + 1 });
+  assert.equal(App.state.openFile.pdfError, 'tooLarge');
+  expectCleared('tooLarge', 'tooLarge');
+
+  await openGood();
+  api.fs.read = async () => {
+    const error = new Error('read boom');
+    error.code = 'EIO';
+    throw error;
+  };
+  await files.openFile({ path: '/home/lost.pdf', name: 'lost.pdf', type: 'file', size: 10 });
+  assert.equal(App.state.openFile.pdfError, 'read');
+  expectCleared('read', 'readFailed');
+
+  await openGood();
+  api.fs.read = async () => ({ content: '', size: 0, totalSize: 0 });
+  await files.openFile({ path: '/home/empty.pdf', name: 'empty.pdf', type: 'file', size: 0 });
+  assert.equal(App.state.openFile.pdfError, 'invalid');
+  expectCleared('invalid', 'invalid');
+
+  await openGood();
+  const passwordFixture = pdfFixture({ password: true });
+  files.pdfImport = async () => passwordFixture.module;
+  files._pdfModulePromise = null;
+  api.fs.read = readOk;
+  await files.openFile({ path: '/home/locked.pdf', name: 'locked.pdf', type: 'file', size: 9 });
+  assert.equal(App.state.openFile.pdfError, 'password');
+  expectCleared('password', 'password');
+
+  await openGood();
+  files.pdfImport = async () => ({
+    GlobalWorkerOptions: {},
+    getDocument() {
+      return {
+        onPassword: null,
+        destroy() {},
+        promise: Promise.resolve({
+          numPages: 1,
+          destroy() {},
+          getPage() { return Promise.reject(new Error('render boom')); },
+        }),
+      };
+    },
+  });
+  files._pdfModulePromise = null;
+  await files.openFile({ path: '/home/bad.pdf', name: 'bad.pdf', type: 'file', size: 9 });
+  assert.equal(App.state.openFile.pdfError, 'render');
+  expectCleared('render', 'renderFailed');
+  files.closeEditor();
+});
+
+test('page navigation and zoom stay inside their boundaries', async () => {
+  const { files, App, api, node } = filesSandbox();
+  api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  const fixture = pdfFixture();
+  files.pdfImport = async () => fixture.module;
+  preparePdfCanvas(node);
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+
+  files.gotoPdfPage(-1);
+  assert.equal(App.state.openFile.page, 1, 'the first page cannot go back');
+  files.gotoPdfPage(1);
+  assert.equal(App.state.openFile.page, 2);
+  files.gotoPdfPage(1);
+  assert.equal(App.state.openFile.page, 3);
+  files.gotoPdfPage(1);
+  assert.equal(App.state.openFile.page, 3, 'the last page cannot go forward');
+  assert.equal(node('pdf-next').disabled, true);
+  assert.deepEqual(fixture.calls.getPages, [1, 2, 3]);
+
+  const fitScale = App.state.openFile.scale;
+  assert.equal(fitScale, 1, 'stage 624 minus padding fits a 600pt page at 100%');
+  files.zoomPdf(1.25);
+  assert.equal(App.state.openFile.scale, 1.25);
+  assert.equal(node('pdf-zoom').textContent, '125%');
+  for (let i = 0; i < 20; i += 1) files.zoomPdf(0.8);
+  assert.equal(App.state.openFile.scale, 0.25, 'zoom-out stops at 25%');
+  for (let i = 0; i < 40; i += 1) files.zoomPdf(1.25);
+  assert.equal(App.state.openFile.scale, 4, 'zoom-in stops at 400%');
+  files.actualPdfSize();
+  assert.equal(App.state.openFile.scale, 1);
+  files.fitPdfWidth();
+  assert.equal(App.state.openFile.scale, 1);
+  assert.equal(App.state.openFile.pdfFitWidth, true);
+});
+
+test('closing or switching files destroys the pdf document and clears the canvas', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox();
+  api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  const fixture = pdfFixture();
+  files.pdfImport = async () => fixture.module;
+  sandbox.window.devicePixelRatio = 2;
+  const canvas = preparePdfCanvas(node);
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+  assert.equal(canvas.width, 1200);
+
+  files.closeEditor();
+  assert.equal(App.state.openFile, null);
+  assert.equal(node('pdf-view').hidden, true);
+  assert.equal(canvas.width, 0);
+  assert.equal(canvas.style.width, '');
+  assert.ok(fixture.calls.taskDestroys >= 1, 'the loading task is destroyed');
+
+  api.fs.read = async () => ({ content: b64('hello\n'), size: 6, totalSize: 6, bytes: 6, truncated: false });
+  await files.openFile({ path: '/home/note.txt', name: 'note.txt', type: 'file', size: 6 });
+  assert.equal(node('pdf-view').hidden, true);
+  assert.equal(node('editor-wrap').hidden, false);
+  assert.equal(App.state.openFile.isPdf, undefined);
+});
+
+test('a stale pdf read never paints over a newer document', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let resolveRead;
+  api.fs.read = () => new Promise((resolve) => { resolveRead = resolve; });
+  const fixture = pdfFixture();
+  files.pdfImport = async () => fixture.module;
+  preparePdfCanvas(node);
+
+  const pending = files.openFile({ path: '/home/slow.pdf', name: 'slow.pdf', type: 'file', size: 9 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  api.fs.read = async () => ({ content: b64('fresh\n'), size: 6, totalSize: 6, bytes: 6, truncated: false });
+  await files.openFile({ path: '/home/fresh.txt', name: 'fresh.txt', type: 'file', size: 6 });
+  resolveRead({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  await pending;
+
+  assert.equal(App.state.openFile.path, '/home/fresh.txt', 'the stale PDF read is dropped');
+  assert.equal(node('pdf-view').hidden, true);
+  assert.equal(node('pdf-stage').hidden, true);
+  assert.equal(fixture.calls.getPages.length, 0, 'no pdf.js work survives the switch');
+});
+
+test('a pdf opened while files is hidden defers painting and repaints on show', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox();
+  api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  const fixture = pdfFixture({ pageWidth: 1000, pageHeight: 1200 });
+  files.pdfImport = async () => fixture.module;
+  const canvas = preparePdfCanvas(node);
+  node('pdf-stage').clientWidth = 0;
+  const raf = fakeRafSandbox(sandbox);
+
+  await files.openFile({ path: '/home/wide.pdf', name: 'wide.pdf', type: 'file', size: 9 });
+
+  const f = App.state.openFile;
+  assert.equal(f.totalPages, 3);
+  assert.equal(node('pdf-state').hidden, true, 'a hidden stage is not an error');
+  assert.equal(f.scale, 1, 'the 25% fit floor is never written for a 0-width stage');
+  assert.equal(fixture.calls.getPages.length, 0, 'no page is even fetched while hidden');
+  assert.ok(!(canvas.width > 0), 'the blank backing store stays released');
+  assert.equal(files._pdf.paintInterrupted, true);
+
+  node('pdf-stage').clientWidth = 624;
+  files.onViewShown();
+  assert.equal(raf.count(), 1, 'show schedules exactly one paint frame');
+  raf.flush();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(fixture.calls.getPages[0], 1);
+  assert.equal(f.scale, 0.6, 'fit is recomputed from the settled stage width');
+  assert.equal(canvas.width, 600);
+  assert.equal(canvas.style.width, '600px');
+  assert.equal(files._pdf.paintInterrupted, false, 'a completed paint clears the flag');
+});
+
+test('hiding files mid-paint repaints the same page when it returns', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox();
+  api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  const fixture = pdfFixture();
+  files.pdfImport = async () => fixture.module;
+  preparePdfCanvas(node);
+  const raf = fakeRafSandbox(sandbox);
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+  files.gotoPdfPage(1);
+  files.zoomPdf(1.25);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(App.state.openFile.page, 2);
+  assert.equal(App.state.openFile.scale, 1.25);
+  const renders = fixture.calls.renders.length;
+
+  let cancelled = 0;
+  files._pdf.renderTask = { cancel() { cancelled += 1; } };
+  files.onViewHidden();
+  assert.equal(cancelled, 1, 'the in-flight paint is cancelled');
+  assert.equal(files._pdf.paintInterrupted, true, 'a cancelled paint leaves a hole');
+
+  files.onViewShown();
+  raf.flush();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(App.state.openFile.page, 2, 'the reader page is kept');
+  assert.equal(App.state.openFile.scale, 1.25, 'a manual zoom keeps its scale');
+  assert.equal(fixture.calls.renders.length, renders + 1, 'the interrupted page repaints');
+  assert.equal(fixture.calls.renders.at(-1).viewport.width, 750);
+  assert.equal(files._pdf.paintInterrupted, false);
+});
+
+test('returning to files keeps a manual zoom and refreshes fit width', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox();
+  api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  const fixture = pdfFixture();
+  files.pdfImport = async () => fixture.module;
+  const canvas = preparePdfCanvas(node);
+  const raf = fakeRafSandbox(sandbox);
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+
+  files.zoomPdf(1.25);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const f = App.state.openFile;
+  assert.equal(f.scale, 1.25);
+  assert.equal(f.pdfFitWidth, false);
+  const manualRenders = fixture.calls.renders.length;
+  node('pdf-stage').clientWidth = 300;
+  files.onViewShown();
+  assert.equal(raf.count(), 0, 'a manual zoom is not redrawn just because the tab returned');
+  assert.equal(f.scale, 1.25);
+  assert.equal(canvas.style.width, '750px');
+
+  files.fitPdfWidth();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(f.scale, 0.46, 'fit uses the narrow stage it was switched on under');
+  assert.equal(fixture.calls.renders.length, manualRenders + 1);
+
+  node('pdf-stage').clientWidth = 624;
+  files.onViewShown();
+  raf.flush();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(f.scale, 1, 'fit is recomputed against the restored width');
+  assert.equal(canvas.style.width, '600px');
+  assert.equal(fixture.calls.renders.length, manualRenders + 2);
+});
+
+test('closing or switching files cancels a pending pdf repaint', async () => {
+  const { files, App, api, node, sandbox } = filesSandbox();
+  api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  const fixture = pdfFixture();
+  files.pdfImport = async () => fixture.module;
+  const canvas = preparePdfCanvas(node);
+  const raf = fakeRafSandbox(sandbox);
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+  const renders = fixture.calls.renders.length;
+
+  files.onViewShown();
+  assert.equal(raf.count(), 1);
+  files.closeEditor();
+  raf.flush();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(App.state.openFile, null);
+  assert.equal(fixture.calls.renders.length, renders, 'a closed document never repaints');
+  assert.equal(canvas.width, 0);
+
+  api.fs.read = async () => ({ content: b64('hello\n'), size: 6, totalSize: 6, bytes: 6, truncated: false });
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+  files.onViewShown();
+  assert.equal(raf.count(), 1);
+  await files.openFile({ path: '/home/note.txt', name: 'note.txt', type: 'file', size: 6 });
+  raf.flush();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(App.state.openFile.path, '/home/note.txt');
+  assert.equal(node('pdf-view').hidden, true, 'the stale frame never reopens the panel');
+});
+
+test('reopening the same pdf keeps page and zoom without a second read and retries errors', async () => {
+  const { files, App, api, node } = filesSandbox();
+  let reads = 0;
+  api.fs.read = async () => {
+    reads += 1;
+    return { content: 'JVBERi0xLjc=', size: 9, totalSize: 9 };
+  };
+  const fixture = pdfFixture();
+  files.pdfImport = async () => fixture.module;
+  preparePdfCanvas(node);
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+  files.gotoPdfPage(1);
+  files.zoomPdf(1.25);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const first = App.state.openFile;
+  assert.equal(first.page, 2);
+  assert.equal(first.scale, 1.25);
+  const renders = fixture.calls.renders.length;
+
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+  assert.equal(reads, 1, 'a loaded pdf is not read twice');
+  assert.equal(App.state.openFile, first, 'the document object and its state survive');
+  assert.equal(first.page, 2);
+  assert.equal(first.scale, 1.25);
+  assert.equal(fixture.calls.renders.length, renders, 'no repaint either');
+
+  // An error state stays retryable: the same row must re-read and reload.
+  api.fs.read = async () => {
+    const error = new Error('read boom');
+    error.code = 'EIO';
+    throw error;
+  };
+  await files.openFile({ path: '/home/lost.pdf', name: 'lost.pdf', type: 'file', size: 10 });
+  const failed = App.state.openFile;
+  assert.equal(failed.pdfError, 'read');
+  api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  await files.openFile({ path: '/home/lost.pdf', name: 'lost.pdf', type: 'file', size: 10 });
+  assert.notEqual(App.state.openFile, failed, 'the retry builds a fresh document');
+  assert.equal(App.state.openFile.pdfError, null);
+  assert.equal(App.state.openFile.page, 1);
+
+  files.closeEditor();
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+  assert.equal(App.state.openFile.page, 1, 'closing and reopening starts at page 1');
+  assert.equal(App.state.openFile.pdfFitWidth, true);
+});
+
+test('a superseded page render never resizes or repaints the canvas', async () => {
+  const { files, App, api, node } = filesSandbox();
+  api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  const rendered = [];
+  const held = [];
+  const makePage = (page) => ({
+    getViewport({ scale }) {
+      return { width: (page === 1 ? 100 : 300) * scale, height: 500 * scale };
+    },
+    render() {
+      rendered.push(page);
+      return { cancel() {}, promise: Promise.resolve() };
+    },
+  });
+  files.pdfImport = async () => ({
+    GlobalWorkerOptions: {},
+    getDocument() {
+      return {
+        onPassword: null,
+        destroy() {},
+        promise: Promise.resolve({
+          numPages: 2,
+          destroy() {},
+          getPage(page) {
+            if (page === 2) {
+              return new Promise((resolve) => { held.push(() => resolve(makePage(page))); });
+            }
+            return Promise.resolve(makePage(page));
+          },
+        }),
+      };
+    },
+  });
+  const canvas = preparePdfCanvas(node);
+  await files.openFile({ path: '/home/two.pdf', name: 'two.pdf', type: 'file', size: 9 });
+  assert.equal(canvas.width, 400, 'page 1 fits the stage at the 4x ceiling');
+
+  files.gotoPdfPage(1);
+  assert.equal(App.state.openFile.page, 2, 'the page request is pending');
+  files.gotoPdfPage(-1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(canvas.width, 400, 'page 1 is painted again');
+
+  held.forEach((release) => release());
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(canvas.width, 400, 'the stale page-2 chain never resizes the canvas');
+  assert.equal(App.state.openFile.scale, 4, 'the stale chain never overwrites the scale');
+  assert.equal(rendered.includes(2), false, 'page 2 never reaches render');
+});
+
+test('pdf canvas size uses a constructed stylesheet instead of a style attribute', async () => {
+  const { files, api, node, sandbox } = filesSandbox();
+  api.fs.read = async () => ({ content: 'JVBERi0xLjc=', size: 9, totalSize: 9 });
+  const fixture = pdfFixture();
+  files.pdfImport = async () => fixture.module;
+  const canvas = preparePdfCanvas(node);
+  class FakeStyleSheet {
+    constructor() { this.rules = []; }
+    replaceSync(text) { this.rules = [text]; }
+  }
+  sandbox.CSSStyleSheet = FakeStyleSheet;
+  sandbox.document.adoptedStyleSheets = [];
+
+  await files.openFile({ path: '/home/doc.pdf', name: 'doc.pdf', type: 'file', size: 9 });
+  const adopted = sandbox.document.adoptedStyleSheets;
+  assert.equal(adopted.length, 1, 'one constructed sheet is adopted');
+  assert.ok(adopted[0] instanceof FakeStyleSheet);
+  assert.match(adopted[0].rules[0], /#pdf-canvas \{ width: 600px; height: 800px; \}/);
+  assert.equal(canvas.width, 600);
+  assert.equal(canvas.style.width, undefined, 'the element never gains an inline size');
+
+  files.closeEditor();
+  assert.match(adopted[0].rules[0], /#pdf-canvas \{ width: 0; height: 0; \}/);
+  assert.equal(sandbox.document.adoptedStyleSheets.length, 1, 'the sheet is reused, not re-adopted');
 });

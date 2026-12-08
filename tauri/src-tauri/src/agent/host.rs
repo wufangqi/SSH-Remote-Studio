@@ -178,6 +178,19 @@ pub fn owner() -> BridgeOwner {
     authority().owner
 }
 
+/// Loopback address of the bridge this app decided to use, when one is
+/// available. `None` after teardown or a failed start.
+pub fn address() -> Option<SocketAddr> {
+    authority().address
+}
+
+/// Record that the bridge was stopped deliberately (or was already gone), so a
+/// daemon reaper thread from an earlier spawn cannot report the exit as an
+/// unexpected loss. Bumps the generation like every other decision.
+pub fn mark_stopped() {
+    record(BridgeOwner::None, None);
+}
+
 /// Record the authority and return its generation (see [`Authority`]).
 fn record(owner: BridgeOwner, address: Option<SocketAddr>) -> u64 {
     let slot = AUTHORITY.get_or_init(|| StdMutex::new(Authority::default()));
@@ -338,6 +351,35 @@ pub fn shutdown() {
     if owner() == BridgeOwner::InProcess {
         super::shutdown();
         record(BridgeOwner::None, None);
+    }
+}
+
+/// Adopt a bridge that is already serving `data_dir` without starting one.
+/// Used when "Start with the app" is off: the setting stops this app from
+/// launching `srsd`, not from reporting and managing one an earlier session (or
+/// the operator) left running.
+pub fn adopt_existing(data_dir: impl AsRef<Path>) -> bool {
+    let data_dir = absolute(data_dir.as_ref());
+    match probe_bridge(&data_dir) {
+        Ok(address) => {
+            log(
+                &data_dir,
+                &format!("adopting the bridge already serving at {address} (auto-start is off)"),
+            );
+            adopt(
+                BridgeOwner::External,
+                address,
+                format!("external bridge at {address}"),
+            );
+            true
+        }
+        Err(reason) => {
+            log(
+                &data_dir,
+                &format!("auto-start is off and no bridge is serving this directory: {reason}"),
+            );
+            false
+        }
     }
 }
 

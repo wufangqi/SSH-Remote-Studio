@@ -119,6 +119,49 @@ pub fn window_set_mini(
     Ok(WindowMode { mini, pinned })
 }
 
+/// Custom-titlebar controls. Kept as app commands instead of exposing the
+/// window plugin to the renderer: the UI only needs these four verbs, and the
+/// close path must stay the same one the native titlebar used.
+#[tauri::command]
+pub fn window_minimize(app: AppHandle) -> Result<(), AppError> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| AppError::new("internal", "Main window is unavailable".to_string()))?;
+    window
+        .minimize()
+        .map_err(|error| AppError::new("internal", error.to_string()))
+}
+
+#[tauri::command]
+pub fn window_toggle_maximize(app: AppHandle) -> Result<bool, AppError> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| AppError::new("internal", "Main window is unavailable".to_string()))?;
+    let maximized = window
+        .is_maximized()
+        .map_err(|error| AppError::new("internal", error.to_string()))?;
+    if maximized {
+        window
+            .unmaximize()
+            .map_err(|error| AppError::new("internal", error.to_string()))?;
+    } else {
+        window
+            .maximize()
+            .map_err(|error| AppError::new("internal", error.to_string()))?;
+    }
+    Ok(!maximized)
+}
+
+#[tauri::command]
+pub fn window_close(app: AppHandle) -> Result<(), AppError> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| AppError::new("internal", "Main window is unavailable".to_string()))?;
+    window
+        .close()
+        .map_err(|error| AppError::new("internal", error.to_string()))
+}
+
 #[tauri::command]
 pub fn app_info() -> AppInfo {
     build_app_info()
@@ -645,10 +688,17 @@ pub async fn sftp_read(
     connection_id: String,
     path: String,
     max_bytes: Option<usize>,
+    truncate: Option<bool>,
 ) -> Result<SftpContent, AppError> {
-    commands::sftp_read(state.inner(), connection_id, path, max_bytes)
-        .await
-        .map_err(file_error)
+    commands::sftp_read_with(
+        state.inner(),
+        connection_id,
+        path,
+        max_bytes,
+        truncate.unwrap_or(false),
+    )
+    .await
+    .map_err(file_error)
 }
 
 #[tauri::command]
@@ -762,8 +812,10 @@ pub async fn local_fs_realpath(path: String) -> Result<String, AppError> {
 pub async fn local_fs_read(
     path: String,
     max_bytes: Option<usize>,
+    truncate: Option<bool>,
 ) -> Result<SftpContent, AppError> {
-    run_local_fs(move || local_fs::local_fs_read(&path, max_bytes)).await
+    run_local_fs(move || local_fs::local_fs_read_with(&path, max_bytes, truncate.unwrap_or(false)))
+        .await
 }
 
 #[tauri::command]
@@ -1115,6 +1167,171 @@ fn agent_endpoint_path(app: &AppHandle) -> Result<std::path::PathBuf, AppError> 
     Ok(agent_data_dir(app)?
         .join(crate::agent::AGENT_DIR)
         .join(crate::agent::ENDPOINT_FILE))
+}
+
+/// Settings key for "start the local agent bridge with the app". Absent or
+/// non-boolean means enabled, matching the behaviour before the setting
+/// existed.
+const AGENT_AUTO_START_KEY: &str = "agentAutoStart";
+
+/// Serializes start/stop so two clicks (or a start while a slow stop is still
+/// waiting for `srsd`) cannot interleave into "stop won, start lost".
+static AGENT_SERVICE_OP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentServiceStatus {
+    /// `running` | `stopped` | `unavailable`
+    pub state: String,
+    /// `srsd` | `app` | `none`
+    pub owner: String,
+    pub address: Option<String>,
+    pub pid: Option<u32>,
+    pub auto_start: bool,
+}
+
+fn agent_service_status_for(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<AgentServiceStatus, AppError> {
+    let owner = crate::agent::host::owner();
+    let data_dir = agent_data_dir(app)?;
+    let endpoint = std::fs::read(
+        data_dir
+            .join(crate::agent::AGENT_DIR)
+            .join(crate::agent::ENDPOINT_FILE),
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<protocol::EndpointFile>(&bytes).ok());
+    let running = matches!(
+        owner,
+        crate::agent::host::BridgeOwner::External | crate::agent::host::BridgeOwner::InProcess
+    );
+    let auto_start = commands::settings_get(
+        state,
+        AGENT_AUTO_START_KEY.into(),
+        serde_json::Value::Bool(true),
+    )
+    .ok()
+    .and_then(|value| value.as_bool())
+    .unwrap_or(true);
+    Ok(AgentServiceStatus {
+        state: match owner {
+            crate::agent::host::BridgeOwner::External
+            | crate::agent::host::BridgeOwner::InProcess => "running",
+            crate::agent::host::BridgeOwner::Unavailable => "unavailable",
+            crate::agent::host::BridgeOwner::None => "stopped",
+        }
+        .into(),
+        owner: match owner {
+            crate::agent::host::BridgeOwner::External => "srsd",
+            crate::agent::host::BridgeOwner::InProcess => "app",
+            _ => "none",
+        }
+        .into(),
+        address: if running {
+            endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.address.clone())
+                .or_else(|| {
+                    crate::agent::host::address().map(|address| address.to_string())
+                })
+        } else {
+            None
+        },
+        pid: if running {
+            endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.pid)
+                .filter(|pid| *pid != 0)
+        } else {
+            None
+        },
+        auto_start,
+    })
+}
+
+/// Current bridge ownership, endpoint and the persisted auto-start preference.
+#[tauri::command]
+pub fn agent_service_status(
+    app: AppHandle,
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<AgentServiceStatus, AppError> {
+    agent_service_status_for(&app, state.inner())
+}
+
+/// Stop the local agent bridge now. In-process bridges are torn down through
+/// the same path as app exit; a spawned/operator `srsd` is asked to stop and
+/// the call returns only after its descriptor and token are withdrawn.
+#[tauri::command]
+pub async fn agent_service_stop(
+    app: AppHandle,
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<AgentServiceStatus, AppError> {
+    let data_dir = agent_data_dir(&app)?;
+    let app = app.clone();
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = AGENT_SERVICE_OP
+            .lock()
+            .map_err(|_| agent_error("Agent service operation lock is poisoned".into()))?;
+        match crate::agent::host::owner() {
+            crate::agent::host::BridgeOwner::InProcess => crate::agent::host::shutdown(),
+            crate::agent::host::BridgeOwner::External => {
+                crate::agent::daemon::stop(&data_dir).map_err(|error| {
+                    agent_error(format!("Could not stop the agent service: {error}"))
+                })?;
+                crate::agent::host::mark_stopped();
+            }
+            // Already stopped, or the daemon left earlier: normalise the
+            // recorded authority so the UI can offer a clean start.
+            _ => crate::agent::host::mark_stopped(),
+        }
+        agent_service_status_for(&app, &state)
+    })
+    .await
+    .map_err(|error| agent_error(format!("The stop request ended unexpectedly: {error}")))?
+}
+
+/// Start (or adopt) the local agent bridge without changing the auto-start
+/// preference. Returns an error when neither `srsd` nor the in-process bridge
+/// could be started.
+#[tauri::command]
+pub async fn agent_service_start(
+    app: AppHandle,
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<AgentServiceStatus, AppError> {
+    let data_dir = agent_data_dir(&app)?;
+    let app = app.clone();
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = AGENT_SERVICE_OP
+            .lock()
+            .map_err(|_| agent_error("Agent service operation lock is poisoned".into()))?;
+        if !matches!(
+            crate::agent::host::owner(),
+            crate::agent::host::BridgeOwner::External | crate::agent::host::BridgeOwner::InProcess
+        ) {
+            let launch = crate::agent::host::start_with_spawn(
+                state.clone(),
+                &data_dir,
+                crate::agent::host::spawn_allowed_in_this_build(),
+            );
+            if !matches!(
+                launch.owner,
+                crate::agent::host::BridgeOwner::External
+                    | crate::agent::host::BridgeOwner::InProcess
+            ) {
+                return Err(agent_error(format!(
+                    "Could not start the agent service: {}",
+                    launch.detail
+                )));
+            }
+        }
+        agent_service_status_for(&app, &state)
+    })
+    .await
+    .map_err(|error| agent_error(format!("The start request ended unexpectedly: {error}")))?
 }
 
 /// Start one agent run through the bridge and return its `running` record.

@@ -569,6 +569,10 @@ pub struct SftpDownload {
 #[derive(Debug, Serialize)]
 pub struct SftpContent {
     pub bytes: usize,
+    /// Size of the file when it was opened; `bytes` is only this read's payload.
+    #[serde(rename = "totalSize")]
+    pub total_size: u64,
+    pub truncated: bool,
     pub base64: String,
     pub mtime: Option<u64>,
     pub mode: Option<u32>,
@@ -2982,8 +2986,22 @@ pub async fn sftp_read(
     path: String,
     max_bytes: Option<usize>,
 ) -> Result<SftpContent, String> {
+    sftp_read_with(state, connection_id, path, max_bytes, false).await
+}
+
+/// Read an SFTP file, optionally returning the first `max_bytes` of a larger
+/// file instead of rejecting it. `total_size` is the size observed when the
+/// file was opened; the payload is always capped at the requested limit.
+pub async fn sftp_read_with(
+    state: &AppState,
+    connection_id: String,
+    path: String,
+    max_bytes: Option<usize>,
+    truncate: bool,
+) -> Result<SftpContent, String> {
     let limit = max_bytes
         .unwrap_or(DEFAULT_TEXT_READ_BYTES)
+        .max(1)
         .min(MAX_READ_BYTES);
     let (_, sftp) = connection(state, &connection_id).await?;
     let metadata = sftp
@@ -2998,9 +3016,12 @@ pub async fn sftp_read(
             format!("{path} is a directory"),
         ));
     }
-    if metadata.len() > limit as u64 {
+    // Capture the stat size before converting the metadata: a later file size
+    // change must not make total_size smaller than the returned payload.
+    let total_size = metadata.len();
+    if !truncate && total_size > limit as u64 {
         return Err(too_large_error(
-            metadata.len(),
+            total_size,
             limit as u64,
             "file exceeds the read limit",
         ));
@@ -3018,15 +3039,22 @@ pub async fn sftp_read(
         .await
         .map_err(|error| format!("SFTP read failed: {error}"))?;
     let _ = file.close().await;
+    let mut truncated = false;
     if data.len() > limit {
-        return Err(too_large_error(
-            data.len() as u64,
-            limit as u64,
-            "file exceeds the read limit",
-        ));
+        if !truncate {
+            return Err(too_large_error(
+                data.len() as u64,
+                limit as u64,
+                "file exceeds the read limit",
+            ));
+        }
+        data.truncate(limit);
+        truncated = true;
     }
     Ok(SftpContent {
         bytes: data.len(),
+        total_size: total_size.max(data.len() as u64),
+        truncated,
         base64: base64::engine::general_purpose::STANDARD.encode(data),
         mtime: metadata.mtime,
         mode: metadata.mode,
@@ -4869,6 +4897,26 @@ mod tests {
         assert_eq!(DEFAULT_TEXT_READ_BYTES, 8 * 1024 * 1024);
         assert!(DEFAULT_TEXT_READ_BYTES < MAX_READ_BYTES);
         assert_eq!(MAX_WRITE_BYTES, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sftp_content_serializes_total_size_as_camel_case() {
+        let content = SftpContent {
+            bytes: 4,
+            total_size: 5,
+            truncated: true,
+            base64: "YWJjZA==".into(),
+            mtime: Some(7),
+            mode: Some(0o644),
+        };
+        let value = serde_json::to_value(content).unwrap();
+        assert_eq!(value["bytes"], 4);
+        assert_eq!(value["totalSize"], 5);
+        assert_eq!(value["truncated"], true);
+        assert!(
+            value.get("total_size").is_none(),
+            "the IPC shape must stay camelCase: {value}"
+        );
     }
 
     #[test]

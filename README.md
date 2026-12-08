@@ -43,6 +43,8 @@
 - **端口转发**：本地 `-L`、远程 `-R`、动态 SOCKS5 `-D`，带状态、流量、批量启停和定义持久化。
 - **文件中转站**：远端/本机 → 本地缓存 → 任意远端；批量拖拽，冲突默认跳过，覆盖失败可回滚。
 - **Markdown 预览**：安全子集、表格、代码块、Mermaid，以及本机/远端图片预览。
+- **独立图片预览**：直接打开 png/jpg/gif/webp/svg/bmp/ico/avif，支持适应窗口与原始尺寸切换，只读展示，单张上限 20 MiB。
+- **PDF 预览**：内置 pdf.js（本地随包，无网络请求），画布只读渲染、翻页与 25%–400% 缩放/适应宽度，单文件上限 20 MiB；加密或损坏文件回退到下载。
 - **AI Agent 任务（可选）**：本地 agent bridge（`srs` CLI、`srs-mcp` stdio MCP、`srsd` 常驻）；可选远端适配器 `pi` / `codex` / 自定义命令；`read-only` / `ask` 策略、审批队列与审计日志；Agents 页支持取消、重试与日志跟随。基础 SSH 工作区**不需要任何远端组件**；可选适配器要求目标主机上已装 `codex` / `pi` 或提供自定义命令。
 
 ## 功能
@@ -85,9 +87,11 @@
 ### Markdown 预览与远程文件
 
 - 懒加载目录树、路径跳转、新建文件/文件夹、打开并编辑文本（Ctrl+S 保存）、上传/下载、重命名、递归删除；二进制与超大文件保护。
+- **大文件与编码**：超过 8 MiB 的文本以 2 MiB 只读前缀打开，可下载完整文件；UTF-16/GB18030/未知或损坏编码只读预览，编码可手动切换；仅干净 UTF-8 可保存。
 - 保存前校验远端 mtime，冲突时提示覆盖而非静默覆盖；删除符号链接只移除链接本身。
 - **Markdown 预览**：安全子集，原始 HTML 不执行；支持表格、代码块与 ` ```mermaid ` 图；可一键切回编辑。
 - **图片**：本机 Markdown 可读取本机 `C:/...` 图片；远端 Markdown 只加载经 SFTP 读取的远端相对图片（20 MiB 上限），不会读取本机文件；外部 `http(s)` 图片受 CSP 限制。
+- **PDF**：打开 `.pdf` 直接进入只读画布预览（不再显示十六进制）；支持上一页/下一页、适应宽度与 25%–400% 缩放；加载或渲染中关闭、切换文件会取消渲染并丢弃过期读取结果（读取本身不可中断），同时释放画布；切回文件页会补绘被延迟或中断的页面，适应宽度按当前容器宽度重算；超过 20 MiB、加密、损坏或读取失败时给出说明并保留下载入口。内置 pdf.js 6.5.438 及字体/cMap 资源随包分发，不发起任何网络请求。
 - **终端目录联动**：开启「跟随终端」后，终端 `cd` 会在切回文件页时同步目录；默认关闭。
 - **终端路径直达**：Ctrl/Cmd 点击终端输出中的文件/目录路径，直接打开文件或切换目录；点击时才校验远端路径。
 - 内置编辑器为轻量文本编辑，不替代 VS Code。
@@ -148,8 +152,8 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 145 项（含 Agents/审批/中转站）
-npm --prefix tauri test                  # renderer 145 + 契约 4（共 149）+ Rust 362 项（1 ignored）
+npm --prefix tauri run test:renderer     # renderer 405 项（含 Agents/审批/中转站/图片与 PDF 预览/JSON-CSV-hex/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）
+npm --prefix tauri test                  # renderer 405 + Rust 362 项（1 ignored）；不含契约测试
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（v0.5.0 期 76 项，当前分支以运行输出为准）
 npm --prefix tauri run smoke:transfer    # 中转站 fetch/send/冲突/取消/断线/清空（v0.5.0 期 12 项）
 # 本机 PTY 真实 smoke（ignored，默认不跑；Windows 发布前手动执行）：
@@ -205,7 +209,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 检查 | 结果 |
 |---|---|
 | 契约测试 | 4/4 |
-| renderer 单元测试 | 145/145（含 Agents/审批/中转站面板）；`node --test tauri/test/*.test.js` 合计 149/149 |
+| renderer 单元测试 | 405/405（含 Agents/审批/中转站/图片与 PDF 预览面板/JSON-CSV-hex 只读视图/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）；`node --test tauri/test/*.test.js` 合计 409/409（含契约 4 项） |
 | Rust 单元测试 | lib 362 passed + 1 ignored（ignored 为真实 PTY smoke）；bridge host 测试 8；srsd 测试 8 |
 | CI（M1b-7） | run `47759720689`：全部 verify / package job 成功 |
 | 三平台安装与验收 | 2026-12-07：三台机器卸载旧版后安装 0.5.1，版本号与 SHA256 校验一致，启动及 sidecar 均报告 0.5.1；Windows 另验证重试 / 日志跟随 / Agents UI（M1b-7） |
@@ -243,7 +247,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 
 - 终端依赖服务端允许 PTY/shell；受限 sshd（ForceCommand、禁 PTY）只能显示后端拒绝错误。真实 Linux 主机上的 `vim/top`、CJK/IME 与物理键盘输入仍需人工验收。
 - 本机文件：Windows 下虚拟路径为 `/C:/...`；拒绝 UNC 与 `\\?\` 设备路径，且不支持超长路径（>260）。非 UTF-8 文件名经有损转换后可能无法精确往返；macOS/Linux 本机终端的目录跟随（OSC 7）尚未实现。
-- SFTP 文件页：上传有进度但无取消 UI；退出不主动清理遗留远端 `.part`（正常断开/失败会清理）；覆盖式 rename 非原子；递归删除超过 50,000 条目或 64 层返回 `ETREELIMIT` 且可能已部分删除；下载固定落到本地下载目录，没有原生「另存为」。
+- SFTP 文件页：上传有进度但无取消 UI；退出不主动清理遗留远端 `.part`（正常断开/失败会清理）；覆盖式 rename 非原子；递归删除超过 50,000 条目或 64 层返回 `ETREELIMIT` 且可能已部分删除；下载固定落到本地下载目录，没有原生「另存为」。文本预览超过 8 MiB 时只读取 2 MiB 前缀，截断预览、非 UTF-8 与损坏编码均只读；仅干净 UTF-8 可保存，超大文件需下载后编辑。
 - 文件中转站：缓存以**明文**存放在本机指定目录，没有加密或自动过期；清空活动任务有 5 秒等待上限，远端读阻塞过久会返回 `EBUSY`；同一批次同名目标、计划生成后的远端并发改动仍可能冲突；重命名建议基于计划时快照。计划与任务记录只保存在内存，长时间大量发送会累积；同一站点目录被两个实例同时使用没有锁保护。正常失败/取消会清理临时文件，但进程崩溃或断电时远端可能留下隐藏的 `.srs-part-*` / `.srs-bak-*`（后者是覆盖前的原目标备份）。
 - Markdown：原始 HTML 不执行；外部 `http(s)` 图片受 CSP 限制，不保证加载；远端 Markdown 不会读取本机文件，本机 Markdown 可读取 `C:/...` 图片；单张图片上限 20 MiB。
 - AI Agent 任务：本地 bridge 只监听回环地址（`127.0.0.1` + token 文件），没有远程或多用户访问入口；只服务本机已经登录的 SSH 连接。
@@ -271,3 +275,9 @@ Tauri 版本**不会自动迁移** Electron 版本的连接、跳板机、转发
 ## 许可
 
 MIT（见 [LICENSE](LICENSE)）
+
+前端内置的第三方运行时资产保留各自许可：
+
+- xterm.js + addon-fit — MIT，`tauri/src/vendor/xterm/`（LICENSE 随包）
+- highlight.js 11.12.0 — BSD-3-Clause，`tauri/src/vendor/highlight/`（LICENSE 随包；仅在 Markdown 预览出现带语言标记的代码块时惰性加载）
+- pdf.js (pdfjs-dist) 6.5.438 — Apache-2.0，`tauri/src/vendor/pdfjs/`（LICENSE 与 cmaps/standard_fonts/wasm 资源随包；仅在打开 PDF 时惰性加载）

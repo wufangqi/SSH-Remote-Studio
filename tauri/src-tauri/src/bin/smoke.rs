@@ -1109,6 +1109,23 @@ async fn smoke(
             && read_limit.contains("maxBytes="),
         "the read limit must be a parseable ETOOLARGE: {read_limit}"
     );
+    // The truncating variant returns only the requested prefix and reports the
+    // opened file size so the renderer can label the preview.
+    let prefix = commands::sftp_read_with(
+        state,
+        id.clone(),
+        "/b2/1048576.bin".into(),
+        Some(4),
+        true,
+    )
+    .await?;
+    assert_eq!(prefix.bytes, 4);
+    assert_eq!(prefix.total_size, 1024);
+    assert!(prefix.truncated);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD.decode(prefix.base64)?,
+        vec![0x5au8; 4]
+    );
 
     commands::sftp_remove(state, id.clone(), "/b2".into(), true).await?;
     std::env::remove_var("SRS_DOWNLOAD_DIR");
