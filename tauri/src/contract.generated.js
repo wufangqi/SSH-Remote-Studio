@@ -32,6 +32,24 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
+      "name": "window_minimize",
+      "domain": "window",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "window_toggle_maximize",
+      "domain": "window",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "window_close",
+      "domain": "window",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
       "name": "ssh_connect",
       "domain": "session",
       "status": "implemented",
@@ -499,6 +517,24 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
     },
     {
       "name": "agent_start",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "agent_service_status",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "agent_service_start",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "agent_service_stop",
       "domain": "agent",
       "status": "implemented",
       "sensitiveInputs": []

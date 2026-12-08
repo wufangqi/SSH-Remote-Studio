@@ -318,6 +318,27 @@ fn stop_path(data_dir: &Path) -> PathBuf {
     data_dir.join(super::AGENT_DIR).join(STOP_FILE)
 }
 
+/// Ask the daemon serving `data_dir` to stop and wait until it withdraws its
+/// descriptor and token. Idempotent: a directory with no published endpoint is
+/// already stopped.
+///
+/// The CLI's `srsd --stop` and the app's Settings → Agent service action share
+/// this one implementation, so both wait for the same observable outcome.
+pub fn stop(data_dir: &Path) -> Result<(), String> {
+    let mut out = Vec::new();
+    let code = request_stop(data_dir, &mut out)?;
+    if code == 0 {
+        Ok(())
+    } else {
+        let detail = String::from_utf8_lossy(&out).trim().to_string();
+        Err(if detail.is_empty() {
+            format!("{SERVER_NAME} did not stop")
+        } else {
+            detail
+        })
+    }
+}
+
 /// Create the stop request and wait for the serving process to withdraw its
 /// descriptor and token. Returns 0 both when the daemon stops and when nothing
 /// was running (idempotent), so a repeated stop during an upgrade succeeds.

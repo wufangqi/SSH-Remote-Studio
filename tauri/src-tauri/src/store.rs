@@ -1225,6 +1225,9 @@ fn validate_setting_key(key: &str) -> Result<(), String> {
         "activeSessions",
         "restoreForwards",
         "autoStart",
+        // Agent service (M1b): start the local bridge with the app. `autoStart`
+        // above is the OS login item, not this.
+        "agentAutoStart",
         "miniPinned",
         // Follow-terminal state (M0) and the per-document Markdown mode map
         // reserved for the deferred M3 work. Both stay narrow booleans/maps;

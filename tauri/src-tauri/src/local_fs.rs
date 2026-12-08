@@ -601,8 +601,25 @@ pub fn local_fs_realpath(path: &str) -> Result<String, String> {
     Ok(native_to_virtual(&strip_verbatim(canonical)))
 }
 
+/// Compatibility entry point: production reads go through `_with`, but older
+/// call sites and tests keep the non-truncating signature.
+#[allow(dead_code)]
 pub fn local_fs_read(path: &str, max_bytes: Option<usize>) -> Result<SftpContent, String> {
-    let limit = max_bytes.unwrap_or(DEFAULT_READ_BYTES).min(MAX_READ_BYTES);
+    local_fs_read_with(path, max_bytes, false)
+}
+
+/// Read a local file, optionally returning the first `max_bytes` of a larger
+/// file instead of rejecting it. `total_size` is the size observed when the
+/// file was opened; the payload is always capped at the requested limit.
+pub fn local_fs_read_with(
+    path: &str,
+    max_bytes: Option<usize>,
+    truncate: bool,
+) -> Result<SftpContent, String> {
+    let limit = max_bytes
+        .unwrap_or(DEFAULT_READ_BYTES)
+        .max(1)
+        .min(MAX_READ_BYTES);
     let (normalized, native) = virtual_to_native(path)?;
     reject_reserved_name(&normalized)?;
     let metadata = fs::metadata(&native).map_err(|error| io_error("stat", &native, error))?;
@@ -612,9 +629,10 @@ pub fn local_fs_read(path: &str, max_bytes: Option<usize>) -> Result<SftpContent
             format!("{} is a directory", native_to_virtual(&native)),
         ));
     }
-    if metadata.len() > limit as u64 {
+    let total_size = metadata.len();
+    if !truncate && total_size > limit as u64 {
         return Err(too_large_error(
-            metadata.len(),
+            total_size,
             limit as u64,
             "file exceeds the read limit",
         ));
@@ -625,15 +643,22 @@ pub fn local_fs_read(path: &str, max_bytes: Option<usize>) -> Result<SftpContent
         .take(limit as u64 + 1)
         .read_to_end(&mut data)
         .map_err(|error| io_error("read", &native, error))?;
+    let mut truncated = false;
     if data.len() > limit {
-        return Err(too_large_error(
-            data.len() as u64,
-            limit as u64,
-            "file exceeds the read limit",
-        ));
+        if !truncate {
+            return Err(too_large_error(
+                data.len() as u64,
+                limit as u64,
+                "file exceeds the read limit",
+            ));
+        }
+        data.truncate(limit);
+        truncated = true;
     }
     Ok(SftpContent {
         bytes: data.len(),
+        total_size: total_size.max(data.len() as u64),
+        truncated,
         base64: base64::engine::general_purpose::STANDARD.encode(data),
         mtime: mtime_ms(&metadata),
         mode: metadata_mode(&metadata),
@@ -1532,6 +1557,69 @@ mod tests {
 
         let too_large = local_fs_read(&file, Some(1)).unwrap_err();
         assert!(too_large.starts_with(TOO_LARGE_ERROR_CODE), "{too_large}");
+    }
+
+    #[test]
+    fn truncated_reads_return_a_bounded_prefix() {
+        let temp = TempDir::new("truncate");
+        let dir = temp.virtual_path();
+        let four = format!("{dir}/four.txt");
+        let five = format!("{dir}/five.txt");
+        local_fs_write(&four, &write_base64("abcd"), None, None).unwrap();
+        local_fs_write(&five, &write_base64("abcde"), None, None).unwrap();
+
+        let exact = local_fs_read_with(&four, Some(4), true).unwrap();
+        assert_eq!(exact.bytes, 4);
+        assert_eq!(exact.total_size, 4);
+        assert!(!exact.truncated);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&exact.base64)
+                .unwrap(),
+            b"abcd".to_vec()
+        );
+
+        // The old entry point keeps the non-truncating behavior and still
+        // reports the new metadata fields.
+        let old = local_fs_read(&four, None).unwrap();
+        assert_eq!(old.bytes, 4);
+        assert_eq!(old.total_size, 4);
+        assert!(!old.truncated);
+        assert!(local_fs_read(&five, Some(4))
+            .unwrap_err()
+            .starts_with(TOO_LARGE_ERROR_CODE));
+
+        let prefix = local_fs_read_with(&five, Some(4), true).unwrap();
+        assert_eq!(prefix.bytes, 4);
+        assert_eq!(prefix.total_size, 5);
+        assert!(prefix.truncated);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&prefix.base64)
+                .unwrap(),
+            b"abcd".to_vec()
+        );
+
+        let refusal = local_fs_read_with(&five, Some(4), false).unwrap_err();
+        assert!(refusal.starts_with(TOO_LARGE_ERROR_CODE), "{refusal}");
+
+        let directory = local_fs_read_with(&dir, Some(4), true).unwrap_err();
+        assert!(
+            directory.starts_with(IS_DIRECTORY_ERROR_CODE),
+            "{directory}"
+        );
+
+        // max_bytes=0 is treated as one byte rather than an empty payload.
+        let zero = local_fs_read_with(&five, Some(0), true).unwrap();
+        assert_eq!(zero.bytes, 1);
+        assert_eq!(zero.total_size, 5);
+        assert!(zero.truncated);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&zero.base64)
+                .unwrap(),
+            b"a".to_vec()
+        );
     }
 
     #[test]

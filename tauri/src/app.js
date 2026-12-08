@@ -18,14 +18,18 @@
     if (App.state.localActive && name !== 'terminal' && name !== 'files' && name !== 'agents') return;
     const agentsView = $('#view-agents');
     const wasAgents = !!(agentsView && !agentsView.hidden);
+    const filesView = $('#view-files');
+    const wasFiles = !!(filesView && filesView.hidden === false);
     $all('.tab').forEach((tb) => tb.classList.toggle('active', tb.dataset.tab === name));
-    $('#view-files').hidden = name !== 'files';
+    if (filesView) filesView.hidden = name !== 'files';
+    if (wasFiles && name !== 'files') hideFilesOverlays();
     $('#view-ports').hidden = name !== 'ports';
     $('#view-terminal').hidden = name !== 'terminal';
     // The Agents page is optional markup: an older harness may not load it.
     if (agentsView) agentsView.hidden = name !== 'agents';
     if (wasAgents && name !== 'agents') callAgents('onHide');
     if (name === 'ports') App.ports.refresh();
+    if (name === 'files') showFilesView();
     if (name === 'files' && App.files) {
       if (App.state.localActive && typeof App.files.ensureLocal === 'function') {
         // First switch loads the local home; a later one keeps the live tree.
@@ -49,6 +53,19 @@
       const result = App.agents[method]();
       if (result && typeof result.catch === 'function') result.catch(() => {});
     } catch { /* the page must not break on an agents error */ }
+  }
+  // The Files page owns layers that outlive a hidden view (diagram/picture
+  // lightboxes, find bar, outline). Tab switches and mini mode ask it to drop
+  // them without moving focus or resetting the reader's position.
+  function hideFilesOverlays() {
+    if (!App.files || typeof App.files.onViewHidden !== 'function') return;
+    try { App.files.onViewHidden(); } catch { /* the page must not break */ }
+  }
+  // Coming back asks Files to repaint anything that was deferred while hidden
+  // (a PDF staged or cancelled mid-frame); it schedules at most one frame.
+  function showFilesView() {
+    if (!App.files || typeof App.files.onViewShown !== 'function') return;
+    try { App.files.onViewShown(); } catch { /* the page must not break */ }
   }
   // The terminal link provider needs a reliable entry point; simulating a tab
   // click would re-enter this closure from a different call stack.
@@ -122,7 +139,9 @@
   editor.addEventListener('scroll', () => App.files.syncGutter());
   window.addEventListener('resize', () => App.files.syncGutter());
   editor.addEventListener('keydown', (e) => {
-    if (e.key === 'Tab') {
+    // Read-only keeps selection/copy; Tab must still move focus rather than
+    // inserting indentation into a document that cannot be saved.
+    if (e.key === 'Tab' && !editor.readOnly) {
       e.preventDefault();
       editor.setRangeText('  ', editor.selectionStart, editor.selectionEnd, 'end');
       App.files.onEditorInput();
@@ -144,6 +163,21 @@
     });
   }
   $('#btn-md-mode').addEventListener('click', () => App.files.toggleMdMode());
+  const encodingSelect = $('#editor-encoding');
+  if (encodingSelect) {
+    encodingSelect.addEventListener('change', async (event) => {
+      try {
+        // May await a discard confirmation; setting select.value never fires
+        // another change event, so this cannot recurse.
+        await App.files.setEditorEncoding(event.target.value);
+      } catch (error) {
+        App.toast(App.errMsg(error), { type: 'error' });
+      }
+    });
+    // Probe decoder availability once at startup; openFile refreshes it again
+    // for every document because unsupported choices stay disabled.
+    if (typeof App.files.syncEncodingOptions === 'function') App.files.syncEncodingOptions();
+  }
   $('#btn-recent-clear').addEventListener('click', () => App.files.clearRecent());
   $('#btn-close-file').addEventListener('click', async () => {
     const f = App.state.openFile;
@@ -344,7 +378,7 @@
     else closeThemeMenu();
   });
 
-  // ---------- application menu (sidebar footer / rail) ----------
+  // ---------- application menu (titlebar) ----------
   function triggerVisible(el) {
     if (!el) return false;
     // display:none (mini mode / hidden rail footer) has no client rects.
@@ -356,10 +390,8 @@
     const active = document.activeElement;
     const focusInside = !!(menu && active && menu.contains && menu.contains(active));
     if (menu) menu.hidden = true;
-    for (const id of ['app-menu-btn', 'app-menu-btn-rail']) {
-      const btn = $('#' + id);
-      if (btn) btn.setAttribute('aria-expanded', 'false');
-    }
+    const btn = $('#app-menu-btn');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
     // Escape/trigger/mini return focus to the opener; an outside click keeps
     // the focus it just moved to the clicked element.
     if (restoreFocus && focusInside && menuTrigger && triggerVisible(menuTrigger)
@@ -389,10 +421,8 @@
     menuTrigger = trigger;
     menu.hidden = false;
     openThemeMenu();
-    for (const id of ['app-menu-btn', 'app-menu-btn-rail']) {
-      const btn = $('#' + id);
-      if (btn) btn.setAttribute('aria-expanded', String(btn === trigger));
-    }
+    const btn = $('#app-menu-btn');
+    if (btn) btn.setAttribute('aria-expanded', String(btn === trigger));
     positionAppMenu(trigger);
     // Keyboard entry point: the first actionable control inside the popup.
     const first = $('#theme-btn');
@@ -404,10 +434,8 @@
     if (menu.hidden || menuTrigger !== trigger) openAppMenu(trigger);
     else closeAppMenu();
   }
-  for (const id of ['app-menu-btn', 'app-menu-btn-rail']) {
-    const btn = $('#' + id);
-    if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); toggleAppMenu(btn); });
-  }
+  const menuBtn = $('#app-menu-btn');
+  if (menuBtn) menuBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleAppMenu(menuBtn); });
   document.addEventListener('click', (e) => {
     const menu = $('#app-menu');
     const inMenu = !!(menu && !menu.hidden && menu.contains && menu.contains(e.target));
@@ -419,6 +447,56 @@
     if (picker && picker.contains && !picker.contains(e.target)) closeThemeMenu();
   });
   window.addEventListener('resize', () => closeAppMenu({ restoreFocus: false }));
+
+  // ---------- custom titlebar ----------
+  function renderTitlebarConn() {
+    const wrap = $('#tb-conn');
+    const name = $('#tb-conn-name');
+    if (!wrap || !name) return;
+    let label = '';
+    let tone = '';
+    if (App.state.localActive) {
+      label = t('local.name');
+    } else if (App.state.activeId) {
+      const conn = (App.state.connections || []).find((c) => c.id === App.state.activeId);
+      if (conn) {
+        label = conn.username ? `${conn.name} · ${conn.username}@${conn.host}` : conn.name;
+        wrap.title = label;
+      }
+      const session = App.state.sessions && App.state.sessions[App.state.activeId];
+      const state = session && session.state;
+      if (state === 'connecting') tone = 'busy';
+      else if (state && state !== 'connected') tone = 'err';
+    }
+    name.textContent = label;
+    wrap.hidden = !label;
+    const dot = $('#tb-conn .tb-dot');
+    if (dot) dot.className = 'tb-dot' + (tone ? ' ' + tone : '');
+  }
+  // Every existing connection/local transition already reports through
+  // setStatus, so mirroring it here keeps the titlebar in sync without adding
+  // hooks to each call site.
+  const baseSetStatus = App.setStatus;
+  App.setStatus = (text) => {
+    baseSetStatus(text);
+    renderTitlebarConn();
+  };
+
+  function wireTitlebar() {
+    const guard = (fn) => (event) => {
+      if (event) event.stopPropagation();
+      Promise.resolve(fn()).catch((error) => {
+        App.toast(App.errMsg(error), { type: 'error', title: t('window.controlFailed') });
+      });
+    };
+    const min = $('#win-min');
+    if (min) min.addEventListener('click', guard(() => api.window.minimize()));
+    const max = $('#win-max');
+    if (max) max.addEventListener('click', guard(() => api.window.toggleMaximize()));
+    const close = $('#win-close');
+    if (close) close.addEventListener('click', guard(() => api.window.close()));
+    renderTitlebarConn();
+  }
 
   App.setTheme = async (id) => {
     if (!THEMES.some((x) => x.id === id)) return;
@@ -455,6 +533,7 @@
     if (App.transfer && App.transfer.onLocaleChanged) App.transfer.onLocaleChanged();
     if (App.approvals && App.approvals.onLocaleChanged) App.approvals.onLocaleChanged();
     if (App.agents && App.agents.onLocaleChanged) App.agents.onLocaleChanged();
+    if (App.files && App.files.onLocaleChanged) App.files.onLocaleChanged();
     if (App.files && App.files.syncTargetChrome) App.files.syncTargetChrome();
     renderLangSeg();
     renderThemeButton();
@@ -487,12 +566,16 @@
     closeAppMenu();
     closeThemeMenu();
     if (App.ui.mini) {
+      hideFilesOverlays();
       // Seed fresh counters before the first render so a just-added forward
       // never shows an empty panel while waiting for the next monitor tick.
       try { await App.monitor.tick(); } catch { /* non-fatal */ }
       App.mini.enter();
       renderPinBtn();
-    } else App.ports.updateLive();
+    } else {
+      showFilesView();
+      App.ports.updateLive();
+    }
   };
   $('#btn-mini').addEventListener('click', () => App.setMini(true));
   $('#mini-expand').addEventListener('click', () => App.setMini(false));
@@ -527,11 +610,19 @@
     // shortcuts are withheld while xterm has focus.
     const inTerminal = e.target && typeof e.target.closest === 'function'
       && e.target.closest('#terminal-host');
-    if (!inTerminal && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); App.connections.openForm(); }
-    if (!inTerminal && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') { e.preventDefault(); App.setMini(!App.ui.mini); }
+    // The image/diagram viewers are modal: they own the keyboard while they
+    // are up, so the three app-wide shortcuts must not fire behind them.
+    // Escape still reaches their capture handler; other keys pass through.
+    const inZoomLayer = (() => {
+      const image = $('#md-lightbox');
+      const diagram = $('#md-mermaid-dialog');
+      return !!((image && image.hidden === false) || (diagram && diagram.hidden === false));
+    })();
+    if (!inTerminal && !inZoomLayer && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); App.connections.openForm(); }
+    if (!inTerminal && !inZoomLayer && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') { e.preventDefault(); App.setMini(!App.ui.mini); }
     // Follow-terminal shortcut stays outside the terminal: while xterm has
     // focus, Ctrl/Cmd+Shift+F belongs to the remote shell.
-    if (!inTerminal && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+    if (!inTerminal && !inZoomLayer && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
       e.preventDefault();
       App.files.setFollowTerminal(!App.files.followTerminal);
     }
@@ -684,5 +775,6 @@
       App.toast(App.errMsg(e), { type: 'error', title: t('init.failed') });
     }
   }
+  wireTitlebar();
   boot();
 })();

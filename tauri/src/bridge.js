@@ -73,17 +73,63 @@
 
   async function readFile(id, path, options = {}) {
     const result = isLocal(id)
-      ? await invoke('local_fs_read', { path, maxBytes: options.maxBytes })
-      : await invoke('sftp_read', { connectionId: id, path, maxBytes: options.maxBytes });
-    const metadata = { size: result.bytes, mtime: result.mtime, mode: result.mode };
+      ? await invoke('local_fs_read', { path, maxBytes: options.maxBytes, truncate: options.truncate })
+      : await invoke('sftp_read', {
+        connectionId: id,
+        path,
+        maxBytes: options.maxBytes,
+        truncate: options.truncate,
+      });
+    // The backend snapshots the full size before the bounded read. Older
+    // backends only return bytes, so every totalSize consumer must fall back.
+    const totalSize = result.totalSize ?? result.total_size ?? result.bytes;
+    const metadata = {
+      size: totalSize,
+      totalSize,
+      bytes: result.bytes,
+      truncated: result.truncated === true,
+      mtime: result.mtime,
+      mode: result.mode,
+    };
     if (options.encoding === 'base64') {
-      return { ...metadata, content: result.base64, encoding: 'base64', binary: false };
+      return {
+        ...metadata,
+        content: result.base64,
+        encoding: 'base64',
+        binary: false,
+        bom: false,
+        truncatedChar: false,
+      };
     }
     const bytes = Uint8Array.from(atob(result.base64), (character) => character.charCodeAt(0));
     if (bytes.includes(0)) return { ...metadata, binary: true };
+    const bom = bytes.length >= 3
+      && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
     try {
-      return { ...metadata, content: new TextDecoder('utf-8', { fatal: true }).decode(bytes), binary: false };
+      return {
+        ...metadata,
+        content: new TextDecoder('utf-8', { fatal: true }).decode(bytes),
+        binary: false,
+        bom,
+        truncatedChar: false,
+      };
     } catch {
+      // A bounded read can cut a multi-byte UTF-8 character in half. Only then
+      // retry without the 1-3 trailing bytes; arbitrary corruption stays binary.
+      if (result.truncated === true) {
+        for (let cut = 1; cut <= 3 && cut < bytes.length; cut += 1) {
+          try {
+            return {
+              ...metadata,
+              content: new TextDecoder('utf-8', { fatal: true })
+                .decode(bytes.subarray(0, bytes.length - cut)),
+              binary: false,
+              bom,
+              truncatedChar: true,
+            };
+          } catch { /* try a shorter tail */ }
+        }
+      }
       return { ...metadata, binary: true };
     }
   }
@@ -631,6 +677,14 @@
     window: {
       setMini: (mini, pinned) => invoke('window_set_mini', { mini, pinned }),
       state: () => invoke('window_state'),
+      minimize: () => invoke('window_minimize'),
+      toggleMaximize: () => invoke('window_toggle_maximize'),
+      close: () => invoke('window_close'),
+    },
+    agentService: {
+      status: () => invoke('agent_service_status'),
+      start: () => invoke('agent_service_start'),
+      stop: () => invoke('agent_service_stop'),
     },
     on: (event, handler) => listenEvent(event, handler),
   };

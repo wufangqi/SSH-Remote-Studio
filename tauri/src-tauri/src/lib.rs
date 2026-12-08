@@ -110,6 +110,13 @@ pub fn run() {
                 .get_setting("miniPinned", serde_json::Value::Bool(true))?
                 .as_bool()
                 .unwrap_or(true);
+            // Settings → Agent service can keep the bridge off at launch; the
+            // user can still start it from that panel (or with `srsd`). Read
+            // before the store moves into AppState.
+            let auto_start = store
+                .get_setting("agentAutoStart", serde_json::Value::Bool(true))?
+                .as_bool()
+                .unwrap_or(true);
             state
                 .mini_pinned
                 .store(mini_pinned, std::sync::atomic::Ordering::Release);
@@ -129,8 +136,14 @@ pub fn run() {
             // (`cargo run`, `tauri dev`) only with `SRSD_SPAWN_IN_DEV=1`, so a
             // `target/debug/srsd` left by an earlier build is not adopted and
             // does not keep serving the real data directory.
-            let spawn = agent::host::spawn_allowed_in_this_build();
-            let _launch = agent::host::start_with_spawn(state.clone(), &data_dir, spawn);
+            if auto_start {
+                let spawn = agent::host::spawn_allowed_in_this_build();
+                let _launch = agent::host::start_with_spawn(state.clone(), &data_dir, spawn);
+            } else {
+                // Still adopt a bridge left running by an earlier session so
+                // the status panel and the stop action see the truth.
+                agent::host::adopt_existing(&data_dir);
+            }
             tauri::async_runtime::spawn(async move { commands::restore_sessions(state).await });
             Ok(())
         })
@@ -139,6 +152,9 @@ pub fn run() {
             api::contract_info,
             api::window_state,
             api::window_set_mini,
+            api::window_minimize,
+            api::window_toggle_maximize,
+            api::window_close,
             api::ssh_connect,
             api::session_connect,
             api::session_status,
@@ -215,6 +231,9 @@ pub fn run() {
             api::approvals_list,
             api::approvals_decide,
             api::agent_start,
+            api::agent_service_status,
+            api::agent_service_start,
+            api::agent_service_stop,
             api::agent_tasks_list,
             api::agent_task_log,
             api::agent_task_cancel,
