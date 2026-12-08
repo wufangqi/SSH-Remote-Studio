@@ -17,6 +17,11 @@ const MD_HEADING_SELECTOR = 'h1,h2,h3,h4,h5,h6';
 const MD_BLOCK_SELECTOR = 'p,li,td,th,h1,h2,h3,h4,h5,h6,pre,dt,dd,.md-fm-row';
 const MD_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
 const MD_SKIP_CLASSES = new Set(['md-anchor', 'md-code-copy', 'md-code-lang', 'md-mermaid-view']);
+// Prefer the shared fast decoder from bridge.js; the fallback keeps this file
+// usable in harnesses that load it without the bridge.
+const decodeBase64Bytes = (text) => (window.SrsBase64 && typeof window.SrsBase64.decode === 'function')
+  ? window.SrsBase64.decode(text)
+  : Uint8Array.from(atob(String(text || '')), (character) => character.charCodeAt(0));
 App.files = {
   _mdToken: 0,
   _mdOutlineItems: [],
@@ -1661,6 +1666,19 @@ App.files = {
     if (!id || !filePath || !this.isTargetAlive(id)) return;
     const alive = () => token === this._revealToken && this.isTargetAlive(id);
     let target = this.normalizeRemote(filePath);
+    // The common case is a row that is already on screen (terminal link into
+    // the current directory). Flash it without a realpath round trip; a
+    // collapsed subtree or an unknown path still takes the full path below.
+    const visible = this._treeTargetId === id && $('#tree')
+      && $('#tree').querySelector(`.tree-node[data-path="${CSS.escape(target)}"]`);
+    if (visible && visible.isConnected && visible.offsetParent !== null) {
+      this.select({ path: target, name: this.basename(target), type: 'file' }, visible);
+      visible.classList.remove('located');
+      void visible.offsetWidth;
+      visible.classList.add('located');
+      this.scrollTreeTo(visible);
+      return;
+    }
     try {
       const real = await window.api.fs.realpath(id, filePath);
       if (!alive()) return;
@@ -2141,6 +2159,19 @@ App.files = {
       // builds a fresh document that starts at page 1 again.
       if (current.isPdf === true && AppPdfReading.isPdfName(entry.path)
         && !current.pdfError) return;
+      // Re-clicking an unchanged document must not re-read it: on a slow link
+      // a multi-megabyte file otherwise freezes the click. One stat is cheap
+      // and still detects external edits through mtime + size; anything
+      // uncertain falls through to the existing reload path.
+      if (current.isPdf !== true && current.isImage !== true
+        && current.mtime != null && current.totalSize != null) {
+        let info = null;
+        try { info = await window.api.fs.stat(id, entry.path); } catch { info = null; }
+        if (entry.__target !== id || this.targetId() !== id || !this.isTargetAlive(id)) return;
+        if (info && info.type === 'file'
+          && Number(info.mtime) === Number(current.mtime)
+          && Number(info.size) === Number(current.totalSize)) return;
+      }
     } else if (current && current.dirty) {
       if (!(await this.confirmDiscardCurrent())) return;
       // Switching target while the confirmation was open invalidates this open.
@@ -2188,8 +2219,7 @@ App.files = {
       if (App.state.openFile !== current) return;
       if (current && current.dirty
         && (!dirtyBeforeRead || editorBeforeRead !== $('#editor').value)) return;
-      const rawBytes = Uint8Array.from(atob(String(data.content || data.base64 || '')),
-        (character) => character.charCodeAt(0));
+      const rawBytes = decodeBase64Bytes(String(data.content || data.base64 || ''));
       const decoded = AppTextCodec.decode(rawBytes, { truncated: data.truncated === true });
       const totalSize = data.totalSize ?? data.size ?? rawBytes.length;
       // Binary files used to stop at a toast. They now open a read-only hex

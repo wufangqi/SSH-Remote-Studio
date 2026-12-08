@@ -23,6 +23,19 @@
     return btoa(binary);
   };
   const encodeText = (text) => encodeBytes(new TextEncoder().encode(String(text || '')));
+  // Base64 -> bytes. `Uint8Array.from(atob(s), mapper)` invokes a JS callback
+  // per byte, which costs ~1s for a 7 MB file in WebView2; the native path or
+  // a plain assignment loop is an order of magnitude faster.
+  const decodeBase64 = (text) => {
+    const raw = String(text || '');
+    if (typeof Uint8Array.fromBase64 === 'function') {
+      try { return Uint8Array.fromBase64(raw); } catch { /* fall through */ }
+    }
+    const binary = atob(raw);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  };
   const mapEntries = (entries) => entries.map((entry) => ({
     name: entry.name,
     path: entry.path,
@@ -101,7 +114,7 @@
         truncatedChar: false,
       };
     }
-    const bytes = Uint8Array.from(atob(result.base64), (character) => character.charCodeAt(0));
+    const bytes = decodeBase64(result.base64);
     if (bytes.includes(0)) return { ...metadata, binary: true };
     const bom = bytes.length >= 3
       && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
@@ -689,4 +702,6 @@
     on: (event, handler) => listenEvent(event, handler),
   };
   window.api = Object.freeze(api);
+  // Shared by files.js for base64 reads; the api facade stays frozen.
+  window.SrsBase64 = Object.freeze({ decode: decodeBase64 });
 })();
