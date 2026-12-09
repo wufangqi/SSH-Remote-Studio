@@ -210,9 +210,7 @@ App.ports = {
   async copyAddr(addr) {
     try {
       let ok = false;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        try { await navigator.clipboard.writeText(addr); ok = true; } catch { /* fall through */ }
-      }
+      try { ok = await App.copyText(addr); } catch { ok = false; }
       if (!ok) {
         const ta = el('textarea', { style: 'position:fixed;opacity:0' }, addr);
         document.body.append(ta);

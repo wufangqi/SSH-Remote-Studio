@@ -129,6 +129,15 @@
       persist();
       return state.treeCollapsed;
     },
+    // Re-read after an async store hydration (HarmonyOS has no localStorage
+    // before the first paint), then re-apply the persisted widths.
+    restore() {
+      state.sidebar = clamp('sidebar', readNumber(KEYS.sidebar, DEFAULTS.sidebar));
+      state.tree = clamp('tree', readNumber(KEYS.tree, DEFAULTS.tree));
+      state.sidebarCollapsed = readBool(KEYS.sidebarCollapsed);
+      state.treeCollapsed = readBool(KEYS.treeCollapsed);
+      apply();
+    },
   };
 
   state.sidebar = clamp('sidebar', readNumber(KEYS.sidebar, DEFAULTS.sidebar));

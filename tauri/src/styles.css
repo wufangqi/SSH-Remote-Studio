@@ -289,6 +289,9 @@ kbd {
 .win-btn:hover { background: var(--hover); color: var(--fg); }
 .win-btn.close:hover { background: var(--danger); color: #fff; }
 .win-btn .ic { width: 13px; height: 13px; }
+/* HarmonyOS keeps its native window buttons while the ArkTS shell learns the
+   custom drag region; showing a second set would duplicate min/max/close. */
+html[data-platform="ohos"] .win-controls { display: none; }
 @media (max-width: 680px) {
   .tb-title, .tb-sep, .tb-conn { display: none; }
 }

@@ -4150,10 +4150,8 @@ App.files = {
   // the only thing left there. Neither failure is fatal.
   async writeClipboard(text) {
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-        return true;
-      }
+      // App.copyText prefers the HarmonyOS shell bridge, then navigator.
+      if (await App.copyText(text)) return true;
     } catch { /* fall back to execCommand */ }
     return this.copyTextWithSelection(text);
   },

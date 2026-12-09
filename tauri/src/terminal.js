@@ -748,9 +748,8 @@ App.terminal = {
       if (!this.copyTextWithSelection(text)) failed();
     };
     try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard
-        && typeof navigator.clipboard.writeText === 'function') {
-        navigator.clipboard.writeText(text).catch(fallback);
+      if (typeof App.copyText === 'function') {
+        App.copyText(text).then((ok) => { if (!ok) fallback(); }).catch(fallback);
         return;
       }
     } catch { /* fall through to execCommand */ }

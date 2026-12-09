@@ -4,6 +4,64 @@
 (function () {
   const api = window.api;
 
+  // Optional capabilities reported by the backend. Older backends and the
+  // browser harness omit them, so an unknown capability stays enabled.
+  App.can = (capability) => {
+    const caps = App.state && App.state.appInfo && App.state.appInfo.capabilities;
+    if (!caps || typeof caps[capability] !== 'boolean') return true;
+    return caps[capability];
+  };
+
+  // Copy-only clipboard. HarmonyOS registers `window.srsOhos` in the shell
+  // (ArkWeb's navigator.clipboard is not reliable there); the desktop keeps
+  // using the async Clipboard API. Returns true only when a path succeeded.
+  App.copyText = async (text) => {
+    try {
+      if (window.srsOhos && typeof window.srsOhos.copyText === 'function') {
+        const ok = await window.srsOhos.copyText(text);
+        if (ok) return true;
+      }
+    } catch { /* fall through to the web API */ }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch { /* caller falls back to execCommand */ }
+    return false;
+  };
+
+  function applyPlatformCapabilities() {
+    if (!App.can('agent')) {
+      const tab = document.querySelector('.tab[data-tab="agents"]');
+      if (tab) tab.remove();
+      for (const id of ['view-agents', 'approvals-bar', 'approvals-panel']) {
+        const node = document.getElementById(id);
+        if (node) node.hidden = true;
+      }
+      const settingsRow = document.getElementById('menu-settings');
+      if (settingsRow) settingsRow.remove();
+      for (const id of ['settings-dialog', 'settings-scrim']) {
+        const node = document.getElementById(id);
+        if (node) node.hidden = true;
+      }
+    }
+    if (!App.can('local_terminal')) {
+      const entry = document.getElementById('local-term-entry');
+      if (entry) entry.hidden = true;
+    }
+    if (!App.can('mini_pin')) {
+      const pin = document.getElementById('mini-pin');
+      if (pin) pin.hidden = true;
+    }
+    // The OHOS window backend cannot resize, so mini mode would only change
+    // the layout. Hide every entry instead of offering a broken control.
+    if (!App.can('mini')) {
+      const entry = document.getElementById('btn-mini');
+      if (entry) entry.hidden = true;
+    }
+  }
+
   const THEMES = [
     { id: 'midnight', trio: ['#0a0e13', '#2ee6a8', '#38bdf8'] },
     { id: 'daylight', trio: ['#faf9f4', '#0e9f6e', '#0891b2'] },
@@ -557,6 +615,7 @@
     btn.title = App.ui.pinned ? t('mini.pin') : t('mini.pin.off');
   }
   App.setMini = async (mini) => {
+    if (!App.can('mini')) return;
     let st;
     try { st = await api.window.setMini(mini, App.ui.pinned); }
     catch { st = { mini: false }; }
@@ -695,7 +754,8 @@
         if (i + 1 < attempts) await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
     }
-    if (!App.state.activeId && !App.state.localActive && !App.ui.mini) {
+    if (!App.state.activeId && !App.state.localActive && !App.ui.mini
+      && App.can('local_terminal')) {
       try { await App.connections.activateLocal({ force: true }); } catch { /* non-fatal */ }
     }
   }
@@ -706,6 +766,8 @@
     try {
       App.state.appInfo = await api.app.info();
       $('#app-version').textContent = 'v' + App.state.appInfo.version;
+      document.documentElement.dataset.platform = App.state.appInfo.platform || '';
+      applyPlatformCapabilities();
       renderEncState();
       // A previous renderer (reload) may have left terminal shells registered.
       if (App.terminal) await App.terminal.resetBackend();
@@ -728,6 +790,27 @@
       renderLangSeg();
       renderPinBtn();
 
+      // HarmonyOS boots with a memory-only localStorage shim. Restore the
+      // panel layout from the Rust settings store once the bridge is ready;
+      // the first paint uses defaults and this call re-applies the widths.
+      if (window.__srsLocalStoreShim) {
+        try {
+          const layoutKeys = ['srs.sidebarWidth', 'srs.treeWidth', 'srs.sidebarCollapsed', 'srs.treeCollapsed'];
+          const saved = await Promise.all(
+            layoutKeys.map((key) => api.settings.get('ui.local.' + key, null)));
+          const mirror = window.__srsLocalMirror;
+          window.__srsLocalMirror = false;
+          layoutKeys.forEach((key, index) => {
+            const value = saved[index];
+            if (value !== null && value !== undefined) {
+              localStorage.setItem(key, String(value));
+            }
+          });
+          window.__srsLocalMirror = mirror;
+          if (App.layout && typeof App.layout.restore === 'function') App.layout.restore();
+        } catch { /* defaults remain usable for this run */ }
+      }
+
       // M0: follow-terminal is off unless the user enabled it in a previous
       // run. This happens before any session restores so panes inherit it.
       await App.files.loadFollowTerminal();
@@ -748,7 +831,7 @@
         const ws = await api.window.state();
         App.ui.pinned = ws.pinned !== false;
         renderPinBtn();
-        if (ws.mini) {
+        if (ws.mini && App.can('mini')) {
           App.ui.mini = true;
           document.body.classList.add('mini');
           $('#mini').hidden = false;
@@ -761,13 +844,14 @@
 
       // M1b-4b: poll the bridge's pending approvals once a second. No-op when
       // the bridge exposes no approvals API (older backend / browser harness).
-      if (App.approvals) App.approvals.start();
+      if (App.approvals && App.can('agent')) App.approvals.start();
 
       // Launch lands on the local shell by default. Saved SSH sessions still
       // reconnect in the background, but they no longer take the workspace at
       // startup; startupWorkspace() stops waiting as soon as local is active.
       const resumeIds = await api.settings.get('activeSessions', []);
-      if (!App.ui.mini && !App.state.localActive && !App.state.activeId) {
+      if (!App.ui.mini && !App.state.localActive && !App.state.activeId
+        && App.can('local_terminal')) {
         try { await App.connections.activateLocal({ force: true }); } catch { /* non-fatal */ }
       }
       await App.startupWorkspace({ resumeIds });
