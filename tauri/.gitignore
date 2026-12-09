@@ -1,6 +1,9 @@
 node_modules/
 src-tauri/target/
+src-tauri/target-*/
 logs/
 evidence/
 dist/
 src-tauri/gen/schemas/
+src-tauri/gen/ohos/
+.ohos-stage*/

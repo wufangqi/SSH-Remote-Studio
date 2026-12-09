@@ -1,0 +1,8 @@
+{
+  "tauri": "e3bf6eb168bacc7bb5c8c32d923bb8beaf77c92b",
+  "wry": "6aaf4b84b6e420015c6a14f264f1c7399f150392",
+  "tao": "813572fbe582005e2fb513458bc212842745ceab",
+  "openharmonyAbility": "295a276a699ba2352addc69b8cacb6acd3be6ab1",
+  "branch": "feat/open-harmony",
+  "note": "Pinned OHOS-enabled Tauri stack. Update all three revisions together after an upstream rebase."
+}

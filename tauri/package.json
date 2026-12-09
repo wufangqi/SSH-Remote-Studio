@@ -17,6 +17,8 @@
     "build:win": "node build.cjs",
     "build:mac": "node build-mac.cjs",
     "build:linux": "node build-linux.cjs",
+    "ohos:stage": "node scripts/prepare-ohos-workspace.cjs",
+    "build:ohos": "node build-ohos.cjs",
     "accept:startup": "node accept-startup.cjs",
     "accept:installed": "node accept-installed-startup.cjs"
   },

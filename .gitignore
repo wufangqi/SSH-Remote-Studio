@@ -18,3 +18,12 @@ tauri/logs/
 tauri/evidence/
 tauri/dist/
 prototype/
+
+# HarmonyOS signing materials and AGC service credentials
+*.p12
+*.cer
+*.p7b
+*.csr
+*.jks
+*.keystore
+agconnect-services.json
