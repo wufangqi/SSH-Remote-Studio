@@ -38,9 +38,19 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
     {
         macos::set(enabled)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     {
         linux::set(enabled)
+    }
+    #[cfg(all(target_os = "linux", target_env = "ohos"))]
+    {
+        // HarmonyOS would otherwise take the Linux XDG autostart path, which
+        // writes into a directory the HAP cannot use.
+        if enabled {
+            Err("Auto-start is not implemented on HarmonyOS yet".into())
+        } else {
+            Ok(())
+        }
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
@@ -245,7 +255,7 @@ mod macos {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod linux {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
@@ -402,7 +412,7 @@ mod tests {
         assert!(!plist.contains("KeepAlive"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     #[test]
     fn desktop_exec_quotes_arguments_and_escapes_percent() {
         assert_eq!(

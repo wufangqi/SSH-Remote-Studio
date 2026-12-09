@@ -2812,10 +2812,15 @@ fn default_download_dir() -> (PathBuf, &'static str) {
         return (PathBuf::from(value), "env");
     }
     // Linux desktops publish the localized download directory through
-    // XDG_DOWNLOAD_DIR; ~/Downloads is only the fallback.
-    #[cfg(target_os = "linux")]
+    // XDG_DOWNLOAD_DIR; ~/Downloads is only the fallback. HarmonyOS has no
+    // XDG directory inside the HAP sandbox, so it uses the app data root.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     if let Some(value) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|value| !value.is_empty()) {
         return (PathBuf::from(value), "xdg");
+    }
+    #[cfg(target_env = "ohos")]
+    if let Some(value) = std::env::var_os("SRS_DATA_DIR").filter(|value| !value.is_empty()) {
+        return (PathBuf::from(value).join("downloads"), "app");
     }
     if let Some(home) = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))

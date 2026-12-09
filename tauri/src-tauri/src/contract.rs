@@ -52,6 +52,48 @@ impl From<String> for AppError {
     }
 }
 
+/// Features the current target can actually provide. The renderer hides or
+/// disables entries instead of offering controls that would fail at runtime.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformCapabilities {
+    pub agent: bool,
+    pub local_terminal: bool,
+    pub auto_start: bool,
+    pub mini_pin: bool,
+    pub native_file_picker: bool,
+    pub clipboard_bridge: bool,
+    /// Compact mini-monitor mode. The renderer hides its entries when the
+    /// platform cannot resize the window (the OHOS backend's set_size is a
+    /// no-op, so the layout would change without the window following).
+    pub mini: bool,
+}
+
+impl PlatformCapabilities {
+    pub fn current() -> Self {
+        // HarmonyOS is `target_os = "linux"` with `target_env = "ohos"`, so it
+        // must be checked before any Unix/Linux capability assumption.
+        let ohos = cfg!(target_env = "ohos");
+        Self {
+            agent: !ohos,
+            // The HarmonyOS backend needs the socketpair shell bridge before
+            // the local PTY view can be enabled.
+            local_terminal: !ohos,
+            auto_start: !ohos,
+            // Always-on-top is not wired through the OpenHarmony window backend
+            // yet; the pin control stays hidden until the device spike proves it.
+            mini_pin: !ohos,
+            native_file_picker: !ohos,
+            // ArkWeb's Clipboard API is degraded; the native pasteboard bridge
+            // lands with the HarmonyOS shell.
+            clipboard_bridge: false,
+            // tao's OHOS `set_inner_size` is a no-op, so the compact monitor
+            // would resize the layout but not the window.
+            mini: !ohos,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
@@ -60,6 +102,7 @@ pub struct AppInfo {
     pub version: &'static str,
     pub platform: &'static str,
     pub arch: &'static str,
+    pub capabilities: PlatformCapabilities,
 }
 
 pub fn app_info() -> AppInfo {
@@ -67,8 +110,13 @@ pub fn app_info() -> AppInfo {
         product_name: PRODUCT_NAME,
         identifier: IDENTIFIER,
         version: env!("CARGO_PKG_VERSION"),
-        platform: std::env::consts::OS,
+        platform: if cfg!(target_env = "ohos") {
+            "ohos"
+        } else {
+            std::env::consts::OS
+        },
         arch: std::env::consts::ARCH,
+        capabilities: PlatformCapabilities::current(),
     }
 }
 

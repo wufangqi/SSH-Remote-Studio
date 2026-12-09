@@ -1,3 +1,6 @@
+#[cfg(target_env = "ohos")]
+mod ohos_credentials;
+
 #[cfg(windows)]
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -7,7 +10,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock};
 
 #[cfg(target_os = "macos")]
 use apple_native_keyring_store::keychain::Store;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use dbus_secret_service_keyring_store::Store;
 use keyring_core::{CredentialStore, Entry, Error as KeyringError};
 use sha2::{Digest, Sha256};
@@ -50,6 +53,15 @@ static ACCESS_LOCK: StdMutex<()> = StdMutex::new(());
 // only the platform keyring is used.
 static OVERFLOW_DIR: StdMutex<Option<PathBuf>> = StdMutex::new(None);
 
+#[cfg(target_env = "ohos")]
+fn configured_secret_dir() -> Result<PathBuf, String> {
+    OVERFLOW_DIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .ok_or_else(|| "The HarmonyOS credential store is not configured yet".to_string())
+}
+
 /// A logical credential: the platform keyring entry plus the identity used to
 /// derive its overflow file name.
 pub(crate) struct Secret {
@@ -80,9 +92,17 @@ fn store() -> Result<Arc<CredentialStore>, String> {
     #[cfg(target_os = "macos")]
     let store: Arc<CredentialStore> =
         Store::new().map_err(|error| format!("macOS Keychain unavailable: {error}"))?;
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     let store: Arc<CredentialStore> =
         Store::new().map_err(|error| format!("Secret Service unavailable: {error}"))?;
+    // HarmonyOS has no desktop keyring. The sandbox store keeps every entry
+    // encrypted at rest; HUKS-backed key wrapping is the device-phase upgrade.
+    #[cfg(target_env = "ohos")]
+    let store: Arc<CredentialStore> = {
+        let dir = configured_secret_dir()?;
+        ohos_credentials::Store::new(dir)
+            .map_err(|error| format!("HarmonyOS credential store unavailable: {error}"))?
+    };
     let _ = STORE.set(store.clone());
     Ok(store)
 }

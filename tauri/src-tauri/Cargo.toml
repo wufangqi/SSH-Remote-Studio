@@ -70,7 +70,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Syst
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 dbus-secret-service-keyring-store = { version = "=1.1.0", features = ["crypto-rust"] }
 
 # Unix overflow secrets use AES-256-GCM through ring. On Windows the same

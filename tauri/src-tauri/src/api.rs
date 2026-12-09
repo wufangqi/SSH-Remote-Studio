@@ -81,8 +81,10 @@ pub fn window_set_mini(
         if restore.is_none() {
             *restore = Some((current.width, current.height));
         }
+        // Logical units: a physical 360x540 shrinks to 180x270 logical at 200%
+        // scaling, which makes the compact monitor unusable on HiDPI panels.
         window
-            .set_size(tauri::PhysicalSize::new(360u32, 540u32))
+            .set_size(tauri::LogicalSize::new(360.0, 540.0))
             .map_err(|error| AppError::new("internal", error.to_string()))?;
     } else {
         let restore = *state
@@ -100,9 +102,14 @@ pub fn window_set_mini(
                 .take();
         }
     }
+    // The OpenHarmony window backend does not expose always-on-top yet; the pin
+    // control is hidden there by PlatformCapabilities::mini_pin.
+    #[cfg(not(target_env = "ohos"))]
     window
         .set_always_on_top(mini && pinned)
         .map_err(|error| AppError::new("internal", error.to_string()))?;
+    // The OpenHarmony window backend has no center/maximize controls.
+    #[cfg(not(target_env = "ohos"))]
     window
         .center()
         .map_err(|error| AppError::new("internal", error.to_string()))?;
@@ -127,6 +134,13 @@ pub fn window_minimize(app: AppHandle) -> Result<(), AppError> {
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| AppError::new("internal", "Main window is unavailable".to_string()))?;
+    #[cfg(target_env = "ohos")]
+    {
+        // No minimize control in the OpenHarmony window backend.
+        let _ = window;
+        Ok(())
+    }
+    #[cfg(not(target_env = "ohos"))]
     window
         .minimize()
         .map_err(|error| AppError::new("internal", error.to_string()))
@@ -140,16 +154,26 @@ pub fn window_toggle_maximize(app: AppHandle) -> Result<bool, AppError> {
     let maximized = window
         .is_maximized()
         .map_err(|error| AppError::new("internal", error.to_string()))?;
-    if maximized {
-        window
-            .unmaximize()
-            .map_err(|error| AppError::new("internal", error.to_string()))?;
-    } else {
-        window
-            .maximize()
-            .map_err(|error| AppError::new("internal", error.to_string()))?;
+    #[cfg(target_env = "ohos")]
+    {
+        // No maximize/unmaximize control in the OpenHarmony window backend.
+        // Report the unchanged state so the titlebar keeps its current glyph.
+        let _ = window;
+        Ok(maximized)
     }
-    Ok(!maximized)
+    #[cfg(not(target_env = "ohos"))]
+    {
+        if maximized {
+            window
+                .unmaximize()
+                .map_err(|error| AppError::new("internal", error.to_string()))?;
+        } else {
+            window
+                .maximize()
+                .map_err(|error| AppError::new("internal", error.to_string()))?;
+        }
+        Ok(!maximized)
+    }
 }
 
 #[tauri::command]

@@ -81,17 +81,59 @@ pub fn smoke_connect_request(
     store.connect_request(id)
 }
 
+/// HarmonyOS exposes the app sandbox through the Ability context, not through
+/// the desktop XDG/`app_data_dir` resolution (which resolves to a path the HAP
+/// cannot write). `base_path` is ArkTS `context.filesDir`.
+///
+/// This must run at the very start of `run()`: `Builder::build()` takes the
+/// global Ability context before `setup`, so the context is gone by then.
+#[cfg(target_env = "ohos")]
+fn ohos_files_dir() -> Option<std::path::PathBuf> {
+    let app = tauri::ohos::APP.lock().ok()?;
+    let app = app.as_ref()?;
+    app.base_path()
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn default_data_dir(
+    app: &tauri::App,
+    ohos_files: Option<std::path::PathBuf>,
+) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager;
+    #[cfg(target_env = "ohos")]
+    if let Some(files_dir) = ohos_files {
+        return Ok(files_dir.join("startup-data"));
+    }
+    #[cfg(not(target_env = "ohos"))]
+    let _ = ohos_files;
+    app.path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_env = "ohos")]
+    let ohos_files = ohos_files_dir();
+    #[cfg(not(target_env = "ohos"))]
+    let ohos_files = None;
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             use tauri::Manager;
-            let data_dir = app.path().app_data_dir().map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
-            })?;
+            let data_dir = default_data_dir(app, ohos_files.clone())
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
             // `SRS_DATA_DIR` is an explicit override for tests and power users;
             // without it the resolved app data directory is used unchanged.
             let data_dir = agent::apply_data_dir_override(data_dir);
+            // Helpers that resolve the data root without an AppHandle (download
+            // directory, sidecar discovery) read this variable. HarmonyOS has
+            // no HOME, so publish the sandbox root without clobbering an
+            // explicit override.
+            #[cfg(target_env = "ohos")]
+            if std::env::var_os("SRS_DATA_DIR").is_none() {
+                std::env::set_var("SRS_DATA_DIR", &data_dir);
+            }
             let store = std::sync::Arc::new(
                 store::Store::new(&data_dir)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?,
@@ -112,7 +154,9 @@ pub fn run() {
                 .unwrap_or(true);
             // Settings → Agent service can keep the bridge off at launch; the
             // user can still start it from that panel (or with `srsd`). Read
-            // before the store moves into AppState.
+            // before the store moves into AppState. The agent capability is not
+            // adapted on HarmonyOS, so nothing is read or started there.
+            #[cfg(not(target_env = "ohos"))]
             let auto_start = store
                 .get_setting("agentAutoStart", serde_json::Value::Bool(true))?
                 .as_bool()
@@ -136,13 +180,16 @@ pub fn run() {
             // (`cargo run`, `tauri dev`) only with `SRSD_SPAWN_IN_DEV=1`, so a
             // `target/debug/srsd` left by an earlier build is not adopted and
             // does not keep serving the real data directory.
-            if auto_start {
-                let spawn = agent::host::spawn_allowed_in_this_build();
-                let _launch = agent::host::start_with_spawn(state.clone(), &data_dir, spawn);
-            } else {
-                // Still adopt a bridge left running by an earlier session so
-                // the status panel and the stop action see the truth.
-                agent::host::adopt_existing(&data_dir);
+            #[cfg(not(target_env = "ohos"))]
+            {
+                if auto_start {
+                    let spawn = agent::host::spawn_allowed_in_this_build();
+                    let _launch = agent::host::start_with_spawn(state.clone(), &data_dir, spawn);
+                } else {
+                    // Still adopt a bridge left running by an earlier session so
+                    // the status panel and the stop action see the truth.
+                    agent::host::adopt_existing(&data_dir);
+                }
             }
             tauri::async_runtime::spawn(async move { commands::restore_sessions(state).await });
             Ok(())
@@ -260,7 +307,9 @@ pub fn run() {
             // Remove the agent descriptor first so a CLI started while the app is
             // shutting down reports "not running" instead of dialing a dying
             // listener. A bridge hosted by `srsd` is not ours: it keeps serving
-            // (and keeps its descriptor/token) after the app exits.
+            // (and keeps its descriptor/token) after the app exits. HarmonyOS
+            // never starts the agent, so there is nothing to shut down there.
+            #[cfg(not(target_env = "ohos"))]
             agent::host::shutdown();
             if let Some(state) = app_handle.try_state::<std::sync::Arc<commands::AppState>>() {
                 local_terminal::local_terminal_close_all_blocking(state.inner());
