@@ -367,86 +367,17 @@
 
         <section id="view-agents" class="view" hidden>
           <div id="agents-body">
-            <form id="agents-form" class="agents-form" novalidate>
-              <div class="agents-form-head">
-                <h2 class="agents-title" data-i18n="agents.title">Agent 任务</h2>
-                <p class="agents-sub muted" data-i18n="agents.subtitle">在远程主机上运行 Codex、Pi 或自定义命令；策略为 ask 时需先在顶部审批条批准。</p>
-              </div>
-              <div class="field">
-                <label for="agents-host" data-i18n="agents.host">目标主机</label>
-                <select id="agents-host"></select>
-                <div id="agents-no-host" class="field-hint warn" hidden>
-                  <span data-i18n="agents.noHost">还没有保存的主机，先新建一个连接。</span>
-                  <button id="agents-new-conn" class="ghost small" type="button">
-                    <svg class="ic"><use href="#i-plus"/></svg><span data-i18n="agents.newConnection">新建连接</span>
-                  </button>
-                </div>
-              </div>
-              <div class="field">
-                <label for="agents-agent" data-i18n="agents.agent">Agent</label>
-                <select id="agents-agent">
-                  <option value="codex" data-i18n="agents.agent.codex">Codex</option>
-                  <option value="pi" data-i18n="agents.agent.pi">Pi</option>
-                  <option value="custom" data-i18n="agents.agent.custom">自定义</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="agents-prompt" data-i18n="agents.prompt">Prompt</label>
-                <textarea id="agents-prompt" rows="7" spellcheck="false" data-i18n-placeholder="agents.prompt.placeholder" placeholder="描述要在这台主机上完成的任务"></textarea>
-                <div id="agents-prompt-count" class="field-hint"></div>
-              </div>
-              <div class="field">
-                <label for="agents-cwd" data-i18n="agents.cwd">工作目录（可选）</label>
-                <input id="agents-cwd" type="text" spellcheck="false" data-i18n-placeholder="agents.cwd.placeholder" placeholder="/srv/app" />
-              </div>
-              <div class="field">
-                <label for="agents-model" data-i18n="agents.model">模型（可选）</label>
-                <input id="agents-model" type="text" spellcheck="false" data-i18n-placeholder="agents.model.placeholder" placeholder="gpt-5" />
-              </div>
-              <div id="agents-sandbox-field" class="field">
-                <label for="agents-sandbox" data-i18n="agents.sandbox">沙箱</label>
-                <select id="agents-sandbox">
-                  <option value="workspace-write" data-i18n="agents.sandbox.workspace">workspace-write</option>
-                  <option value="read-only" data-i18n="agents.sandbox.readonly">read-only</option>
-                </select>
-              </div>
-              <div id="agents-shell-field" class="field" hidden>
-                <label for="agents-shell" data-i18n="agents.shell">Shell</label>
-                <select id="agents-shell">
-                  <option value="posix">posix</option>
-                  <option value="cmd">cmd</option>
-                  <option value="powershell">powershell</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="agents-timeout" data-i18n="agents.timeout">超时（秒）</label>
-                <input id="agents-timeout" type="number" min="0" step="1" value="300" />
-                <div class="field-hint" data-i18n="agents.timeout.hint">0 表示不限制；留空使用服务端默认值。</div>
-              </div>
-              <div id="agents-custom-field" class="field" hidden>
-                <label for="agents-custom-command" data-i18n="agents.customCommand">自定义命令</label>
-                <input id="agents-custom-command" type="text" spellcheck="false" data-i18n-placeholder="agents.customCommand.placeholder" placeholder="my-agent --prompt $SRS_AGENT_PROMPT_FILE" />
-              </div>
-              <div class="agents-actions">
-                <button id="agents-start" class="primary" type="submit">
-                  <svg class="ic"><use href="#i-activity"/></svg><span id="agents-start-label" data-i18n="agents.start">开始任务</span>
-                </button>
-                <button id="agents-clear" class="ghost small" type="button" data-i18n="agents.clear">清空</button>
-              </div>
-              <p id="agents-form-status" class="agents-status" role="status"></p>
-              <p id="agents-form-error" class="agents-error" role="alert" hidden></p>
-              <p class="field-hint agents-ask" data-i18n="agents.ask">若策略为 ask，请在顶部审批条批准后任务才会开始；本页不会自动批准。</p>
-            </form>
             <div id="agents-monitor" class="agents-monitor">
               <div class="agents-monitor-head">
                 <svg class="ic"><use href="#i-activity"/></svg>
-                <span data-i18n="agents.tasks">任务</span>
+                <span class="agents-monitor-title" data-i18n="agents.title">Agent 任务</span>
                 <span id="agents-count" class="badge" hidden>0</span>
                 <span class="spacer"></span>
                 <button id="agents-refresh" class="ghost small" type="button" data-i18n-title="agents.refreshTitle">
                   <svg class="ic"><use href="#i-refresh"/></svg><span data-i18n="agents.refresh">刷新</span>
                 </button>
               </div>
+              <p class="agents-intro muted" data-i18n="agents.intro">任务由 srs CLI 或 srs-mcp 发起；此页用于查看任务列表、详情与日志，并可停止运行中的任务。</p>
               <p id="agents-list-error" class="agents-error" role="alert" hidden></p>
               <div id="agents-empty" class="agents-empty" hidden>
                 <span class="empty-ic"><svg class="ic"><use href="#i-activity"/></svg></span>
@@ -456,7 +387,6 @@
               <div id="agents-detail" class="agents-detail" hidden>
                 <div class="agents-detail-head">
                   <span class="agents-detail-title" data-i18n="agents.detail">任务详情</span>
-                  <button id="agents-rerun" type="button" class="ghost small" data-i18n="agents.rerun" data-i18n-title="agents.rerunTitle" hidden>再次运行</button>
                   <button id="agents-stop" type="button" class="ghost small" data-i18n="agents.stop" data-i18n-title="agents.stopTitle" hidden>停止</button>
                 </div>
                 <div id="agents-detail-meta" class="agents-detail-meta"></div>
@@ -628,6 +558,16 @@
           <span data-i18n="settings.agent.autoStartDesc">应用启动时自动接管或拉起 Agent 服务。关闭只影响下次启动，不会停止当前服务。</span>
         </div>
         <button id="svc-auto" class="svc-switch" role="switch" aria-checked="true" aria-label="Agent 服务随应用启动" data-i18n-aria="settings.agent.autoStart"><span class="knob"></span></button>
+      </div>
+
+      <div id="svc-mcp" class="settings-row svc-mcp" hidden>
+        <div>
+          <b data-i18n="settings.agent.mcpTitle">MCP 配置</b>
+          <span data-i18n="settings.agent.mcpDesc">复制 srs-mcp 的 mcpServers 配置，粘贴到支持 MCP 的客户端。包含 --allow-exec 写操作工具，实际调用仍受 agent-policy.json 约束。</span>
+        </div>
+        <button id="svc-mcp-copy" class="ghost small svc-mcp-copy" type="button">
+          <svg class="ic"><use href="#i-copy"/></svg><span data-i18n="settings.agent.mcpCopy">复制配置</span>
+        </button>
       </div>
 
       <div id="svc-action-box" class="svc-action-box">

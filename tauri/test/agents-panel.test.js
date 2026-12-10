@@ -94,14 +94,9 @@ function createNode(id = '') {
 }
 
 const AGENT_NODE_IDS = [
-  'agents-form', 'agents-host', 'agents-no-host', 'agents-new-conn', 'agents-agent',
-  'agents-prompt', 'agents-prompt-count', 'agents-cwd', 'agents-model',
-  'agents-sandbox', 'agents-sandbox-field', 'agents-shell', 'agents-shell-field',
-  'agents-timeout', 'agents-custom-command', 'agents-custom-field',
-  'agents-start', 'agents-start-label', 'agents-clear', 'agents-form-status',
-  'agents-form-error', 'agents-refresh', 'agents-count', 'agents-list-error',
-  'agents-empty', 'agents-list', 'agents-detail', 'agents-detail-meta',
-  'agents-detail-status', 'agents-rerun', 'agents-stop',
+  'agents-body', 'agents-monitor', 'agents-count', 'agents-refresh',
+  'agents-list-error', 'agents-empty', 'agents-list', 'agents-detail',
+  'agents-detail-meta', 'agents-detail-status', 'agents-stop',
   'agents-log', 'agents-log-empty', 'agents-log-truncated', 'agents-log-error',
 ];
 
@@ -112,11 +107,6 @@ function createRenderer(options = {}) {
     return nodes.get(id);
   };
   for (const id of AGENT_NODE_IDS) node(id);
-  // Initial control values as the browser would parse them from index.html.
-  node('agents-agent').value = 'codex';
-  node('agents-sandbox').value = 'workspace-write';
-  node('agents-shell').value = 'posix';
-  node('agents-timeout').value = '300';
 
   const created = [];
   const makeEl = (tag, attrs = {}, ...children) => {
@@ -150,29 +140,19 @@ function createRenderer(options = {}) {
   };
 
   const tasks = (options.tasks || []).map((task) => ({ ...task }));
-  const startCalls = [];
   const taskCalls = [];
   const logCalls = [];
   const cancelCalls = [];
   const approvalCalls = [];
   const refreshCalls = [];
-  const openFormCalls = [];
   let failTasks = options.failTasks || null;
   let failLog = options.failLog || null;
   let failCancel = options.failCancel || null;
-  let startImpl = options.start || (async (request) => ({
-    id: 'task-new', hostId: request.host, host: 'Prod', command: 'codex exec', agent: request.agent,
-    status: 'running', startedAt: 1, stdoutPath: '', stderrPath: '', logPath: '',
-  }));
   let logImpl = options.log || (async (id) => ({ text: 'line for ' + id, truncated: false }));
   let cancelImpl = options.cancel || (async (id) => ({ id, status: 'cancel_requested' }));
 
   const api = {
     agents: {
-      start: async (request) => {
-        startCalls.push(JSON.parse(JSON.stringify(request)));
-        return startImpl(request);
-      },
       cancel: (id) => {
         cancelCalls.push(id);
         return Promise.resolve().then(() => {
@@ -208,7 +188,6 @@ function createRenderer(options = {}) {
     }),
     connections: {
       refresh: async () => { refreshCalls.push(true); },
-      openForm: () => { openFormCalls.push(true); },
     },
     toast() {},
   };
@@ -262,18 +241,15 @@ function createRenderer(options = {}) {
     intervals,
     storage,
     localStorage: localStorageStub,
-    startCalls,
     taskCalls,
     logCalls,
     cancelCalls,
     approvalCalls,
     refreshCalls,
-    openFormCalls,
     setTasks(next) { tasks.splice(0, tasks.length, ...next.map((task) => ({ ...task }))); },
     setFailTasks(message) { failTasks = message; },
     setFailLog(message) { failLog = message; },
     setFailCancel(message) { failCancel = message; },
-    setStart(fn) { startImpl = fn; },
     setLog(fn) { logImpl = fn; },
     setCancel(fn) { cancelImpl = fn; },
   };
@@ -301,7 +277,7 @@ const hosts = [
   { id: 'conn-2', username: 'ops', host: 'ops.example', port: 22 },
 ];
 
-test('index markup wires the fourth tab, the view and the script order', () => {
+test('index markup wires the fourth tab, the read-only monitor and the script order', () => {
   const html = read('index.html');
   assert.match(html, /data-tab="agents"><svg class="ic"><use href="#i-activity"\/><\/svg><span data-i18n="tab\.agents">Agents<\/span><\/button>/);
   const order = [...html.matchAll(/data-tab="([a-z]+)"/g)].map((match) => match[1]);
@@ -309,23 +285,25 @@ test('index markup wires the fourth tab, the view and the script order', () => {
   assert.match(html, /<section id="view-agents" class="view" hidden>/);
   assert.ok(html.indexOf('id="view-agents"') > html.indexOf('id="workspace"'));
   assert.ok(html.indexOf('id="view-agents"') < html.indexOf('</main>'));
-  for (const id of AGENT_NODE_IDS.filter((value) => value !== 'agents-start-label')) {
+  for (const id of AGENT_NODE_IDS) {
     assert.ok(html.includes(`id="${id}"`), id);
   }
-  assert.match(html, /id="agents-prompt"[\s\S]*?data-i18n-placeholder="agents\.prompt\.placeholder"/);
-  // M1b-6: the stop button belongs to the detail head and is a real button; the
+  // Tasks are dispatched by the CLI/MCP bridge, so the page has no manual form
+  // and no "run again" shortcut.
+  assert.equal(html.includes('id="agents-form"'), false, 'no manual dispatch form');
+  assert.equal(html.includes('id="agents-rerun"'), false, 'no run-again button');
+  assert.match(html, /<span class="agents-monitor-title" data-i18n="agents\.title">Agent 任务<\/span>/);
+  assert.match(html, /<p class="agents-intro muted" data-i18n="agents\.intro">[^<]+<\/p>/);
+  assert.ok(html.indexOf('id="agents-refresh"') < html.indexOf('class="agents-intro'));
+  assert.ok(html.indexOf('class="agents-intro') < html.indexOf('id="agents-list"'));
+  // The stop button belongs to the detail head and is a real button; the
   // feedback line follows the detail meta.
   assert.match(html, /class="agents-detail-head"[\s\S]*?<button id="agents-stop" type="button" class="ghost small" data-i18n="agents\.stop"[^>]*hidden>停止<\/button>/);
-  // M1b-7: "run again" lives in the same detail head and starts hidden.
-  assert.match(html, /<button id="agents-rerun" type="button" class="ghost small" data-i18n="agents\.rerun"[^>]*hidden>再次运行<\/button>/);
-  assert.ok(html.indexOf('id="agents-rerun"') < html.indexOf('id="agents-detail-meta"'));
   assert.ok(html.indexOf('id="agents-stop"') < html.indexOf('id="agents-detail-meta"'));
   assert.match(html, /<p id="agents-detail-status" class="agents-status" role="status" hidden><\/p>/);
   assert.ok(html.indexOf('id="agents-detail-meta"') < html.indexOf('id="agents-detail-status"'));
   assert.ok(html.indexOf('id="agents-detail-status"') < html.indexOf('id="agents-log"'));
   assert.match(html, /id="agents-log"[^>]*role="log"/);
-  assert.match(html, /id="agents-form-error"[^>]*role="alert"/);
-  assert.match(html, /id="agents-form-status"[^>]*role="status"/);
   assert.match(html, /id="agents-list"[^>]*role="list"/);
   // Load order: after approvals (the decision owner) and before app.js.
   assert.ok(html.indexOf('src="agents.js"') > html.indexOf('src="approvals.js"'));
@@ -334,17 +312,17 @@ test('index markup wires the fourth tab, the view and the script order', () => {
   assert.doesNotMatch(html, /<script(?![^>]*src=)/);
 });
 
-test('styles cover the two-column layout, list, log and narrow stacking', () => {
+test('styles cover the single-column monitor, list, log and narrow rules', () => {
   const css = read('styles.css');
   for (const needle of [
     '#view-agents',
     '#agents-body',
-    '.agents-form',
     '.agents-monitor',
+    '.agents-monitor-title',
+    '.agents-intro',
     '.agents-list',
     '.agents-detail',
     '.agents-detail-head',
-    '#agents-rerun',
     '#agents-stop',
     '#agents-detail-status[hidden]',
     '.agents-log',
@@ -355,14 +333,21 @@ test('styles cover the two-column layout, list, log and narrow stacking', () => 
   ]) {
     assert.ok(css.includes(needle), needle);
   }
+  // The launch form and its "run again" button are gone with their styles.
+  assert.equal(css.includes('.agents-form'), false);
+  assert.equal(css.includes('#agents-rerun'), false);
+  // One full-width column: the monitor fills the page instead of sharing it.
+  assert.match(css, /#agents-body\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column/s);
+  assert.match(css, /\.agents-monitor\s*\{[^}]*width:\s*100%/s);
+  assert.match(css, /\.agents-intro\s*\{[^}]*padding:\s*7px 12px/s);
   assert.match(css, /\.agents-log\s*\{[^}]*white-space:\s*pre-wrap/s);
   assert.match(css, /\.agents-log\s*\{[^}]*overflow:\s*auto/s);
-  // Narrow windows stack instead of widening the minimum window.
-  assert.match(css, /@media \(max-width: 900px\)[^}]*[\s\S]*?flex-direction:\s*column/);
-  // M1b-6: the stop button is pushed right inside the detail head and the
-  // cancelled badge stays muted like interrupted.
+  // Narrow windows keep the list and detail usable and wrap the meta rows.
+  assert.match(css, /@media \(max-width: 900px\)\s*\{[\s\S]*?\.agents-list\s*\{/s);
+  assert.match(css, /@media \(max-width: 900px\)\s*\{[\s\S]*?\.agent-meta-row\s*\{[^}]*flex-direction:\s*column/s);
+  // The stop button is pushed right inside the detail head and the cancelled
+  // badge stays muted like interrupted.
   assert.match(css, /\.agents-detail-head\s*\{[^}]*display:\s*flex/s);
-  assert.match(css, /#agents-rerun\s*\{[^}]*margin-left:\s*auto/s);
   assert.match(css, /#agents-stop\s*\{[^}]*margin-left:\s*auto/s);
   assert.match(css, /\.agent-status\[data-status="interrupted"\][^{]*\{[^}]*color:\s*var\(--fg-muted\)/s);
   assert.match(css, /\.agent-status\[data-status="cancelled"\][^{]*\{[^}]*color:\s*var\(--fg-muted\)/s);
@@ -387,18 +372,17 @@ test('both locales carry every agents key and stay symmetric', () => {
   vm.createContext(sandbox);
   vm.runInContext(read('i18n.js'), sandbox, { filename: 'i18n.js' });
   for (const key of [
-    'tab.agents', 'agents.title', 'agents.subtitle', 'agents.host', 'agents.agent',
-    'agents.agent.pi', 'agents.agent.codex', 'agents.agent.custom', 'agents.prompt',
-    'agents.cwd', 'agents.model', 'agents.sandbox', 'agents.shell', 'agents.timeout',
-    'agents.customCommand', 'agents.start', 'agents.clear', 'agents.refresh',
-    'agents.empty', 'agents.noHost', 'agents.newConnection', 'agents.status.running',
+    'tab.agents', 'agents.title', 'agents.intro', 'agents.host', 'agents.agent',
+    'agents.agentUnknown', 'agents.cwd', 'agents.command', 'agents.id',
+    'agents.status', 'agents.detail', 'agents.detail.error', 'agents.refresh',
+    'agents.refreshTitle', 'agents.empty', 'agents.tasks', 'agents.status.running',
     'agents.status.succeeded', 'agents.status.failed', 'agents.status.timeout',
     'agents.status.error', 'agents.status.interrupted', 'agents.running',
-    'agents.duration', 'agents.exit', 'agents.logEmpty', 'agents.logTruncated',
-    'agents.ask', 'agents.errorPrefix', 'agents.bytes', 'agents.command',
-    'agents.err.promptEscaped', 'agents.stop', 'agents.stopping', 'agents.stopTitle',
-    'agents.stopRequested', 'agents.stopError', 'agents.rerun', 'agents.rerunTitle',
+    'agents.duration', 'agents.exit', 'agents.exitCode', 'agents.log',
+    'agents.logEmpty', 'agents.logTruncated', 'agents.stop', 'agents.stopping',
+    'agents.stopTitle', 'agents.stopRequested', 'agents.stopError',
     'agents.status.cancelled', 'agents.status.cancel_requested',
+    'agents.err.unavailable',
   ]) {
     assert.equal(sandbox.hasText(key), true, key);
     assert.equal(vm.runInContext(`setLang('en'); t(${JSON.stringify(key)})`, sandbox) === key, false, key);
@@ -406,181 +390,6 @@ test('both locales carry every agents key and stay symmetric', () => {
   }
   assert.equal(vm.runInContext("setLang('zh'); t('tab.agents')", sandbox), 'Agents');
   assert.equal(vm.runInContext("setLang('en'); t('tab.agents')", sandbox), 'Agents');
-});
-
-test('hosts fill from state, default to the active id and disable an empty form', async () => {
-  const r = createRenderer({ connections: hosts, activeId: 'conn-2' });
-  const select = r.node('agents-host');
-  assert.equal(select.children.length, 2);
-  assert.equal(select.children[0].value, 'conn-1');
-  assert.equal(select.children[0].textContent, 'Prod · deploy@prod.example');
-  assert.equal(select.children[1].textContent, 'ops@ops.example');
-  assert.equal(select.value, 'conn-2', 'the active connection is preselected');
-  assert.equal(r.node('agents-no-host').hidden, true);
-  assert.equal(r.node('agents-start').disabled, false);
-
-  const empty = createRenderer({ connections: [] });
-  assert.equal(empty.node('agents-host').disabled, true);
-  assert.equal(empty.node('agents-host').children.length, 0);
-  assert.equal(empty.node('agents-no-host').hidden, false);
-  assert.equal(empty.node('agents-start').disabled, true);
-  empty.node('agents-new-conn').listeners.click[0]();
-  assert.deepEqual(empty.openFormCalls, [true]);
-});
-
-test('switching the agent shows only the fields that adapter uses', () => {
-  const r = createRenderer({ connections: hosts });
-  const sandboxField = r.node('agents-sandbox-field');
-  const shellField = r.node('agents-shell-field');
-  const customField = r.node('agents-custom-field');
-  assert.equal(sandboxField.hidden, false, 'codex owns the sandbox picker');
-  assert.equal(shellField.hidden, true);
-  assert.equal(customField.hidden, true);
-
-  r.node('agents-agent').value = 'pi';
-  r.node('agents-agent').listeners.change[0]();
-  assert.equal(sandboxField.hidden, true);
-  assert.equal(shellField.hidden, true);
-  assert.equal(customField.hidden, true);
-
-  r.node('agents-agent').value = 'custom';
-  r.node('agents-agent').listeners.change[0]();
-  assert.equal(sandboxField.hidden, true);
-  assert.equal(shellField.hidden, false);
-  assert.equal(customField.hidden, false);
-});
-
-test('the start request matches the backend contract exactly', async () => {
-  const r = createRenderer({ connections: hosts, activeId: 'conn-1' });
-  r.node('agents-prompt').value = '  keep whitespace\nand lines  ';
-  r.node('agents-cwd').value = ' /srv/app ';
-  r.node('agents-model').value = 'gpt-5';
-  r.node('agents-timeout').value = '120';
-
-  await r.agents.start();
-  assert.deepEqual(r.startCalls[0], {
-    host: 'conn-1',
-    agent: 'codex',
-    prompt: '  keep whitespace\nand lines  ',
-    cwd: '/srv/app',
-    model: 'gpt-5',
-    sandbox: 'workspace-write',
-    timeoutSec: 120,
-  }, 'the prompt is sent verbatim and optional fields are trimmed');
-
-  // Empty cwd/model/timeout are omitted; pi never sends sandbox or shell.
-  r.node('agents-agent').value = 'pi';
-  r.node('agents-agent').listeners.change[0]();
-  r.node('agents-prompt').value = 'review';
-  r.node('agents-cwd').value = '';
-  r.node('agents-model').value = '';
-  r.node('agents-timeout').value = '';
-  await r.agents.start();
-  assert.deepEqual(r.startCalls[1], { host: 'conn-1', agent: 'pi', prompt: 'review' });
-
-  r.node('agents-agent').value = 'custom';
-  r.node('agents-agent').listeners.change[0]();
-  r.node('agents-shell').value = 'powershell';
-  r.node('agents-custom-command').value = 'my-agent --prompt $env:SRS_AGENT_PROMPT_FILE';
-  r.node('agents-prompt').value = 'go';
-  await r.agents.start();
-  assert.deepEqual(r.startCalls[2], {
-    host: 'conn-1',
-    agent: 'custom',
-    prompt: 'go',
-    shell: 'powershell',
-    customCommand: 'my-agent --prompt $env:SRS_AGENT_PROMPT_FILE',
-  });
-});
-
-test('validation blocks host, prompt, byte limit, timeout and custom command', async () => {
-  const r = createRenderer({ connections: hosts });
-  const error = r.node('agents-form-error');
-  assert.equal(r.node('agents-start').disabled, false);
-
-  // Empty prompt.
-  r.node('agents-prompt').value = '';
-  await r.agents.start();
-  assert.equal(error.hidden, false);
-  assert.equal(error.textContent, 'Enter a prompt.');
-  assert.deepEqual(r.startCalls, []);
-
-  // Whitespace-only prompt is refused, but the bytes are not trimmed when sent.
-  r.node('agents-prompt').value = '  \n ';
-  await r.agents.start();
-  assert.equal(error.textContent, 'Enter a prompt.');
-
-  // 49152 bytes is the ceiling; one astral character over it is refused.
-  r.node('agents-prompt').value = 'a'.repeat(49153);
-  await r.agents.start();
-  assert.match(error.textContent, /exceeds the UTF-8 limit \(49153 \/ 49152 bytes\)/);
-  assert.equal(r.node('agents-prompt').attrs['aria-invalid'], 'true');
-  assert.deepEqual(r.startCalls, []);
-
-  // Prompt counter is byte based and warns over the limit.
-  r.node('agents-prompt').value = '😀';
-  r.node('agents-prompt').listeners.input[0]();
-  assert.equal(r.node('agents-prompt-count').textContent, 'UTF-8 4 / 49152 bytes');
-  assert.equal(hasClass(r.node('agents-prompt-count'), 'warn'), false);
-  r.node('agents-prompt').value = 'a'.repeat(49153);
-  r.node('agents-prompt').listeners.input[0]();
-  assert.equal(hasClass(r.node('agents-prompt-count'), 'warn'), true);
-
-  // Timeout must be whole, non-negative seconds.
-  r.node('agents-prompt').value = 'ok';
-  r.node('agents-timeout').value = '1.5';
-  await r.agents.start();
-  assert.match(error.textContent, /whole number of seconds/);
-  r.node('agents-timeout').value = '-1';
-  await r.agents.start();
-  assert.match(error.textContent, /whole number of seconds/);
-  r.node('agents-timeout').value = '0';
-  await r.agents.start();
-  assert.equal(r.startCalls.length, 1, '0 is a real "no limit" value');
-  assert.equal(r.startCalls[0].timeoutSec, 0);
-  r.node('agents-timeout').value = '';
-  await r.agents.start();
-  assert.equal(r.startCalls.length, 2, 'an empty timeout falls back to the backend default');
-  assert.equal(Object.prototype.hasOwnProperty.call(r.startCalls[1], 'timeoutSec'), false);
-
-  // A custom agent without a command is refused.
-  r.node('agents-agent').value = 'custom';
-  r.node('agents-agent').listeners.change[0]();
-  r.node('agents-custom-command').value = '   ';
-  await r.agents.start();
-  assert.equal(error.textContent, 'A custom agent needs a custom command.');
-  assert.equal(r.startCalls.length, 2);
-});
-
-test('a start is busy until it resolves and an error restores the button', async () => {
-  let resolveStart;
-  const r = createRenderer({ connections: hosts });
-  r.setStart((request) => new Promise((resolve) => { resolveStart = resolve; }));
-  r.node('agents-prompt').value = 'work';
-
-  const pending = r.agents.start();
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(r.node('agents-start').disabled, true);
-  assert.equal(r.node('agents-start-label').textContent, 'Starting… (approval may be required)');
-  assert.equal(r.node('agents-start').attrs['aria-busy'], 'true');
-  resolveStart({ id: 'task-9', hostId: 'conn-1', host: 'Prod', command: 'codex exec', agent: 'codex', status: 'running', startedAt: 1, stdoutPath: '', stderrPath: '', logPath: '' });
-  await pending;
-  assert.equal(r.node('agents-start').disabled, false);
-  assert.equal(r.node('agents-start-label').textContent, 'Start task');
-  assert.equal(r.node('agents-start').attrs['aria-busy'], 'false');
-  assert.equal(r.agents.selectedId, 'task-9', 'the new task is selected');
-  assert.match(r.node('agents-form-status').textContent, /Task created: task-9/);
-
-  // A policy/approval rejection keeps the backend message and restores the form.
-  r.setStart(async () => { throw new Error('policy denied: approval timeout'); });
-  r.node('agents-prompt').value = 'again';
-  await r.agents.start();
-  const error = r.node('agents-form-error');
-  assert.equal(error.hidden, false);
-  assert.equal(error.textContent, 'Could not start the task: policy denied: approval timeout');
-  assert.equal(r.node('agents-start').disabled, false);
-  assert.equal(r.node('agents-start-label').textContent, 'Start task');
 });
 
 test('the host column resolves the connection id, falling back to the record text', async () => {
@@ -596,8 +405,8 @@ test('the host column resolves the connection id, falling back to the record tex
   await r.agents.refreshTasks();
   const rows = within(r.node('agents-list'), 'agent-task');
   const label = (index) => within(rows[index], 'agent-task-host')[0].textContent;
-  // The form sends the connection id, so the stored host is `conn-…`; the row
-  // must show the same label the form does instead.
+  // The bridge records the connection id, so the stored host is `conn-…`; the
+  // row must show the connection's name instead.
   assert.equal(label(0), 'Prod', 'the saved name wins over the stored connection id');
   assert.equal(label(1), 'ops@ops.example', 'a nameless connection falls back to user@host');
   assert.equal(label(2), 'legacy.example', 'an unknown id keeps the stored host text');
@@ -607,28 +416,6 @@ test('the host column resolves the connection id, falling back to the record tex
   const detail = within(r.node('agents-detail-meta'), 'agent-meta-row')
     .map((row) => row.textContent).join(' | ');
   assert.match(detail, /Target hostlegacy\.example/);
-});
-
-test('quotes that pass the raw byte cap are refused once JSON-escaped', async () => {
-  const r = createRenderer({ connections: hosts });
-  const error = r.node('agents-form-error');
-  // 32700 quotes: 32700 raw bytes (< 49152) but 65400 escaped bytes, which the
-  // bridge's request line cannot carry.
-  r.node('agents-prompt').value = '"'.repeat(32700);
-  await r.agents.start();
-  assert.equal(error.hidden, false);
-  assert.equal(
-    error.textContent,
-    'The prompt exceeds 49152 bytes after JSON escaping (65400 bytes).',
-  );
-  assert.deepEqual(r.startCalls, [], 'an over-escaped prompt never reaches the backend');
-  assert.equal(r.node('agents-prompt').attrs['aria-invalid'], 'false', 'the raw byte counter is still fine');
-
-  // Ordinary prompts containing a quote or two are not blocked.
-  r.node('agents-prompt').value = 'say "hi"';
-  await r.agents.start();
-  assert.equal(r.startCalls.length, 1);
-  assert.equal(r.startCalls[0].prompt, 'say "hi"');
 });
 
 test('tasks render as rows and a click selects, details and loads the log as text', async () => {
@@ -772,31 +559,18 @@ test('refresh keeps the selected id and polling skips hidden pages', async () =>
   assert.equal(r.intervals.length, 2);
 });
 
-test('clear resets the prompt and optionals; refresh reloads the list', async () => {
+test('the refresh button reloads the list and the selected log', async () => {
   const r = createRenderer({ connections: hosts, tasks: [task('task-1')] });
   await r.agents.onShow();
-  r.node('agents-prompt').value = 'hello';
-  r.node('agents-cwd').value = '/srv/app';
-  r.node('agents-model').value = 'gpt-5';
-  r.node('agents-timeout').value = '12';
-  r.node('agents-custom-command').value = 'cmd';
-  r.node('agents-form-error').hidden = false;
-  r.node('agents-form-error').textContent = 'old error';
-
-  r.node('agents-clear').listeners.click[0]();
-  assert.equal(r.node('agents-prompt').value, '');
-  assert.equal(r.node('agents-cwd').value, '');
-  assert.equal(r.node('agents-model').value, '');
-  assert.equal(r.node('agents-timeout').value, '300');
-  assert.equal(r.node('agents-custom-command').value, '');
-  assert.equal(r.node('agents-form-error').hidden, true);
-  assert.equal(r.node('agents-prompt-count').textContent, 'UTF-8 0 / 49152 bytes');
-
-  const before = r.taskCalls.length;
+  await r.agents.selectTask('task-1');
+  const beforeTasks = r.taskCalls.length;
+  const beforeLogs = r.logCalls.length;
   r.node('agents-refresh').listeners.click[0]();
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(r.taskCalls.length, before + 1);
+  assert.equal(r.taskCalls.length, beforeTasks + 1);
   assert.equal(r.taskCalls[r.taskCalls.length - 1], 50);
+  assert.equal(r.logCalls.length, beforeLogs + 1, 'the selected task refreshes its log');
+  assert.equal(r.agents.selectedId, 'task-1');
 });
 
 test('an empty or failing task list stays usable', async () => {
@@ -1017,127 +791,18 @@ test('the per-second refresh keeps the restored selection and follows a running 
   assert.equal(r.intervals.length, 1, 'polling never duplicates its timer');
 });
 
-test('run again prefills host, agent, cwd and optional fields without starting', async () => {
-  const record = task('task-old', {
-    status: 'succeeded',
-    agent: 'custom',
-    model: 'gpt-5',
-    sandbox: 'read-only',
-    shell: 'powershell',
-    customCommand: 'my-agent --print',
-    timeoutSec: 90,
-  });
-  const r = createRenderer({ connections: hosts, tasks: [record] });
-  await r.agents.refreshTasks();
-  await r.agents.selectTask('task-old');
-  // Leave stale values behind; the prefill must replace or clear them.
-  r.node('agents-prompt').value = 'leftover prompt';
-  r.node('agents-cwd').value = '/elsewhere';
-
-  const rerun = r.node('agents-rerun');
-  assert.equal(rerun.hidden, false, 'a succeeded task can run again');
-  assert.equal(rerun.disabled, false);
-  assert.equal(rerun.textContent, 'Run again');
-
-  rerun.listeners.click[0]();
-  assert.deepEqual(r.startCalls, [], 'run again never starts a task');
-  assert.equal(r.node('agents-host').value, 'conn-1');
-  assert.equal(r.node('agents-agent').value, 'custom');
-  assert.equal(r.node('agents-cwd').value, '/srv/app');
-  assert.equal(r.node('agents-model').value, 'gpt-5');
-  assert.equal(r.node('agents-sandbox').value, 'read-only');
-  assert.equal(r.node('agents-shell').value, 'powershell');
-  assert.equal(r.node('agents-custom-command').value, 'my-agent --print');
-  assert.equal(r.node('agents-timeout').value, '90');
-  assert.equal(r.node('agents-prompt').value, '', 'the prompt is always cleared');
-  assert.equal(r.node('agents-prompt').focused, true, 'the prompt is focused for the next run');
-  assert.equal(r.node('agents-prompt-count').textContent, 'UTF-8 0 / 49152 bytes');
-  assert.equal(r.node('agents-shell-field').hidden, false, 'the custom fields are shown before prefill');
-});
-
-test('run again skips fields an old record never had and is hidden while running', async () => {
-  // A record written before M1b-7: no model/sandbox/shell/customCommand/timeoutSec.
-  const legacy = {
-    id: 'task-legacy', hostId: 'conn-1', host: 'Prod', command: 'pi run',
-    cwd: undefined, agent: 'pi', status: 'failed', startedAt: 1,
-  };
-  const r = createRenderer({
-    connections: hosts,
-    tasks: [legacy, task('task-run', { status: 'running', finishedAt: undefined })],
-  });
-  await r.agents.refreshTasks();
-  await r.agents.selectTask('task-legacy');
-  // Values that must survive because the record omits the optional field.
-  r.node('agents-model').value = 'kept-model';
-  r.node('agents-timeout').value = '45';
-  r.node('agents-prompt').value = 'will be cleared';
-
-  const rerun = r.node('agents-rerun');
-  assert.equal(rerun.hidden, false, 'a failed task can run again');
-  rerun.listeners.click[0]();
-  assert.deepEqual(r.startCalls, []);
-  assert.equal(r.node('agents-agent').value, 'pi');
-  assert.equal(r.node('agents-cwd').value, '', 'a missing cwd clears the field');
-  assert.equal(r.node('agents-model').value, 'kept-model', 'an absent optional field is left alone');
-  assert.equal(r.node('agents-timeout').value, '45');
-  assert.equal(r.node('agents-prompt').value, '');
-  assert.equal(r.node('agents-prompt').focused, true);
-  assert.equal(r.storage.get('srs.agents.selectedTask'), 'task-legacy', 'the open id stays stored');
-
-  // A running task shows Stop, not Run again, and cannot be re-armed.
-  await r.agents.selectTask('task-run');
-  assert.equal(r.node('agents-rerun').hidden, true);
-  assert.equal(r.node('agents-stop').hidden, false);
-  assert.equal(r.agents.rerunTask(), null);
-  assert.deepEqual(r.startCalls, []);
-});
-
-test('run again clears the host when the recorded host was deleted', async () => {
-  const gone = {
-    id: 'task-gone', hostId: 'conn-gone', host: 'legacy.example',
-    command: 'pi run', agent: 'pi', status: 'failed', startedAt: 1,
-  };
-  const r = createRenderer({ connections: hosts, activeId: 'conn-2', tasks: [gone] });
-  await r.agents.refreshTasks();
-  await r.agents.selectTask('task-gone');
-  assert.equal(r.node('agents-host').value, 'conn-2', 'the form starts on the active host');
-  r.node('agents-rerun').listeners.click[0]();
-  assert.equal(r.node('agents-host').value, '', 'a deleted host must not silently become another');
-  assert.match(r.agents.validate().error, /host/i, 'starting then asks for a deliberate host choice');
-  assert.deepEqual(r.startCalls, []);
-});
-
-test('run again handles a real DOM select whose children are array-like, not an Array', async () => {
-  // A browser's HTMLSelectElement.children is an HTMLCollection: it has
-  // `length` and indices but no `.map`. Copying it with Array.from is what
-  // keeps the prefill from throwing in the real WebView.
-  const r = createRenderer({
-    connections: hosts,
-    tasks: [task('task-old', { status: 'failed', agent: 'pi' })],
-  });
-  await r.agents.refreshTasks();
-  await r.agents.selectTask('task-old');
-  r.node('agents-host').children = {
-    0: { value: 'conn-1' },
-    1: { value: 'conn-other' },
-    length: 2,
-  };
-  r.node('agents-rerun').listeners.click[0]();
-  assert.equal(r.node('agents-host').value, 'conn-1');
-  assert.equal(r.node('agents-prompt').value, '');
-  assert.deepEqual(r.startCalls, []);
-});
-
-test('the ask hint exists and the page never decides an approval', () => {
-  assert.match(read('index.html'), /data-i18n="agents\.ask"/);
+test('the page has no manual dispatch form and never decides an approval', () => {
+  const html = read('index.html');
+  assert.equal(html.includes('id="agents-form"'), false, 'tasks are dispatched by the CLI/MCP bridge');
+  assert.equal(html.includes('data-i18n="agents.ask"'), false, 'no approval hint of its own');
   const source = read('agents.js');
   assert.doesNotMatch(source, /approvals_decide|approvals\.decide|decide\(/);
   const writes = [...source.matchAll(/innerHTML\s*=\s*([^;]+)/g)].map((match) => match[1].trim());
   assert.ok(writes.length > 0);
   assert.deepEqual([...new Set(writes)], ["''"], 'innerHTML is only used to clear a container');
   assert.doesNotMatch(source, /console\./);
-  // M1b-7 uses storage only to remember the open task id under a prefixed key;
-  // it never stores the prompt or reads session storage.
+  // Storage only remembers the open task id under a prefixed key; it never
+  // stores the prompt or reads session storage.
   assert.match(source, /'srs\.agents\.selectedTask'/);
   assert.doesNotMatch(source, /sessionStorage/);
   assert.doesNotMatch(source, /setItem\([^)]*prompt/i);
