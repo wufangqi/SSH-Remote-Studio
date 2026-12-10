@@ -1,22 +1,18 @@
 'use strict';
-// M1b-5b: Agents page — task orchestration form, task list and log monitor.
+// Agents page — read-only task monitor with stop.
 //
-// Every launch goes through the local bridge command `agent_start`; with the
-// bridge policy set to ask the request waits in the approval bar (approvals.js)
-// until a person decides. This page has no decision path at all: it never
-// approves, never talks SSH itself, and never writes a task record.
-//
-// M1b-6 adds a stop button on the running task's detail: it calls
-// `agent_task_cancel` and reports the bridge answer. Cancelling is not an
+// Tasks are started elsewhere: the srs CLI, the srs-mcp stdio server and any
+// other caller go through the local bridge command `agent_start`. This page has
+// no dispatch form and no decision path: it never approves, never starts a task,
+// never talks SSH itself, and never writes a task record. It only lists the
+// bridge's tasks, shows one task's detail and log tail, and asks the bridge to
+// stop a running task through `agent_task_cancel`. Cancelling is not an
 // approval decision either — the bridge applies the policy (read-only refuses,
 // ask does not park a cancel), so this page never decides anything.
 //
-// M1b-7 keeps the open task across a reload: only its id is stored (never the
-// prompt or any command text) under a prefixed key, and onShow restores that
-// selection when the record is still in the list. A terminal task offers "run
-// again", which only refills the compose form — host, agent, cwd and the
-// optional adapter fields — clears the prompt and focuses it. It never starts
-// a task on its own.
+// The open task survives a reload: only its id is stored (never the prompt or
+// any command text) under a prefixed key, and onShow restores that selection
+// when the record is still in the list.
 //
 // Everything the backend returns (command, paths, error text, log tail) is
 // inserted with textContent only. Polling exists only while the page is
@@ -27,15 +23,6 @@
   const POLL_MS = 1000;
   const TASKS_LIMIT = 50;
   const LOG_MAX_BYTES = 65536;
-  // The bridge refuses a prompt above 49152 UTF-8 bytes; counting bytes here
-  // avoids a round-trip for an obviously oversized prompt.
-  const PROMPT_MAX_BYTES = 49152;
-  // The request line carries the JSON-escaped prompt, so quotes, backslashes
-  // and control characters count double (or six times) against the bridge's
-  // 64 KiB line and its 48 KiB escaped cap even when the raw text is small.
-  const PROMPT_MAX_ESCAPED_BYTES = 49152;
-  const AGENTS = ['pi', 'codex', 'custom'];
-  const STATUSES = ['running', 'succeeded', 'failed', 'timeout', 'error', 'interrupted', 'cancelled'];
 
   const agentsApi = () => (window.api && window.api.agents) || null;
   const pageVisible = () => !(document && document.hidden === true);
@@ -54,10 +41,10 @@
     return true;
   };
 
-  // M1b-7: remember which task is open. Only the task id is stored — never the
-  // prompt, the command text or any credential — so a reload or app restart can
-  // restore the detail view while the prompt is entered fresh. The key is
-  // prefixed to stay apart from the other pages' settings.
+  // Remember which task is open. Only the task id is stored — never the prompt,
+  // the command text or any credential — so a reload or app restart can restore
+  // the detail view. The key is prefixed to stay apart from the other pages'
+  // settings.
   const SELECTION_KEY = 'srs.agents.selectedTask';
   const storage = () => {
     try {
@@ -91,17 +78,6 @@
     return error == null ? '' : String(error);
   };
 
-  // UTF-8 byte length without allocating a full buffer per keystroke when the
-  // platform has no TextEncoder (older embedded webview).
-  const utf8Length = (text) => {
-    const value = String(text == null ? '' : text);
-    if (typeof TextEncoder === 'function') return new TextEncoder().encode(value).length;
-    // encodeURIComponent leaves unreserved characters alone and encodes every
-    // other byte as %XX, so replacing each escape with one character counts
-    // exact UTF-8 bytes.
-    return encodeURIComponent(value).replace(/%[0-9A-F]{2}/gi, 'x').length;
-  };
-
   // One line, bounded, code-point safe: a surrogate pair is never split.
   const summarize = (text, max = 120) => {
     const flat = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
@@ -110,19 +86,10 @@
     return characters.slice(0, max).join('') + '…';
   };
 
-  const nonEmpty = (value) => (typeof value === 'string' && value ? value : null);
-
-  const optionLabel = (connection) => {
-    const user = connection.username || '';
-    const host = connection.host || '';
-    const endpoint = host ? `${user ? user + '@' : ''}${host}` : (connection.name || connection.id);
-    return connection.name ? `${connection.name} · ${endpoint}` : endpoint;
-  };
-
-  // A record's `host` is whatever the caller passed, and the form sends the
-  // connection id, so a task started here stores `conn-…`. Resolve that id
-  // against the live connection list to show the same label as the form; a
-  // record whose connection is gone falls back to the text it stored.
+  // A record's `hostId` is the connection id the caller passed (the CLI/MCP
+  // bridge resolves the host before it starts a task). Resolve that id against
+  // the live connection list to show the connection name; a record whose
+  // connection is gone falls back to the text it stored.
   const hostLabel = (task) => {
     if (!task) return '—';
     const connections = App.state && Array.isArray(App.state.connections) ? App.state.connections : [];
@@ -161,16 +128,6 @@
       startedAt,
       finishedAt,
       error: typeof task.error === 'string' && task.error ? task.error : null,
-      // M1b-7: optional run parameters a "run again" can put back into the
-      // form. Records written before this milestone simply omit them, so each
-      // stays null and the form leaves that field alone. Both the camelCase the
-      // record uses and a snake_case spelling are accepted.
-      model: nonEmpty(task.model),
-      sandbox: nonEmpty(task.sandbox),
-      shell: nonEmpty(task.shell),
-      customCommand: nonEmpty(task.customCommand) || nonEmpty(task.custom_command),
-      timeoutSec: Number.isInteger(task.timeoutSec) ? task.timeoutSec
-        : Number.isInteger(task.timeout_sec) ? task.timeout_sec : null,
     };
   };
 
@@ -180,9 +137,8 @@
     _active: false,
     _timer: null,
     _tickInFlight: false,
-    _starting: false,
-    // M1b-6: one cancel request at a time; a second click is ignored until the
-    // bridge answers, otherwise a double click would queue two cancels.
+    // One cancel request at a time; a second click is ignored until the bridge
+    // answers, otherwise a double click would queue two cancels.
     // _stoppingId keeps the "stopping" label and the feedback on the task the
     // request belongs to, even if the user selects another row meanwhile.
     _stopping: false,
@@ -201,97 +157,7 @@
     // would steal keyboard focus from the task button once a second.
     _durationNodes: new Map(),
 
-    // ---------- form ----------
-    fillHosts() {
-      const select = $('#agents-host');
-      if (!select) return null;
-      const connections = Array.isArray(App.state.connections) ? App.state.connections : [];
-      const previous = select.value || null;
-      select.innerHTML = '';
-      for (const connection of connections) {
-        if (!connection || !connection.id) continue;
-        select.append(el('option', { value: connection.id }, optionLabel(connection)));
-      }
-      const ids = connections.filter((c) => c && c.id).map((c) => c.id);
-      const wanted = [previous, App.state.activeId].find((id) => id && ids.includes(id));
-      select.value = wanted || ids[0] || '';
-      const noHost = $('#agents-no-host');
-      if (noHost) noHost.hidden = ids.length > 0;
-      select.disabled = ids.length === 0;
-      this.syncStartState();
-      return select.value || null;
-    },
-
-    renderAgentFields() {
-      const agentSelect = $('#agents-agent');
-      const agent = agentSelect ? agentSelect.value : 'codex';
-      // codex is the only adapter that accepts a sandbox level; pi/codex both
-      // run with the posix shell, so the shell picker only matters for custom.
-      const sandboxField = $('#agents-sandbox-field');
-      if (sandboxField) sandboxField.hidden = agent !== 'codex';
-      const custom = agent === 'custom';
-      const shellField = $('#agents-shell-field');
-      if (shellField) shellField.hidden = !custom;
-      const customField = $('#agents-custom-field');
-      if (customField) customField.hidden = !custom;
-    },
-
-    updatePromptCount() {
-      const prompt = $('#agents-prompt');
-      const counter = $('#agents-prompt-count');
-      if (!counter) return;
-      const bytes = utf8Length(prompt ? prompt.value : '');
-      counter.textContent = t('agents.bytes', { bytes, max: PROMPT_MAX_BYTES });
-      counter.classList.toggle('warn', bytes > PROMPT_MAX_BYTES);
-      if (prompt) prompt.setAttribute('aria-invalid', bytes > PROMPT_MAX_BYTES ? 'true' : 'false');
-    },
-
-    hasHosts() {
-      return Array.isArray(App.state.connections) && App.state.connections.some((c) => c && c.id);
-    },
-
-    syncStartState() {
-      const button = $('#agents-start');
-      if (!button) return;
-      button.disabled = this._starting || !this.hasHosts();
-      button.setAttribute('aria-busy', this._starting ? 'true' : 'false');
-    },
-
-    setBusy(busy) {
-      this._starting = !!busy;
-      const label = $('#agents-start-label');
-      if (label) label.textContent = busy ? t('agents.starting') : t('agents.start');
-      const form = $('#agents-form');
-      if (form) form.setAttribute('aria-busy', busy ? 'true' : 'false');
-      this.syncStartState();
-    },
-
-    showError(message) {
-      const slot = $('#agents-form-error');
-      if (!slot) return;
-      slot.textContent = message || '';
-      slot.hidden = !message;
-    },
-
-    clearForm() {
-      const setValue = (id, value) => {
-        const node = $('#' + id);
-        if (node) node.value = value;
-      };
-      setValue('agents-prompt', '');
-      setValue('agents-cwd', '');
-      setValue('agents-model', '');
-      setValue('agents-timeout', '300');
-      setValue('agents-custom-command', '');
-      this.showError('');
-      const status = $('#agents-form-status');
-      if (status) status.textContent = '';
-      this.updatePromptCount();
-      const prompt = $('#agents-prompt');
-      if (prompt && typeof prompt.focus === 'function') prompt.focus();
-    },
-
-    // ---------- selection persistence (M1b-7) ----------
+    // ---------- selection persistence ----------
     // Only an id is persisted, so a reload/restart can reopen the same task
     // without ever keeping a prompt or command text on disk.
     restoreSelection() {
@@ -303,166 +169,6 @@
 
     persistSelection() {
       writeSelection(this.selectedId);
-    },
-
-    // Put a finished record back into the compose form. The prompt is always
-    // cleared and focused: "run again" only re-arms the form, so the user
-    // reviews the old run and writes the next prompt themselves.
-    prefillForm(task) {
-      if (!task) return null;
-      const setValue = (id, value) => {
-        const node = $('#' + id);
-        if (node) node.value = value;
-      };
-      const hostSelect = $('#agents-host');
-      if (hostSelect) {
-        // `children` is an HTMLCollection in a real WebView, not an Array: it
-        // has no `.map`, so copy it before looking at the option values.
-        const options = Array.from(hostSelect.children || [], (option) => option && option.value)
-          .filter(Boolean);
-        // The form sends the connection id; an older record may only carry the
-        // text it stored. Keep the current host if neither resolves.
-        const wanted = [task.hostId, task.host].find((id) => id && options.includes(id));
-        if (wanted) hostSelect.value = wanted;
-        // The recorded host was deleted: leave the form without a host instead
-        // of silently arming whichever server happens to be selected. Starting
-        // then fails validation until the user picks one deliberately.
-        else if (task.hostId || task.host) hostSelect.value = '';
-      }
-      const agentSelect = $('#agents-agent');
-      if (agentSelect && AGENTS.includes(task.agent)) agentSelect.value = task.agent;
-      // Re-show the fields the chosen adapter owns before filling them.
-      this.renderAgentFields();
-      setValue('agents-cwd', task.cwd || '');
-      // Optional fields are only touched when the record carries them; an old
-      // record must never blank whatever the user already typed.
-      if (task.model) setValue('agents-model', task.model);
-      if (task.sandbox === 'workspace-write' || task.sandbox === 'read-only') {
-        setValue('agents-sandbox', task.sandbox);
-      }
-      if (task.customCommand) setValue('agents-custom-command', task.customCommand);
-      if (task.shell === 'posix' || task.shell === 'cmd' || task.shell === 'powershell') {
-        setValue('agents-shell', task.shell);
-      }
-      if (Number.isInteger(task.timeoutSec) && task.timeoutSec >= 0) {
-        setValue('agents-timeout', String(task.timeoutSec));
-      }
-      // A prompt is never carried over, and nothing is started here.
-      setValue('agents-prompt', '');
-      this.showError('');
-      const status = $('#agents-form-status');
-      if (status) status.textContent = '';
-      this.updatePromptCount();
-      const prompt = $('#agents-prompt');
-      if (prompt && typeof prompt.focus === 'function') prompt.focus();
-      return task;
-    },
-
-    rerunTask() {
-      const task = this.tasks.find((entry) => entry.id === this.selectedId);
-      // A task that can still be stopped is not finished; only terminal records
-      // (including succeeded) can be re-armed.
-      if (!task || task.status === 'running' || task.status === 'cancel_requested') return null;
-      return this.prefillForm(task);
-    },
-
-    // Build the backend request, or the first human-readable problem. The
-    // prompt is sent exactly as typed (never trimmed); optional empty fields
-    // are omitted instead of being sent as empty strings.
-    validate() {
-      // Keep the visible byte counter/aria state in step even when the value
-      // was set programmatically (paste, restore, tests).
-      this.updatePromptCount();
-      const host = $('#agents-host') ? $('#agents-host').value : '';
-      if (!host) return { error: t('agents.err.host') };
-      const prompt = $('#agents-prompt') ? $('#agents-prompt').value : '';
-      if (!String(prompt).trim()) return { error: t('agents.err.prompt') };
-      const bytes = utf8Length(prompt);
-      if (bytes > PROMPT_MAX_BYTES) {
-        return { error: t('agents.err.promptBytes', { bytes, max: PROMPT_MAX_BYTES }) };
-      }
-      // The bridge bounds the escaped form too (the request line is JSON), so
-      // a prompt of quotes can pass the raw check and still close the request
-      // line. Refuse it here instead of after an approval wait.
-      const escaped = JSON.stringify(String(prompt)).length - 2;
-      if (escaped > PROMPT_MAX_ESCAPED_BYTES) {
-        return { error: t('agents.err.promptEscaped', { bytes: escaped, max: PROMPT_MAX_ESCAPED_BYTES }) };
-      }
-      const agent = $('#agents-agent') ? $('#agents-agent').value : '';
-      if (!AGENTS.includes(agent)) return { error: t('agents.err.agent') };
-
-      const rawTimeout = String($('#agents-timeout') ? $('#agents-timeout').value : '').trim();
-      let timeoutSec = null;
-      if (rawTimeout !== '') {
-        // The backend takes a u64; 0 explicitly means "no limit". Only whole,
-        // non-negative seconds within the safe-integer range are meaningful.
-        if (!/^\d+$/.test(rawTimeout)) return { error: t('agents.err.timeout') };
-        const parsed = Number(rawTimeout);
-        if (!Number.isSafeInteger(parsed)) return { error: t('agents.err.timeout') };
-        timeoutSec = parsed;
-      }
-
-      const customCommand = String($('#agents-custom-command') ? $('#agents-custom-command').value : '').trim();
-      if (agent === 'custom' && !customCommand) return { error: t('agents.err.custom') };
-
-      const request = { host, agent, prompt };
-      const cwd = String($('#agents-cwd') ? $('#agents-cwd').value : '').trim();
-      if (cwd) request.cwd = cwd;
-      const model = String($('#agents-model') ? $('#agents-model').value : '').trim();
-      if (model) request.model = model;
-      if (agent === 'codex') {
-        request.sandbox = ($('#agents-sandbox') && $('#agents-sandbox').value) || 'workspace-write';
-      }
-      if (agent === 'custom') {
-        request.shell = ($('#agents-shell') && $('#agents-shell').value) || 'posix';
-        request.customCommand = customCommand;
-      }
-      if (timeoutSec !== null) request.timeoutSec = timeoutSec;
-      return { request };
-    },
-
-    async start() {
-      if (this._starting) return null;
-      const status = $('#agents-form-status');
-      if (status) status.textContent = '';
-      this.showError('');
-      const checked = this.validate();
-      if (checked.error) {
-        this.showError(checked.error);
-        return null;
-      }
-      const api = agentsApi();
-      if (!api || typeof api.start !== 'function') {
-        this.showError(t('agents.err.unavailable'));
-        return null;
-      }
-      this.setBusy(true);
-      try {
-        const record = await api.start(checked.request);
-        const id = record && typeof record.id === 'string' ? record.id : null;
-        if (status) status.textContent = t('agents.created', { id: id || '—' });
-        // The task may already have failed; the list refresh shows its state.
-        await this.refreshTasks();
-        if (id) {
-          // A just-started task belongs at the top even if the list call raced
-          // the backend write or the row did not make the 50-task window.
-          if (!this.tasks.some((entry) => entry.id === id)) {
-            const normalized = normalizeTask(record);
-            if (normalized) {
-              this.tasks = [normalized, ...this.tasks];
-              this._listKey = '';
-              this.renderTasks();
-            }
-          }
-          await this.selectTask(id);
-        }
-        return record;
-      } catch (error) {
-        this.showError(t('agents.errorPrefix', { message: errorText(error) }));
-        return null;
-      } finally {
-        this.setBusy(false);
-      }
     },
 
     // Stop the selected task. The bridge records the request and answers at
@@ -635,7 +341,6 @@
       const detail = $('#agents-detail');
       if (!detail) return;
       const stop = $('#agents-stop');
-      const rerun = $('#agents-rerun');
       const task = this.tasks.find((entry) => entry.id === this.selectedId);
       if (!task) {
         detail.hidden = true;
@@ -648,25 +353,11 @@
           stop.textContent = t('agents.stop');
           stop.setAttribute('aria-busy', 'false');
         }
-        if (rerun) {
-          rerun.hidden = true;
-          rerun.disabled = false;
-          rerun.textContent = t('agents.rerun');
-        }
         const meta = $('#agents-detail-meta');
         if (meta) meta.innerHTML = '';
         return;
       }
       detail.hidden = false;
-      if (rerun) {
-        // Only a terminal record can be re-armed. A running task (and a cancel
-        // that is still in flight) shows Stop instead.
-        const terminal = task.status !== 'running' && task.status !== 'cancel_requested';
-        rerun.hidden = !terminal;
-        rerun.disabled = !terminal;
-        const rerunLabel = t('agents.rerun');
-        if (rerun.textContent !== rerunLabel) rerun.textContent = rerunLabel;
-      }
       if (stop) {
         // Only a task the bridge still reports as running can be stopped.
         const running = task.status === 'running';
@@ -822,10 +513,7 @@
         if (App.connections && typeof App.connections.refresh === 'function') {
           await App.connections.refresh();
         }
-      } catch { /* keep the host list already in state */ }
-      this.fillHosts();
-      this.renderAgentFields();
-      this.updatePromptCount();
+      } catch { /* keep the connection list already in state */ }
       // A reload/restart has no in-memory selection; reopen the stored task
       // before the list refresh validates it and clears it when it is gone.
       this.restoreSelection();
@@ -835,8 +523,8 @@
       if (this.selectedId && this.tasks.some((task) => task.id === this.selectedId)) {
         await this.loadLog();
       }
-      // onHide may have run while the host/list refresh was in flight; never
-      // leave an interval behind for a page that is already gone.
+      // onHide may have run while the list refresh was in flight; never leave
+      // an interval behind for a page that is already gone.
       if (this._active) this.startPolling();
     },
 
@@ -876,27 +564,11 @@
       // renderDetail also re-labels the stop button and re-renders the cancel
       // notice from its key, so a language switch never freezes old text.
       this._listKey = '';
-      this.fillHosts();
-      this.renderAgentFields();
-      this.updatePromptCount();
       this.renderTasks();
       this.renderDetail();
-      if (this._starting) this.setBusy(true);
     },
 
     init() {
-      const form = $('#agents-form');
-      if (!form) return;
-      form.addEventListener('submit', (event) => {
-        if (event && typeof event.preventDefault === 'function') event.preventDefault();
-        this.start();
-      });
-      const agentSelect = $('#agents-agent');
-      if (agentSelect) agentSelect.addEventListener('change', () => this.renderAgentFields());
-      const prompt = $('#agents-prompt');
-      if (prompt) prompt.addEventListener('input', () => this.updatePromptCount());
-      const clear = $('#agents-clear');
-      if (clear) clear.addEventListener('click', () => this.clearForm());
       const refresh = $('#agents-refresh');
       if (refresh) {
         refresh.addEventListener('click', () => {
@@ -905,26 +577,13 @@
             .catch(() => {});
         });
       }
-      const newConn = $('#agents-new-conn');
-      if (newConn) {
-        newConn.addEventListener('click', () => {
-          if (App.connections && typeof App.connections.openForm === 'function') {
-            App.connections.openForm();
-          }
-        });
-      }
       const log = $('#agents-log');
       if (log) log.addEventListener('scroll', () => { this._logAtBottom = this._isAtBottom(log); });
       const stop = $('#agents-stop');
       if (stop) stop.addEventListener('click', () => this.stopTask());
-      const rerun = $('#agents-rerun');
-      if (rerun) rerun.addEventListener('click', () => this.rerunTask());
       document.addEventListener('visibilitychange', () => {
         if (this._active && pageVisible()) this.tick().catch(() => {});
       });
-      this.renderAgentFields();
-      this.updatePromptCount();
-      this.fillHosts();
     },
   };
 

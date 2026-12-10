@@ -45,7 +45,7 @@
 - **Markdown 预览**：安全子集、表格、代码块、Mermaid，以及本机/远端图片预览。
 - **独立图片预览**：直接打开 png/jpg/gif/webp/svg/bmp/ico/avif，支持适应窗口与原始尺寸切换，只读展示，单张上限 20 MiB。
 - **PDF 预览**：内置 pdf.js（本地随包，无网络请求），画布只读渲染、翻页与 25%–400% 缩放/适应宽度，单文件上限 20 MiB；加密或损坏文件回退到下载。
-- **AI Agent 任务（可选）**：本地 agent bridge（`srs` CLI、`srs-mcp` stdio MCP、`srsd` 常驻）；可选远端适配器 `pi` / `codex` / 自定义命令；`read-only` / `ask` 策略、审批队列与审计日志；Agents 页支持取消、重试与日志跟随。基础 SSH 工作区**不需要任何远端组件**；可选适配器要求目标主机上已装 `codex` / `pi` 或提供自定义命令。
+- **AI Agent 任务（可选）**：本地 agent bridge（`srs` CLI、`srs-mcp` stdio MCP、`srsd` 常驻）；可选远端适配器 `pi` / `codex` / 自定义命令；`read-only` / `ask` 策略、审批队列与审计日志；Agents 页支持取消与日志跟随。基础 SSH 工作区**不需要任何远端组件**；可选适配器要求目标主机上已装 `codex` / `pi` 或提供自定义命令。
 
 ## 功能
 
@@ -110,11 +110,13 @@
 - **本地 bridge**：应用在本机回环地址上提供一个 token 保护的 IPC（`agent/endpoint.json` + token 文件，仅接受 `127.0.0.1`）；三个入口共用它：`srs` 命令行、`srs-mcp`（stdio MCP server）与 `srsd`（无界面常驻）。基础 SSH 工作区与本机文件功能不依赖这些组件。
 - **任务接口**：`task.run` / `task.status` / `task.logs` / `task.cancel` / `task.retry` 与 `agent.run`；CLI 对应 `srs task ...`、`srs agent run ...`，MCP 对应 `srs_task_run` / `srs_agent_run` 等工具集。
 - **远程适配器（可选）**：`agent.run` 在目标主机上调用 `pi`、`codex`，或用 `--custom-command` 执行自定义命令；prompt 经 SFTP 上传，远端从 `SRS_AGENT_PROMPT_FILE` 读取。这要求目标主机已有 codex/pi 或可用命令，不是本工具的本地模型。
-- **Prompt 不落盘**：prompt 只在请求与内存中传递，任务记录不保存 prompt 文本（agent 任务只保留命令模板/路径），因此 agent 任务只能重新输入 prompt 再执行。
+- **Prompt 不落盘**：prompt 只在请求与内存中传递，任务记录不保存 prompt 文本（agent 任务只保留命令模板/路径），因此 agent 任务只能通过 `srs agent run` 重新输入 prompt 再执行。
 - **策略、审批与审计**：`agent-policy.json` 支持 `read-only`（拒绝 `ssh exec` / 转发 / 任务类写操作）与 `ask`（按主机/命令/网络规则放行后进入审批队列，等人批准，默认 300 秒超时）；每次决定追加到 `logs/agent-audit.jsonl`。审批用于防误操作与留痕，不是安全沙箱。
 - **取消与重试**：`task.cancel` 关闭任务 SSH 通道并把记录标记为 cancelled（`read-only` 拒绝，`ask` 不排队等待）；普通任务的 `task.retry` 生成新任务并在记录里带 `retryOf` 指向原任务，原记录不变，重试重新走策略规则、`ask` 审批与审计。
 - **日志**：`task.logs` 默认是一次性快照（成功或失败都退出 0）；`srs task logs --follow` 才持续跟随输出，并在任务结束时返回任务自身的退出码（124 超时 / 130 取消）。MCP 的 `srs_task_logs` 始终是快照。
-- **Agents 页**：任务列表与详情、取消与重跑；刷新后按任务 id 恢复上次选中项（不保存 prompt），终态任务可「再次运行」，把主机、agent、cwd 与可选参数填回表单但不自动启动。
+- **Agents 页**：任务列表与详情、取消与日志跟随；刷新后按任务 id 恢复上次选中项（不保存 prompt）；人工派发表单已移除，任务由 `srs` CLI / `srs-mcp` 发起。
+- **MCP 配置**：Agent 服务运行时，设置页可一键复制 `srs-mcp` 的 `mcpServers` 配置（含 `--allow-exec` 与 `SRS_DATA_DIR`）；粘贴到支持 MCP 的客户端即可，实际调用仍受 `agent-policy.json` 约束。**未创建该文件时默认 `allow`，没有额外主机/命令限制**；暴露给 MCP 客户端前建议先配置 `read-only` / `ask` 或 allowlist。Linux AppImage 的 sidecar 会先复制到应用数据目录下的 `bin/`，避免配置指向退出即消失的临时挂载路径。
+- **Agent Skills**：`skills/` 维护随代码发布的 Agent Skill（当前为 `srs`）；`node scripts/sync-skills.mjs` 把仓库中的规范副本同步到本地 `.qoder/skills/`，本地副本不入库。
 
 ### 界面与个性化
 
@@ -133,7 +135,7 @@ tauri/
   src/              # 原生 HTML/CSS/JS 前端（xterm.js 本地 vendor）
     transfer.js     # 中转站面板/事件/冲突/设置
     transfer-drag.js# Pointer 内部拖拽 + 系统文件拖入
-    agents.js       # Agents 页：任务列表/详情/取消/重跑
+    agents.js       # Agents 页：任务列表/详情/取消与日志跟随（任务由 CLI/MCP 发起）
     approvals.js    # 审批条：pending 队列批准/拒绝
   test/             # renderer/contract 测试 + 进程内 SSH/SFTP/PTY 夹具
   smoke-server.js   # 真实 SSH 夹具启动器（供 smoke 与启动验收）
@@ -152,8 +154,8 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 409 项（含 Agents/审批/中转站/图片与 PDF 预览/JSON-CSV-hex/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）
-npm --prefix tauri test                  # renderer 409 + Rust 362 项（1 ignored）；不含契约测试
+npm --prefix tauri run test:renderer     # renderer 399 项（含 Agents/审批/中转站/图片与 PDF 预览/JSON-CSV-hex/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）
+npm --prefix tauri test                  # renderer 399 + Rust 362 项（1 ignored）；不含契约测试
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（v0.5.0 期 76 项，当前分支以运行输出为准）
 npm --prefix tauri run smoke:transfer    # 中转站 fetch/send/冲突/取消/断线/清空（v0.5.0 期 12 项）
 # 本机 PTY 真实 smoke（ignored，默认不跑；Windows 发布前手动执行）：
@@ -209,7 +211,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 检查 | 结果 |
 |---|---|
 | 契约测试 | 4/4 |
-| renderer 单元测试 | 409/409（含 Agents/审批/中转站/图片与 PDF 预览面板/JSON-CSV-hex 只读视图/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）；`node --test tauri/test/*.test.js` 合计 413/413（含契约 4 项） |
+| renderer 单元测试 | 399/399（含 Agents/审批/中转站/图片与 PDF 预览面板/JSON-CSV-hex 只读视图/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）；`node --test tauri/test/*.test.js` 合计 403/403（含契约 4 项） |
 | Rust 单元测试 | lib 362 passed + 1 ignored（ignored 为真实 PTY smoke）；bridge host 测试 8；srsd 测试 8 |
 | CI（0.5.2 发布） | run `48043865427`：verify（三平台）/ package（三平台）/ create prerelease / merge SHA256SUMS 全部成功 |
 | 0.5.2 安装（Windows） | 2026-12-08：静默安装成功，安装后 exe 与 NSIS payload 哈希一致（`96f02a72…`），快捷方式与启动正常 |
@@ -254,7 +256,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 - 文件中转站：缓存以**明文**存放在本机指定目录，没有加密或自动过期；清空活动任务有 5 秒等待上限，远端读阻塞过久会返回 `EBUSY`；同一批次同名目标、计划生成后的远端并发改动仍可能冲突；重命名建议基于计划时快照。计划与任务记录只保存在内存，长时间大量发送会累积；同一站点目录被两个实例同时使用没有锁保护。正常失败/取消会清理临时文件，但进程崩溃或断电时远端可能留下隐藏的 `.srs-part-*` / `.srs-bak-*`（后者是覆盖前的原目标备份）。
 - Markdown：原始 HTML 不执行；外部 `http(s)` 图片受 CSP 限制，不保证加载；远端 Markdown 不会读取本机文件，本机 Markdown 可读取 `C:/...` 图片；单张图片上限 20 MiB。
 - AI Agent 任务：本地 bridge 只监听回环地址（`127.0.0.1` + token 文件），没有远程或多用户访问入口；只服务本机已经登录的 SSH 连接。
-- AI Agent 任务：prompt 从不落盘，任务记录只有 id、命令模板与日志，因此 agent 任务无法重放，只能重新输入 prompt 再执行；MCP 的任务日志是快照，不支持跟随。
+- AI Agent 任务：prompt 从不落盘，任务记录只有 id、命令模板与日志，因此 agent 任务无法重放，只能通过 `srs agent run` 重新输入 prompt 再执行；MCP 的任务日志是快照，不支持跟随。
 - AI Agent 任务：人工审批用于防误操作与留痕，**不是安全边界**——队列是本地明文文件，决策人标签不校验；MCP/agent 调用方无法批准自己的请求。
 - AI Agent 任务：远端适配器依赖目标主机上已有 `codex` / `pi` 或自定义命令；策略只约束派发本身，远端 agent 之后在该主机上的行为不受本应用策略约束。
 - 没有单实例锁；同时启动两个实例可能互相覆盖配置或争抢监听端口。Windows 安装包安装完成后会自动启动应用，升级或重装请先手动关闭旧实例，不要依赖单实例保护。

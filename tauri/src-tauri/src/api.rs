@@ -1188,6 +1188,84 @@ pub struct AgentServiceStatus {
     pub address: Option<String>,
     pub pid: Option<u32>,
     pub auto_start: bool,
+    /// Ready-to-paste `mcpServers` snippet while the bridge is running. It
+    /// points at the bundled `srs-mcp` and the app's data directory, and never
+    /// contains the endpoint token (srs-mcp reads that itself).
+    pub mcp_config: Option<serde_json::Value>,
+}
+
+/// Copy the sidecar to a stable path under the app data directory. Linux
+/// AppImages run from a temporary `/.mount_*` directory that disappears when
+/// the app exits, so a pasted MCP snippet must not point there.
+fn stable_mcp_copy(
+    data_dir: &std::path::Path,
+    source: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let bin = data_dir.join("bin");
+    let name = if cfg!(windows) { "srs-mcp.exe" } else { "srs-mcp" };
+    let destination = bin.join(name);
+    let up_to_date = std::fs::metadata(&destination)
+        .ok()
+        .zip(std::fs::metadata(source).ok())
+        .map(|(copied, original)| {
+            copied.len() == original.len()
+                && copied.modified().ok() >= original.modified().ok()
+        })
+        .unwrap_or(false);
+    if !up_to_date {
+        std::fs::create_dir_all(&bin).ok()?;
+        let temporary = bin.join(format!(".srs-mcp-{}.tmp", std::process::id()));
+        std::fs::copy(source, &temporary).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755));
+        }
+        if std::fs::rename(&temporary, &destination).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return None;
+        }
+    }
+    destination.is_file().then_some(destination)
+}
+
+/// The `srs-mcp` binary installed next to the app. Falls back to the bare
+/// command so a copied snippet still names the right executable in a dev tree
+/// or an unusual layout; the user can fix the path if the sidecar is absent.
+fn mcp_sidecar_command(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let name = if cfg!(windows) { "srs-mcp.exe" } else { "srs-mcp" };
+    let source = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
+    let Some(source) = source.filter(|path| path.is_file()) else {
+        return std::path::PathBuf::from(name);
+    };
+    let temporary_mount = cfg!(target_os = "linux")
+        && (std::env::var_os("APPIMAGE").is_some()
+            || source.to_string_lossy().contains("/.mount_"));
+    if temporary_mount {
+        if let Some(stable) = stable_mcp_copy(data_dir, &source) {
+            return stable;
+        }
+    }
+    source
+}
+
+fn agent_mcp_config(
+    data_dir: &std::path::Path,
+    command: &std::path::Path,
+) -> serde_json::Value {
+    serde_json::json!({
+        "mcpServers": {
+            "srs": {
+                "command": command.to_string_lossy(),
+                "args": ["--allow-exec"],
+                "env": {
+                    "SRS_DATA_DIR": data_dir.to_string_lossy()
+                }
+            }
+        }
+    })
 }
 
 fn agent_service_status_for(
@@ -1215,6 +1293,7 @@ fn agent_service_status_for(
     .ok()
     .and_then(|value| value.as_bool())
     .unwrap_or(true);
+    let mcp_config = running.then(|| agent_mcp_config(&data_dir, &mcp_sidecar_command(&data_dir)));
     Ok(AgentServiceStatus {
         state: match owner {
             crate::agent::host::BridgeOwner::External
@@ -1248,6 +1327,7 @@ fn agent_service_status_for(
             None
         },
         auto_start,
+        mcp_config,
     })
 }
 
@@ -1561,6 +1641,47 @@ pub async fn agent_task_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_mcp_copy_keeps_the_sidecar_bytes() {
+        // Restricted Windows sandboxes can point the system temp directory at an
+    // admin-only location; the cargo target directory is always writable.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!(
+            "srs-mcp-copy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp root");
+        let source = root.join("source-srs-mcp");
+        std::fs::write(&source, b"#!/bin/sh\nexit 0\n").expect("source");
+        let destination = stable_mcp_copy(&root.join("data"), &source).expect("copy");
+        assert_eq!(
+            std::fs::read(&destination).expect("read copy"),
+            b"#!/bin/sh\nexit 0\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_config_points_at_the_sidecar_and_data_dir() {
+        let config = agent_mcp_config(
+            std::path::Path::new("startup-data"),
+            std::path::Path::new("bin/srs-mcp"),
+        );
+        let server = &config["mcpServers"]["srs"];
+        assert_eq!(server["command"], "bin/srs-mcp");
+        assert_eq!(server["args"][0], "--allow-exec");
+        assert_eq!(server["env"]["SRS_DATA_DIR"], "startup-data");
+        assert!(
+            !config.to_string().contains("token"),
+            "the snippet must never carry the endpoint token"
+        );
+    }
 
     #[test]
     fn conflict_messages_surface_as_econflict_code() {

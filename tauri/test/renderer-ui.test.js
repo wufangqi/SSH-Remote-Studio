@@ -5986,13 +5986,16 @@ test('titlebar option A, rail badge removal and Agent service settings stay wire
   assert.match(css, /#sidebar\.rail \.conn-fwd-chip\s*\{\s*display:\s*none/);
   assert.match(read('connections.js'), /conn-fwd-chip/);
 
-  // Settings → Agent service: status, auto-start and one stop/start action.
+  // Settings → Agent service: status, auto-start, MCP copy and one stop/start
+  // action.
   for (const id of ['settings-dialog', 'settings-scrim', 'menu-settings', 'svc-card',
-    'svc-state', 'svc-owner', 'svc-address', 'svc-pid', 'svc-auto', 'svc-action',
-    'svc-confirm', 'svc-confirm-stop']) {
+    'svc-state', 'svc-owner', 'svc-address', 'svc-pid', 'svc-auto', 'svc-mcp',
+    'svc-mcp-copy', 'svc-action', 'svc-confirm', 'svc-confirm-stop']) {
     assert.ok(html.includes(`id="${id}"`), `${id} is present`);
   }
   assert.match(html, /id="svc-auto" class="svc-switch" role="switch" aria-checked="true"/);
+  assert.match(html, /id="svc-mcp"[^>]*hidden/);
+  assert.match(html, /id="svc-mcp-copy"[^>]*type="button"/);
   assert.match(html, /id="svc-action"[^>]*class="svc-action danger"/);
   assert.ok(html.indexOf('src="settings.js"') > 0);
   assert.ok(html.indexOf('src="settings.js"') < html.indexOf('src="app.js"'));
@@ -6000,6 +6003,17 @@ test('titlebar option A, rail badge removal and Agent service settings stay wire
   assert.match(settings, /agentService\.status\(\)/);
   assert.match(settings, /agentAutoStart/);
   assert.match(settings, /setInterval\(refresh, 2000\)/);
+  assert.match(settings, /mcpConfig/);
+  assert.match(settings, /copyMcpConfig/);
+  assert.match(settings, /navigator\.clipboard/);
+  assert.match(css, /#svc-mcp\[hidden\]\s*\{\s*display:\s*none/);
+  assert.match(css, /\.svc-mcp-copy\s*\{[^}]*display:\s*inline-flex/s);
+  const i18n = read('i18n.js');
+  for (const key of ['settings.agent.mcpTitle', 'settings.agent.mcpDesc',
+    'settings.agent.mcpCopy', 'settings.agent.mcpCopied',
+    'settings.agent.mcpCopyFailed']) {
+    assert.equal(i18n.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))?.length, 2, key);
+  }
 });
 
 // ---------- Standalone image preview (batch 3) ----------

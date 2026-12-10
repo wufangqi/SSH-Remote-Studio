@@ -1699,48 +1699,30 @@ body.mini #mini {
 .sshconfig-sub { color: var(--fg-muted); font-size: 11.5px; margin-top: 2px; line-height: 1.5; }
 .field-hint.warn { color: var(--warn); }
 
-/* ---------- Agents (M1b-5b) ---------- */
-/* Two columns: the launch form on the left, the task monitor on the right.
-   Everything reuses the existing surface/border/mono variables so all four
-   themes keep working; narrow windows stack the columns instead of widening
-   the minimum window size. */
+/* ---------- Agents ---------- */
+/* Read-only task monitor: tasks are started by the srs CLI / srs-mcp bridge,
+   so the page is one full-width column (list, detail and log) and keeps the
+   existing surface/border/mono variables so all four themes keep working. */
 #view-agents { background: var(--bg); }
-#agents-body { flex: 1; display: flex; min-height: 0; min-width: 0; }
-.agents-form {
-  width: 380px; flex: 0 0 auto; display: flex; flex-direction: column;
-  padding: 14px 16px; overflow-y: auto;
-  background: var(--bg-soft); border-right: 1px solid var(--border);
-}
-.agents-form-head { margin-bottom: 14px; }
-.agents-title { margin: 0 0 4px; font-size: 15px; font-weight: 700; }
-.agents-sub { margin: 0; font-size: 11.5px; line-height: 1.55; }
-.agents-form textarea {
-  width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--fg);
-  padding: 8px 11px; border-radius: 7px; font-family: var(--mono); font-size: 12px;
-  line-height: 1.55; resize: vertical; min-height: 120px;
-  transition: border-color .14s, box-shadow .14s;
-}
-.agents-form textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.agents-form textarea[aria-invalid="true"] { border-color: var(--danger); }
-#agents-prompt-count.warn { color: var(--warn); }
-.agents-actions { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; }
-.agents-status { margin: 0 0 6px; min-height: 15px; color: var(--ok); font-size: 11.5px; }
-.agents-error {
-  margin: 0 0 8px; color: var(--danger); font-size: 11.5px; line-height: 1.55;
-  overflow-wrap: anywhere;
-}
-.agents-error[hidden] { display: none; }
-.agents-ask { margin: 0; }
-#agents-no-host { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-#agents-no-host[hidden] { display: none; }
-
-.agents-monitor { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+#agents-body { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.agents-monitor { flex: 1; display: flex; flex-direction: column; width: 100%; min-width: 0; min-height: 0; }
 .agents-monitor-head {
   display: flex; align-items: center; gap: 8px; padding: 8px 12px;
   border-bottom: 1px solid var(--border); background: var(--surface);
   font-size: 11px; font-weight: 700; letter-spacing: .4px; color: var(--fg-muted);
 }
 .agents-monitor-head .ic { width: 14px; height: 14px; color: var(--accent); }
+.agents-monitor-title { font-size: 13px; font-weight: 700; letter-spacing: .2px; color: var(--fg); }
+.agents-intro {
+  margin: 0; padding: 7px 12px; border-bottom: 1px solid var(--border-soft);
+  font-size: 11px; line-height: 1.55;
+}
+.agents-status { margin: 0 0 6px; min-height: 15px; color: var(--ok); font-size: 11.5px; }
+.agents-error {
+  margin: 0 0 8px; color: var(--danger); font-size: 11.5px; line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.agents-error[hidden] { display: none; }
 .agents-list { flex: 1 1 40%; min-height: 0; overflow-y: auto; }
 .agents-empty {
   flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -1791,9 +1773,6 @@ body.mini #mini {
   font-size: 11px; font-weight: 700; letter-spacing: .4px; color: var(--fg-muted);
 }
 .agents-detail-head .agents-detail-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#agents-rerun { margin-left: auto; flex: 0 0 auto; }
-#agents-rerun[hidden] { display: none; }
-#agents-rerun:disabled { opacity: .6; cursor: default; transform: none; }
 #agents-stop { margin-left: auto; flex: 0 0 auto; }
 #agents-stop[hidden] { display: none; }
 #agents-stop:disabled { opacity: .6; cursor: default; transform: none; }
@@ -1818,13 +1797,7 @@ body.mini #mini {
 .agents-log-note[hidden] { display: none; }
 
 @media (max-width: 900px) {
-  #agents-body { flex-direction: column; }
-  .agents-form {
-    width: auto; max-height: 55%;
-    border-right: 0; border-bottom: 1px solid var(--border);
-  }
-  .agents-monitor { min-height: 45%; }
-  .agents-list { flex: 0 1 45%; }
+  .agents-list { flex: 1 1 45%; }
   .agents-detail-meta { padding: 6px 10px; }
   #agents-detail-status { margin: 4px 10px 6px; }
   .agent-meta-row { flex-direction: column; gap: 0; }
@@ -1888,6 +1861,18 @@ body.mini #mini {
 .settings-row > div { flex: 1; min-width: 0; }
 .settings-row b { display: block; font-size: 12.5px; margin-bottom: 2px; }
 .settings-row span { display: block; font-size: 10.8px; color: var(--fg-muted); line-height: 1.45; }
+#svc-mcp[hidden] { display: none; }
+.svc-mcp-copy {
+  display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto;
+}
+.svc-mcp-copy .ic { width: 13px; height: 13px; }
+.svc-mcp-copy span {
+  display: inline; font-size: inherit; color: inherit; line-height: inherit;
+}
+.mcp-copy-buffer {
+  position: fixed; left: -9999px; top: 0; width: 1px; height: 1px;
+  opacity: 0; pointer-events: none;
+}
 .svc-switch {
   width: 38px; height: 22px; flex: 0 0 auto; padding: 0; position: relative;
   border-radius: 20px; border: 1px solid var(--border); background: var(--surface-3);

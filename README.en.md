@@ -43,7 +43,7 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.2 release](https
 - **Port forwarding**: local `-L`, remote `-R` and dynamic SOCKS5 `-D`, with status, traffic, batch start/stop and persisted definitions.
 - **Transfer Station**: remote/local → local cache → any remote host; batch drag-and-drop, skip-by-default conflicts, rollback-safe overwrite.
 - **Markdown preview**: safe subset, tables, code blocks, Mermaid and local/remote image preview.
-- **AI agent tasks (optional)**: a local agent bridge (`srs` CLI, `srs-mcp` stdio MCP, `srsd` headless), optional remote adapters `pi` / `codex` / a custom command, `read-only` / `ask` policy with an approval queue and audit log, and an Agents page with cancel, retry and log follow. The base SSH workspace needs **no remote component**; the optional adapters require `codex` / `pi` or a custom command on the target host.
+- **AI agent tasks (optional)**: a local agent bridge (`srs` CLI, `srs-mcp` stdio MCP, `srsd` headless), optional remote adapters `pi` / `codex` / a custom command, `read-only` / `ask` policy with an approval queue and audit log, and an Agents page with cancel and log follow. The base SSH workspace needs **no remote component**; the optional adapters require `codex` / `pi` or a custom command on the target host.
 
 ## Features
 
@@ -106,11 +106,13 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.2 release](https
 - **Local bridge**: the app exposes a token-protected IPC on the loopback interface (`agent/endpoint.json` plus a token file, `127.0.0.1` only). Three entry points share it: the `srs` CLI, `srs-mcp` (a stdio MCP server) and `srsd` (headless resident daemon). The base SSH workspace and local file features do not depend on them.
 - **Task API**: `task.run` / `task.status` / `task.logs` / `task.cancel` / `task.retry` and `agent.run`; the CLI maps them to `srs task ...` and `srs agent run ...`, MCP to the `srs_task_run` / `srs_agent_run` tool set.
 - **Remote adapters (optional)**: `agent.run` invokes `pi`, `codex` or a `--custom-command` on the target host; the prompt is uploaded over SFTP and the remote side reads `SRS_AGENT_PROMPT_FILE`. This requires codex/pi or a usable command on the target—it is not a local model bundled with the app.
-- **Prompts are never persisted**: a prompt only travels in the request and in memory; task records keep no prompt text (an agent task keeps only the command template/path), so an agent task can only be re-run by re-entering the prompt.
+- **Prompts are never persisted**: a prompt only travels in the request and in memory; task records keep no prompt text (an agent task keeps only the command template/path), so an agent task can only be re-run with `srs agent run` after re-entering the prompt.
 - **Policy, approval and audit**: `agent-policy.json` supports `read-only` (refuses `ssh exec` / forwarding / task writes) and `ask` (host/command/network rules first, then the request parks in the approval queue until a human answers, 300 s default timeout); every decision is appended to `logs/agent-audit.jsonl`. Approval guards against mistakes and leaves a trail; it is not a security sandbox.
 - **Cancel and retry**: `task.cancel` closes the task's SSH channel and marks the record cancelled (`read-only` refuses it, `ask` never parks it); `task.retry` on an ordinary task creates a new task whose record carries `retryOf` pointing at the original, which is left unchanged, and the retry re-applies the host/command rules, `ask` approval and audit trail.
 - **Logs**: `task.logs` is a one-shot snapshot by default (exit 0 whether the task succeeded or failed); only `srs task logs --follow` keeps streaming and then returns the task's own exit status (124 timeout / 130 cancelled). The MCP `srs_task_logs` call always stays a snapshot.
-- **Agents page**: task list and detail, cancel and re-run; after a reload it restores the task selected by id (no prompt is stored), and a finished task offers “Run again”, which refills host, agent, cwd and the optional parameters into the form without starting anything.
+- **Agents page**: task list and detail, cancel and log follow; after a reload it restores the task selected by id (no prompt is stored). The manual dispatch form is gone — tasks are started by the `srs` CLI / `srs-mcp`.
+- **MCP configuration**: while the Agent service is running, Settings can copy the `srs-mcp` `mcpServers` snippet (with `--allow-exec` and `SRS_DATA_DIR`) for an MCP-capable client; calls still obey `agent-policy.json`. **A missing policy file defaults to `allow` with no host/command limits** — configure `read-only` / `ask` or an allowlist before exposing it to an MCP client. On a Linux AppImage the sidecar is copied to `bin/` under the app data directory first, so the snippet never points at a temporary mount that disappears on exit.
+- **Agent Skills**: `skills/` holds the Agent Skills shipped with the code (currently `srs`); `node scripts/sync-skills.mjs` copies the canonical files into the local `.qoder/skills/`, which stays untracked.
 
 ### UI and personalization
 
@@ -129,7 +131,7 @@ tauri/
   src/              # Native HTML/CSS/JS frontend (xterm.js bundled locally)
     transfer.js     # Transfer Station panel/events/conflicts/settings
     transfer-drag.js# Pointer-based internal drag + OS file drop
-    agents.js       # Agents page: task list/detail, cancel, re-run
+    agents.js       # Agents page: task list/detail, cancel and log follow (tasks come from the CLI/MCP)
     approvals.js    # Approval bar: approve/deny the pending queue
   test/             # Renderer/contract tests + in-process SSH/SFTP/PTY fixtures
   smoke-server.js   # Real SSH fixture launcher (smoke and startup acceptance)
@@ -148,8 +150,8 @@ The repository root contains only the Tauri app, README, LICENSE and CI; the roo
 npm --prefix tauri ci                    # Install Tauri CLI/API and ssh2 test deps only
 npm --prefix tauri run contract:check    # Contract snapshot check
 npm --prefix tauri run test:contract     # 4 contract tests
-npm --prefix tauri run test:renderer     # 409 renderer tests (Agents/approvals/Transfer Station, file preview, Markdown and Mermaid)
-npm --prefix tauri test                  # 409 renderer + 4 contract (413 total) + 362 Rust tests (1 ignored)
+npm --prefix tauri run test:renderer     # 399 renderer tests (Agents/approvals/Transfer Station, file preview, Markdown and Mermaid)
+npm --prefix tauri test                  # 399 renderer + 4 contract (403 total) + 362 Rust tests (1 ignored)
 npm --prefix tauri run smoke             # Real SSH/SFTP/PTY smoke (76 checks as of v0.5.0; use the run output on this branch)
 npm --prefix tauri run smoke:transfer    # Transfer station fetch/send/conflict/cancel/disconnect/clear (12 checks as of v0.5.0)
 # Real local PTY smoke (ignored by default; run manually before Windows releases):
@@ -205,7 +207,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | Check | Result |
 |---|---|
 | Contract tests | 4/4 |
-| Renderer unit tests | 409/409 (Agents/approvals/Transfer Station, image and PDF preview, JSON-CSV-hex read-only views, Markdown reading mode and code highlight, Mermaid zoom); `node --test tauri/test/*.test.js` totals 413/413 (including 4 contract tests) |
+| Renderer unit tests | 399/399 (Agents/approvals/Transfer Station, image and PDF preview, JSON-CSV-hex read-only views, Markdown reading mode and code highlight, Mermaid zoom); `node --test tauri/test/*.test.js` totals 403/403 (including 4 contract tests) |
 | Rust tests | lib 362 passed + 1 ignored (the ignored one is the real PTY smoke); bridge host tests 8; srsd tests 8 |
 | CI (0.5.2 release) | run `48043865427`: verify (all platforms) / package (all platforms) / create prerelease / merge SHA256SUMS all succeeded |
 | 0.5.2 install (Windows) | 2026-12-08: silent install succeeded; installed EXE matches the NSIS payload hash (`96f02a72…`); shortcuts and launch verified |
@@ -250,7 +252,7 @@ Multi-tab terminals (8 per host, reconnect rebuild, rejection handling and zero-
 - Transfer Station: cached content is stored **in plaintext** in the configured local directory, with no encryption or automatic expiry. Clearing active work waits up to 5 seconds; a blocked remote read can return `EBUSY`. Same-batch duplicate target names and remote changes after a plan can still conflict; rename suggestions are based on the plan snapshot. Plans and jobs live in memory only, so long sessions with many sends accumulate; two instances sharing one station directory have no lock. Normal failure/cancel cleans temp files, but a crash or power loss can leave hidden `.srs-part-*` / `.srs-bak-*` files on the remote (the latter is the pre-overwrite target backup).
 - Markdown: raw HTML is escaped; external `http(s)` images are subject to CSP restrictions and may not load; remote Markdown never reads local files, while local Markdown can read `C:/...` images; each image is limited to 20 MiB.
 - AI agent tasks: the local bridge listens on loopback only (`127.0.0.1` plus a token file); there is no remote or multi-user access path, and it serves only the SSH connections already open in this app.
-- AI agent tasks: prompts are never persisted—records hold only the id, command template and log—so an agent task cannot be replayed and must be re-run by re-entering the prompt; MCP task logs stay snapshot-only.
+- AI agent tasks: prompts are never persisted—records hold only the id, command template and log—so an agent task cannot be replayed and must be re-run with `srs agent run` after re-entering the prompt; MCP task logs stay snapshot-only.
 - AI agent tasks: human approval guards against accidental writes and leaves an audit trail but is **not a security boundary**: the queue is plain local files and the decision label is not verified; an MCP/agent caller cannot approve its own request.
 - AI agent tasks: remote adapters depend on `codex` / `pi` or a custom command already present on the target; the policy gates only the dispatch, and what the remote agent then does on that host is outside the app's policy.
 - No single-instance lock; launching two instances may overwrite configuration or compete for listening ports. The Windows installer auto-launches the app after install, so close the old instance manually before upgrading or reinstalling instead of relying on single-instance protection.

@@ -50,6 +50,14 @@
     if (el('svc-address')) el('svc-address').textContent = (running && status.address) || '—';
     if (el('svc-pid')) el('svc-pid').textContent = (running && status.pid) || '—';
 
+    // The MCP snippet only exists while the bridge is running: a stopped
+    // service has no endpoint to point a client at.
+    const mcp = el('svc-mcp');
+    const mcpReady = !!(running && status && status.mcpConfig);
+    if (mcp) mcp.hidden = !mcpReady;
+    const mcpCopy = el('svc-mcp-copy');
+    if (mcpCopy) mcpCopy.disabled = !mcpReady || busy;
+
     const box = el('svc-action-box');
     if (box) box.classList.toggle('stopped', !running);
     if (el('svc-action-title')) {
@@ -97,6 +105,8 @@
     busy = true;
     const actionBtn = el('svc-action');
     if (actionBtn) actionBtn.disabled = true;
+    const mcpCopy = el('svc-mcp-copy');
+    if (mcpCopy) mcpCopy.disabled = true;
     showError(null);
     try {
       const status = await action();
@@ -111,7 +121,8 @@
       App.toast(App.errMsg(error), { type: 'error', title: t('settings.agent.title'), timeout: 6000 });
     } finally {
       busy = false;
-      if (actionBtn) actionBtn.disabled = false;
+      if (lastStatus) renderStatus(lastStatus);
+      else if (actionBtn) actionBtn.disabled = false;
     }
   }
 
@@ -121,6 +132,41 @@
 
   function start() {
     return run(() => api.agentService.start());
+  }
+
+  // Clipboard with the same fallback the rest of the UI uses; the MCP snippet
+  // is plain JSON, so it never contains a token or an endpoint credential.
+  async function copyText(text) {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard
+        && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch { /* fall through to the selection fallback */ }
+    try {
+      const box = document.createElement('textarea');
+      box.className = 'mcp-copy-buffer';
+      box.value = text;
+      box.setAttribute('readonly', 'readonly');
+      document.body.append(box);
+      box.focus();
+      box.select();
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+      box.remove();
+      return !!ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function copyMcpConfig() {
+    const config = lastStatus && lastStatus.mcpConfig;
+    if (!config) return;
+    const ok = await copyText(JSON.stringify(config, null, 2));
+    App.toast(
+      ok ? t('settings.agent.mcpCopied') : t('settings.agent.mcpCopyFailed'),
+      { type: ok ? 'success' : 'error', timeout: ok ? 1800 : 3200 });
   }
 
   function onAction() {
@@ -195,6 +241,8 @@
     if (scrim) scrim.addEventListener('click', close);
     const auto = el('svc-auto');
     if (auto) auto.addEventListener('click', toggleAutoStart);
+    const mcpCopy = el('svc-mcp-copy');
+    if (mcpCopy) mcpCopy.addEventListener('click', copyMcpConfig);
     const action = el('svc-action');
     if (action) action.addEventListener('click', onAction);
     const cancel = el('svc-confirm-cancel');
