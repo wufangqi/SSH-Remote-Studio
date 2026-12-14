@@ -60,6 +60,7 @@ srs — local agent bridge for SSH Remote Studio
 Usage:
   srs hosts list [--json]
   srs runtimes [--host <id|name>] [--probe] [--json]
+  srs runtimes models --host <id|name|local> --agent <codex|pi|cursor-agent|qoderclicn> [--json]
   srs profiles [list] [--json]
   srs ssh exec --host <id|name> [--timeout <seconds>] -- <command>
   srs net open --host <id|name> --dest <host:port> [--ttl <duration>]
@@ -90,7 +91,9 @@ Options:
   --agent <name>        Agent an `agent run` dispatches on the remote host:
                         pi, codex, claude, cursor-agent, qoderclicn or custom.
                         Optional when --profile names an agent; an explicit
-                        --agent overrides the profile.
+                        --agent overrides the profile. Required by
+                        `runtimes models`, which accepts only codex, pi,
+                        cursor-agent or qoderclicn.
   --profile <id>        Stored Agent Profile (`srs profiles`) whose agent,
                         model, sandbox, shell, cwd, timeout and customCommand
                         fill the fields `agent run` leaves out, and whose
@@ -134,7 +137,8 @@ Options:
                         `task list`, where it keeps only that host's records and
                         matches the record's host id or its recorded host text
                         exactly (no profile is loaded and no SSH is opened), and
-                        for `runtimes --probe`.
+                        for `runtimes --probe`. Required by `runtimes models`,
+                        which also accepts `local` for this machine.
   --probe               `runtimes` runs fixed detection scripts on --host
                         (command -v + --version for codex, pi, claude,
                         cursor-agent, qoderclicn and gemini). A candidate the
@@ -171,7 +175,8 @@ Policy:
   The host app reads agent-policy.json from its data directory (next to
   config.json) on every request. mode \"read-only\" refuses ssh exec, net open,
   task run, task retry and agent run (and task cancel) while hosts list, task
-  list, task status, task logs and ping stay available; mode \"ask\" runs the same
+  list, task status, task logs, `runtimes`, `runtimes models` and ping stay
+  available; mode \"ask\" runs the same
   host/command/network rules and then parks an allowed write request in
   agent/approvals/pending/ until a human answers it (approvalTimeoutSec,
   default 300, then approval_timeout).
@@ -706,6 +711,9 @@ fn hosts(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
 /// anything still missing) through the host rules.
 fn runtimes(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
     const USAGE_LINE: &str = "usage: srs runtimes [--host <id|name>] [--probe] [--json]";
+    if args.first().map(String::as_str) == Some("models") {
+        return runtimes_models(&args[1..], out);
+    }
     if wants_help(args) {
         emit(out, USAGE_LINE.as_bytes())?;
         return Ok(0);
@@ -783,6 +791,62 @@ fn runtimes(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
                         ),
                     )?;
                 }
+            }
+            Ok(0)
+        }
+        Event::Error { code, message } => Err(format!("{message} ({code})")),
+        other => Err(format!("unexpected agent response: {other:?}")),
+    }
+}
+
+/// Real model list of one runtime on one host (`runtimes.models`).
+///
+/// The bridge runs one fixed command per runtime on the host (its own login
+/// shell's PATH is tried when the CLI is not on the plain PATH) and caches
+/// nothing. Read-only: a read-only policy allows it and it is never parked for
+/// approval. The table prints `ID`, `LABEL` and `PROVIDER` (`-` when the
+/// runtime has no provider column); `--json` prints the raw answer, including
+/// the provider field only when the runtime has one.
+fn runtimes_models(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
+    const USAGE_LINE: &str = "usage: srs runtimes models --host <id|name|local> --agent <codex|pi|cursor-agent|qoderclicn> [--json]";
+    if wants_help(args) {
+        emit(out, USAGE_LINE.as_bytes())?;
+        return Ok(0);
+    }
+    let flags = parse_flags(args, &["host", "agent"], &["json"])?;
+    if !flags.rest.is_empty() {
+        return Err(USAGE_LINE.into());
+    }
+    let host = flags.required("host")?;
+    let agent = flags.required("agent")?;
+    let params = protocol::RuntimesModelsParams {
+        host: Some(host.to_string()),
+        agent: agent.to_string(),
+    };
+    let mut client = AgentClient::connect()?;
+    let id = client.request(protocol::METHOD_RUNTIMES_MODELS, params.to_params())?;
+    match client.read_for(&id)?.event {
+        Event::Result { data } => {
+            if flags.switch("json") {
+                emit_line(
+                    out,
+                    &serde_json::to_string_pretty(&data)
+                        .map_err(|error| format!("could not encode the result: {error}"))?,
+                )?;
+                return Ok(0);
+            }
+            emit_line(out, "ID\tLABEL\tPROVIDER")?;
+            for model in data["models"].as_array().into_iter().flatten() {
+                let provider = model["provider"].as_str().unwrap_or("-");
+                emit_line(
+                    out,
+                    &format!(
+                        "{}\t{}\t{}",
+                        clean(&text(model, "id")),
+                        clean(&text(model, "label")),
+                        clean(provider)
+                    ),
+                )?;
             }
             Ok(0)
         }
@@ -4320,6 +4384,167 @@ mod tests {
             out.is_empty(),
             "{}",
             String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn runtimes_models_prints_the_table_and_forwards_host_and_agent() {
+        let _env = env_guard();
+        let (address, server) = fake_bridge(vec![vec![json!({
+            "event": "result",
+            "data": {
+                "hostId": "web",
+                "agent": "pi",
+                "models": [
+                    { "id": "openai/gpt-5", "label": "gpt-5", "provider": "openai" },
+                    { "id": "auto", "label": "Auto" }
+                ]
+            }
+        })]]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&["runtimes", "models", "--host", "web", "--agent", "pi"]),
+            &mut out,
+            &mut err,
+        )
+        .expect("the model list must print");
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("ID\tLABEL\tPROVIDER"), "{text}");
+        assert!(text.contains("openai/gpt-5\tgpt-5\topenai"), "{text}");
+        // A row without a provider prints `-` in its column.
+        assert!(text.contains("auto\tAuto\t-"), "{text}");
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0]["method"], protocol::METHOD_RUNTIMES_MODELS);
+        assert_eq!(requests[0]["params"], json!({ "host": "web", "agent": "pi" }));
+    }
+
+    #[test]
+    fn runtimes_models_json_prints_the_raw_answer() {
+        let _env = env_guard();
+        let data = json!({
+            "hostId": "local",
+            "agent": "codex",
+            "models": [{ "id": "gpt-5.4", "label": "GPT-5.4" }]
+        });
+        let (address, server) = fake_bridge(vec![vec![json!({
+            "event": "result",
+            "data": data
+        })]]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "runtimes", "models", "--host", "local", "--agent", "codex", "--json",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("the model list must print");
+        assert_eq!(code, 0);
+        let printed: Value = serde_json::from_slice(&out).expect("--json prints JSON");
+        assert_eq!(printed, data);
+        assert!(printed["models"][0].get("provider").is_none());
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(
+            requests[0]["params"],
+            json!({ "host": "local", "agent": "codex" })
+        );
+    }
+
+    #[test]
+    fn runtimes_models_validates_its_arguments_before_connecting() {
+        let _env = env_guard();
+        for argv in [
+            vec!["runtimes", "models", "--help"],
+            vec!["runtimes", "models", "--host", "web", "--help"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(&args(&argv), &mut out, &mut err).expect("help");
+            assert_eq!(code, 0);
+            let help = String::from_utf8(out).expect("help is UTF-8");
+            assert!(
+                help.contains(
+                    "usage: srs runtimes models --host <id|name|local> --agent <codex|pi|cursor-agent|qoderclicn> [--json]"
+                ),
+                "{help}"
+            );
+        }
+        for (argv, needle) in [
+            (
+                vec!["runtimes", "models", "--host", "web"],
+                "--agent is required",
+            ),
+            (
+                vec!["runtimes", "models", "--agent", "pi"],
+                "--host is required",
+            ),
+            (
+                vec!["runtimes", "models", "--host", "web", "--agent", "pi", "extra"],
+                "usage: srs runtimes models",
+            ),
+            (
+                vec!["runtimes", "models", "--host", "web", "--agent", "pi", "--probe"],
+                "unknown option --probe",
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let error = run(&args(&argv), &mut out, &mut err).expect_err("a usage error");
+            assert!(error.contains(needle), "{argv:?}: {error}");
+            assert!(out.is_empty(), "{argv:?}");
+        }
+        // The main usage documents the subcommand and its required options.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(&args(&["--help"]), &mut out, &mut err).expect("usage");
+        let usage = String::from_utf8(out).expect("usage is UTF-8");
+        assert!(
+            usage.contains(
+                "srs runtimes models --host <id|name|local> --agent <codex|pi|cursor-agent|qoderclicn> [--json]"
+            ),
+            "{usage}"
+        );
+    }
+
+    #[test]
+    fn runtimes_models_reports_bridge_errors_with_their_code() {
+        let _env = env_guard();
+        let (address, server) = fake_bridge(vec![vec![json!({
+            "event": "error",
+            "code": protocol::CODE_VALIDATION,
+            "message": "`claude` does not support automatic model listing (supported: codex, pi, cursor-agent, qoderclicn)"
+        })]]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(
+            &args(&["runtimes", "models", "--host", "web", "--agent", "claude"]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("the bridge refusal is an error");
+        assert!(error.contains("`claude` does not support"), "{error}");
+        assert!(error.contains("(validation)"), "{error}");
+        assert!(out.is_empty());
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests[0]["method"], protocol::METHOD_RUNTIMES_MODELS);
+        assert_eq!(
+            requests[0]["params"],
+            json!({ "host": "web", "agent": "claude" })
         );
     }
 

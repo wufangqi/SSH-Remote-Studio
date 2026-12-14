@@ -252,6 +252,7 @@ mod tests {
                 "agent_runtimes_inventory",
                 "agent_runtimes_probe",
                 "agent_runtimes_probe_local",
+                "agent_runtime_models",
                 "agent_runtime_save",
                 "agent_runtime_delete",
                 "agent_profiles_list",

@@ -39,7 +39,7 @@
 //! fields so the contract can be consumed before it is implemented.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -101,6 +101,11 @@ pub struct RuntimeDescriptor {
     /// The later adapter is expected to produce structured output. Detection
     /// itself never claims the CLI can.
     pub structured: bool,
+    /// This build can ask the CLI for the real model list it can run
+    /// (`runtimes.models`, [`super::runtime_models`]). Only runtimes with a
+    /// fixed, argument-free listing command are true; `claude`, `gemini` and
+    /// custom definitions are refused instead of being probed.
+    pub models: bool,
     /// What this build can do with the CLI, derived from the booleans above.
     pub capabilities: &'static [&'static str],
     /// Oldest version the adapter is known to work with. `None` means no
@@ -122,6 +127,7 @@ pub const RUNTIMES: [RuntimeDescriptor; 6] = [
         builtin: true,
         dispatchable: true,
         structured: true,
+        models: true,
         capabilities: &["detect", "dispatch", "structured"],
         min_version: None,
         env_prefix: Some("SRS_CODEX_"),
@@ -134,6 +140,7 @@ pub const RUNTIMES: [RuntimeDescriptor; 6] = [
         builtin: true,
         dispatchable: true,
         structured: true,
+        models: true,
         capabilities: &["detect", "dispatch", "structured"],
         min_version: None,
         env_prefix: Some("SRS_PI_"),
@@ -146,6 +153,7 @@ pub const RUNTIMES: [RuntimeDescriptor; 6] = [
         builtin: false,
         dispatchable: true,
         structured: true,
+        models: false,
         capabilities: &["detect", "dispatch", "structured"],
         min_version: None,
         env_prefix: Some("SRS_CLAUDE_"),
@@ -158,6 +166,7 @@ pub const RUNTIMES: [RuntimeDescriptor; 6] = [
         builtin: false,
         dispatchable: true,
         structured: true,
+        models: true,
         capabilities: &["detect", "dispatch", "structured"],
         min_version: None,
         env_prefix: Some("SRS_CURSOR_"),
@@ -170,6 +179,7 @@ pub const RUNTIMES: [RuntimeDescriptor; 6] = [
         builtin: false,
         dispatchable: true,
         structured: true,
+        models: true,
         capabilities: &["detect", "dispatch", "structured"],
         min_version: None,
         env_prefix: Some("SRS_QODER_"),
@@ -182,6 +192,7 @@ pub const RUNTIMES: [RuntimeDescriptor; 6] = [
         builtin: false,
         dispatchable: false,
         structured: false,
+        models: false,
         capabilities: &["detect"],
         min_version: None,
         env_prefix: Some("SRS_GEMINI_"),
@@ -236,6 +247,7 @@ pub fn descriptor_json(runtime: &RuntimeDescriptor) -> Value {
         "source": "builtin",
         "dispatchable": runtime.dispatchable,
         "structured": runtime.structured,
+        "models": runtime.models,
         "capabilities": runtime.capabilities,
         "minVersion": runtime.min_version,
         "envPrefix": runtime.env_prefix,
@@ -599,18 +611,24 @@ fn is_login_shell(shell: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Build the local POSIX probe command: `$SHELL -ilc <fixed script>`.
+/// Program and login flag for a local POSIX shell invocation.
 ///
 /// `$SHELL` is used only when it is one of [`LOGIN_SHELLS`]; a missing or
 /// unsupported value falls back to `/bin/sh -lc`. That fallback is a
 /// non-interactive shell (not a login shell) and therefore sees no zsh-only
 /// profile, but it always exists and cannot turn detection into an error.
-pub fn posix_local_probe_command(shell: Option<&str>) -> Vec<String> {
+/// Shared by the local probe and the local model-list `PATH` fallback.
+pub fn posix_login_shell(shell: Option<&str>) -> (String, &'static str) {
     let configured = shell.map(str::trim).filter(|shell| !shell.is_empty());
-    let (program, flag) = match configured {
+    match configured {
         Some(shell) if is_login_shell(shell) => (shell.to_string(), "-ilc"),
         _ => ("/bin/sh".to_string(), "-lc"),
-    };
+    }
+}
+
+/// Build the local POSIX probe command: `$SHELL -ilc <fixed script>`.
+pub fn posix_local_probe_command(shell: Option<&str>) -> Vec<String> {
+    let (program, flag) = posix_login_shell(shell);
     vec![program, flag.to_string(), login_shell_probe_script()]
 }
 
@@ -622,6 +640,193 @@ fn local_probe_source() -> &'static str {
     SOURCE_LOCAL
 }
 
+/// One finished bounded process run ([`run_bounded_process`]).
+///
+/// `stdout`/`stderr` hold at most the requested byte budget; `*_truncated`
+/// says the stream had at least one more byte, so a caller cannot mistake a
+/// cut-off answer for a complete one.
+#[derive(Debug, Clone)]
+pub(crate) struct ProcessOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: Option<i32>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+/// Drain one stream on its own thread, keeping at most `max_bytes + 1` bytes.
+///
+/// Reading continues after the budget is reached: stopping would leave a
+/// chatty child blocked on a full pipe until the deadline. The extra byte only
+/// reports truncation; it is cut before the bytes become a string.
+fn drain_bounded<R: Read>(mut stream: R, max_bytes: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if bytes.len() <= max_bytes {
+                    let take = (max_bytes + 1 - bytes.len()).min(read);
+                    bytes.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    bytes
+}
+
+/// One fixed local command line for [`run_bounded_process`].
+///
+/// `label` is fixed caller text for error strings ("codex model list",
+/// "codex runtime probe"); it is never a command or an argument.
+pub(crate) struct BoundedCommand<'a> {
+    pub program: &'a OsStr,
+    pub args: &'a [String],
+    /// Text appended verbatim to the Windows command line. Used only for the
+    /// `cmd.exe /D /S /C "<command>"` recipe (`local::shell_command_text`):
+    /// cmd.exe re-parses its own command line, so an ordinary argument would
+    /// keep the backslashes Rust put before its quotes. `None` elsewhere.
+    pub raw_tail: Option<&'a str>,
+    /// Extra variables for the inherited environment; nothing is removed.
+    pub env: &'a [(OsString, OsString)],
+    pub timeout_ms: u64,
+    pub max_bytes: usize,
+    pub label: &'a str,
+    pub capture_stderr: bool,
+}
+
+/// Run one fixed local command line with a deadline and bounded capture.
+///
+/// stdout is always captured on a reader thread so a chatty child cannot fill
+/// the pipe and deadlock against the wait loop; stderr is captured on its own
+/// reader thread when `capture_stderr` is true and goes to `Stdio::null()`
+/// otherwise, so a noisy profile cannot fill a pipe nobody reads. The child is
+/// killed at the deadline instead of being left behind.
+pub(crate) fn run_bounded_process(command: &BoundedCommand<'_>) -> Result<ProcessOutput, String> {
+    let BoundedCommand {
+        program,
+        args,
+        raw_tail,
+        env,
+        timeout_ms,
+        max_bytes,
+        label,
+        capture_stderr,
+    } = *command;
+    let mut child_command = Command::new(program);
+    child_command
+        .args(args)
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    if capture_stderr {
+        child_command.stderr(Stdio::piped());
+    } else {
+        child_command.stderr(Stdio::null());
+    }
+    if let Some(tail) = raw_tail {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            child_command.raw_arg(tail);
+        }
+        #[cfg(not(windows))]
+        {
+            child_command.arg(tail);
+        }
+    }
+    // The release build has no console window (`windows_subsystem = "windows"`),
+    // but a child would still get one on Windows unless it is asked not to.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        child_command.creation_flags(CREATE_NO_WINDOW);
+    }
+    // The child leads its own process group so a timeout or error can stop the
+    // whole tree a wrapper script started (a Windows `cmd.exe` running a node
+    // CLI leaves the CLI behind otherwise, holding the pipes open).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        child_command.process_group(0);
+    }
+    let mut child = child_command
+        .spawn()
+        .map_err(|error| format!("could not start {label}: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("could not capture {label} output"))?;
+    let (stdout_sender, stdout_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = stdout_sender.send(drain_bounded(stdout, max_bytes));
+    });
+    let stderr_receiver = if capture_stderr {
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| format!("could not capture {label} error output"))?;
+        let (stderr_sender, stderr_receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = stderr_sender.send(drain_bounded(stderr, max_bytes));
+        });
+        Some(stderr_receiver)
+    } else {
+        None
+    };
+    let code = wait_with_deadline(&mut child, timeout_ms, label)?;
+    // The child exited, so it closed its own pipes. A grandchild could still
+    // hold one open, so wait for each drainer with a short deadline rather
+    // than joining it unbounded.
+    let mut stdout = stdout_receiver
+        .recv_timeout(Duration::from_secs(1))
+        .map_err(|_| format!("{label} left its output pipe open"))?;
+    let mut stderr = match stderr_receiver {
+        Some(receiver) => receiver
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|_| format!("{label} left its error output pipe open"))?,
+        None => Vec::new(),
+    };
+    let stdout_truncated = stdout.len() > max_bytes;
+    stdout.truncate(max_bytes);
+    let stderr_truncated = stderr.len() > max_bytes;
+    stderr.truncate(max_bytes);
+    Ok(ProcessOutput {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        code,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+fn wait_with_deadline(child: &mut Child, timeout_ms: u64, label: &str) -> Result<Option<i32>, String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    super::local::stop_tree(child);
+                    let _ = child.wait();
+                    return Err(format!("{label} timed out after {timeout_ms} ms"));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                super::local::stop_tree(child);
+                let _ = child.wait();
+                return Err(format!("{label} failed: {error}"));
+            }
+        }
+    };
+    let _ = child.wait();
+    Ok(status.code())
+}
+
 /// Run one probe process with a deadline, return at most [`PROBE_MAX_BYTES`]
 /// of stdout.
 ///
@@ -631,94 +836,22 @@ fn local_probe_source() -> &'static str {
 /// deadlock against the wait loop. The child is killed at the deadline instead
 /// of being left behind.
 fn run_probe_process(program: &OsStr, args: &[String], timeout_ms: u64) -> Result<String, String> {
-    let label = program.to_string_lossy().into_owned();
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // The release build has no console window (`windows_subsystem = "windows"`),
-    // but a child would still get one on Windows unless it is asked not to.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+    let name = program.to_string_lossy().into_owned();
+    let label = format!("{name} runtime probe");
+    let output = run_bounded_process(&BoundedCommand {
+        program,
+        args,
+        raw_tail: None,
+        env: &[],
+        timeout_ms,
+        max_bytes: PROBE_MAX_BYTES,
+        label: &label,
+        capture_stderr: false,
+    })?;
+    if output.stdout_truncated {
+        eprintln!("{label} output was truncated to {PROBE_MAX_BYTES} bytes");
     }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("could not start {label}: {error}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| format!("could not capture {label} output"))?;
-    // One byte over the budget tells the caller the output was truncated.
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut stdout = stdout;
-        let mut bytes = Vec::new();
-        let mut chunk = [0_u8; 8 * 1024];
-        // Keep draining after the budget is reached: stopping the read would
-        // leave a chatty child blocked on a full pipe until the deadline.
-        loop {
-            match stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => {
-                    if bytes.len() <= PROBE_MAX_BYTES {
-                        let take = (PROBE_MAX_BYTES + 1 - bytes.len()).min(read);
-                        bytes.extend_from_slice(&chunk[..take]);
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = sender.send(bytes);
-    });
-    wait_with_deadline(&mut child, timeout_ms, &label, receiver)
-}
-
-fn wait_with_deadline(
-    child: &mut Child,
-    timeout_ms: u64,
-    label: &str,
-    receiver: mpsc::Receiver<Vec<u8>>,
-) -> Result<String, String> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "{label} runtime probe timed out after {timeout_ms} ms"
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{label} runtime probe failed: {error}"));
-            }
-        }
-    }
-    // The child exited, so it closed its own stdout. A grandchild could still
-    // hold the pipe open, so wait for the drainer with a short deadline rather
-    // than joining it unbounded.
-    let bytes = receiver
-        .recv_timeout(Duration::from_secs(1))
-        .map_err(|_| format!("{label} runtime probe left its output pipe open"))?;
-    let _ = child.wait();
-    if bytes.len() > PROBE_MAX_BYTES {
-        eprintln!(
-            "{label} runtime probe output was truncated to {PROBE_MAX_BYTES} bytes"
-        );
-        return Ok(String::from_utf8_lossy(&bytes[..PROBE_MAX_BYTES]).into_owned());
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(output.stdout)
 }
 
 fn probe_local_blocking() -> Result<String, String> {
@@ -783,6 +916,7 @@ mod tests {
                     runtime.id,
                     runtime.dispatchable,
                     runtime.structured,
+                    runtime.models,
                     runtime.capabilities,
                 )
             })
@@ -794,17 +928,26 @@ mod tests {
                     "codex",
                     true,
                     true,
+                    true,
                     &["detect", "dispatch", "structured"][..]
                 ),
-                ("pi", true, true, &["detect", "dispatch", "structured"][..]),
+                (
+                    "pi",
+                    true,
+                    true,
+                    true,
+                    &["detect", "dispatch", "structured"][..]
+                ),
                 (
                     "claude",
                     true,
                     true,
+                    false,
                     &["detect", "dispatch", "structured"][..]
                 ),
                 (
                     "cursor-agent",
+                    true,
                     true,
                     true,
                     &["detect", "dispatch", "structured"][..]
@@ -813,11 +956,20 @@ mod tests {
                     "qoderclicn",
                     true,
                     true,
+                    true,
                     &["detect", "dispatch", "structured"][..]
                 ),
-                ("gemini", false, false, &["detect"][..]),
+                ("gemini", false, false, false, &["detect"][..]),
             ]
         );
+        // `models` is derived from the same table: exactly the runtimes with
+        // a fixed model-list command claim it.
+        let models = RUNTIMES
+            .iter()
+            .filter(|runtime| runtime.models)
+            .map(|runtime| runtime.id)
+            .collect::<Vec<_>>();
+        assert_eq!(models, vec!["codex", "pi", "cursor-agent", "qoderclicn"]);
     }
 
     #[test]
@@ -836,9 +988,25 @@ mod tests {
         assert_eq!(entries[0]["source"], "builtin");
         assert_eq!(entries[0]["dispatchable"], true);
         assert_eq!(entries[0]["structured"], true);
+        assert_eq!(entries[0]["models"], true);
         assert_eq!(entries[0]["minVersion"], Value::Null);
         assert_eq!(entries[5]["id"], "gemini");
         assert_eq!(entries[5]["dispatchable"], false);
+        assert_eq!(entries[5]["models"], false);
+        // Every descriptor carries `models`; the inventory never omits it.
+        for entry in entries {
+            assert!(entry["models"].is_boolean(), "{entry}");
+        }
+        let claude = entries
+            .iter()
+            .find(|entry| entry["id"] == "claude")
+            .expect("claude descriptor");
+        assert_eq!(claude["models"], false);
+        let cursor = entries
+            .iter()
+            .find(|entry| entry["id"] == "cursor-agent")
+            .expect("cursor-agent descriptor");
+        assert_eq!(cursor["models"], true);
     }
 
     #[test]
@@ -1084,5 +1252,82 @@ mod tests {
         assert_eq!(value["hostId"], "local");
         assert_eq!(value["entries"][0]["cmd"], "pi");
         assert_eq!(value["entries"][0]["source"], SOURCE_LOCAL);
+    }
+
+    /// A timed-out wrapper must take its whole process tree down before the
+    /// output pipes are drained: killing only the direct child would leave the
+    /// grandchild holding stdout open, so the call would end with "left its
+    /// output pipe open" instead of the timeout error.
+    #[cfg(windows)]
+    #[test]
+    fn a_timed_out_process_tree_is_killed_and_releases_the_pipes() {
+        let dir = std::env::temp_dir().join(format!(
+            "srs-probe-tree-{}-{}",
+            std::process::id(),
+            crate::agent::tasks::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let pid_file = dir.join("child.pid");
+        let script = format!(
+            "$p = Start-Process -FilePath 'ping.exe' -ArgumentList '-n','30','127.0.0.1' -PassThru -NoNewWindow; Set-Content -LiteralPath '{}' -Value $p.Id; Wait-Process -Id $p.Id",
+            pid_file.display()
+        );
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            script,
+        ];
+        let started = Instant::now();
+        let result = run_bounded_process(&BoundedCommand {
+            program: OsStr::new("powershell.exe"),
+            args: &args,
+            raw_tail: None,
+            env: &[],
+            timeout_ms: 2_500,
+            max_bytes: 4_096,
+            label: "process tree timeout test",
+            capture_stderr: false,
+        });
+        let elapsed = started.elapsed();
+        let error = result.expect_err("the wrapper must time out");
+        assert!(
+            error.contains("timed out"),
+            "the tree must die before the pipes are drained: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "timeout handling took too long: {elapsed:?}"
+        );
+        let pid = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        let Some(pid) = pid else {
+            eprintln!("skipping process-tree death check: the wrapper wrote no pid in time");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let mut alive = true;
+        for _ in 0..50 {
+            let output = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .output();
+            match output {
+                Ok(output) => {
+                    let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+                    alive = text.contains("ping.exe");
+                }
+                Err(_) => {
+                    alive = false;
+                }
+            }
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!alive, "the grandchild ping process must not survive the timeout");
     }
 }

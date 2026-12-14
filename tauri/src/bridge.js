@@ -638,10 +638,23 @@
       // The descriptor table (`builtins` + `runtimes`) is backend-owned: the page
       // renders whatever the backend knows about instead of keeping its own copy.
       inventory: () => invoke('agent_runtimes_inventory'),
-      // Detect one host's CLIs. The backend ensures the session first and runs
-      // its fixed detection scripts; the page sends only the host id.
+      // Detect one host's CLIs. `hostId` is a saved host id/name; the backend
+      // resolves a name to its profile id, applies the host/policy gates and
+      // audit, then runs its fixed detection scripts. Answers
+      // `{hostId, entries}` with `hostId` being the resolved profile id.
       probe: (hostId) => invoke('agent_runtimes_probe', { hostId: String(hostId) }),
+      // Detects this machine from the same fixed table; answers `{hostId:
+      // "local", entries}`. Gated by the local host switch and policy audit.
       probeLocal: () => invoke('agent_runtimes_probe_local'),
+      // Real model list of one runtime on one host (`hostId` is a saved host
+      // id/name or `local`; `agent` is `codex`/`pi`/`cursor-agent`/
+      // `qoderclicn`). A host name resolves to its profile id; the answer is
+      // `{hostId, agent, models: [{id, label, provider?}]}` where `hostId` is
+      // that resolved profile id (or `local`). The backend applies the host
+      // policy gates and audit, then runs one fixed command and caches
+      // nothing; the page owns the 30-minute cache keyed by `host|agent`.
+      models: (hostId, agent) =>
+        invoke('agent_runtime_models', { hostId: String(hostId), agent: String(agent) }),
       save: (runtime) => invoke('agent_runtime_save', { runtime }),
       remove: (id) => invoke('agent_runtime_delete', { runtimeId: String(id) }),
     },

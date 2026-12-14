@@ -2112,7 +2112,10 @@ mod tests {
         assert_eq!(exec["truncated"], false);
 
         assert!(tool_is_error(&replies[4]), "{replies:?}");
-        assert!(tool_text(&replies[4]).contains("Host not found"));
+        assert!(
+            tool_text(&replies[4]).contains("Host not found"),
+            "{replies:?}"
+        );
 
         assert!(!tool_is_error(&replies[5]), "{replies:?}");
         let forward: Value = serde_json::from_str(&tool_text(&replies[5])).expect("forward JSON");
@@ -3190,6 +3193,10 @@ mod tests {
 
     #[test]
     fn agent_run_arguments_are_validated_as_invalid_params() {
+        // The tail of this test points SRS_AGENT_ENDPOINT at a missing
+        // descriptor, so it must hold the env lock: otherwise it can clobber
+        // the endpoint of a parallel test and starve it of the bridge.
+        let _env = env_guard();
         // Argument problems never reach the bridge: they are JSON-RPC invalid
         // params, exactly like the other tools, so the session stays usable.
         let long_prompt = "x".repeat(MAX_AGENT_PROMPT_BYTES + 1);

@@ -631,7 +631,7 @@ const MAX_SHIM_BYTES: u64 = 64 * 1024;
 /// that launcher is not a Windows program. Extensions are tried in `PATHEXT`
 /// order so a native build wins over a shim when both are installed.
 #[cfg(windows)]
-fn find_agent_program(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_agent_program(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let mut extensions: Vec<String> = Vec::new();
     match std::env::var_os("PATHEXT") {
@@ -809,7 +809,7 @@ fn native_path_text(text: &str) -> String {
     }
 }
 
-fn find_on_path(name: &str) -> Option<String> {
+pub(crate) fn find_on_path(name: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
     let extensions: Vec<String> = if cfg!(windows) {
         let mut list = vec![String::new()];
@@ -1259,7 +1259,7 @@ fn exit_parts(status: &std::process::ExitStatus) -> (Option<u32>, Option<String>
 /// process group, so a group kill reaches a wrapper script's children too. A
 /// group that is already gone answers ESRCH, which is not an error worth
 /// reporting.
-fn stop_tree(child: &mut std::process::Child) {
+pub(crate) fn stop_tree(child: &mut std::process::Child) {
     let pid = child.id();
     #[cfg(windows)]
     {

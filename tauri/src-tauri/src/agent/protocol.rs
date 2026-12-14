@@ -72,6 +72,22 @@ pub const METHOD_AGENT_RUN: &str = "agent.run";
 /// scripts (a login-shell pass only for candidates the plain PATH misses)
 /// through the host rules like `ssh.exec`.
 pub const METHOD_RUNTIMES_LIST: &str = "runtimes.list";
+/// List the real model ids one runtime reports on one host.
+///
+/// Params: `{host, agent}` (`host` is a saved host id/name or `local`; `agent`
+/// is a built-in runtime id whose descriptor has `models: true`: `codex`, `pi`,
+/// `cursor-agent` or `qoderclicn`). Answers `{hostId, agent, models: [{id,
+/// label, provider?}]}`.
+///
+/// Read-only and never queued for approval. The bridge runs one fixed,
+/// argument-free command (`codex debug models`, `pi --list-models`,
+/// `cursor-agent --list-models`, `qoderclicn --list-models`) on the host
+/// through the same host rules and audit trail as `runtimes.list --probe`; a
+/// remote CLI that only the login-shell `PATH` sees is resolved the same way.
+/// `claude`, `gemini` and custom definitions are refused with `validation`.
+/// Nothing is cached and no credential or config file is read; errors are
+/// fixed descriptions, never CLI output.
+pub const METHOD_RUNTIMES_MODELS: &str = "runtimes.models";
 
 /// Error codes the server reports. They mirror the renderer's error vocabulary
 /// where it exists (`not_found`, `validation`, `authentication`, `ETIMEDOUT`).
@@ -385,6 +401,42 @@ impl RuntimesListParams {
         }
         if self.probe {
             params.insert("probe".into(), Value::Bool(true));
+        }
+        Value::Object(params)
+    }
+}
+
+/// One `runtimes.models` request: the real model list of `agent` on `host`.
+///
+/// `host` is required: a saved host id/name or `local`. `agent` is a built-in
+/// runtime id (`codex`, `pi`, `cursor-agent`, `qoderclicn`; `claude`, `gemini`
+/// and custom definitions are refused with `validation`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimesModelsParams {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub agent: String,
+}
+
+impl RuntimesModelsParams {
+    /// Wire payload for `runtimes.models`; trimmed text only, no defaults added
+    /// for fields the caller left out (the server answers a missing host or
+    /// agent with `validation`).
+    pub fn to_params(&self) -> Value {
+        let mut params = serde_json::Map::new();
+        if let Some(host) = self
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+        {
+            params.insert("host".into(), Value::from(host));
+        }
+        let agent = self.agent.trim();
+        if !agent.is_empty() {
+            params.insert("agent".into(), Value::from(agent));
         }
         Value::Object(params)
     }
@@ -1126,5 +1178,35 @@ mod tests {
         assert_eq!(minimal.caller_token, None);
         assert_eq!(minimal.cwd, None);
         assert_eq!(minimal.timeout_sec, None);
+    }
+
+    #[test]
+    fn runtimes_models_params_trim_and_keep_the_wire_shape() {
+        assert_eq!(METHOD_RUNTIMES_MODELS, "runtimes.models");
+
+        let params: RuntimesModelsParams =
+            serde_json::from_str(r#"{"host":" web ","agent":" pi "}"#)
+                .expect("params must parse");
+        assert_eq!(params.host.as_deref(), Some(" web "));
+        assert_eq!(params.agent, " pi ");
+        assert_eq!(
+            params.to_params(),
+            serde_json::json!({ "host": "web", "agent": "pi" })
+        );
+
+        // Missing or blank fields stay absent on the wire: the server answers
+        // a missing host/agent with `validation` instead of guessing a default.
+        let empty = RuntimesModelsParams::default();
+        assert_eq!(empty.to_params(), serde_json::json!({}));
+        let blank = RuntimesModelsParams {
+            host: Some("   ".into()),
+            agent: "  ".into(),
+        };
+        assert_eq!(blank.to_params(), serde_json::json!({}));
+        let no_host = RuntimesModelsParams {
+            host: None,
+            agent: "codex".into(),
+        };
+        assert_eq!(no_host.to_params(), serde_json::json!({ "agent": "codex" }));
     }
 }

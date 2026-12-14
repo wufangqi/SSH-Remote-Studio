@@ -118,6 +118,7 @@ pub mod policy;
 pub mod profiles;
 pub mod protocol;
 pub mod runtime_registry;
+pub mod runtime_models;
 pub mod runtimes;
 pub(crate) mod stream_events;
 pub mod tasks;
@@ -927,6 +928,14 @@ async fn dispatch(
                 None => return Flow::Continue,
             };
             run_runtimes_list(state, context, &policy, tx, &id, params).await;
+            Flow::Continue
+        }
+        protocol::METHOD_RUNTIMES_MODELS => {
+            let params: protocol::RuntimesModelsParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            run_runtimes_models(state, context.data_dir(), tx, &id, params).await;
             Flow::Continue
         }
         protocol::METHOD_SSH_EXEC => {
@@ -5664,6 +5673,365 @@ async fn precheck_remote_agent(
     Ok(login_path)
 }
 
+fn describe_exit_code(code: Option<u32>) -> String {
+    code.map_or_else(|| "no status".to_string(), |code| format!("status {code}"))
+}
+
+// ------------------------------------------- gated runtime probe / model list
+//
+// `runtimes.list --probe`, `runtimes.models` and the two local probes are
+// reachable from the bridge (`run_runtimes_models`, `run_runtimes_list`) and
+// from the Tauri commands (`agent_runtime_models`, `agent_runtimes_probe`,
+// `agent_runtimes_probe_local`). The gates, the audit trail and the execution
+// live here so both transports run the exact same checks in the exact same
+// order; the callers only translate the answer into their own error vocabulary.
+
+/// One gated runtime call's failure: a protocol error code and fixed text.
+///
+/// The bridge forwards both fields to `send_error`; the Tauri commands map
+/// `code` onto their own error vocabulary. The message never contains CLI
+/// output, paths or account names.
+#[derive(Debug)]
+pub(crate) struct CheckedError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+impl CheckedError {
+    fn fixed(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn denial(denial: &policy::Denial) -> Self {
+        Self {
+            code: denial.code(),
+            message: denial.message().to_string(),
+        }
+    }
+
+    fn classified(message: String) -> Self {
+        let code = classify(&message);
+        Self { code, message }
+    }
+}
+
+impl From<CheckedError> for runtime_models::ModelError {
+    fn from(error: CheckedError) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
+impl From<runtime_models::ModelError> for CheckedError {
+    fn from(error: runtime_models::ModelError) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
+/// Load the policy for one gated runtime call, failing closed.
+///
+/// A policy file that exists but cannot be used refuses the call, and the deny
+/// row is written regardless of the (unreadable) audit flag: a broken policy is
+/// exactly when a trail matters most. This mirrors the bridge's `dispatch`
+/// handling of `context.load()`. `request_entry` is the row the caller already
+/// shaped (host, fixed command digest, agent); only the reason is added.
+fn load_policy_fail_closed(
+    context: &PolicyContext,
+    request_entry: &AuditEntry,
+) -> Result<Policy, CheckedError> {
+    context.load().map_err(|error| {
+        context.record(&request_entry.clone().denied(policy::REASON_POLICY_ERROR));
+        CheckedError::fixed(policy::CODE_POLICY_ERROR, error.message())
+    })
+}
+
+/// List the real model ids for `agent` on `host`, gated and audited.
+///
+/// Shared by the bridge `runtimes.models` and the Tauri `agent_runtime_models`.
+/// The order is fixed: the host must not be empty, the agent must resolve to a
+/// fixed listing, the policy is loaded (fail closed), and only then do the
+/// local or remote gates run — before any process or SSH session. The answer's
+/// `host_id` is the resolved saved profile id (`profile.id`) or `"local"`,
+/// never the raw lookup name.
+pub(crate) async fn runtime_models_checked(
+    state: &Arc<AppState>,
+    data_dir: &Path,
+    request_id: &str,
+    host: &str,
+    agent: &str,
+) -> Result<runtime_models::RuntimeModels, runtime_models::ModelError> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(CheckedError::fixed(protocol::CODE_VALIDATION, "Host must not be empty").into());
+    }
+    let listing = runtime_models::resolve_listing(agent).map_err(CheckedError::from)?;
+    let command = listing.command_line();
+    let context = PolicyContext::new(data_dir);
+    let local_host = local::is_local_host(host);
+    // Before the profile is resolved the row can only name the caller's host
+    // text; it never records the agent output or the command text.
+    let looked_up = AuditEntry::request(protocol::METHOD_RUNTIMES_MODELS, request_id)
+        .with_host(if local_host {
+            runtime_registry::LOCAL_HOST_ID
+        } else {
+            host
+        })
+        .with_agent(listing.agent)
+        .with_command(&command);
+    let policy = load_policy_fail_closed(&context, &looked_up)?;
+
+    if local_host {
+        // This machine is listed locally, not through an SSH session: the same
+        // answer shape with `hostId: "local"`.
+        match local::enabled(state) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(CheckedError::fixed(protocol::CODE_NOT_FOUND, LOCAL_HOST_UNAVAILABLE)
+                    .into())
+            }
+            Err(message) => {
+                return Err(CheckedError::fixed(protocol::CODE_INTERNAL, message).into())
+            }
+        }
+        let entry = AuditEntry::request(protocol::METHOD_RUNTIMES_MODELS, request_id)
+            .with_host(runtime_registry::LOCAL_HOST_ID)
+            .with_agent(listing.agent)
+            .with_command(&command);
+        let name = local::display_name(state);
+        if let Err(denial) = policy.check_host(runtime_registry::LOCAL_HOST_ID, &name) {
+            audit(&context, &policy, &entry.clone().denied(denial.reason()));
+            return Err(CheckedError::denial(&denial).into());
+        }
+        // A model list is a read, so a `read-only` local mode allows it; the
+        // check keeps the local gate in one place for every local method.
+        if let Err(denial) = policy.check_local_method(protocol::METHOD_RUNTIMES_MODELS) {
+            audit(&context, &policy, &entry.clone().denied(denial.reason()));
+            return Err(CheckedError::denial(&denial).into());
+        }
+        audit(
+            &context,
+            &policy,
+            &entry.clone().allowed(policy::REASON_ALLOWED),
+        );
+        return match runtime_models::list_local_models(listing.agent).await {
+            Ok(models) => {
+                audit(
+                    &context,
+                    &policy,
+                    &AuditEntry::completion(&entry).with_reason("listed"),
+                );
+                Ok(runtime_models::RuntimeModels {
+                    host_id: runtime_registry::LOCAL_HOST_ID.to_string(),
+                    agent: listing.agent.to_string(),
+                    models,
+                })
+            }
+            Err(error) => {
+                audit(
+                    &context,
+                    &policy,
+                    &AuditEntry::completion(&entry).with_reason(error.code),
+                );
+                Err(error)
+            }
+        };
+    }
+
+    let store = commands::store(state).map_err(CheckedError::classified)?;
+    let profile = resolve_profile(&store, host).map_err(CheckedError::classified)?;
+    let entry = AuditEntry::request(protocol::METHOD_RUNTIMES_MODELS, request_id)
+        .with_host(&profile.id)
+        .with_agent(listing.agent)
+        .with_command(&command);
+    if let Err(denial) = policy.check_host(&profile.id, &profile.name) {
+        audit(&context, &policy, &entry.clone().denied(denial.reason()));
+        return Err(CheckedError::denial(&denial).into());
+    }
+    audit(
+        &context,
+        &policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
+    if let Err(message) = ensure_connected(state, &profile.id).await {
+        audit(
+            &context,
+            &policy,
+            &AuditEntry::completion(&entry).with_reason(classify(&message)),
+        );
+        return Err(CheckedError::classified(message).into());
+    }
+    match runtime_models::list_remote_models(state, &profile.id, listing.agent).await {
+        Ok(models) => {
+            audit(
+                &context,
+                &policy,
+                &AuditEntry::completion(&entry).with_reason("listed"),
+            );
+            Ok(runtime_models::RuntimeModels {
+                host_id: profile.id,
+                agent: listing.agent.to_string(),
+                models,
+            })
+        }
+        Err(error) => {
+            audit(
+                &context,
+                &policy,
+                &AuditEntry::completion(&entry).with_reason(error.code),
+            );
+            Err(error)
+        }
+    }
+}
+
+/// Probe a saved host for agent CLIs, gated and audited.
+///
+/// Shared by the bridge's `runtimes.list --probe` and the Tauri
+/// `agent_runtimes_probe`. The host may be a saved id or a unique name; the
+/// answer's `host_id` is the resolved profile id. Gates run before any SSH
+/// dial, and the audit row records the fixed probe command's digest only.
+pub(crate) async fn runtime_probe_remote_checked(
+    state: &Arc<AppState>,
+    data_dir: &Path,
+    request_id: &str,
+    host: &str,
+) -> Result<runtime_registry::RuntimeProbe, CheckedError> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(CheckedError::fixed(
+            protocol::CODE_VALIDATION,
+            "Host must not be empty",
+        ));
+    }
+    if local::is_local_host(host) {
+        return Err(CheckedError::fixed(
+            protocol::CODE_VALIDATION,
+            "Local runtime probing uses agent_runtimes_probe_local",
+        ));
+    }
+    let context = PolicyContext::new(data_dir);
+    let command = runtime_registry::probe_audit_command();
+    let looked_up = AuditEntry::request(protocol::METHOD_RUNTIMES_LIST, request_id)
+        .with_host(host)
+        .with_command(&command);
+    let policy = load_policy_fail_closed(&context, &looked_up)?;
+    let store = commands::store(state).map_err(CheckedError::classified)?;
+    let profile = resolve_profile(&store, host).map_err(CheckedError::classified)?;
+    let entry = AuditEntry::request(protocol::METHOD_RUNTIMES_LIST, request_id)
+        .with_host(&profile.id)
+        .with_command(&command);
+    if let Err(denial) = policy.check_host(&profile.id, &profile.name) {
+        audit(&context, &policy, &entry.clone().denied(denial.reason()));
+        return Err(CheckedError::denial(&denial));
+    }
+    audit(
+        &context,
+        &policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
+    if let Err(message) = ensure_connected(state, &profile.id).await {
+        audit(
+            &context,
+            &policy,
+            &AuditEntry::completion(&entry).with_reason(classify(&message)),
+        );
+        return Err(CheckedError::classified(message));
+    }
+    match runtime_registry::probe_remote_runtimes(state, &profile.id).await {
+        Ok(entries) => {
+            audit(
+                &context,
+                &policy,
+                &AuditEntry::completion(&entry).with_reason("probed"),
+            );
+            Ok(runtime_registry::RuntimeProbe {
+                host_id: profile.id,
+                entries,
+            })
+        }
+        Err(message) => {
+            audit(
+                &context,
+                &policy,
+                &AuditEntry::completion(&entry).with_reason(classify(&message)),
+            );
+            Err(CheckedError::classified(message))
+        }
+    }
+}
+
+/// Probe this machine for agent CLIs (`hostId: "local"`), gated and audited.
+///
+/// Shared by the bridge's `runtimes.list --probe` and the Tauri
+/// `agent_runtimes_probe_local`. `localHost` must be enabled, the host rules
+/// may hide `local`, and the `localMode` gate runs last; probing is a read, so
+/// a `read-only` local mode allows it. Nothing connects.
+pub(crate) async fn runtime_probe_local_checked(
+    state: &Arc<AppState>,
+    data_dir: &Path,
+    request_id: &str,
+) -> Result<runtime_registry::RuntimeProbe, CheckedError> {
+    let context = PolicyContext::new(data_dir);
+    let command = runtime_registry::probe_local_audit_command();
+    let looked_up = AuditEntry::request(protocol::METHOD_RUNTIMES_LIST, request_id)
+        .with_host(runtime_registry::LOCAL_HOST_ID)
+        .with_command(&command);
+    let policy = load_policy_fail_closed(&context, &looked_up)?;
+    match local::enabled(state) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(CheckedError::fixed(
+                protocol::CODE_NOT_FOUND,
+                LOCAL_HOST_UNAVAILABLE,
+            ))
+        }
+        Err(message) => return Err(CheckedError::fixed(protocol::CODE_INTERNAL, message)),
+    }
+    let entry = AuditEntry::request(protocol::METHOD_RUNTIMES_LIST, request_id)
+        .with_host(runtime_registry::LOCAL_HOST_ID)
+        .with_command(&command);
+    let name = local::display_name(state);
+    if let Err(denial) = policy.check_host(runtime_registry::LOCAL_HOST_ID, &name) {
+        audit(&context, &policy, &entry.clone().denied(denial.reason()));
+        return Err(CheckedError::denial(&denial));
+    }
+    if let Err(denial) = policy.check_local_method(protocol::METHOD_RUNTIMES_LIST) {
+        audit(&context, &policy, &entry.clone().denied(denial.reason()));
+        return Err(CheckedError::denial(&denial));
+    }
+    audit(
+        &context,
+        &policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
+    match runtime_registry::probe_local_runtimes().await {
+        Ok(probe) => {
+            audit(
+                &context,
+                &policy,
+                &AuditEntry::completion(&entry).with_reason("probed"),
+            );
+            Ok(probe)
+        }
+        Err(message) => {
+            audit(
+                &context,
+                &policy,
+                &AuditEntry::completion(&entry).with_reason(classify(&message)),
+            );
+            Err(CheckedError::classified(message))
+        }
+    }
+}
+
 /// `runtimes.list`: the built-ins, the stored custom definitions and, with
 /// `probe`, the CLIs the named host has. Listing alone is read-only and never
 /// connects; probing runs the fixed detection scripts of
@@ -5714,127 +6082,56 @@ async fn run_runtimes_list(
         return;
     };
     // This machine is probed locally, not through an SSH session: the same
-    // inventory, the same payload shape, `hostId: "local"`.
-    if local::is_local_host(host) {
-        run_runtimes_list_local(state, context, policy, tx, id, payload).await;
-        return;
-    }
-    let profile = match resolve_host(state, host, tx, id) {
-        Some(profile) => profile,
-        None => return,
+    // inventory, the same payload shape, `hostId: "local"`. The checked helper
+    // owns the gates, the audit trail and the execution for both transports.
+    let probe = if local::is_local_host(host) {
+        runtime_probe_local_checked(state, context.data_dir(), id).await
+    } else {
+        runtime_probe_remote_checked(state, context.data_dir(), id, host).await
     };
-    let entry = AuditEntry::request(protocol::METHOD_RUNTIMES_LIST, id)
-        .with_host(&profile.id)
-        .with_command(&runtime_registry::probe_audit_command());
-    if let Err(denial) = policy.check_host(&profile.id, &profile.name) {
-        audit(context, policy, &entry.clone().denied(denial.reason()));
-        send_denial(tx, id, &denial);
-        return;
-    }
-    audit(
-        context,
-        policy,
-        &entry.clone().allowed(policy::REASON_ALLOWED),
-    );
-    if let Err(message) = ensure_connected(state, &profile.id).await {
-        audit(
-            context,
-            policy,
-            &AuditEntry::completion(&entry).with_reason(classify(&message)),
-        );
-        send_error(tx, id, classify(&message), message);
-        return;
-    }
-    let result = runtime_registry::probe_remote_runtimes(state, &profile.id).await;
-    match result {
-        Ok(entries) => {
-            payload["probe"] = serde_json::json!({
-                "hostId": profile.id,
-                "entries": entries,
-            });
-            audit(
-                context,
-                policy,
-                &AuditEntry::completion(&entry).with_reason("probed"),
-            );
-            send_result(tx, id, payload);
-        }
-        Err(message) => {
-            audit(
-                context,
-                policy,
-                &AuditEntry::completion(&entry).with_reason(classify(&message)),
-            );
-            send_error(tx, id, classify(&message), message);
-        }
-    }
-}
-
-fn describe_exit_code(code: Option<u32>) -> String {
-    code.map_or_else(|| "no status".to_string(), |code| format!("status {code}"))
-}
-
-/// `runtimes.list --probe` for the synthetic local host (P0.2).
-///
-/// The payload (`builtins`, `runtimes`, `custom`/`customError`) is already
-/// built; this only adds `probe` with the entries found on this machine, in the
-/// same shape a saved host answers. Detection reads no caller text — the scripts
-/// come from [`runtime_registry`] — so the gates are the host rules plus the
-/// `localMode` gate; probing is a read, which even a `read-only` local mode
-/// allows. Nothing connects.
-async fn run_runtimes_list_local(
-    state: &Arc<AppState>,
-    context: &PolicyContext,
-    policy: &Policy,
-    tx: &mpsc::UnboundedSender<Vec<u8>>,
-    id: &str,
-    mut payload: serde_json::Value,
-) {
-    if !local_host_enabled(state, tx, id) {
-        return;
-    }
-    let entry = AuditEntry::request(protocol::METHOD_RUNTIMES_LIST, id)
-        .with_host(runtime_registry::LOCAL_HOST_ID)
-        .with_command(&runtime_registry::probe_local_audit_command());
-    let name = local::display_name(state);
-    if let Err(denial) = policy.check_host(runtime_registry::LOCAL_HOST_ID, &name) {
-        audit(context, policy, &entry.clone().denied(denial.reason()));
-        send_denial(tx, id, &denial);
-        return;
-    }
-    // A probe is a read, so a read-only `localMode` lets it through; the check
-    // keeps the local gate in one place for every local method.
-    if let Err(denial) = policy.check_local_method(protocol::METHOD_RUNTIMES_LIST) {
-        audit(context, policy, &entry.clone().denied(denial.reason()));
-        send_denial(tx, id, &denial);
-        return;
-    }
-    audit(
-        context,
-        policy,
-        &entry.clone().allowed(policy::REASON_ALLOWED),
-    );
-    match runtime_registry::probe_local_runtimes().await {
+    match probe {
         Ok(probe) => {
             payload["probe"] = serde_json::json!({
-                "hostId": runtime_registry::LOCAL_HOST_ID,
+                "hostId": probe.host_id,
                 "entries": probe.entries,
             });
-            audit(
-                context,
-                policy,
-                &AuditEntry::completion(&entry).with_reason("probed"),
-            );
             send_result(tx, id, payload);
         }
-        Err(message) => {
-            audit(
-                context,
-                policy,
-                &AuditEntry::completion(&entry).with_reason(classify(&message)),
-            );
-            send_error(tx, id, classify(&message), message);
-        }
+        Err(error) => send_error(tx, id, error.code, error.message),
+    }
+}
+
+/// `runtimes.models`: the real model list one runtime reports on one host.
+///
+/// The bridge half is only validation of the required host, the call into
+/// [`runtime_models_checked`] (which owns the listing resolution, the fail
+/// closed policy load, the host / `localHost` / `localMode` gates, the audit
+/// trail and the execution) and sending the answer. The bridge's own
+/// validation message and error codes stay what callers already rely on.
+async fn run_runtimes_models(
+    state: &Arc<AppState>,
+    data_dir: &Path,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    params: protocol::RuntimesModelsParams,
+) {
+    let Some(host) = params
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+    else {
+        send_error(
+            tx,
+            id,
+            protocol::CODE_VALIDATION,
+            "runtimes.models needs a host".into(),
+        );
+        return;
+    };
+    match runtime_models_checked(state, data_dir, id, host, &params.agent).await {
+        Ok(answer) => send_result(tx, id, serde_json::to_value(&answer).unwrap_or_default()),
+        Err(error) => send_error(tx, id, error.code, error.message),
     }
 }
 
@@ -14422,6 +14719,689 @@ pub(crate) mod tests {
         assert_eq!(entry["reason"], "probed");
 
         handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtimes_models_refuses_missing_host_and_unsupported_agents() {
+        let dir = test_dir("models-validation");
+        let state = test_state(&dir);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // A host is required: the runtime alone is not a target.
+        let id = client
+            .send(
+                protocol::METHOD_RUNTIMES_MODELS,
+                serde_json::json!({"agent": "codex"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert_eq!(event["message"], "runtimes.models needs a host");
+
+        // `claude`, `gemini` and custom definitions have no listing command and
+        // are refused before the local switch or the host rules are consulted:
+        // even the switched-off local host answers `validation`, not `not_found`.
+        for (agent, needle) in [
+            ("claude", "`claude` does not support"),
+            ("gemini", "`gemini` does not support"),
+            ("custom", "`custom` does not support"),
+        ] {
+            let id = client
+                .send(
+                    protocol::METHOD_RUNTIMES_MODELS,
+                    serde_json::json!({"host": "local", "agent": agent}),
+                    &token,
+                )
+                .await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(event["code"], protocol::CODE_VALIDATION, "{agent}: {event}");
+            let message = event["message"].as_str().unwrap_or_default();
+            assert!(message.contains(needle), "{agent}: {message}");
+            assert!(message.contains("supported:"), "{agent}: {message}");
+        }
+
+        // An unknown word is refused with fixed text that never echoes it, and
+        // a saved host is not resolved for an unsupported runtime either.
+        let id = client
+            .send(
+                protocol::METHOD_RUNTIMES_MODELS,
+                serde_json::json!({"host": "conn-missing", "agent": "codex; rm -rf /"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert_eq!(
+            event["message"],
+            "agent must be one of codex, pi, cursor-agent or qoderclicn"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtimes_models_local_obeys_the_switch_and_host_rules_first() {
+        let dir = test_dir("models-local-gates");
+        let state = test_state(&dir);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // Switched off: the synthetic host does not exist for a model list.
+        let id = client
+            .send(
+                protocol::METHOD_RUNTIMES_MODELS,
+                serde_json::json!({"host": "local", "agent": "codex"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("local host"),
+            "{event}"
+        );
+
+        enable_local_host(&state);
+        // A read-only policy that hides `local` by id: the host rule decides
+        // first (not the mode), nothing runs, and the audit row records the
+        // fixed command's digest, not its text.
+        write_policy(
+            &dir,
+            r#"{"mode": "read-only", "localMode": "read-only", "hosts": {"deny": ["local"]}, "audit": true}"#,
+        );
+        let id = client
+            .send(
+                protocol::METHOD_RUNTIMES_MODELS,
+                serde_json::json!({"host": "local", "agent": "codex"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("hosts.deny"),
+            "{event}"
+        );
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_RUNTIMES_MODELS && entry["decision"] == "deny"
+        })
+        .await;
+        assert_eq!(entry["phase"], "request");
+        assert_eq!(entry["reason"], policy::REASON_HOST_DENIED);
+        assert_eq!(entry["host"], "local");
+        assert_eq!(entry["agent"], "codex");
+        assert_eq!(entry["commandLen"], "codex debug models".len());
+        assert_eq!(
+            entry["commandSha256"],
+            policy::command_digest("codex debug models")
+        );
+        let text = fs::read_to_string(dir.join(policy::AUDIT_DIR).join(policy::AUDIT_FILE))
+            .expect("audit file must exist");
+        assert!(
+            !text.contains("codex debug models"),
+            "the audit trail records the digest, never the command text: {text}"
+        );
+        assert!(
+            approvals::Queue::new(&dir)
+                .list()
+                .expect("queue readable")
+                .is_empty(),
+            "a model list must never be parked for approval"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtimes_models_is_a_read_not_a_write_on_the_local_host() {
+        let dir = test_dir("models-local-read");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        // Both modes are read-only: a model list is a read, so it passes the
+        // gates instead of being refused as a write or parked in `ask`.
+        write_policy(
+            &dir,
+            r#"{"mode": "read-only", "localMode": "read-only", "audit": true}"#,
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_RUNTIMES_MODELS,
+                serde_json::json!({"host": "local", "agent": "codex"}),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        match event["event"].as_str() {
+            Some("result") => {
+                // With a real codex on PATH the answer has the documented shape.
+                assert_eq!(event["data"]["hostId"], "local", "{event}");
+                assert_eq!(event["data"]["agent"], "codex", "{event}");
+                assert!(event["data"]["models"].is_array(), "{event}");
+            }
+            Some("error") => {
+                // No codex on this machine is fine: what matters is that the
+                // gates let the call through to the fixed command.
+                assert_ne!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+                assert_ne!(event["code"], "read_only", "{event}");
+                assert_ne!(event["message"], "Approval required; a human must approve this request in the app's Approvals panel");
+            }
+            other => panic!("unexpected event {other:?}: {event}"),
+        }
+        let allowed = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_RUNTIMES_MODELS
+                && entry["phase"] == "request"
+                && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(allowed["reason"], policy::REASON_ALLOWED);
+        assert_eq!(allowed["host"], "local");
+        assert_eq!(allowed["agent"], "codex");
+        assert_eq!(allowed["commandLen"], "codex debug models".len());
+        assert_eq!(
+            allowed["commandSha256"],
+            policy::command_digest("codex debug models")
+        );
+        let completion = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_RUNTIMES_MODELS && entry["phase"] == "completion"
+        })
+        .await;
+        assert_eq!(completion["host"], "local");
+        assert_eq!(completion["agent"], "codex");
+        assert!(
+            completion["reason"] == "listed"
+                || completion["reason"] == protocol::CODE_AGENT_NOT_INSTALLED
+                || completion["reason"] == protocol::CODE_INTERNAL
+                || completion["reason"] == protocol::CODE_TIMEOUT,
+            "{completion}"
+        );
+        assert!(
+            approvals::Queue::new(&dir)
+                .list()
+                .expect("queue readable")
+                .is_empty(),
+            "a model list must never be parked for approval"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtimes_models_remote_hosts_follow_the_host_rules_before_any_dial() {
+        let dir = test_dir("models-remote-gates");
+        let state = test_state(&dir);
+        save_host(&state, "conn-hidden", "Hidden", "127.0.0.1", 1);
+        write_policy(
+            &dir,
+            r#"{"mode": "read-only", "hosts": {"deny": ["Hidden"]}, "audit": true}"#,
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_RUNTIMES_MODELS,
+                serde_json::json!({"host": "Hidden", "agent": "pi"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_RUNTIMES_MODELS && entry["decision"] == "deny"
+        })
+        .await;
+        assert_eq!(entry["phase"], "request");
+        assert_eq!(entry["reason"], policy::REASON_HOST_DENIED);
+        assert_eq!(entry["host"], "conn-hidden");
+        assert_eq!(entry["agent"], "pi");
+        assert_eq!(entry["commandLen"], "pi --list-models".len());
+        assert_eq!(
+            entry["commandSha256"],
+            policy::command_digest("pi --list-models")
+        );
+        let text = fs::read_to_string(dir.join(policy::AUDIT_DIR).join(policy::AUDIT_FILE))
+            .expect("audit file must exist");
+        assert!(!text.contains("pi --list-models"), "{text}");
+
+        // With the host allowed the read-only mode lets the call through: the
+        // next failure is the unreachable fixture host, not the policy, and
+        // the request row is an allow.
+        write_policy(&dir, r#"{"mode": "read-only", "audit": true}"#);
+        let id = client
+            .send(
+                protocol::METHOD_RUNTIMES_MODELS,
+                serde_json::json!({"host": "Hidden", "agent": "pi"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_ne!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert_ne!(event["code"], "read_only", "{event}");
+        let allowed = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_RUNTIMES_MODELS
+                && entry["phase"] == "request"
+                && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(allowed["reason"], policy::REASON_ALLOWED);
+        assert_eq!(allowed["host"], "conn-hidden");
+        assert_eq!(allowed["agent"], "pi");
+        let completion = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_RUNTIMES_MODELS && entry["phase"] == "completion"
+        })
+        .await;
+        assert_eq!(completion["host"], "conn-hidden");
+        assert!(
+            approvals::Queue::new(&dir)
+                .list()
+                .expect("queue readable")
+                .is_empty(),
+            "a model list must never be parked for approval"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -------------------------------------- shared runtime gates (bridge + Tauri)
+    //
+    // These call the checked helpers directly, the same functions the bridge
+    // handlers and the Tauri commands use, so the gates, the audit trail and
+    // the resolved host id are covered without constructing a Tauri State.
+
+    /// Restores `PATH` when dropped so one test's fake CLI never leaks.
+    struct PathGuard {
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl PathGuard {
+        fn prepend(dir: &Path) -> Self {
+            let original = std::env::var_os("PATH");
+            let mut parts = vec![dir.to_path_buf()];
+            if let Some(existing) = &original {
+                parts.extend(std::env::split_paths(existing));
+            }
+            let joined = std::env::join_paths(parts).expect("PATH entries must join");
+            std::env::set_var("PATH", joined);
+            Self { original }
+        }
+    }
+
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var("PATH", value),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
+    const FAKE_LOCAL_MODELS: &str =
+        r#"{"models":[{"slug":"local-gpt","display_name":"Local GPT","visibility":"list"}]}"#;
+
+    /// A fake `codex` on `PATH`: writes `marker` when it runs, then prints the
+    /// fixed catalog. That makes "no execution happened" checkable.
+    fn install_fake_codex(dir: &Path, marker: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let shim = dir.join("codex.cmd");
+            let script = format!(
+                "@echo off\r\n> \"{}\" echo ran\r\necho {}\r\n",
+                marker.display(),
+                FAKE_LOCAL_MODELS
+            );
+            fs::write(&shim, script).expect("fake codex shim must be written");
+            shim
+        }
+        #[cfg(not(windows))]
+        {
+            let shim = dir.join("codex");
+            let script = format!(
+                "#!/bin/sh\nprintf ran > '{}'\nprintf '%s\\n' '{}'\n",
+                marker.display(),
+                FAKE_LOCAL_MODELS
+            );
+            fs::write(&shim, script).expect("fake codex script must be written");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))
+                    .expect("fake codex must be executable");
+            }
+            shim
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_models_local_checks_the_switch_host_rules_and_audits_listed() {
+        let _env = env_guard();
+        let dir = test_dir("models-checked-local");
+        let state = test_state(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).expect("fake bin dir");
+        let marker = dir.join("ran.marker");
+        install_fake_codex(&bin, &marker);
+        let _path = PathGuard::prepend(&bin);
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+
+        // (b) `localHost` off: not_found, the fake CLI never ran and no
+        // decision row is written.
+        let error = runtime_models_checked(&state, &dir, "req-off", "local", "codex")
+            .await
+            .expect_err("the switched-off local host must refuse");
+        assert_eq!(error.code, protocol::CODE_NOT_FOUND, "{error:?}");
+        assert_eq!(error.message, LOCAL_HOST_UNAVAILABLE);
+        assert!(!marker.exists(), "no process may start while localHost is off");
+        assert!(audit_entries(&dir).is_empty(), "{:?}", audit_entries(&dir));
+
+        enable_local_host(&state);
+
+        // (a) hosts.deny refuses with policy_denied, writes the deny row with
+        // the fixed command digest and never runs the fake CLI.
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "hosts": {"deny": ["local"]}, "audit": true}"#,
+        );
+        let error = runtime_models_checked(&state, &dir, "req-deny", "local", "codex")
+            .await
+            .expect_err("hosts.deny must refuse the local host");
+        assert_eq!(error.code, policy::CODE_POLICY_DENIED, "{error:?}");
+        assert!(error.message.contains("hosts.deny"), "{error:?}");
+        assert!(!marker.exists(), "a denied request must not start a process");
+        let entries = audit_entries(&dir);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let entry = &entries[0];
+        assert_eq!(entry["id"], "req-deny");
+        assert_eq!(entry["method"], protocol::METHOD_RUNTIMES_MODELS);
+        assert_eq!(entry["phase"], "request");
+        assert_eq!(entry["decision"], "deny");
+        assert_eq!(entry["reason"], policy::REASON_HOST_DENIED);
+        assert_eq!(entry["host"], "local");
+        assert_eq!(entry["agent"], "codex");
+        assert_eq!(entry["commandLen"], "codex debug models".len());
+        assert_eq!(
+            entry["commandSha256"],
+            policy::command_digest("codex debug models")
+        );
+        let text = fs::read_to_string(dir.join(policy::AUDIT_DIR).join(policy::AUDIT_FILE))
+            .expect("audit file must exist");
+        assert!(!text.contains("codex debug models"), "{text}");
+        assert!(!text.contains("local-gpt"), "{text}");
+
+        // (c) normal local list: read-only policy and mode allow the read; the
+        // audit has the allow request row and the listed completion, never the
+        // command text or the model output.
+        write_policy(
+            &dir,
+            r#"{"mode": "read-only", "localMode": "read-only", "audit": true}"#,
+        );
+        let answer = runtime_models_checked(&state, &dir, "req-local", "local", "codex")
+            .await
+            .expect("the local read must succeed with the fake CLI");
+        assert_eq!(answer.host_id, "local");
+        assert_eq!(answer.agent, "codex");
+        assert_eq!(
+            answer
+                .models
+                .iter()
+                .map(|model| (model.id.as_str(), model.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("local-gpt", "Local GPT")]
+        );
+        assert!(marker.exists(), "the fake CLI must have run");
+        let entries = audit_entries(&dir);
+        let request = entries
+            .iter()
+            .find(|entry| entry["id"] == "req-local" && entry["phase"] == "request")
+            .expect("an allow request row must be written");
+        assert_eq!(request["decision"], "allow");
+        assert_eq!(request["reason"], policy::REASON_ALLOWED);
+        assert_eq!(request["host"], "local");
+        assert_eq!(request["agent"], "codex");
+        assert_eq!(
+            request["commandSha256"],
+            policy::command_digest("codex debug models")
+        );
+        let completion = entries
+            .iter()
+            .find(|entry| entry["id"] == "req-local" && entry["phase"] == "completion")
+            .expect("a listed completion row must be written");
+        assert_eq!(completion["decision"], "allow");
+        assert_eq!(completion["reason"], "listed");
+        assert_eq!(completion["host"], "local");
+        assert_eq!(completion["agent"], "codex");
+        let text = fs::read_to_string(dir.join(policy::AUDIT_DIR).join(policy::AUDIT_FILE))
+            .expect("audit file must exist");
+        assert!(!text.contains("codex debug models"), "{text}");
+        assert!(!text.contains("local-gpt"), "{text}");
+        assert!(!text.contains("Local GPT"), "{text}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_models_remote_resolves_a_host_name_and_audits_listed() {
+        let Some(fixture) = start_fixture() else {
+            eprintln!("skipping checked remote model test: node fixture unavailable");
+            return;
+        };
+        let dir = test_dir("models-checked-remote");
+        let state = test_state(&dir);
+        let key_path = dir.join("fixture_key");
+        fs::write(&key_path, &fixture.private_key).expect("key must be written");
+        commands::store(&state)
+            .expect("store must exist")
+            .save_connection(ConnectionInput {
+                id: "conn-fixture".into(),
+                name: "Fixture".into(),
+                host: fixture.host.clone(),
+                port: fixture.port,
+                username: fixture.username.clone(),
+                auth_type: "key".into(),
+                private_key_path: key_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .expect("fixture profile must save");
+        write_policy(&dir, r#"{"mode": "read-only", "audit": true}"#);
+
+        // (d) looked up by the saved host name; answer and audit use the id.
+        let answer = runtime_models_checked(&state, &dir, "req-remote", "Fixture", "codex")
+            .await
+            .expect("the fixture answers codex debug models");
+        assert_eq!(answer.host_id, "conn-fixture");
+        assert_eq!(answer.agent, "codex");
+        assert_eq!(
+            answer
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gpt-5", "gpt-5-mini"]
+        );
+        let entries = audit_entries(&dir);
+        let request = entries
+            .iter()
+            .find(|entry| entry["id"] == "req-remote" && entry["phase"] == "request")
+            .expect("an allow request row must be written");
+        assert_eq!(request["decision"], "allow");
+        assert_eq!(request["reason"], policy::REASON_ALLOWED);
+        assert_eq!(request["host"], "conn-fixture");
+        assert_eq!(request["agent"], "codex");
+        assert_eq!(request["commandLen"], "codex debug models".len());
+        assert_eq!(
+            request["commandSha256"],
+            policy::command_digest("codex debug models")
+        );
+        let completion = entries
+            .iter()
+            .find(|entry| entry["id"] == "req-remote" && entry["phase"] == "completion")
+            .expect("a listed completion row must be written");
+        assert_eq!(completion["decision"], "allow");
+        assert_eq!(completion["reason"], "listed");
+        assert_eq!(completion["host"], "conn-fixture");
+        assert_eq!(completion["agent"], "codex");
+        let text = fs::read_to_string(dir.join(policy::AUDIT_DIR).join(policy::AUDIT_FILE))
+            .expect("audit file must exist");
+        assert!(!text.contains("codex debug models"), "{text}");
+        assert!(!text.contains("gpt-5-mini"), "{text}");
+        assert!(!text.contains("GPT-5 Mini"), "{text}");
+
+        clear_fixture_hostkey(&fixture.host, fixture.port);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_probes_local_and_remote_share_the_same_gates_and_audit() {
+        let dir = test_dir("probes-checked");
+        let state = test_state(&dir);
+
+        // (b) localHost off: the local probe refuses before starting anything.
+        let error = runtime_probe_local_checked(&state, &dir, "probe-off")
+            .await
+            .expect_err("the switched-off local host must refuse");
+        assert_eq!(error.code, protocol::CODE_NOT_FOUND, "{error:?}");
+        assert_eq!(error.message, LOCAL_HOST_UNAVAILABLE);
+        assert!(audit_entries(&dir).is_empty());
+
+        enable_local_host(&state);
+
+        // (a) hosts.deny applies to the local probe and writes the deny row.
+        write_policy(
+            &dir,
+            r#"{"mode": "read-only", "localMode": "read-only", "hosts": {"deny": ["local"]}, "audit": true}"#,
+        );
+        let error = runtime_probe_local_checked(&state, &dir, "probe-deny")
+            .await
+            .expect_err("hosts.deny must refuse the local probe");
+        assert_eq!(error.code, policy::CODE_POLICY_DENIED, "{error:?}");
+        let entries = audit_entries(&dir);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["id"], "probe-deny");
+        assert_eq!(entries[0]["method"], protocol::METHOD_RUNTIMES_LIST);
+        assert_eq!(entries[0]["phase"], "request");
+        assert_eq!(entries[0]["decision"], "deny");
+        assert_eq!(entries[0]["reason"], policy::REASON_HOST_DENIED);
+        assert_eq!(entries[0]["host"], "local");
+        assert_eq!(
+            entries[0]["commandSha256"],
+            policy::command_digest(&runtime_registry::probe_local_audit_command())
+        );
+        let text = fs::read_to_string(dir.join(policy::AUDIT_DIR).join(policy::AUDIT_FILE))
+            .expect("audit file must exist");
+        assert!(!text.contains("for each of:"), "{text}");
+        assert!(!text.contains("Get-Command"), "{text}");
+
+        // (c) the allowed local probe: allow request row + probed completion.
+        write_policy(
+            &dir,
+            r#"{"mode": "read-only", "localMode": "read-only", "audit": true}"#,
+        );
+        let probe = runtime_probe_local_checked(&state, &dir, "probe-local")
+            .await
+            .expect("the local probe must succeed on read-only");
+        assert_eq!(probe.host_id, "local");
+        let entries = audit_entries(&dir);
+        let request = entries
+            .iter()
+            .find(|entry| entry["id"] == "probe-local" && entry["phase"] == "request")
+            .expect("an allow request row must be written");
+        assert_eq!(request["decision"], "allow");
+        assert_eq!(request["reason"], policy::REASON_ALLOWED);
+        assert_eq!(request["host"], "local");
+        let completion = entries
+            .iter()
+            .find(|entry| entry["id"] == "probe-local" && entry["phase"] == "completion")
+            .expect("a probed completion row must be written");
+        assert_eq!(completion["decision"], "allow");
+        assert_eq!(completion["reason"], "probed");
+        assert_eq!(completion["host"], "local");
+
+        // Remote probe: a saved host name is resolved to its id in the audit
+        // row, and the host rule decides before any dial.
+        save_host(&state, "conn-hidden", "Hidden", "127.0.0.1", 1);
+        write_policy(
+            &dir,
+            r#"{"mode": "read-only", "hosts": {"deny": ["Hidden"]}, "audit": true}"#,
+        );
+        let error = runtime_probe_remote_checked(&state, &dir, "probe-remote-deny", "Hidden")
+            .await
+            .expect_err("hosts.deny must refuse the remote probe");
+        assert_eq!(error.code, policy::CODE_POLICY_DENIED, "{error:?}");
+        let entry = wait_for_audit(&dir, |entry| entry["id"] == "probe-remote-deny")
+            .await;
+        assert_eq!(entry["method"], protocol::METHOD_RUNTIMES_LIST);
+        assert_eq!(entry["phase"], "request");
+        assert_eq!(entry["decision"], "deny");
+        assert_eq!(entry["reason"], policy::REASON_HOST_DENIED);
+        assert_eq!(entry["host"], "conn-hidden");
+        assert_eq!(
+            entry["commandSha256"],
+            policy::command_digest(&runtime_registry::probe_audit_command())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_checks_fail_closed_on_a_broken_policy_and_audit_it() {
+        let dir = test_dir("runtime-broken-policy");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        // Malformed JSON: no audit flag can be read, yet the deny row must be
+        // written, exactly like the bridge's dispatch load failure.
+        write_policy(&dir, "{ this is not a policy");
+
+        let error = runtime_models_checked(&state, &dir, "req-broken", "local", "codex")
+            .await
+            .expect_err("a broken policy must fail closed");
+        assert_eq!(error.code, policy::CODE_POLICY_ERROR, "{error:?}");
+        assert!(error.message.contains("agent-policy.json"), "{error:?}");
+        let row = wait_for_audit(&dir, |entry| entry["id"] == "req-broken").await;
+        assert_eq!(row["method"], protocol::METHOD_RUNTIMES_MODELS);
+        assert_eq!(row["phase"], "request");
+        assert_eq!(row["decision"], "deny");
+        assert_eq!(row["reason"], policy::REASON_POLICY_ERROR);
+        assert_eq!(row["host"], "local");
+        assert_eq!(row["agent"], "codex");
+        assert_eq!(row["commandLen"], "codex debug models".len());
+
+        let error = runtime_probe_local_checked(&state, &dir, "probe-broken")
+            .await
+            .expect_err("a broken policy must fail closed for probes too");
+        assert_eq!(error.code, policy::CODE_POLICY_ERROR, "{error:?}");
+        let row = wait_for_audit(&dir, |entry| entry["id"] == "probe-broken").await;
+        assert_eq!(row["method"], protocol::METHOD_RUNTIMES_LIST);
+        assert_eq!(row["phase"], "request");
+        assert_eq!(row["decision"], "deny");
+        assert_eq!(row["reason"], policy::REASON_POLICY_ERROR);
+        assert_eq!(row["host"], "local");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

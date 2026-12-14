@@ -76,6 +76,21 @@ const { TestSshServer, startEchoServer } = require('./test-server');
       try { stream.stderr.write('not logged in\n'); } catch {}
       return exit(1);
     }
+    // `runtimes.models` for codex runs the fixed `codex debug models` command.
+    // The fixture answers one small deterministic catalog so the Rust tests can
+    // assert the "listed" audit completion and the `hostId` resolution without
+    // a real CLI.
+    if (cmd === 'codex debug models') {
+      try {
+        stream.write(`${JSON.stringify({
+          models: [
+            { slug: 'gpt-5', display_name: 'GPT-5', visibility: 'list' },
+            { slug: 'gpt-5-mini', display_name: 'GPT-5 Mini', visibility: 'list' },
+          ],
+        })}\n`);
+      } catch {}
+      return exit(0);
+    }
     // M2-2b1 `task.run --detach` starts the uploaded runner with this exact
     // shape, and the pid line carries the `srs-pid=` marker the bridge parses.
     // The fixture has no POSIX shell, so it only answers the start contract: a

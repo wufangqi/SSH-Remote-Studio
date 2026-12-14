@@ -102,18 +102,29 @@ function createNode(id = '') {
 }
 
 const NODE_IDS = [
-  'view-agents',
-  'rt-hosts', 'rt-sub', 'rt-daemon', 'rt-daemon-meta', 'rt-stat-total',
-  'rt-stat-dispatch', 'rt-stat-running', 'rt-notice', 'rt-status', 'rt-error',
-  'rt-rows', 'rt-empty', 'rt-props', 'rt-props-title', 'rt-props-body',
+  'view-agents', 'rt-hosts', 'rt-sub', 'rt-daemon', 'rt-daemon-meta', 'rt-stat-total',
+  'rt-stat-dispatch', 'rt-stat-running', 'rt-stat-models', 'rt-notice', 'rt-status', 'rt-error',
+  'rt-rows', 'rt-empty', 'rt-empty-text', 'rt-props', 'rt-props-title', 'rt-props-body',
   'rt-props-actions', 'rt-props-close', 'rt-refresh', 'rt-add', 'rt-scrim',
   'rt-add-dialog', 'rt-add-title', 'rt-name', 'rt-kind', 'rt-command', 'rt-args',
   'rt-cwd', 'rt-timeout', 'rt-add-error', 'rt-add-close', 'rt-add-cancel',
   'rt-add-save',
   'rt-profiles', 'rt-profiles-count', 'rt-profiles-list', 'rt-profiles-empty',
+  'rt-profiles-empty-text', 'rt-profiles-empty-add',
   'rt-profiles-error', 'rt-profile-add',
+  'rt-nav-agents', 'rt-nav-agents-count', 'rt-nav-recent', 'rt-nav-recent-count',
+  'rt-nav-runtimes', 'rt-nav-runtimes-count', 'rt-nav-tasks', 'rt-nav-tasks-count',
+  'rt-panel-agents', 'rt-panel-recent', 'rt-panel-runtimes', 'rt-panel-tasks',
+  'rt-agent-search', 'rt-agents-refresh', 'rt-model-hosts', 'rt-model-probe',
+  'rt-recent-count', 'rt-recent-search', 'rt-recent-list', 'rt-recent-empty', 'rt-recent-empty-text',
+  'rt-runtime-search',
+  'rt-tasks-total', 'rt-tasks-running', 'rt-tasks-succeeded', 'rt-tasks-failed',
+  'rt-tasks-list', 'rt-tasks-empty',
   'profile-dialog', 'profile-title', 'profile-name', 'profile-description',
   'profile-agent', 'profile-model', 'profile-cwd', 'profile-timeout',
+  'profile-model-combo', 'profile-model-toggle', 'profile-model-menu',
+  'profile-model-filter', 'profile-model-options', 'profile-model-status',
+  'profile-model-refresh', 'profile-model-manual', 'profile-model-hint',
   'profile-sandbox', 'profile-shell', 'profile-shell-field',
   'profile-custom-command', 'profile-custom-field', 'profile-instructions',
   'profile-instructions-count', 'profile-error', 'profile-close',
@@ -124,6 +135,9 @@ const NODE_IDS = [
   'agents-delegates-field', 'agents-delegates-list', 'agents-delegates-empty',
   'agents-delegates-hint',
   'agents-prompt-count', 'agents-cwd', 'agents-model', 'agents-timeout',
+  'agents-model-combo', 'agents-model-toggle', 'agents-model-menu',
+  'agents-model-filter', 'agents-model-options', 'agents-model-status',
+  'agents-model-refresh', 'agents-model-manual', 'agents-model-hint',
   'agents-sandbox', 'agents-shell', 'agents-custom-command', 'agents-sandbox-field',
   'agents-shell-field', 'agents-custom-field', 'agents-form-error',
   'agents-form-status', 'agents-start', 'agents-start-label', 'agents-clear',
@@ -171,6 +185,30 @@ const DEFAULT_INVENTORY = {
 // An entry as the backend answers it: `cmd`/`path`/`version` plus the pass that
 // found it (`path`, `loginShell` or `local`).
 const probeEntry = (cmd, bin, version, source) => ({ cmd, path: bin, version, source });
+
+const codexEntry = probeEntry('codex', '/usr/local/bin/codex', 'codex 0.21.0', 'path');
+const piEntry = probeEntry('pi', '/usr/local/bin/pi', 'pi 1.4.2', 'path');
+
+// A fresh probe cache keyed by host, as `srs.runtimes.cache.v1` stores it.
+const cacheStorage = (hosts) => ({
+  [CACHE_KEY]: JSON.stringify({
+    version: STORAGE_VERSION,
+    hosts: Object.fromEntries(Object.entries(hosts).map(([hostId, entries]) => [
+      hostId,
+      { at: Date.now(), entries },
+    ])),
+  }),
+});
+
+const MODELS_KEY = 'srs.runtime-models.cache.v1';
+// The persisted model cache: `{version: 1, hosts: {[hostId]: {[agent]:
+// {at, models}}}}`.
+const modelCacheStorage = (hosts) => ({
+  [MODELS_KEY]: JSON.stringify({ version: 1, hosts }),
+});
+const modelCacheRecord = (at, models) => ({ at, models });
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const clickEvent = { stopPropagation() {} };
 
 // A read-only terminal cwd stub matching terminal.js (cwdStateFor /
 // requestCwd / onCwdChange). `ref.state` is what every call reports.
@@ -221,6 +259,7 @@ function createRenderer(options = {}) {
   };
 
   const documentListeners = {};
+  const documentListenerOptions = {};
   const documentStub = {
     hidden: false,
     documentElement: { dataset: {}, lang: '' },
@@ -228,8 +267,9 @@ function createRenderer(options = {}) {
     getElementById: (id) => node(id),
     querySelector: (selector) => (selector.startsWith('#') ? node(selector.slice(1)) : null),
     querySelectorAll: () => [],
-    addEventListener(type, handler) {
+    addEventListener(type, handler, options) {
       (documentListeners[type] = documentListeners[type] || []).push(handler);
+      (documentListenerOptions[type] = documentListenerOptions[type] || []).push(options);
     },
     createElement: (tag) => makeEl(tag),
     createElementNS: (tag) => makeEl(tag),
@@ -249,11 +289,20 @@ function createRenderer(options = {}) {
     profileList: 0,
     profileSave: [],
     profileRemove: [],
+    models: [],
   };
   let listResult = options.custom || [];
   // `profiles` may be a plain list or a `ProfileList` answer (`profiles` +
   // `error`), which is what a corrupt `agent-profiles.json` returns.
   let profileResult = options.profiles || [];
+  let modelResponder = options.models || null;
+  if (typeof options.models === 'object' && options.models !== null) {
+    // A map keyed by `hostId|agent` makes fixed model lists easy to declare.
+    const map = options.models;
+    modelResponder = async (hostId, agent) => map[hostId + '|' + agent]
+      || { hostId, agent, models: [] };
+  }
+  let modelsError = options.modelsError || null;
   let releaseProfileList = null;
   const inventoryPayload = options.inventory === undefined ? DEFAULT_INVENTORY : options.inventory;
   let probeEntries = options.probeEntries || [];
@@ -283,6 +332,15 @@ function createRenderer(options = {}) {
         if (probeError) throw new Error(probeError);
         return { hostId: 'local', entries: JSON.parse(JSON.stringify(localProbeEntries)) };
       },
+      models: async (hostId, agent) => {
+        calls.models.push([String(hostId), String(agent)]);
+        if (modelsError) throw new Error(modelsError);
+        if (modelResponder) {
+          const answer = await modelResponder(String(hostId), String(agent));
+          return JSON.parse(JSON.stringify(answer));
+        }
+        return { hostId: String(hostId), agent: String(agent), models: [] };
+      },
       save: async (runtime) => {
         calls.save.push(JSON.parse(JSON.stringify(runtime)));
         return { ...runtime, id: runtime.id || 'rt-new' };
@@ -305,7 +363,13 @@ function createRenderer(options = {}) {
       save: async (profile) => {
         calls.profileSave.push(JSON.parse(JSON.stringify(profile)));
         if (options.profileSaveError) throw new Error(options.profileSaveError);
-        return { ...profile, id: profile.id || 'ap-new', revision: 1 };
+        const stored = { ...profile, id: profile.id || 'ap-new', revision: 1 };
+        if (Array.isArray(profileResult)) {
+          const index = profileResult.findIndex((item) => item && item.id === stored.id);
+          if (index >= 0) profileResult[index] = stored;
+          else profileResult = [...profileResult, stored];
+        }
+        return stored;
       },
       remove: async (id) => {
         calls.profileRemove.push(String(id));
@@ -371,12 +435,18 @@ function createRenderer(options = {}) {
     removeItem: (key) => { storage.delete(key); },
   };
 
+  const windowListeners = {};
+  const windowListenerOptions = {};
   const sandbox = {
     console,
     setTimeout,
     clearTimeout,
     setInterval: () => 1,
     clearInterval() {},
+    addEventListener(type, handler, options) {
+      (windowListeners[type] = windowListeners[type] || []).push(handler);
+      (windowListenerOptions[type] = windowListenerOptions[type] || []).push(options);
+    },
     document: documentStub,
     localStorage: localStorageStub,
     App,
@@ -387,6 +457,9 @@ function createRenderer(options = {}) {
     icon: () => createNode(),
     TextEncoder,
   };
+  if (typeof options.requestAnimationFrame === 'function') {
+    sandbox.requestAnimationFrame = options.requestAnimationFrame;
+  }
   sandbox.window = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(read('i18n.js'), sandbox, { filename: 'i18n.js' });
@@ -409,11 +482,17 @@ function createRenderer(options = {}) {
     terminal,
     documentStub,
     documentListeners,
+    documentListenerOptions,
+    window: sandbox,
+    windowListeners,
+    windowListenerOptions,
     t: (key, params) => sandbox.t(key, params),
     filesTouched: () => filesTouched,
     setProbeEntries(next) { probeEntries = next; },
     setLocalProbeEntries(next) { localProbeEntries = next; },
     setProbeError(message) { probeError = message; },
+    setModelsResponder(fn) { modelResponder = fn; modelsError = null; },
+    setModelsError(message) { modelsError = message; },
     setCustom(records) { listResult = records; },
     setProfiles(next) { profileResult = next; },
     releaseProfileList() {
@@ -438,12 +517,38 @@ test('index markup, styles, locales and the welcome card describe the runtimes p
     'rt-profiles', 'rt-profiles-list', 'rt-profiles-empty', 'rt-profiles-error',
     'rt-profile-add', 'profile-dialog', 'profile-save', 'agents-profile',
     'agents-profile-hint', 'agents-delegates-field', 'agents-delegates-list',
-    'agents-delegates-empty', 'agents-delegates-hint']) {
+    'agents-delegates-empty', 'agents-delegates-hint',
+    'rt-nav-agents', 'rt-nav-recent', 'rt-nav-runtimes', 'rt-nav-tasks',
+    'rt-panel-agents', 'rt-panel-recent', 'rt-panel-runtimes', 'rt-panel-tasks',
+    'rt-model-hosts', 'rt-model-probe', 'rt-agent-search', 'rt-recent-search',
+    'rt-runtime-search', 'rt-profiles-list', 'rt-recent-list', 'rt-tasks-list',
+    'rt-stat-models', 'profile-model-toggle', 'profile-model-menu',
+    'profile-model-filter', 'profile-model-options', 'profile-model-status',
+    'profile-model-refresh', 'profile-model-manual', 'profile-model-hint',
+    'agents-model-toggle', 'agents-model-menu', 'agents-model-filter',
+    'agents-model-options', 'agents-model-status', 'agents-model-refresh',
+    'agents-model-manual', 'agents-model-hint']) {
     assert.ok(html.includes(`id="${id}"`), id);
   }
-  // The profiles strip sits between the runtime summary and the detection note.
-  assert.ok(html.indexOf('id="rt-profiles"') > html.indexOf('class="rt-summary"'));
-  assert.ok(html.indexOf('id="rt-profiles"') < html.indexOf('id="rt-notice"'));
+  // The management page is a subnav plus four panels; the agent table lives
+  // inside the agents panel and the runtime table inside the runtimes panel.
+  const bodyStart = html.indexOf('id="runtimes-body"');
+  const agentsPanel = html.indexOf('id="rt-panel-agents"');
+  const runtimesPanel = html.indexOf('id="rt-panel-runtimes"');
+  assert.ok(bodyStart > 0 && agentsPanel > bodyStart && runtimesPanel > agentsPanel);
+  assert.ok(html.indexOf('id="rt-profiles"') > agentsPanel);
+  assert.ok(html.indexOf('id="rt-profiles"') < html.indexOf('id="rt-panel-recent"'));
+  assert.ok(html.indexOf('id="rt-hosts"') > runtimesPanel);
+  assert.ok(html.indexOf('id="rt-hosts"') < html.indexOf('class="rt-summary"'));
+  assert.ok(html.indexOf('id="rt-notice"') > runtimesPanel);
+  assert.ok(html.indexOf('class="rt-subnav"') > bodyStart);
+  assert.ok(html.indexOf('class="rt-subnav-hint"') > bodyStart);
+  // Model inputs keep their ids and manual entry, wrapped in a combo shell.
+  for (const id of ['profile-model', 'profile-model-toggle', 'profile-model-menu',
+    'profile-model-manual', 'agents-model', 'agents-model-toggle',
+    'agents-model-menu', 'agents-model-manual']) {
+    assert.ok(html.includes(`id="${id}"`), id);
+  }
   // The dispatch dialog offers the profile before the host it targets.
   const dispatchStart = html.indexOf('id="dispatch-dialog"');
   const hostField = html.indexOf('id="agents-host"', dispatchStart);
@@ -479,10 +584,14 @@ test('index markup, styles, locales and the welcome card describe the runtimes p
   for (const needle of ['#view-agents', '.rt-table', '.rt-hosts', '.rt-props', '.rt-host',
     '.dispatch-follow-switch', '.welcome-cards', '.rt-profiles',
     '.rt-profiles-list', '.profile-card', '.profile-meta', '.task-profile-badge',
-    '.dispatch-delegates', '.delegate-list']) {
+    '.dispatch-delegates', '.delegate-list', '.rt-shell', '.rt-subnav',
+    '.rt-navitem', '.rt-panel', '.agent-table', '.agent-row', '.agent-model-chip',
+    '.model-menu', '.model-combo', '.model-option', '.rt-mchip', '.rt-model-row',
+    '.rt-model-panel', '.task-kpis', '.task-stat-card', '.task-stat-row']) {
     assert.ok(css.includes(needle), needle);
   }
   assert.match(css, /\.welcome-cards\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
+  assert.match(css, /@media \(max-width: 900px\)\s*\{[\s\S]*?\.agent-thead,\s*\.agent-row/);
 
   // Four welcome cards, including the runtimes entry.
   assert.equal((html.match(/class="wcard"/g) || []).length, 4);
@@ -502,7 +611,14 @@ test('index markup, styles, locales and the welcome card describe the runtimes p
     'runtimes.dispatch.delegates.label', 'runtimes.dispatch.delegates.hint',
     'runtimes.dispatch.delegates.empty',
     'profiles.title', 'profiles.empty', 'profiles.field', 'profiles.none',
-    'profiles.err.combined', 'agents.profile']) {
+    'profiles.err.combined', 'agents.profile',
+    'agents.nav.label', 'agents.nav.all', 'agents.nav.recent', 'agents.nav.runtimes',
+    'agents.nav.tasks', 'agents.nav.hint', 'agents.modelHostContext',
+    'agents.customNoModel', 'runtimes.models.title', 'runtimes.models.refresh',
+    'runtimes.models.manual', 'runtimes.models.unsupported',
+    'runtimes.models.errorCache', 'runtimes.models.errorReason',
+    'runtimes.models.errorCacheReason', 'runtimes.models.fromCache',
+    'agents.probe.installedEmpty', 'agents.tasks.title']) {
     assert.ok(zh.includes(key), key);
   }
 });
@@ -561,12 +677,14 @@ test('rows: built-ins and structured detected CLIs dispatch, detection-only ones
       { id: 'rt-1', hostId: 'conn-1', name: 'Review bot', kind: 'custom', command: 'review-bot', args: ['--json'], timeoutSec: 120 },
       { id: 'rt-2', hostId: 'conn-2', name: 'Other host', kind: 'custom', command: 'other' },
     ],
+    localProbeEntries: [codexEntry],
   });
   await Promise.all([r.ready, r.runtimes.loadCustom()]);
 
   const rows = hostRows(r.runtimes, 'conn-1');
-  // Inventory order decides the order; gemini has no probe entry, so no row.
-  assert.deepEqual(plain(rows.map((row) => row.key)), ['builtin:codex', 'builtin:pi', 'detected:claude', 'custom:rt-1']);
+  // Only installed runtimes are listed: Gemini has no probe entry and Pi is not
+  // installed, so neither gets a row. Custom rows are always listed.
+  assert.deepEqual(plain(rows.map((row) => row.key)), ['builtin:codex', 'detected:claude', 'custom:rt-1']);
   const codex = rows[0];
   assert.equal(codex.source, 'builtin');
   assert.equal(codex.name, 'Codex');
@@ -575,10 +693,7 @@ test('rows: built-ins and structured detected CLIs dispatch, detection-only ones
   assert.equal(codex.health, 'online');
   assert.equal(codex.entry.path, '/usr/local/bin/codex');
   assert.deepEqual(plain(codex.capabilities), ['detect', 'dispatch', 'structured']);
-  const pi = rows[1];
-  assert.equal(pi.health, 'missing', 'a built-in that is not installed is still dispatchable');
-  assert.equal(pi.dispatchable, true);
-  const claude = rows[2];
+  const claude = rows[1];
   assert.equal(claude.source, 'detected');
   assert.equal(claude.kind, 'claude', 'a detected structured adapter dispatches by its descriptor id');
   assert.equal(claude.dispatchable, true);
@@ -590,19 +705,24 @@ test('rows: built-ins and structured detected CLIs dispatch, detection-only ones
   assert.equal(claude.family, 'claude');
   assert.equal(claude.entry.source, 'loginShell');
 
-  // A host that is not connected and has no cache: built-ins are offline and
+  // A host that is not connected and has no cache: no built-ins are guessed,
   // only that host's own custom runtime is listed.
   const offline = hostRows(r.runtimes, 'conn-2');
-  assert.deepEqual(plain(offline.map((row) => row.key)), ['builtin:codex', 'builtin:pi', 'custom:rt-2']);
+  assert.deepEqual(plain(offline.map((row) => row.key)), ['custom:rt-2']);
   assert.deepEqual([...new Set(offline.map((row) => row.health))], ['offline']);
+
+  // No probe data means no runtime rows at all, including built-ins.
+  const local = hostRows(r.runtimes, 'local');
+  assert.deepEqual(plain(local), [], 'unprobed hosts hide built-ins');
 
   // The local chip is probeable now, but its rows dispatch only after the
   // Settings switch; the default is off.
-  const local = hostRows(r.runtimes, 'local');
-  assert.deepEqual([...new Set(local.map((row) => row.dispatchable))], [false]);
-  assert.deepEqual([...new Set(local.map((row) => row.health))], ['unknown'],
-    'nothing is known before the local probe runs');
-  assert.equal(r.runtimes.openDispatch(local[0]), false);
+  await r.runtimes.probe('local', { force: true });
+  const localRows = hostRows(r.runtimes, 'local');
+  assert.deepEqual(plain(localRows.map((row) => row.key)), ['builtin:codex']);
+  assert.equal(localRows[0].health, 'online');
+  assert.deepEqual([...new Set(localRows.map((row) => row.dispatchable))], [false]);
+  assert.equal(r.runtimes.openDispatch(localRows[0]), false);
   assert.equal(r.calls.toast.length, 1);
   assert.equal(r.calls.toast[0][0], r.t('runtimes.local.offHint'),
     'the refusal says where the switch lives');
@@ -700,7 +820,7 @@ test('an offline host shows the cached rows as offline and is never probed', asy
   assert.equal(r.node('rt-status').textContent, r.t('runtimes.offlineCache', { time: 'T' + cachedAt }));
 
   const rows = hostRows(r.runtimes, 'conn-2');
-  assert.deepEqual(plain(rows.map((row) => row.key)), ['builtin:codex', 'builtin:pi', 'detected:gemini']);
+  assert.deepEqual(plain(rows.map((row) => row.key)), ['detected:gemini']);
   assert.deepEqual([...new Set(rows.map((row) => row.health))], ['offline'],
     'a disconnected host stays offline even with a cache');
 });
@@ -805,9 +925,9 @@ test('the local chip is probed locally, caches its entries and is view-only unti
   assert.ok(r.runtimes.cacheFresh('local'), 'the local result is cached too');
 
   const rows = hostRows(r.runtimes, 'local');
-  assert.deepEqual(plain(rows.map((row) => row.key)), ['builtin:codex', 'builtin:pi']);
+  assert.deepEqual(plain(rows.map((row) => row.key)), ['builtin:codex'],
+    'only installed built-ins are listed');
   assert.equal(rows[0].health, 'online', 'a local row reports the probe result now');
-  assert.equal(rows[1].health, 'missing');
   assert.deepEqual([...new Set(rows.map((row) => row.dispatchable))], [false]);
 
   // A fresh local cache skips the local command.
@@ -826,7 +946,7 @@ test('the local chip is probed locally, caches its entries and is view-only unti
   // The rows stay view-only and name the setting that would allow them.
   r.runtimes.selectHost('local');
   const readOnly = within(r.node('rt-rows'), 'rt-readonly');
-  assert.deepEqual(readOnly.map((node) => node.textContent), ['Local off', 'Local off']);
+  assert.deepEqual(readOnly.map((node) => node.textContent), ['Local off']);
   assert.equal(readOnly[0].title, r.t('runtimes.local.offHint'));
   assert.equal(r.runtimes.openDispatch(rows[0]), false, 'local rows do not dispatch while the switch is off');
   assert.equal(r.calls.start.length, 0);
@@ -903,7 +1023,10 @@ test('with no saved connection the form and Use fall back to the local machine',
 });
 
 test('flipping the local switch repaints the host list and the open form', async () => {
-  const r = createRenderer({ sessions: {} });
+  const r = createRenderer({
+    sessions: {},
+    storage: cacheStorage({ 'conn-1': [codexEntry], local: [codexEntry] }),
+  });
   await r.ready;
   assert.equal(r.runtimes.hasHosts(), true);
   r.runtimes.openDispatch(r.runtimes.rowByKey('builtin:codex', 'conn-1'));
@@ -979,6 +1102,7 @@ test('a failed inventory load is an error on the page, not an empty list', async
 
 test('the properties panel shows the detection pass and the descriptor capabilities', async () => {
   const r = createRenderer({
+    custom: [{ id: 'rt-x', hostId: 'conn-1', name: 'Custom X', kind: 'custom', command: 'custom-x' }],
     storage: {
       [CACHE_KEY]: JSON.stringify({
         version: STORAGE_VERSION,
@@ -992,6 +1116,8 @@ test('the properties panel shows the detection pass and the descriptor capabilit
     },
   });
   await r.ready;
+  r.runtimes.showView('runtimes');
+  await r.runtimes.loadCustom();
   r.runtimes.selectRow('detected:claude');
   const props = plain(propPairs(r.node('rt-props-body')));
   assert.ok(props.some(([label, value]) => label === 'Detected by' && value === 'Login shell'), JSON.stringify(props));
@@ -1003,16 +1129,24 @@ test('the properties panel shows the detection pass and the descriptor capabilit
     'the policy note stays',
   );
 
-  // A row without a probe entry has no detection pass to report.
-  r.runtimes.selectRow('builtin:pi');
-  const builtinProps = plain(propPairs(r.node('rt-props-body')));
-  assert.ok(builtinProps.some(([label, value]) => label === 'Detected by' && value === 'Unknown'),
-    JSON.stringify(builtinProps));
+  // A custom row has no probe entry, so there is no detection pass to report.
+  r.runtimes.selectRow('custom:rt-x');
+  const customProps = plain(propPairs(r.node('rt-props-body')));
+  assert.ok(customProps.some(([label, value]) => label === 'Detected by' && value === 'Unknown'),
+    JSON.stringify(customProps));
+
+  // Clearing the selection turns the right rail into the probe policy card.
+  r.runtimes.selectRow('custom:rt-x');
+  assert.equal(r.node('rt-props-title').textContent, r.t('runtimes.policy.title'));
+  const policy = plain(propPairs(r.node('rt-props-body')));
+  assert.ok(policy.length > 0);
+  assert.equal(r.node('rt-props').hidden, false);
+  assert.equal(r.node('rt-props-close').hidden, true);
 });
 
 test('the dispatch dialog opens prefilled from a built-in runtime and validates the form', async () => {
   const terminal = createTerminal({ ok: true, cwd: '/srv/app', reason: '' });
-  const r = createRenderer({ terminal, tasks: [] });
+  const r = createRenderer({ terminal, tasks: [], storage: cacheStorage({ 'conn-1': [codexEntry] }) });
   await r.ready;
   const row = r.runtimes.rowByKey('builtin:codex', 'conn-1');
 
@@ -1163,7 +1297,7 @@ test('a custom runtime dispatches through the custom adapter with the prompt fil
 
 test('follow-the-terminal defaults on, prefills the directory and blocks a waiting cwd', async () => {
   const terminal = createTerminal({ ok: true, cwd: '/srv/app', reason: '' });
-  const r = createRenderer({ terminal });
+  const r = createRenderer({ terminal, storage: cacheStorage({ 'conn-1': [codexEntry] }) });
   await r.ready;
   const row = r.runtimes.rowByKey('builtin:codex', 'conn-1');
   r.node('agents-cwd').value = '/stale';
@@ -1180,7 +1314,7 @@ test('follow-the-terminal defaults on, prefills the directory and blocks a waiti
   // Waiting for OSC 7: the switch stays on, the input is locked and dispatch is
   // refused instead of running in a guessed directory.
   terminal.ref.state = { ok: false, cwd: null, reason: 'waiting' };
-  const waiting = createRenderer({ terminal });
+  const waiting = createRenderer({ terminal, storage: cacheStorage({ 'conn-1': [codexEntry] }) });
   await waiting.ready;
   waiting.runtimes.openDispatch(waiting.runtimes.rowByKey('builtin:codex', 'conn-1'));
   assert.equal(waiting.node('chk-dispatch-follow').checked, true);
@@ -1208,7 +1342,8 @@ test('follow-the-terminal defaults on, prefills the directory and blocks a waiti
 });
 
 test('no usable terminal disables the switch with a reason and leaves the files switch alone', async () => {
-  const noTerminal = createRenderer({ terminal: null });
+  const cache = cacheStorage({ 'conn-1': [codexEntry, piEntry] });
+  const noTerminal = createRenderer({ terminal: null, storage: cache });
   await noTerminal.ready;
   noTerminal.runtimes.openDispatch(noTerminal.runtimes.rowByKey('builtin:codex', 'conn-1'));
   const box = noTerminal.node('chk-dispatch-follow');
@@ -1223,6 +1358,7 @@ test('no usable terminal disables the switch with a reason and leaves the files 
 
   const unsupported = createRenderer({
     terminal: createTerminal({ ok: false, cwd: null, reason: 'unsupported' }),
+    storage: cache,
   });
   await unsupported.ready;
   unsupported.runtimes.openDispatch(unsupported.runtimes.rowByKey('builtin:pi', 'conn-1'));
@@ -1238,7 +1374,8 @@ test('no usable terminal disables the switch with a reason and leaves the files 
   assert.equal(noTerminal.filesTouched(), 0);
   assert.equal(unsupported.filesTouched(), 0);
   assert.deepEqual(
-    Array.from(noTerminal.storage.keys()).filter((key) => key !== 'srs.lang'),
+    Array.from(noTerminal.storage.keys())
+      .filter((key) => key !== 'srs.lang' && key !== CACHE_KEY),
     [],
     'opening the dialog writes no preference until the user toggles it',
   );
@@ -1246,7 +1383,8 @@ test('no usable terminal disables the switch with a reason and leaves the files 
 
 test('the follow preference persists and is restored on the next dispatch', async () => {
   const terminal = createTerminal({ ok: true, cwd: '/srv/app', reason: '' });
-  const r = createRenderer({ terminal });
+  const cache = cacheStorage({ 'conn-1': [codexEntry] });
+  const r = createRenderer({ terminal, storage: { ...cache } });
   await r.ready;
   r.runtimes.openDispatch(r.runtimes.rowByKey('builtin:codex', 'conn-1'));
   assert.equal(r.storage.get('srs.dispatch.followTerminal'), undefined);
@@ -1263,7 +1401,7 @@ test('the follow preference persists and is restored on the next dispatch', asyn
   // A reload with the stored preference keeps following off.
   const off = createRenderer({
     terminal,
-    storage: { 'srs.dispatch.followTerminal': '0' },
+    storage: { 'srs.dispatch.followTerminal': '0', ...cache },
   });
   await off.ready;
   off.runtimes.openDispatch(off.runtimes.rowByKey('builtin:codex', 'conn-1'));
@@ -1276,7 +1414,10 @@ test('the follow preference persists and is restored on the next dispatch', asyn
   assert.equal(off.node('agents-form-error').hidden, true);
 
   // Turning it back on stores '1' and follows again.
-  const on = createRenderer({ terminal, storage: { 'srs.dispatch.followTerminal': '1' } });
+  const on = createRenderer({
+    terminal,
+    storage: { 'srs.dispatch.followTerminal': '1', ...cache },
+  });
   await on.ready;
   on.runtimes.openDispatch(on.runtimes.rowByKey('builtin:codex', 'conn-1'));
   assert.equal(on.node('chk-dispatch-follow').checked, true);
@@ -1410,25 +1551,26 @@ test('the profiles strip lists stored profiles, the empty state and a broken fil
   assert.equal(within(first, 'profile-rev')[0].textContent, 'r3');
   assert.equal(within(first, 'profile-agent')[0].textContent, 'Claude');
   assert.equal(within(first, 'profile-desc')[0].textContent, 'Read-only review of the diff and tests');
-  assert.deepEqual(
-    within(first, 'profile-meta')[0].children.map((item) => item.textContent),
-    ['model sonnet', 'cwd /srv/app', 'timeout 600s', 'instructions 11 B'],
-  );
-  assert.deepEqual(
+  // Runtime and model follow the current host and the profile's agent.
+  assert.equal(within(first, 'agent-runtime-name')[0].textContent, 'Claude');
+  assert.equal(within(first, 'agent-runtime-host')[0].textContent, 'Prod');
+  assert.equal(within(first, 'agent-model-name')[0].textContent, 'sonnet');
+  assert.equal(within(first, 'model-tag')[0].textContent, r.t('runtimes.models.manualTag'));
+  assert.equal(within(first, 'agent-recent')[0].textContent, '—');
+  assert.equal(
     within(first, 'profile-actions')[0].children
       .filter((item) => item.tagName === 'BUTTON').length,
     3,
-    'Use, edit and delete are offered on every card',
+    'Use, edit and delete are offered on every row',
   );
 
-  // A profile without description, model, cwd or timeout shows only what it set.
+  // A profile without a description falls back to its id, and custom runtimes
+  // never carry a model.
   const second = cards[1];
   assert.equal(within(second, 'profile-agent')[0].textContent, 'Custom');
-  assert.equal(within(second, 'profile-desc').length, 0);
-  assert.deepEqual(
-    within(second, 'profile-meta')[0].children.map((item) => item.textContent),
-    ['instructions 0 B'],
-  );
+  assert.equal(within(second, 'profile-desc')[0].textContent, 'ap-2');
+  assert.equal(within(second, 'agent-model-name')[0].textContent, r.t('runtimes.models.none'));
+  assert.equal(within(second, 'agent-runtime-name')[0].textContent, 'Custom');
 
   // No profiles at all: a real empty state, not a silent gap.
   const empty = createRenderer({ profiles: [] });
@@ -1461,7 +1603,10 @@ test('the profiles strip lists stored profiles, the empty state and a broken fil
 });
 
 test('a profile fills the dispatch form and travels with the request as profileId', async () => {
-  const r = createRenderer({ profiles: [storedProfile('ap-1')] });
+  const r = createRenderer({
+    profiles: [storedProfile('ap-1')],
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+  });
   await r.ready;
   await r.runtimes.loadProfiles();
   const card = within(r.node('rt-profiles-list'), 'profile-card')[0];
@@ -1486,7 +1631,7 @@ test('a profile fills the dispatch form and travels with the request as profileI
   assert.equal(r.node('agents-shell-field').hidden, true);
   assert.equal(r.node('agents-custom-field').hidden, true);
   assert.equal(r.node('agents-prompt').value, '', 'a profile never fills the prompt');
-  assert.equal(r.node('dispatch-runtime').textContent, 'Profile: Reviewer · Claude');
+  assert.equal(r.node('dispatch-runtime').textContent, 'Agent: Reviewer · Claude');
   assert.equal(
     r.node('agents-profile-hint').textContent,
     'Read-only review of the diff and tests · instructions 11 B',
@@ -1617,7 +1762,7 @@ test('explicit dispatch fields still win over the profile defaults', async () =>
   assert.equal(r.node('agents-agent').value, 'codex');
   assert.equal(r.node('agents-sandbox').value, 'read-only');
   assert.equal(r.node('agents-sandbox-field').hidden, false);
-  assert.equal(r.node('agents-profile-hint').textContent, 'Read-only review of the diff and tests · this profile has no instructions');
+  assert.equal(r.node('agents-profile-hint').textContent, 'Read-only review of the diff and tests · this agent has no instructions');
 
   r.node('agents-model').value = 'gpt-5-mini';
   r.node('agents-timeout').value = '120';
@@ -1653,11 +1798,11 @@ test('the composed instructions plus prompt are measured against the prompt cap'
     + '\n</profile instructions>\n\n' + 'y'.repeat(33000);
   assert.equal(r.node('agents-form-error').textContent,
     r.t('profiles.err.combined', { bytes: combined.length, max: 49152 }));
-  assert.match(r.node('agents-form-error').textContent, /profile instructions and the prompt/i,
+  assert.match(r.node('agents-form-error').textContent, /agent instructions and the prompt/i,
     'the error blames the composed prompt, not the textarea');
 
   // The same prompt without a profile is accepted, so the profile is why.
-  const plainRun = createRenderer();
+  const plainRun = createRenderer({ storage: cacheStorage({ 'conn-1': [codexEntry] }) });
   await plainRun.ready;
   plainRun.runtimes.openDispatch(plainRun.runtimes.rowByKey('builtin:codex', 'conn-1'));
   plainRun.node('agents-prompt').value = 'y'.repeat(33000);
@@ -1695,7 +1840,7 @@ test('the profile editor validates input and saves camelCase fields without a re
   assert.equal(r.runtimes.openProfile(null), true);
   assert.equal(r.node('profile-dialog').hidden, false);
   assert.equal(r.node('rt-scrim').hidden, false);
-  assert.equal(r.node('profile-title').textContent, 'New agent profile');
+  assert.equal(r.node('profile-title').textContent, 'New agent');
   assert.equal(r.node('profile-agent').value, 'codex');
   assert.equal(r.node('profile-timeout').value, '300');
   assert.equal(r.node('profile-sandbox').value, 'workspace-write');
@@ -1766,12 +1911,12 @@ test('the profile editor validates input and saves camelCase fields without a re
   assert.equal(r.node('profile-dialog').hidden, true);
   assert.equal(r.node('rt-scrim').hidden, true);
   assert.ok(r.calls.profileList > listsBefore, 'the strip reloads after a save');
-  assert.equal(r.calls.toast[0][0], 'Saved profile Deploy bot');
+  assert.equal(r.calls.toast[0][0], 'Saved agent Deploy bot');
 
   // Editing keeps the id, always stores POSIX (the built-ins need it) and
   // never sends the display-only revision back.
   assert.equal(r.runtimes.openProfile(r.runtimes.profiles[0]), true);
-  assert.equal(r.node('profile-title').textContent, 'Edit agent profile');
+  assert.equal(r.node('profile-title').textContent, 'Edit agent');
   assert.equal(r.node('profile-name').value, 'Reviewer');
   assert.equal(r.node('profile-shell-field').hidden, true);
   assert.equal(await r.runtimes.saveProfile(), true);
@@ -1809,7 +1954,7 @@ test('deleting a profile confirms first, then calls remove with its id', async (
   await r.runtimes.loadProfiles();
   assert.equal(await r.runtimes.removeProfile(r.runtimes.profiles[0]), true);
   assert.deepEqual(r.calls.profileRemove, ['ap-1']);
-  assert.equal(r.calls.toast[r.calls.toast.length - 1][0], 'Deleted profile Reviewer');
+  assert.equal(r.calls.toast[r.calls.toast.length - 1][0], 'Deleted agent Reviewer');
 
   const cancelled = createRenderer({ profiles: [storedProfile('ap-1')], confirm: false });
   await cancelled.ready;
@@ -1851,6 +1996,7 @@ test('the bridge sends the camelCase runtime arguments the backend expects', asy
   await context.window.api.runtimes.list();
   await context.window.api.runtimes.inventory();
   await context.window.api.runtimes.probe('conn-1');
+  await context.window.api.runtimes.models('conn-1', 'codex');
 
   const profile = { id: 'ap-1', name: 'Reviewer', agent: 'claude' };
   await context.window.api.profiles.save(profile);
@@ -1858,9 +2004,11 @@ test('the bridge sends the camelCase runtime arguments the backend expects', asy
   await context.window.api.profiles.remove(7);
   await context.window.api.profiles.list();
 
-  assert.deepEqual(calls[5], ['agent_profile_save', { profile }]);
-  assert.deepEqual(calls[6], ['agent_profile_delete', { profileId: '7' }]);
-  assert.deepEqual(calls[7], ['agent_profiles_list', {}]);
+  assert.deepEqual(calls[5], ['agent_runtime_models', { hostId: 'conn-1', agent: 'codex' }],
+    'api.rs declares agent_runtime_models(host_id, agent), exposed as hostId/agent');
+  assert.deepEqual(calls[6], ['agent_profile_save', { profile }]);
+  assert.deepEqual(calls[7], ['agent_profile_delete', { profileId: '7' }]);
+  assert.deepEqual(calls[8], ['agent_profiles_list', {}]);
 
   assert.deepEqual(calls[0], ['agent_runtime_save', { runtime }]);
   assert.deepEqual(calls[1], ['agent_runtime_delete', { runtimeId: 'rt-1' }],
@@ -1876,6 +2024,7 @@ test('delegates are offered for local dispatches only and forwarded when non-emp
   const r = createRenderer({
     localHost: true,
     sessions: {},
+    storage: cacheStorage({ 'conn-1': [codexEntry], local: [codexEntry] }),
     profiles: [
       storedProfile('ap-lead', { name: 'Leader', agent: 'codex' }),
       storedProfile('ap-a', { name: 'Reviewer', agent: 'claude' }),
@@ -1959,6 +2108,7 @@ test('a local dispatch without other profiles says there is nobody to delegate t
   const r = createRenderer({
     localHost: true,
     sessions: {},
+    storage: cacheStorage({ local: [codexEntry] }),
     profiles: [storedProfile('ap-lead')],
   });
   await r.ready;
@@ -1976,4 +2126,1876 @@ test('a local dispatch without other profiles says there is nobody to delegate t
     ['Reviewer · Claude'],
   );
   assert.equal(r.node('agents-delegates-empty').hidden, true);
+});
+
+test('model dropdown fetches once, caches for 30 minutes and keeps manual entry', async () => {
+  const modelList = [
+    { id: 'gpt-5', label: 'GPT-5', provider: 'openai' },
+    { id: 'gpt-5-mini' },
+  ];
+  const r = createRenderer({
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: { 'conn-1|codex': { hostId: 'conn-1', agent: 'codex', models: modelList } },
+  });
+  await r.ready;
+  r.runtimes.openProfile(null);
+  // Opening the editor starts the fetch; a second caller joins the same
+  // in-flight request instead of calling the bridge again.
+  const p1 = r.runtimes.fetchModels('conn-1', 'codex', { force: false });
+  const p2 = r.runtimes.fetchModels('conn-1', 'codex', { force: false });
+  assert.equal(p1, p2);
+  const first = await p1;
+  await tick();
+  assert.deepEqual(plain(r.calls.models), [['conn-1', 'codex']]);
+  assert.equal(first.status, 'ok');
+  assert.equal(first.fromCache, false);
+  assert.deepEqual(plain(first.models), [
+    { id: 'gpt-5', label: 'GPT-5', provider: 'openai' },
+    { id: 'gpt-5-mini', label: 'gpt-5-mini' },
+  ]);
+  const stored = JSON.parse(r.storage.get(MODELS_KEY));
+  assert.equal(stored.version, 1);
+  assert.deepEqual(plain(stored.hosts['conn-1'].codex.models.map((model) => model.id)),
+    ['gpt-5', 'gpt-5-mini']);
+  assert.ok(Number.isFinite(stored.hosts['conn-1'].codex.at));
+  assert.equal(r.node('profile-model').disabled, false);
+  assert.equal(r.node('profile-model').value, '');
+  assert.equal(r.node('profile-model-hint').textContent,
+    r.t('runtimes.models.hostHint', { host: 'Prod' }));
+
+  // The combo button opens the menu: options carry label/id/provider, the
+  // filter narrows them, and picking one writes the input and closes.
+  r.node('profile-model-toggle').listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-model-menu').hidden, false);
+  assert.equal(r.node('profile-model-toggle').attrs['aria-expanded'], 'true');
+  assert.equal(r.node('profile-model-status').textContent,
+    r.t('runtimes.models.fromCache', {
+      source: 'Codex',
+      minutes: r.runtimes.modelCacheMinutes(r.runtimes.modelSnapshot('conn-1', 'codex').at),
+    }));
+  let options = within(r.node('profile-model-options'), 'model-option');
+  assert.equal(options.length, 2);
+  assert.equal(within(options[0], 'model-option-label')[0].textContent, 'GPT-5');
+  assert.equal(within(options[0], 'model-option-id')[0].textContent, 'gpt-5');
+  assert.equal(within(options[0], 'model-option-provider')[0].textContent, 'openai');
+  assert.equal(within(options[1], 'model-option-id').length, 0,
+    'when the label is the id there is no duplicate line');
+  r.node('profile-model-filter').value = 'mini';
+  r.node('profile-model-filter').listeners.input[0]();
+  options = within(r.node('profile-model-options'), 'model-option');
+  assert.equal(options.length, 1);
+  assert.equal(options[0]['data-id'], 'gpt-5-mini');
+  r.node('profile-model-filter').value = 'nope';
+  r.node('profile-model-filter').listeners.input[0]();
+  assert.equal(within(r.node('profile-model-options'), 'model-empty')[0].textContent,
+    r.t('runtimes.models.noMatch'));
+  r.node('profile-model-filter').value = '';
+  r.node('profile-model-filter').listeners.input[0]();
+  options = within(r.node('profile-model-options'), 'model-option');
+  options[1].listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-model').value, 'gpt-5-mini');
+  assert.equal(r.node('profile-model-menu').hidden, true);
+  assert.equal(r.node('profile-model').focused, true);
+
+  // Reopening uses the cache (no second call); refresh forces a new request
+  // and replaces the cache entry.
+  r.node('profile-model-toggle').listeners.click[0](clickEvent);
+  assert.equal(r.calls.models.length, 1);
+  r.setModelsResponder(async (hostId, agent) => ({
+    hostId, agent, models: [{ id: 'gpt-6', label: 'GPT-6' }],
+  }));
+  r.node('profile-model-refresh').listeners.click[0]();
+  await tick();
+  await tick();
+  assert.equal(r.calls.models.length, 2);
+  assert.equal(r.node('profile-model-menu').hidden, false);
+  options = within(r.node('profile-model-options'), 'model-option');
+  assert.equal(options.length, 1);
+  assert.equal(options[0]['data-id'], 'gpt-6');
+  assert.equal(r.node('profile-model-status').textContent,
+    r.t('runtimes.models.fromLive', { source: 'Codex' }));
+  const refreshed = JSON.parse(r.storage.get(MODELS_KEY));
+  assert.deepEqual(plain(refreshed.hosts['conn-1'].codex.models.map((model) => model.id)),
+    ['gpt-6']);
+  options[0].listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-model').value, 'gpt-6');
+  assert.equal(r.node('profile-model-menu').hidden, true);
+
+  // Manual entry stays open through the menu's manual button and the payload
+  // carries the chosen (trimmed) model.
+  r.node('profile-model-toggle').listeners.click[0](clickEvent);
+  r.node('profile-model-manual').listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-model-menu').hidden, true);
+  assert.equal(r.node('profile-model').focused, true);
+  r.node('profile-name').value = 'Picked';
+  r.node('profile-model').value = '  gpt-6  ';
+  assert.equal(await r.runtimes.saveProfile(), true);
+  assert.equal(r.calls.profileSave.length, 1);
+  assert.equal(r.calls.profileSave[0].model, 'gpt-6');
+  assert.equal(r.calls.profileSave[0].agent, 'codex');
+
+  // A fresh cache entry (29 minutes old) is served without touching the API,
+  // and the menu shows the source and cache age.
+  const freshAt = Date.now() - 29 * 60 * 1000 - 500;
+  const hit = createRenderer({
+    storage: {
+      ...cacheStorage({ 'conn-1': [codexEntry] }),
+      ...modelCacheStorage({
+        'conn-1': { codex: modelCacheRecord(freshAt, [{ id: 'cached-29', label: 'Cached 29' }]) },
+      }),
+    },
+    models: { 'conn-1|codex': { hostId: 'conn-1', agent: 'codex', models: [{ id: 'remote' }] } },
+  });
+  await hit.ready;
+  const snap = await hit.runtimes.fetchModels('conn-1', 'codex', { force: false });
+  assert.equal(hit.calls.models.length, 0);
+  assert.equal(snap.status, 'ok');
+  assert.equal(snap.fromCache, true);
+  assert.deepEqual(plain(snap.models.map((model) => model.id)), ['cached-29']);
+  hit.runtimes.openProfile(null);
+  hit.node('profile-model-toggle').listeners.click[0](clickEvent);
+  assert.equal(hit.node('profile-model-options').children.length, 1);
+  assert.equal(hit.node('profile-model-status').textContent,
+    hit.t('runtimes.models.fromCache', {
+      source: 'Codex',
+      minutes: hit.runtimes.modelCacheMinutes(freshAt),
+    }));
+  assert.equal(hit.runtimes.modelCacheMinutes(freshAt), 29);
+
+  // After 30 minutes the entry is stale: a normal request calls the API and
+  // replaces the cache.
+  const staleAt = Date.now() - 31 * 60 * 1000;
+  const expired = createRenderer({
+    storage: {
+      ...cacheStorage({ 'conn-1': [codexEntry] }),
+      ...modelCacheStorage({
+        'conn-1': { codex: modelCacheRecord(staleAt, [{ id: 'cached-31' }]) },
+      }),
+    },
+    models: { 'conn-1|codex': { hostId: 'conn-1', agent: 'codex', models: [{ id: 'remote-fresh' }] } },
+  });
+  await expired.ready;
+  const fresh = await expired.runtimes.fetchModels('conn-1', 'codex', { force: false });
+  assert.equal(expired.calls.models.length, 1);
+  assert.equal(fresh.fromCache, false);
+  assert.deepEqual(plain(fresh.models.map((model) => model.id)), ['remote-fresh']);
+  const replaced = JSON.parse(expired.storage.get(MODELS_KEY));
+  assert.deepEqual(plain(replaced.hosts['conn-1'].codex.models.map((model) => model.id)),
+    ['remote-fresh']);
+  assert.ok(replaced.hosts['conn-1'].codex.at > staleAt);
+});
+
+test('model failures fall back to cached models with a warning and never block manual entry', async () => {
+  const cachedAt = Date.now() - 45 * 60 * 1000;
+  const r = createRenderer({
+    storage: {
+      ...cacheStorage({ 'conn-1': [codexEntry] }),
+      ...modelCacheStorage({
+        'conn-1': { codex: modelCacheRecord(cachedAt, [{ id: 'cached-1', label: 'Cached One' }]) },
+      }),
+    },
+    modelsError: 'models endpoint down',
+  });
+  await r.ready;
+  r.runtimes.openProfile(null);
+  r.node('profile-model-toggle').listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(r.calls.models.length, 1, 'the menu joined the open request instead of refetching');
+  const snap = r.runtimes.modelSnapshot('conn-1', 'codex');
+  assert.equal(snap.status, 'error');
+  assert.equal(snap.fromCache, true);
+  assert.deepEqual(plain(snap.models.map((model) => model.id)), ['cached-1']);
+  assert.equal(r.node('profile-model-menu').hidden, false);
+  assert.equal(r.node('profile-model-status').textContent,
+    r.t('runtimes.models.errorCacheReason', {
+      message: 'models endpoint down',
+      source: 'Codex',
+      minutes: r.runtimes.modelCacheMinutes(cachedAt),
+    }));
+  assert.equal(within(r.node('profile-model-options'), 'model-option').length, 1);
+  assert.equal(r.node('profile-model').disabled, false);
+  // Manual entry still works through the menu button and the save.
+  r.node('profile-model-manual').listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-model-menu').hidden, true);
+  assert.equal(r.node('profile-model').focused, true);
+  r.node('profile-name').value = 'Manual';
+  r.node('profile-model').value = 'manual-model';
+  assert.equal(await r.runtimes.saveProfile(), true);
+  assert.equal(r.calls.profileSave[r.calls.profileSave.length - 1].model, 'manual-model');
+
+  // With no cache the failure is shown plainly and the input stays usable.
+  const none = createRenderer({
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    modelsError: 'models endpoint down',
+  });
+  await none.ready;
+  none.runtimes.openProfile(null);
+  none.node('profile-model-toggle').listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(none.calls.models.length, 1);
+  assert.equal(none.node('profile-model-status').textContent,
+    none.t('runtimes.models.errorReason', { message: 'models endpoint down' }));
+  assert.equal(within(none.node('profile-model-options'), 'model-option').length, 0);
+  assert.equal(none.node('profile-model').disabled, false);
+  none.node('profile-name').value = 'Manual';
+  none.node('profile-model').value = 'typed-by-hand';
+  assert.equal(none.runtimes.validateProfile().profile.model, 'typed-by-hand');
+});
+
+test('claude, gemini and custom never call the models API and keep manual models', async () => {
+  const r = createRenderer({
+    profiles: [storedProfile('ap-claude', { name: 'Reviewer', agent: 'claude', model: 'sonnet' })],
+    storage: cacheStorage({ 'conn-1': [probeEntry('claude', '/usr/bin/claude', 'claude 1.0', 'path')] }),
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+
+  // Profile editor: claude shows the unsupported hint, no refresh, editable.
+  r.runtimes.openProfile(r.runtimes.profiles[0]);
+  assert.equal(r.calls.models.length, 0);
+  assert.equal(r.node('profile-model').disabled, false);
+  assert.equal(r.node('profile-model').value, 'sonnet');
+  assert.equal(r.node('profile-model-hint').textContent,
+    r.t('runtimes.models.unsupported'));
+  r.node('profile-model-toggle').listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-model-menu').hidden, false);
+  assert.equal(r.node('profile-model-status').textContent, r.t('runtimes.models.unsupported'));
+  assert.equal(within(r.node('profile-model-options'), 'model-option').length, 0);
+  assert.equal(r.node('profile-model-refresh').disabled, true);
+  assert.equal(r.calls.models.length, 0);
+  r.node('profile-model-toggle').listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-model-menu').hidden, true);
+  r.node('profile-model').value = 'sonnet';
+  assert.equal(await r.runtimes.saveProfile(), true);
+  assert.equal(r.calls.profileSave[r.calls.profileSave.length - 1].model, 'sonnet');
+  assert.equal(r.calls.models.length, 0);
+
+  // Gemini is not in the UI selects, but the contract holds at the API layer.
+  const gemini = await r.runtimes.fetchModels('conn-1', 'gemini', { force: true });
+  assert.equal(gemini.status, 'unsupported');
+  const unknown = await r.runtimes.fetchModels('conn-1', 'mystery', { force: true });
+  assert.equal(unknown.status, 'unsupported');
+  assert.equal(r.calls.models.length, 0);
+
+  // Switching to custom clears and disables the model; the saved profile sends
+  // model: null and never calls the models API.
+  r.runtimes.openProfile(r.runtimes.profiles[0]);
+  r.node('profile-model').value = 'sonnet';
+  r.node('profile-agent').value = 'custom';
+  r.node('profile-agent').listeners.change[0]();
+  assert.equal(r.node('profile-model').disabled, true);
+  assert.equal(r.node('profile-model').value, '');
+  assert.equal(r.node('profile-model-toggle').disabled, true);
+  assert.equal(r.node('profile-model-menu').hidden, true);
+  assert.equal(r.node('profile-model-hint').textContent, r.t('agents.customNoModel'));
+  r.node('profile-custom-command').value = 'deploy-bot "${SRS_AGENT_PROMPT_FILE}"';
+  assert.equal(r.runtimes.validateProfile().profile.model, null);
+  assert.equal(await r.runtimes.saveProfile(), true);
+  assert.equal(r.calls.profileSave[r.calls.profileSave.length - 1].agent, 'custom');
+  assert.equal(r.calls.profileSave[r.calls.profileSave.length - 1].model, null);
+  assert.equal(r.calls.models.length, 0);
+
+  // Dispatch dialog: claude never calls models, manual input is sent; custom
+  // disables the input and omits the key from the request.
+  const claudeRow = {
+    hostId: 'conn-1', kind: 'claude', name: 'Claude', command: 'claude',
+    cwd: null, timeoutSec: null, local: false,
+  };
+  assert.equal(r.runtimes.openDispatch(claudeRow), true);
+  assert.equal(r.calls.models.length, 0);
+  assert.equal(r.node('agents-model').disabled, false);
+  assert.equal(r.node('agents-model-hint').textContent,
+    r.t('runtimes.models.unsupported'));
+  r.node('agents-model-toggle').listeners.click[0](clickEvent);
+  assert.equal(r.node('agents-model-status').textContent, r.t('runtimes.models.unsupported'));
+  assert.equal(r.node('agents-model-refresh').disabled, true);
+  r.node('agents-model-manual').listeners.click[0](clickEvent);
+  assert.equal(r.node('agents-model-menu').hidden, true);
+  assert.equal(r.node('agents-model').focused, true);
+  r.node('agents-model').value = 'sonnet';
+  r.node('agents-prompt').value = 'review this repo';
+  await r.runtimes.start();
+  assert.equal(r.calls.start[r.calls.start.length - 1].model, 'sonnet');
+  assert.equal(r.calls.start[r.calls.start.length - 1].agent, 'claude');
+  assert.equal(r.calls.models.length, 0);
+
+  const customRow = {
+    hostId: 'conn-1', kind: 'custom', name: 'Bot', command: 'bot', args: [],
+    cwd: null, timeoutSec: null, local: false,
+  };
+  assert.equal(r.runtimes.openDispatch(customRow), true);
+  assert.equal(r.node('agents-model').disabled, true);
+  assert.equal(r.node('agents-model-toggle').disabled, true);
+  assert.equal(r.node('agents-model-hint').textContent, r.t('agents.customNoModel'));
+  // Even a value smuggled into the disabled input never reaches the request.
+  r.node('agents-model').value = 'should-not-send';
+  r.node('agents-prompt').value = 'run custom';
+  r.node('agents-custom-command').value = 'bot "${SRS_AGENT_PROMPT_FILE}"';
+  const checked = r.runtimes.validate();
+  assert.equal(checked.error, undefined);
+  assert.equal('model' in checked.request, false);
+  assert.equal(checked.request.customCommand, 'bot "${SRS_AGENT_PROMPT_FILE}"');
+  assert.equal(r.calls.models.length, 0);
+  r.runtimes.closeDispatch();
+});
+
+test('dispatch model dropdown writes the chosen model into the request', async () => {
+  const r = createRenderer({
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: {
+      'conn-1|codex': {
+        hostId: 'conn-1',
+        agent: 'codex',
+        models: [
+          { id: 'gpt-5', label: 'GPT-5' },
+          { id: 'gpt-5-mini', label: 'GPT-5 mini' },
+        ],
+      },
+    },
+  });
+  await r.ready;
+  const row = r.runtimes.rowByKey('builtin:codex', 'conn-1');
+  assert.equal(r.runtimes.openDispatch(row), true);
+  await tick();
+  await tick();
+  assert.deepEqual(plain(r.calls.models), [['conn-1', 'codex']]);
+  assert.equal(r.node('agents-model-hint').textContent,
+    r.t('runtimes.models.hostHint', { host: 'Prod' }));
+
+  r.node('agents-model-toggle').listeners.click[0](clickEvent);
+  assert.equal(r.node('agents-model-menu').hidden, false);
+  let options = within(r.node('agents-model-options'), 'model-option');
+  assert.equal(options.length, 2);
+  assert.equal(within(options[0], 'model-option-label')[0].textContent, 'GPT-5');
+  assert.equal(options[1]['data-id'], 'gpt-5-mini');
+  r.node('agents-model-filter').value = 'mini';
+  r.node('agents-model-filter').listeners.input[0]();
+  options = within(r.node('agents-model-options'), 'model-option');
+  assert.equal(options.length, 1);
+  options[0].listeners.click[0](clickEvent);
+  assert.equal(r.node('agents-model').value, 'gpt-5-mini');
+  assert.equal(r.node('agents-model-menu').hidden, true);
+  assert.equal(r.node('agents-model').focused, true);
+
+  // Refreshing from the menu forces a request and updates the options.
+  r.setModelsResponder(async (hostId, agent) => ({
+    hostId, agent, models: [{ id: 'gpt-6', label: 'GPT-6' }],
+  }));
+  r.node('agents-model-toggle').listeners.click[0](clickEvent);
+  r.node('agents-model-refresh').listeners.click[0]();
+  await tick();
+  await tick();
+  assert.equal(r.calls.models.length, 2);
+  options = within(r.node('agents-model-options'), 'model-option');
+  assert.equal(options.length, 1);
+  assert.equal(options[0]['data-id'], 'gpt-6');
+  r.node('agents-model-manual').listeners.click[0](clickEvent);
+  assert.equal(r.node('agents-model-menu').hidden, true);
+  assert.equal(r.node('agents-model').focused, true);
+
+  // Manual typing (trimmed) reaches the request.
+  r.node('agents-model').value = '  gpt-5-mini  ';
+  r.node('agents-prompt').value = 'review';
+  const checked = r.runtimes.validate();
+  assert.equal(checked.error, undefined);
+  assert.equal(checked.request.model, 'gpt-5-mini');
+  await r.runtimes.start();
+  assert.equal(r.calls.start.length, 1);
+  assert.equal(r.calls.start[0].model, 'gpt-5-mini');
+  assert.equal(r.calls.start[0].agent, 'codex');
+
+  // The same validation as profiles: no leading dash, at most 128 UTF-8 bytes.
+  assert.equal(r.runtimes.openDispatch(row), true);
+  r.node('agents-prompt').value = 'check';
+  for (const bad of ['-bad', '  -bad  ', 'a'.repeat(129), '模'.repeat(43)]) {
+    r.node('agents-model').value = bad;
+    assert.equal(r.runtimes.validate().error, r.t('agents.err.model'), bad);
+  }
+  for (const good of ['a'.repeat(128), '模'.repeat(42)]) {
+    r.node('agents-model').value = good;
+    assert.equal(r.runtimes.validate().error, undefined, good);
+  }
+  r.node('agents-model').value = '   ';
+  const empty = r.runtimes.validate();
+  assert.equal(empty.error, undefined);
+  assert.equal('model' in empty.request, false);
+  r.runtimes.closeDispatch();
+});
+
+test('profile model validation trims, enforces name rules and saves the trimmed value', async () => {
+  const profile = storedProfile('ap-codex', { name: 'Coder', agent: 'codex', model: 'gpt-5' });
+  const r = createRenderer({ profiles: [profile] });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.openProfile(r.runtimes.profiles[0]);
+  assert.equal(r.node('profile-model').disabled, false);
+
+  r.node('profile-model').value = '  my-model  ';
+  assert.equal(r.runtimes.validateProfile().profile.model, 'my-model');
+  r.node('profile-model').value = '   ';
+  assert.equal(r.runtimes.validateProfile().profile.model, null);
+  r.node('profile-model').value = '';
+  assert.equal(r.runtimes.validateProfile().profile.model, null);
+
+  const before = r.calls.profileSave.length;
+  for (const bad of ['-bad', '  -bad  ', 'a'.repeat(129), '模'.repeat(43)]) {
+    r.node('profile-model').value = bad;
+    assert.equal(r.runtimes.validateProfile().error, r.t('profiles.err.model'), bad);
+    assert.equal(await r.runtimes.saveProfile(), false, bad);
+    assert.equal(r.node('profile-error').textContent, r.t('profiles.err.model'));
+    assert.equal(r.calls.profileSave.length, before);
+  }
+  for (const good of ['a'.repeat(128), '模'.repeat(42)]) {
+    r.node('profile-model').value = good;
+    assert.equal(r.runtimes.validateProfile().error, undefined, good);
+  }
+
+  r.node('profile-model').value = '  gpt-6-mini  ';
+  assert.equal(await r.runtimes.saveProfile(), true);
+  assert.equal(r.calls.profileSave.length, before + 1);
+  assert.equal(r.calls.profileSave[before].model, 'gpt-6-mini');
+  assert.equal(r.calls.profileSave[before].agent, 'codex');
+  assert.equal(r.node('profile-dialog').hidden, true);
+});
+
+test('slow model replies from an old host, agent or dialog are discarded', async () => {
+  const pending = [];
+  const responder = (hostId, agent) => new Promise((resolve) => {
+    pending.push({ hostId, agent, resolve });
+  });
+  const r = createRenderer({
+    sessions: { 'conn-1': { state: 'connected' }, 'conn-2': { state: 'connected' } },
+    storage: cacheStorage({ 'conn-1': [codexEntry], 'conn-2': [codexEntry] }),
+    models: responder,
+  });
+  await r.ready;
+
+  // In-flight dedupe and forced-refresh race on one host|agent.
+  const p1 = r.runtimes.fetchModels('conn-1', 'codex', { force: false });
+  const p2 = r.runtimes.fetchModels('conn-1', 'codex', { force: false });
+  assert.equal(p1, p2);
+  await tick();
+  assert.equal(pending.length, 1);
+  assert.equal(r.calls.models.length, 1);
+  const p3 = r.runtimes.fetchModels('conn-1', 'codex', { force: true });
+  await tick();
+  assert.equal(pending.length, 2);
+  pending[0].resolve({ hostId: 'conn-1', agent: 'codex', models: [{ id: 'old-model' }] });
+  assert.equal((await p1).status, 'stale');
+  await tick();
+  const beforeFresh = JSON.parse(r.storage.get(MODELS_KEY) || '{"hosts":{}}');
+  assert.equal(beforeFresh.hosts['conn-1'], undefined, 'a stale reply never writes the cache');
+  assert.equal(r.runtimes.modelSnapshot('conn-1', 'codex').status, 'loading');
+  pending[1].resolve({ hostId: 'conn-1', agent: 'codex', models: [{ id: 'fresh-model' }] });
+  const freshRes = await p3;
+  assert.equal(freshRes.status, 'ok');
+  assert.deepEqual(plain(r.runtimes.modelSnapshot('conn-1', 'codex').models.map((m) => m.id)),
+    ['fresh-model']);
+
+  // Switching the host invalidates the old host's pending reply.
+  const pOldHost = r.runtimes.fetchModels('conn-1', 'codex', { force: true });
+  await tick();
+  assert.equal(pending.length, 3);
+  r.runtimes.selectHost('conn-2');
+  assert.equal(r.runtimes.currentHostId(), 'conn-2');
+  const pNewHost = r.runtimes.fetchModels('conn-2', 'codex', { force: true });
+  await tick();
+  assert.equal(pending.length, 4);
+  pending[2].resolve({ hostId: 'conn-1', agent: 'codex', models: [{ id: 'late-old-host' }] });
+  assert.equal((await pOldHost).status, 'stale');
+  await tick();
+  const afterOldHost = JSON.parse(r.storage.get(MODELS_KEY));
+  assert.deepEqual(plain(afterOldHost.hosts['conn-1'].codex.models.map((m) => m.id)),
+    ['fresh-model']);
+  assert.deepEqual(plain(r.runtimes.modelSnapshot('conn-1', 'codex').models.map((m) => m.id)),
+    ['fresh-model']);
+  pending[3].resolve({ hostId: 'conn-2', agent: 'codex', models: [{ id: 'new-host-model' }] });
+  assert.equal((await pNewHost).status, 'ok');
+  assert.deepEqual(plain(r.runtimes.modelSnapshot('conn-2', 'codex').models.map((m) => m.id)),
+    ['new-host-model']);
+
+  // Agent switch inside the open profile editor discards the older agent's
+  // reply; the newer agent's reply lands.
+  r.runtimes.selectHost('conn-1');
+  r.runtimes.openProfile(null);
+  await tick();
+  assert.equal(r.calls.models.length, 4, 'conn-1 codex was served from cache');
+  assert.equal(pending.length, 4);
+  const pCodex = r.runtimes.refreshProfileModels({ force: true });
+  await tick();
+  assert.equal(pending.length, 5);
+  r.node('profile-agent').value = 'pi';
+  r.node('profile-agent').listeners.change[0]();
+  const pPi = r.runtimes.fetchModels('conn-1', 'pi', { force: false });
+  await tick();
+  assert.equal(pending.length, 6);
+  pending[4].resolve({ hostId: 'conn-1', agent: 'codex', models: [{ id: 'codex-late' }] });
+  assert.equal((await pCodex).status, 'stale');
+  await tick();
+  assert.deepEqual(plain(r.runtimes.modelSnapshot('conn-1', 'codex').models.map((m) => m.id)),
+    ['fresh-model']);
+  pending[5].resolve({ hostId: 'conn-1', agent: 'pi', models: [{ id: 'pi-model' }] });
+  assert.equal((await pPi).status, 'ok');
+  assert.deepEqual(plain(r.runtimes.modelSnapshot('conn-1', 'pi').models.map((m) => m.id)),
+    ['pi-model']);
+
+  // Closing the dialog discards its pending reply.
+  const pPiForce = r.runtimes.refreshProfileModels({ force: true });
+  await tick();
+  assert.equal(pending.length, 7);
+  r.runtimes.closeProfile();
+  pending[6].resolve({ hostId: 'conn-1', agent: 'pi', models: [{ id: 'pi-late' }] });
+  assert.equal((await pPiForce).status, 'stale');
+  await tick();
+  assert.deepEqual(plain(r.runtimes.modelSnapshot('conn-1', 'pi').models.map((m) => m.id)),
+    ['pi-model']);
+
+  // Changing the dispatch dialog's host discards the previous host's reply.
+  const row = r.runtimes.rowByKey('builtin:codex', 'conn-1');
+  assert.equal(r.runtimes.openDispatch(row), true);
+  assert.equal(pending.length, 7, 'the dispatch dialog reuses the cache');
+  const pDispatch = r.runtimes.refreshDispatchModels({ force: true });
+  await tick();
+  assert.equal(pending.length, 8);
+  r.node('agents-host').value = 'conn-2';
+  r.node('agents-host').listeners.change[0]();
+  pending[7].resolve({ hostId: 'conn-1', agent: 'codex', models: [{ id: 'old-dispatch-host' }] });
+  assert.equal((await pDispatch).status, 'stale');
+  await tick();
+  assert.equal(r.calls.models.length, 8);
+  assert.equal(r.node('agents-host').value, 'conn-2');
+  assert.equal(r.node('agents-model-hint').textContent,
+    r.t('runtimes.models.hostHint', { host: 'ops.example' }));
+  assert.deepEqual(plain(r.runtimes.modelSnapshot('conn-1', 'codex').models.map((m) => m.id)),
+    ['fresh-model']);
+  assert.deepEqual(plain(r.runtimes.modelSnapshot('conn-2', 'codex').models.map((m) => m.id)),
+    ['new-host-model']);
+  r.runtimes.closeDispatch();
+});
+
+test('runtime rows list only installed runtimes and keep annotations for detected CLIs', async () => {
+  const claudeEntry = probeEntry('claude', '/usr/bin/claude', 'claude 1.0', 'path');
+  const geminiEntry = probeEntry('gemini', '/usr/bin/gemini', 'gemini 2.0', 'path');
+  const cursorEntry = probeEntry('cursor-agent', '/usr/bin/cursor-agent', 'cursor-agent 1.2.3', 'path');
+  const inventory = {
+    ...DEFAULT_INVENTORY,
+    runtimes: [...DEFAULT_INVENTORY.runtimes, descriptor('cursor-agent', 'Cursor Agent', {})],
+  };
+  const r = createRenderer({
+    inventory,
+    sessions: { 'conn-1': { state: 'connected' } },
+    storage: cacheStorage({
+      'conn-1': [piEntry, claudeEntry, geminiEntry, cursorEntry],
+    }),
+    custom: [
+      { id: 'rt-c', hostId: 'conn-1', name: 'Custom unprobed', command: 'unprobed-cmd' },
+    ],
+  });
+  await r.ready;
+  await r.runtimes.loadCustom();
+  r.runtimes.render();
+  const rows = hostRows(r.runtimes, 'conn-1');
+  assert.deepEqual(plain(rows.map((row) => row.key)),
+    ['builtin:pi', 'detected:claude', 'detected:gemini', 'detected:cursor-agent', 'custom:rt-c']);
+  assert.equal(rows.some((row) => row.kind === 'codex'), false, 'unmatched built-ins are hidden');
+  const geminiRow = rows.find((row) => row.kind === 'gemini');
+  assert.equal(geminiRow.dispatchable, false);
+  const cursorRow = rows.find((row) => row.kind === 'cursor-agent');
+  assert.equal(cursorRow.dispatchable, true);
+  assert.equal(cursorRow.models, true, 'descriptors without the flag fall back to the whitelist');
+  assert.equal(geminiRow.models, false);
+
+  r.runtimes.showView('runtimes');
+  const notes = within(r.node('rt-rows'), 'rt-health-note').map((note) => note.textContent);
+  assert.deepEqual(plain(notes), [r.t('runtimes.health.detectOnly'), r.t('runtimes.health.needLogin')]);
+  const tableRows = r.node('rt-rows').children.filter((child) => child.tagName === 'TR');
+  assert.deepEqual(plain(tableRows.map((row) => row['data-key'])),
+    ['builtin:pi', 'detected:claude', 'detected:gemini', 'detected:cursor-agent', 'custom:rt-c']);
+  assert.equal(tableRows[4].children[1].children[0].children[0].textContent,
+    'Unknown', 'a custom runtime outside the probe table is never marked missing');
+
+  // No probe data yet: built-ins are hidden, the loading hint shows while the
+  // probe runs, then the empty hint replaces it.
+  const blank = createRenderer({
+    sessions: { 'conn-1': { state: 'connected' } },
+    probeEntries: [],
+    custom: [{ id: 'rt-only', hostId: 'conn-1', name: 'Custom only', command: 'only-cmd' }],
+  });
+  await blank.ready;
+  await blank.runtimes.loadCustom();
+  assert.deepEqual(plain(hostRows(blank.runtimes, 'conn-1').map((row) => row.key)), ['custom:rt-only']);
+  blank.runtimes.showView('runtimes');
+  assert.equal(blank.node('rt-empty').hidden, true, 'the custom row is always shown');
+  assert.equal(blank.node('rt-empty-text').textContent, blank.t('agents.probe.loading'));
+  await tick();
+  await tick();
+  assert.equal(blank.node('rt-empty').hidden, true);
+  const blankRows = blank.node('rt-rows').children.filter((child) => child.tagName === 'TR');
+  assert.deepEqual(plain(blankRows.map((row) => row['data-key'])), ['custom:rt-only']);
+
+  const probeEmpty = createRenderer({
+    sessions: { 'conn-1': { state: 'connected' } },
+    probeEntries: [],
+  });
+  await probeEmpty.ready;
+  // Render the runtimes view without the automatic probe so the loading state
+  // can be observed from the probe call itself.
+  probeEmpty.runtimes._view = 'runtimes';
+  probeEmpty.runtimes.render();
+  assert.equal(probeEmpty.runtimes.rows('conn-1').length, 0);
+  assert.equal(probeEmpty.node('rt-empty').hidden, false);
+  assert.equal(probeEmpty.node('rt-empty-text').textContent,
+    probeEmpty.t('agents.probe.installedEmpty'));
+  const pendingProbe = probeEmpty.runtimes.probe('conn-1', { force: true });
+  assert.equal(probeEmpty.node('rt-empty').hidden, false);
+  assert.equal(probeEmpty.node('rt-empty-text').textContent,
+    probeEmpty.t('agents.probe.loading'));
+  await pendingProbe;
+  assert.equal(probeEmpty.node('rt-empty').hidden, false);
+  assert.equal(probeEmpty.node('rt-empty-text').textContent,
+    probeEmpty.t('agents.probe.installedEmpty'));
+  assert.equal(probeEmpty.runtimes.rows('conn-1').length, 0);
+});
+
+test('management subviews switch locally and render agents, recent, runtimes and task stats', async () => {
+  const stamp = Date.now();
+  const profiles = [
+    storedProfile('ap-a', { name: 'Alpha', description: 'First', agent: 'codex', model: 'gpt-5' }),
+    storedProfile('ap-b', { name: 'Beta', description: '', agent: 'claude', model: 'sonnet' }),
+    storedProfile('ap-c', { name: 'Gamma', description: 'Third', agent: 'pi', model: '' }),
+  ];
+  const tasks = [
+    {
+      id: 't1', hostId: 'conn-1', host: 'Prod', agent: 'codex', status: 'running',
+      profileId: 'ap-a', profileName: 'Alpha', startedAt: stamp - 1000, finishedAt: 0,
+    },
+    {
+      id: 't2', hostId: 'conn-1', host: 'Prod', agent: 'claude', status: 'succeeded',
+      profileId: 'ap-b', profileName: 'Beta', startedAt: stamp - 5000, finishedAt: stamp - 4000,
+    },
+    {
+      id: 't3', hostId: 'conn-1', host: 'Prod', agent: 'codex', status: 'failed',
+      profileName: 'Alpha', startedAt: stamp - 9000, finishedAt: stamp - 8000,
+    },
+    {
+      id: 't4', hostId: 'conn-2', host: 'Ops', agent: 'codex', status: 'succeeded',
+      profileId: 'ap-x', profileName: 'Gone', startedAt: stamp - 10000, finishedAt: stamp - 9000,
+    },
+  ];
+  const claudeEntry = probeEntry('claude', '/usr/bin/claude', 'claude 1.0', 'path');
+  const r = createRenderer({
+    profiles,
+    tasks,
+    storage: cacheStorage({ 'conn-1': [codexEntry, piEntry, claudeEntry] }),
+    models: {
+      'conn-1|codex': {
+        hostId: 'conn-1',
+        agent: 'codex',
+        models: [
+          { id: 'gpt-5', label: 'GPT-5' },
+          { id: 'gpt-5-mini', label: 'GPT-5 mini', provider: 'openai' },
+        ],
+      },
+    },
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+
+  // Default subview is agents; the subview is local state (not persisted).
+  assert.equal(r.runtimes._view, 'agents');
+  assert.equal(r.node('rt-panel-agents').hidden, false);
+  assert.equal(r.node('rt-panel-recent').hidden, true);
+  assert.equal(r.node('rt-panel-runtimes').hidden, true);
+  assert.equal(r.node('rt-panel-tasks').hidden, true);
+  assert.equal(hasClass(r.node('rt-nav-agents'), 'active'), true);
+  assert.equal(r.node('rt-nav-agents').attrs['aria-current'], 'page');
+  assert.equal(r.node('rt-nav-agents-count').textContent, '3');
+  assert.equal(r.node('rt-nav-recent-count').textContent, '2');
+  assert.equal(r.node('rt-nav-runtimes-count').textContent, '3/3');
+  assert.equal(r.node('rt-nav-tasks-count').textContent, '1');
+  assert.equal(r.node('rt-props').hidden, true);
+  assert.equal(r.node('rt-profiles-count').textContent, '3');
+  assert.equal(Array.from(r.storage.keys()).some((key) => key.includes('view')), false);
+  assert.equal(r.storage.has(MODELS_KEY), false);
+
+  const rowIds = () => within(r.node('rt-profiles-list'), 'profile-card').map((card) => card['data-id']);
+  assert.deepEqual(rowIds(), ['ap-a', 'ap-b', 'ap-c']);
+  let card = within(r.node('rt-profiles-list'), 'profile-card')[0];
+  assert.equal(within(card, 'profile-agent')[0].textContent, 'Codex');
+  assert.equal(within(card, 'agent-state')[0].textContent, r.t('agents.status.online'));
+  assert.equal(within(card, 'agent-runtime-name')[0].textContent, 'Codex');
+  assert.equal(within(card, 'agent-runtime-host')[0].textContent, 'Prod');
+  assert.equal(within(card, 'agent-model-name')[0].textContent, 'gpt-5');
+  assert.equal(within(card, 'model-tag')[0].textContent, r.t('runtimes.models.liveTag'));
+  assert.equal(within(card, 'agent-recent')[0].textContent, 'T' + (stamp - 1000));
+  const claudeCard = within(r.node('rt-profiles-list'), 'profile-card')[1];
+  assert.equal(within(claudeCard, 'model-tag')[0].textContent, r.t('runtimes.models.manualTag'));
+  assert.equal(within(claudeCard, 'agent-recent')[0].textContent, 'T' + (stamp - 4000));
+  const emptyModelCard = within(r.node('rt-profiles-list'), 'profile-card')[2];
+  assert.equal(within(emptyModelCard, 'agent-model-name')[0].textContent, r.t('runtimes.models.none'));
+  assert.equal(within(emptyModelCard, 'agent-recent')[0].textContent, '—');
+
+  // Search filters the agent table; no match shows the filtered empty hint.
+  r.node('rt-agent-search').value = 'beta';
+  r.node('rt-agent-search').listeners.input[0]();
+  assert.deepEqual(rowIds(), ['ap-b']);
+  r.node('rt-agent-search').value = 'zzz';
+  r.node('rt-agent-search').listeners.input[0]();
+  assert.equal(rowIds().length, 0);
+  assert.equal(r.node('rt-profiles-empty').hidden, false);
+  assert.equal(r.node('rt-profiles-empty-text').textContent, r.t('agents.emptyFiltered'));
+  r.node('rt-agent-search').value = '';
+  r.node('rt-agent-search').listeners.input[0]();
+  assert.deepEqual(rowIds(), ['ap-a', 'ap-b', 'ap-c']);
+  assert.equal(r.node('rt-profiles-empty').hidden, true);
+
+  // Row click opens the profile editor; the open fetch seeds the cache.
+  card = within(r.node('rt-profiles-list'), 'profile-card')[0];
+  card.listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-dialog').hidden, false);
+  assert.equal(r.node('profile-name').value, 'Alpha');
+  assert.equal(r.node('profile-model').value, 'gpt-5');
+  await tick();
+  await tick();
+  assert.equal(r.calls.models.length, 1);
+  r.node('profile-close').listeners.click[0]();
+  assert.equal(r.node('profile-dialog').hidden, true);
+
+  // The model chip expands the row dropdown; filter + option click saves via
+  // the profile store and updates the chip.
+  let chip = within(r.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip.listeners.click[0](clickEvent);
+  await tick();
+  assert.equal(r.calls.models.length, 1, 'the row menu reuses the cached list');
+  let menu = within(r.node('rt-profiles-list'), 'agent-model-menu')[0];
+  assert.ok(menu);
+  assert.equal(within(menu, 'model-status')[0].textContent,
+    r.t('runtimes.models.fromCache', {
+      source: 'Codex',
+      minutes: r.runtimes.modelCacheMinutes(r.runtimes.modelSnapshot('conn-1', 'codex').at),
+    }));
+  const filter = within(menu, 'model-filter')[0];
+  filter.value = 'mini';
+  filter.listeners.input[0]();
+  let options = within(menu, 'model-option');
+  assert.equal(options.length, 1);
+  assert.equal(options[0]['data-id'], 'gpt-5-mini');
+  options[0].listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(r.calls.profileSave.length, 1);
+  assert.equal(r.calls.profileSave[0].id, 'ap-a');
+  assert.equal(r.calls.profileSave[0].model, 'gpt-5-mini');
+  assert.equal(r.calls.profileSave[0].revision, undefined);
+  assert.equal(r.calls.toast[r.calls.toast.length - 1][0],
+    r.t('profiles.saved', { name: 'Alpha' }));
+  card = within(r.node('rt-profiles-list'), 'profile-card')[0];
+  assert.equal(within(card, 'agent-model-name')[0].textContent, 'gpt-5-mini');
+  assert.equal(r.runtimes._modelMenuProfileId, null);
+  // The dropdown's manual entry opens the same editor.
+  chip = within(r.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip.listeners.click[0](clickEvent);
+  await tick();
+  menu = within(r.node('rt-profiles-list'), 'agent-model-menu')[0];
+  const foot = within(menu, 'model-menu-foot')[0];
+  foot.children[1].listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-dialog').hidden, false);
+  assert.equal(r.node('profile-model').value, 'gpt-5-mini');
+  r.runtimes.closeProfile();
+
+  // Recent view: only profiles with task records, newest activity first.
+  r.node('rt-nav-recent').listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(r.runtimes._view, 'recent');
+  assert.equal(r.node('rt-panel-recent').hidden, false);
+  assert.equal(r.node('rt-panel-agents').hidden, true);
+  assert.equal(hasClass(r.node('rt-nav-recent'), 'active'), true);
+  assert.equal(r.node('rt-recent-count').textContent, '2');
+  const recentIds = () => within(r.node('rt-recent-list'), 'profile-card').map((item) => item['data-id']);
+  assert.deepEqual(recentIds(), ['ap-a', 'ap-b']);
+  const recentCards = within(r.node('rt-recent-list'), 'profile-card');
+  assert.equal(within(recentCards[0], 'agent-recent')[0].textContent, 'T' + (stamp - 1000));
+  assert.equal(within(recentCards[1], 'agent-recent')[0].textContent, 'T' + (stamp - 4000));
+  r.node('rt-recent-search').value = 'beta';
+  r.node('rt-recent-search').listeners.input[0]();
+  assert.deepEqual(recentIds(), ['ap-b']);
+  r.node('rt-recent-search').value = '';
+  r.node('rt-recent-search').listeners.input[0]();
+  assert.equal(r.runtimes.showView('bogus'), false);
+  assert.equal(r.runtimes._view, 'recent');
+
+  // Runtimes view: host pills, policy card, search, expandable model panel.
+  r.runtimes.showView('runtimes');
+  await tick();
+  assert.equal(r.node('rt-panel-runtimes').hidden, false);
+  assert.equal(r.node('rt-panel-recent').hidden, true);
+  assert.equal(hasClass(r.node('rt-nav-runtimes'), 'active'), true);
+  const hostChips = within(r.node('rt-hosts'), 'rt-host');
+  assert.deepEqual(hostChips.map((item) => item['data-host']), ['conn-1', 'conn-2', 'local']);
+  assert.equal(within(r.node('rt-model-hosts'), 'rt-host').length, 3);
+  assert.equal(r.runtimes.currentHostId(), 'conn-1');
+  assert.equal(r.node('rt-empty').hidden, true);
+  assert.equal(r.node('rt-props').hidden, false);
+  assert.equal(r.node('rt-props-title').textContent, r.t('runtimes.policy.title'));
+  assert.equal(r.node('rt-props-close').hidden, true);
+  assert.equal(propPairs(r.node('rt-props-body')).length, 4);
+  assert.equal(within(r.node('rt-props-body'), 'rt-prop-note').length, 2);
+  assert.equal(r.node('rt-props-actions').hidden, true);
+  const runtimeKeys = () => r.node('rt-rows').children
+    .filter((child) => child.tagName === 'TR' && !hasClass(child, 'rt-model-row'))
+    .map((row) => row['data-key']);
+  assert.deepEqual(runtimeKeys(), ['builtin:codex', 'builtin:pi', 'detected:claude']);
+
+  r.node('rt-runtime-search').value = 'claude';
+  r.node('rt-runtime-search').listeners.input[0]();
+  assert.deepEqual(runtimeKeys(), ['detected:claude']);
+  assert.equal(within(r.node('rt-rows'), 'rt-mchip')[0].textContent,
+    r.t('runtimes.models.manualInput'));
+  r.node('rt-runtime-search').value = 'nope';
+  r.node('rt-runtime-search').listeners.input[0]();
+  assert.equal(runtimeKeys().length, 0);
+  assert.equal(r.node('rt-empty').hidden, false);
+  assert.equal(r.node('rt-empty-text').textContent, r.t('runtimes.emptySearch'));
+  r.node('rt-runtime-search').value = '';
+  r.node('rt-runtime-search').listeners.input[0]();
+  assert.deepEqual(runtimeKeys(), ['builtin:codex', 'builtin:pi', 'detected:claude']);
+
+  let mchip = within(r.node('rt-rows'), 'rt-mchip')
+    .find((item) => item['data-key'] === 'builtin:codex');
+  mchip.listeners.click[0](clickEvent);
+  await tick();
+  assert.equal(r.calls.models.length, 1, 'the model panel reuses the host cache');
+  let panel = within(r.node('rt-rows'), 'rt-model-panel')[0];
+  assert.ok(panel);
+  assert.equal(within(r.node('rt-rows'), 'rt-model-row').length, 1);
+  assert.deepEqual(within(panel, 'model-chip-name').map((item) => item.textContent),
+    ['GPT-5', 'GPT-5 mini']);
+  assert.equal(within(panel, 'model-chip-provider')[0].textContent, 'openai');
+  assert.equal(within(panel, 'rt-model-meta')[0].textContent,
+    r.t('runtimes.models.fromCache', {
+      source: 'Codex',
+      minutes: r.runtimes.modelCacheMinutes(r.runtimes.modelSnapshot('conn-1', 'codex').at),
+    }));
+  assert.equal(within(panel, 'rt-model-note')[0].textContent, r.t('runtimes.models.sourceNote'));
+  assert.equal(within(panel, 'ghost').length, 1);
+  mchip = within(r.node('rt-rows'), 'rt-mchip')
+    .find((item) => item['data-key'] === 'builtin:codex');
+  assert.equal(mchip.textContent, r.t('runtimes.models.count', { count: 2 }));
+
+  // Reloading the panel forces a fresh request and replaces the chips.
+  r.setModelsResponder(async (hostId, agent) => ({
+    hostId, agent, models: [{ id: 'gpt-6', label: 'GPT-6' }],
+  }));
+  within(panel, 'ghost')[0].listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(r.calls.models.length, 2);
+  panel = within(r.node('rt-rows'), 'rt-model-panel')[0];
+  assert.deepEqual(within(panel, 'model-chip-name').map((item) => item.textContent), ['GPT-6']);
+  assert.equal(within(panel, 'rt-model-meta')[0].textContent,
+    r.t('runtimes.models.fromLive', { source: 'Codex' }));
+
+  // A runtime without model listing shows the unsupported note and no reload.
+  const claudeChip = within(r.node('rt-rows'), 'rt-mchip')
+    .find((item) => item['data-key'] === 'detected:claude');
+  claudeChip.listeners.click[0](clickEvent);
+  await tick();
+  assert.equal(r.calls.models.length, 2);
+  panel = within(r.node('rt-rows'), 'rt-model-panel')[0];
+  assert.equal(within(panel, 'rt-model-meta')[0].textContent, r.t('runtimes.models.unsupported'));
+  assert.equal(within(panel, 'model-chip').length, 0);
+  assert.equal(within(panel, 'ghost').length, 0);
+
+  // The expanded model panel never blocks dispatch.
+  assert.equal(r.runtimes.openDispatch(r.runtimes.rowByKey('builtin:codex', 'conn-1')), true);
+  assert.equal(r.node('dispatch-dialog').hidden, false);
+  await tick();
+  assert.equal(r.calls.models.length, 2);
+  r.runtimes.closeDispatch();
+
+  // Switching host resets the open model panel and probes the new host.
+  r.runtimes.selectHost('conn-2');
+  await tick();
+  await tick();
+  assert.equal(r.node('rt-empty').hidden, false);
+  assert.equal(r.node('rt-empty-text').textContent, r.t('agents.probe.installedEmpty'));
+  assert.equal(r.node('rt-rows').children.length, 0);
+  assert.equal(r.runtimes._runtimeModelsOpen, null);
+  assert.equal(r.runtimes._runtimeModelsOpenHost, null);
+  const activeHost = within(r.node('rt-hosts'), 'rt-host')
+    .find((item) => hasClass(item, 'active'));
+  assert.equal(activeHost['data-host'], 'conn-2');
+
+  // Task statistics: KPI counts and the recent task list, newest first.
+  r.runtimes.showView('tasks');
+  assert.equal(r.runtimes._view, 'tasks');
+  assert.equal(r.node('rt-panel-tasks').hidden, false);
+  assert.equal(r.node('rt-panel-runtimes').hidden, true);
+  assert.equal(hasClass(r.node('rt-nav-tasks'), 'active'), true);
+  assert.equal(r.node('rt-tasks-total').textContent, '4');
+  assert.equal(r.node('rt-tasks-running').textContent, '1');
+  assert.equal(r.node('rt-tasks-succeeded').textContent, '2');
+  assert.equal(r.node('rt-tasks-failed').textContent, '1');
+  assert.equal(r.node('rt-tasks-empty').hidden, true);
+  const taskRows = within(r.node('rt-tasks-list'), 'task-stat-row');
+  assert.equal(taskRows.length, 4);
+  assert.deepEqual(taskRows.map((row) => within(row, 'task-stat-name')[0].textContent),
+    ['Alpha', 'Beta', 'Alpha', 'Gone']);
+  assert.deepEqual(taskRows.map((row) => within(row, 'task-stat-host')[0].textContent),
+    ['Prod', 'Prod', 'Prod', 'Ops']);
+  assert.deepEqual(taskRows.map((row) => within(row, 'task-stat-status')[0].textContent),
+    ['Running', 'Succeeded', 'Failed', 'Succeeded']);
+  assert.deepEqual(taskRows.map((row) => within(row, 'task-stat-time')[0].textContent),
+    ['T' + (stamp - 1000), 'T' + (stamp - 4000), 'T' + (stamp - 8000), 'T' + (stamp - 9000)]);
+
+  // Empty states for recent and tasks, plus the empty agent add button.
+  const blank = createRenderer({ profiles: [], tasks: [] });
+  await blank.ready;
+  await blank.runtimes.loadProfiles();
+  blank.runtimes.showView('agents');
+  assert.equal(blank.node('rt-profiles-empty').hidden, false);
+  assert.equal(blank.node('rt-profiles-empty-text').textContent, blank.t('profiles.empty'));
+  blank.node('rt-profiles-empty-add').listeners.click[0](clickEvent);
+  assert.equal(blank.node('profile-dialog').hidden, false);
+  assert.equal(blank.node('profile-title').textContent, blank.t('profiles.add.title'));
+  blank.runtimes.closeProfile();
+  await tick();
+  blank.runtimes.showView('recent');
+  assert.equal(blank.node('rt-recent-empty').hidden, false);
+  assert.equal(blank.node('rt-recent-empty-text').textContent, blank.t('agents.recent.empty'));
+  assert.equal(blank.node('rt-nav-recent-count').textContent, '0');
+  blank.runtimes.showView('tasks');
+  assert.equal(blank.node('rt-tasks-empty').hidden, false);
+  assert.equal(blank.node('rt-tasks-list').children.length, 0);
+  assert.equal(blank.node('rt-tasks-total').textContent, '0');
+  assert.equal(blank.node('rt-nav-tasks-count').textContent, '0');
+});
+
+test('a failed row model save rolls back the chip and opens the editor on manual entry', async () => {
+  const r = createRenderer({
+    profiles: [storedProfile('ap-a', { name: 'Alpha', description: 'First', agent: 'codex', model: 'gpt-5' })],
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: {
+      'conn-1|codex': {
+        hostId: 'conn-1',
+        agent: 'codex',
+        models: [{ id: 'gpt-5', label: 'GPT-5' }, { id: 'gpt-5-mini', label: 'GPT-5 mini' }],
+      },
+    },
+    profileSaveError: 'disk full',
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+  let chip = within(r.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip.listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  let option = within(r.node('rt-profiles-list'), 'model-option')
+    .find((item) => item['data-id'] === 'gpt-5-mini');
+  assert.ok(option);
+  option.listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(r.calls.profileSave.length, 1);
+  assert.equal(r.calls.profileSave[0].model, 'gpt-5-mini');
+  assert.equal(r.calls.toast[r.calls.toast.length - 1][0],
+    r.t('profiles.saveError', { message: 'disk full' }));
+  const card = within(r.node('rt-profiles-list'), 'profile-card')[0];
+  assert.equal(within(card, 'agent-model-name')[0].textContent, 'gpt-5',
+    'the chip falls back to the stored model');
+  const menu = within(r.node('rt-profiles-list'), 'agent-model-menu')[0];
+  assert.ok(menu, 'the menu stays open after a failed save');
+  // The manual entry button at the foot of the menu opens the editor on the
+  // model field and selects its current value.
+  const foot = within(menu, 'model-menu-foot')[0];
+  let selected = 0;
+  r.node('profile-model').select = () => { selected += 1; };
+  r.node('profile-name').focused = false;
+  r.node('profile-model').focused = false;
+  foot.children[1].listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-dialog').hidden, false);
+  assert.equal(r.node('profile-title').textContent, r.t('profiles.edit.title'));
+  assert.equal(r.node('profile-name').value, 'Alpha');
+  assert.equal(r.node('profile-model').value, 'gpt-5');
+  assert.equal(r.node('profile-model').focused, true);
+  assert.equal(selected, 1, 'the current model is selected for replacement');
+  assert.equal(r.node('profile-name').focused, false);
+  r.runtimes.closeProfile();
+});
+
+test('visible agent copy is unified in zh/en and index.html defaults stay translated', () => {
+  const html = read('index.html');
+  const source = read('i18n.js');
+  const zhBlock = source.slice(source.indexOf('zh: {'), source.indexOf('en: {'));
+  const enStart = source.indexOf('en: {');
+  const enBlock = source.slice(enStart, source.indexOf('\n  };', enStart));
+  const keys = (block) => [...new Set([...block.matchAll(/^\s*'([^']+)':/gm)].map((match) => match[1]))];
+  const zhKeys = keys(zhBlock);
+  const enKeys = keys(enBlock);
+  assert.deepEqual(enKeys.slice().sort(), zhKeys.slice().sort());
+  const value = (block, key) => {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = block.match(new RegExp("'" + escaped + "':\\s*'((?:\\\\.|[^'\\\\])*)'"));
+    return match ? match[1] : null;
+  };
+
+  // All visible profile copy says 智能体 / agent; only the protocol tag
+  // <profile instructions: ...> may keep the lowercase word "profile".
+  for (const key of zhKeys.filter((item) => item.startsWith('profiles.'))) {
+    const zh = value(zhBlock, key);
+    const en = value(enBlock, key);
+    assert.ok(zh !== null && en !== null, key);
+    if (key === 'profiles.field.instructionsHint') continue;
+    assert.doesNotMatch(zh, /Agent Profile|\bProfile\b/i, key + ' zh');
+    assert.doesNotMatch(en, /Agent Profile|\bProfile\b/i, key + ' en');
+  }
+  assert.equal(value(zhBlock, 'profiles.title'), '智能体');
+  assert.equal(value(zhBlock, 'profiles.add'), '新建智能体');
+  assert.equal(value(zhBlock, 'profiles.add.title'), '新建智能体');
+  assert.equal(value(zhBlock, 'profiles.edit.title'), '编辑智能体');
+  assert.equal(value(zhBlock, 'profiles.empty'), '还没有智能体。新建一个可复用的身份与默认配置，派发时直接选用。');
+  assert.equal(value(zhBlock, 'profiles.field'), '智能体');
+  assert.equal(value(zhBlock, 'profiles.saved'), '已保存智能体 {name}');
+  assert.equal(value(zhBlock, 'profiles.deleted'), '已删除智能体 {name}');
+  assert.equal(value(zhBlock, 'profiles.hint.noInstructions'), '该智能体没有 instructions');
+  assert.equal(value(zhBlock, 'agents.profile'), '智能体');
+  assert.equal(value(zhBlock, 'agents.customNoModel'), '自定义命令不使用模型');
+  assert.equal(value(zhBlock, 'runtimes.models.unsupported'), '该运行时需手动输入模型');
+  assert.equal(value(zhBlock, 'runtimes.dispatch.delegates.empty'), '没有其他已保存的智能体可委派。');
+  assert.equal(value(enBlock, 'profiles.title'), 'Agents');
+  assert.equal(value(enBlock, 'profiles.add'), 'New agent');
+  assert.equal(value(enBlock, 'profiles.add.title'), 'New agent');
+  assert.equal(value(enBlock, 'profiles.edit.title'), 'Edit agent');
+  assert.equal(value(enBlock, 'profiles.empty'),
+    'No agents yet. Create one to reuse an identity and its defaults when dispatching.');
+  assert.equal(value(enBlock, 'profiles.field'), 'Agent');
+  assert.equal(value(enBlock, 'profiles.dispatchLine'), 'Agent: {name} · {agent}');
+  assert.equal(value(enBlock, 'profiles.hint.noInstructions'), 'this agent has no instructions');
+  assert.equal(value(enBlock, 'profiles.saved'), 'Saved agent {name}');
+  assert.equal(value(enBlock, 'profiles.deleted'), 'Deleted agent {name}');
+  assert.equal(value(enBlock, 'agents.profile'), 'Agent');
+  assert.equal(value(enBlock, 'runtimes.dispatch.delegates.empty'), 'No other saved agents to delegate to.');
+  assert.equal(value(enBlock, 'runtimes.dispatch.delegates.hint'),
+    'Local tasks only: the leader calls the selected agents one at a time (serial). Delegation defaults to 1 level (members cannot re-delegate) unless maxDelegationDepth in agent-policy.json allows 2.');
+
+  // Static defaults in index.html match the new copy and contain no visible
+  // "Agent Profile" / "Profile" wording (comments, class names and the
+  // protocol placeholder are excluded from the visible text).
+  const visible = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&lt;profile instructions:[^&]*&gt;/g, ' ');
+  assert.doesNotMatch(visible, /Agent Profile|\bProfile\b/i);
+  for (const text of [
+    '新建智能体',
+    '还没有智能体。新建一个可复用的身份与默认配置，派发时直接选用。',
+    '始终随智能体保存；只有 Codex 模板会使用它。',
+    '没有其他已保存的智能体可委派。',
+    '仅本机任务支持委派：leader 会串行调用所选智能体；默认 1 级（成员不能再委派），除非 agent-policy.json 的 maxDelegationDepth 允许 2 级。',
+  ]) {
+    assert.ok(html.includes(text), text);
+  }
+  assert.match(html, /<label for="agents-profile" data-i18n="profiles\.field">智能体<\/label>/);
+
+  // Every data-i18n* key in index.html resolves in both dictionaries.
+  const attrKeys = [...html.matchAll(/\bdata-i18n(?:-[a-z]+)?="([^"]+)"/g)].map((match) => match[1]);
+  const unique = [...new Set(attrKeys)];
+  assert.ok(unique.length >= 356, 'expected at least 356 unique data-i18n keys, got ' + unique.length);
+  const zhSet = new Set(zhKeys);
+  const enSet = new Set(enKeys);
+  assert.deepEqual(unique.filter((key) => !zhSet.has(key)), [], 'missing zh keys');
+  assert.deepEqual(unique.filter((key) => !enSet.has(key)), [], 'missing en keys');
+});
+
+test('a closed inline model menu keeps its in-flight request and updates the open menu in place', async () => {
+  const pending = [];
+  const r = createRenderer({
+    profiles: [
+      storedProfile('ap-a', { name: 'Alpha', description: 'First', agent: 'codex', model: 'gpt-5' }),
+      storedProfile('ap-b', { name: 'Beta', description: 'Second', agent: 'codex', model: '' }),
+    ],
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: (hostId, agent) => new Promise((resolve) => pending.push({ hostId, agent, resolve })),
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+  const chips = () => within(r.node('rt-profiles-list'), 'agent-model-chip');
+
+  chips()[0].listeners.click[0](clickEvent);
+  await tick();
+  assert.equal(r.calls.models.length, 1);
+  assert.equal(pending.length, 1);
+  assert.equal(r.runtimes._modelMenuProfileId, 'ap-a');
+  assert.equal(r.runtimes.modelSnapshot('conn-1', 'codex').status, 'loading');
+  const ticket = r.runtimes._modelTickets['conn-1|codex'];
+  assert.ok(ticket);
+
+  // Closing the dropdown must not invalidate the ticket or drop the reply.
+  chips()[0].listeners.click[0](clickEvent);
+  assert.equal(r.runtimes._modelMenuProfileId, null);
+  assert.equal(r.runtimes._modelMenuHandle, null);
+  assert.equal(r.runtimes._modelTickets['conn-1|codex'], ticket);
+  assert.equal(r.runtimes.modelSnapshot('conn-1', 'codex').status, 'loading');
+
+  // Reopening the same row joins the same request instead of asking again.
+  chips()[0].listeners.click[0](clickEvent);
+  await tick();
+  assert.equal(r.calls.models.length, 1);
+  assert.equal(pending.length, 1);
+  assert.equal(r.runtimes._modelMenuProfileId, 'ap-a');
+
+  // Switching to another row with the same host + agent also joins it.
+  chips()[1].listeners.click[0](clickEvent);
+  await tick();
+  assert.equal(r.runtimes._modelMenuProfileId, 'ap-b');
+  assert.equal(r.calls.models.length, 1);
+  assert.equal(pending.length, 1);
+
+  const menu = within(r.node('rt-profiles-list'), 'agent-model-menu')[0];
+  assert.ok(menu);
+  const filter = within(menu, 'model-filter')[0];
+  filter.value = 'mini';
+  filter.listeners.input[0]();
+  filter.focus();
+  assert.equal(filter.focused, true);
+
+  pending[0].resolve({
+    hostId: 'conn-1',
+    agent: 'codex',
+    models: [{ id: 'gpt-5', label: 'GPT-5' }, { id: 'gpt-5-mini', label: 'GPT-5 mini' }],
+  });
+  await tick();
+  await tick();
+  await tick();
+
+  assert.equal(r.calls.models.length, 1);
+  const stored = JSON.parse(r.storage.get(MODELS_KEY));
+  assert.equal(stored.version, 1);
+  assert.deepEqual(stored.hosts['conn-1'].codex.models.map((model) => model.id),
+    ['gpt-5', 'gpt-5-mini']);
+  assert.ok(Date.now() - stored.hosts['conn-1'].codex.at < 30 * 60 * 1000);
+  // The late reply redraws the options and status in place: the table is not
+  // rebuilt and the filter keeps focus, value and selection.
+  assert.equal(within(r.node('rt-profiles-list'), 'agent-model-menu')[0], menu);
+  assert.equal(within(menu, 'model-filter')[0], filter);
+  assert.equal(filter.focused, true);
+  assert.equal(filter.value, 'mini');
+  assert.equal(r.runtimes._modelMenuFilter, 'mini');
+  assert.deepEqual(within(menu, 'model-option').map((item) => item['data-id']), ['gpt-5-mini']);
+  assert.equal(within(menu, 'model-status')[0].textContent,
+    r.t('runtimes.models.fromLive', { source: 'Codex' }));
+
+  // Another row on the same host + agent reuses the fresh 30-minute cache.
+  chips()[0].listeners.click[0](clickEvent);
+  await tick();
+  assert.equal(r.runtimes._modelMenuProfileId, 'ap-a');
+  assert.equal(r.calls.models.length, 1, 'the cached list must not call runtimes.models again');
+  const cachedMenu = within(r.node('rt-profiles-list'), 'agent-model-menu')[0];
+  assert.ok(cachedMenu);
+  assert.equal(within(cachedMenu, 'model-option').length, 2);
+  assert.equal(within(cachedMenu, 'model-status')[0].textContent,
+    r.t('runtimes.models.fromCache', {
+      source: 'Codex',
+      minutes: r.runtimes.modelCacheMinutes(stored.hosts['conn-1'].codex.at),
+    }));
+});
+
+test('outside clicks and Escape close the model menus without closing their dialog', async () => {
+  const r = createRenderer({
+    profiles: [storedProfile('ap-a', { name: 'Alpha', agent: 'codex', model: 'gpt-5' })],
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: {
+      'conn-1|codex': {
+        hostId: 'conn-1',
+        agent: 'codex',
+        models: [{ id: 'gpt-5', label: 'GPT-5' }, { id: 'gpt-5-mini', label: 'GPT-5 mini' }],
+      },
+    },
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+  const clickDoc = (target) => {
+    for (const handler of r.documentListeners.click || []) handler({ target });
+  };
+  const keyDoc = (key) => {
+    for (const handler of r.documentListeners.keydown || []) handler({ key });
+  };
+
+  // Profile editor dropdown.
+  r.runtimes.openProfile(r.runtimes.profiles[0]);
+  await tick();
+  await tick();
+  r.node('profile-model-toggle').listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-model-menu').hidden, false);
+  clickDoc(r.node('profile-model-menu'));
+  assert.equal(r.node('profile-model-menu').hidden, false, 'inside clicks keep the menu open');
+  clickDoc(r.node('rt-profiles-count'));
+  assert.equal(r.node('profile-model-menu').hidden, true);
+  assert.equal(r.runtimes._profileModelMenuOpen, false);
+  assert.equal(r.node('profile-dialog').hidden, false, 'outside click only closes the dropdown');
+
+  r.node('profile-model-toggle').listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-model-menu').hidden, false);
+  keyDoc('Escape');
+  assert.equal(r.node('profile-model-menu').hidden, true);
+  assert.equal(r.node('profile-dialog').hidden, false, 'Escape closes the menu before the dialog');
+  r.runtimes.closeProfile();
+
+  // Dispatch dropdown.
+  const row = r.runtimes.rowByKey('builtin:codex', 'conn-1');
+  assert.equal(r.runtimes.openDispatch(row), true);
+  await tick();
+  await tick();
+  r.node('agents-model-toggle').listeners.click[0](clickEvent);
+  assert.equal(r.node('agents-model-menu').hidden, false);
+  clickDoc(r.node('agents-model-menu'));
+  assert.equal(r.node('agents-model-menu').hidden, false);
+  clickDoc(r.node('rt-profiles-count'));
+  assert.equal(r.node('agents-model-menu').hidden, true);
+  assert.equal(r.runtimes._dispatchModelMenuOpen, false);
+  assert.equal(r.node('dispatch-dialog').hidden, false);
+  r.node('agents-model-toggle').listeners.click[0](clickEvent);
+  keyDoc('Escape');
+  assert.equal(r.node('agents-model-menu').hidden, true);
+  assert.equal(r.node('dispatch-dialog').hidden, false);
+  r.runtimes.closeDispatch();
+
+  // Inline row dropdown: inside clicks (menu or its chip) keep it open;
+  // Escape and outside clicks close it.
+  r.runtimes.showView('agents');
+  const chip = () => within(r.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip().listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(r.runtimes._modelMenuProfileId, 'ap-a');
+  const menu = within(r.node('rt-profiles-list'), 'agent-model-menu')[0];
+  assert.ok(menu);
+  clickDoc(menu);
+  assert.equal(r.runtimes._modelMenuProfileId, 'ap-a');
+  clickDoc(chip());
+  assert.equal(r.runtimes._modelMenuProfileId, 'ap-a');
+  menu.listeners.keydown[0]({ key: 'Escape', stopPropagation() {} });
+  assert.equal(r.runtimes._modelMenuProfileId, null);
+
+  chip().listeners.click[0](clickEvent);
+  await tick();
+  assert.equal(r.runtimes._modelMenuProfileId, 'ap-a');
+  clickDoc(r.node('rt-profiles-count'));
+  assert.equal(r.runtimes._modelMenuProfileId, null);
+  assert.equal(within(r.node('rt-profiles-list'), 'agent-model-menu').length, 0);
+});
+
+test('manual model entry focuses and selects the model; direct row open focuses the name', async () => {
+  const r = createRenderer({
+    profiles: [storedProfile('ap-a', { name: 'Alpha', agent: 'codex', model: 'gpt-5' })],
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: {
+      'conn-1|codex': {
+        hostId: 'conn-1',
+        agent: 'codex',
+        models: [{ id: 'gpt-5', label: 'GPT-5' }, { id: 'gpt-5-mini', label: 'GPT-5 mini' }],
+      },
+    },
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+  let selected = 0;
+  r.node('profile-model').select = () => { selected += 1; };
+  r.node('profile-name').focused = false;
+  r.node('profile-model').focused = false;
+
+  // Opening the editor from the row starts at the name field.
+  const card = within(r.node('rt-profiles-list'), 'profile-card')[0];
+  card.listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-dialog').hidden, false);
+  assert.equal(r.node('profile-name').focused, true);
+  assert.equal(r.node('profile-model').focused, false);
+  assert.equal(selected, 0);
+  r.runtimes.closeProfile();
+
+  // The row dropdown's manual entry lands on the model field with its current
+  // value selected.
+  const chip = within(r.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip.listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  const menu = within(r.node('rt-profiles-list'), 'agent-model-menu')[0];
+  assert.ok(menu);
+  r.node('profile-name').focused = false;
+  r.node('profile-model').focused = false;
+  const foot = within(menu, 'model-menu-foot')[0];
+  foot.children[1].listeners.click[0](clickEvent);
+  assert.equal(r.node('profile-dialog').hidden, false);
+  assert.equal(r.node('profile-model').focused, true);
+  assert.equal(selected, 1);
+  assert.equal(r.node('profile-name').focused, false);
+});
+
+test('the inline model menu portals to body and stays clamped inside the viewport', async () => {
+  const r = createRenderer({
+    profiles: [storedProfile('ap-a', { name: 'Alpha', agent: 'codex', model: 'gpt-5' })],
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: {
+      'conn-1|codex': {
+        hostId: 'conn-1',
+        agent: 'codex',
+        models: [{ id: 'gpt-5', label: 'GPT-5' }, { id: 'gpt-5-mini', label: 'GPT-5 mini' }],
+      },
+    },
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+  r.documentStub.documentElement.clientWidth = 800;
+  r.documentStub.documentElement.clientHeight = 600;
+  const body = r.documentStub.body;
+  body.children = [];
+  body.appendChild = function appendChild(node) {
+    if (node.parent && Array.isArray(node.parent.children)) {
+      node.parent.children = node.parent.children.filter((child) => child !== node);
+    }
+    body.children.push(node);
+    node.parent = body;
+    return node;
+  };
+
+  const chip = within(r.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip.listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  const handle = r.runtimes._modelMenuHandle;
+  const menu = r.runtimes._modelMenuPortal;
+  assert.ok(handle && menu);
+  assert.equal(menu, handle.menu);
+  assert.equal(menu.parent, body);
+  assert.deepEqual(body.children, [menu]);
+  assert.equal(menu.classList.contains('model-menu-portal'), true);
+  assert.equal(within(r.node('rt-profiles-list'), 'agent-model-menu').length, 0,
+    'the menu leaves the scrollable list so it cannot be clipped');
+  assert.equal(within(menu, 'model-option').length, 2);
+
+  // Near the bottom-right corner it flips above the chip and is clamped to
+  // the viewport edge.
+  handle.chip.getBoundingClientRect = () => ({ left: 700, top: 520, bottom: 548, right: 760 });
+  menu.style = {};
+  menu.offsetWidth = 270;
+  menu.offsetHeight = 300;
+  r.runtimes.positionAgentModelMenu();
+  assert.equal(menu.style.left, '522px');
+  assert.equal(menu.style.top, '216px');
+
+  // With room below it opens under the chip.
+  handle.chip.getBoundingClientRect = () => ({ left: 20, top: 40, bottom: 68, right: 80 });
+  r.runtimes.positionAgentModelMenu();
+  assert.equal(menu.style.left, '20px');
+  assert.equal(menu.style.top, '72px');
+
+  // A click on an option is inside the portal; an outside click closes it and
+  // removes the portal from body.
+  const option = within(menu, 'model-option')[0];
+  for (const handler of r.documentListeners.click || []) handler({ target: option });
+  assert.equal(r.runtimes._modelMenuProfileId, 'ap-a');
+  assert.equal(body.children.length, 1);
+  for (const handler of r.documentListeners.click || []) {
+    handler({ target: r.node('rt-profiles-count') });
+  }
+  assert.equal(r.runtimes._modelMenuProfileId, null);
+  assert.equal(r.runtimes._modelMenuPortal, null);
+  assert.equal(r.runtimes._modelMenuHandle, null);
+  assert.equal(body.children.length, 0);
+});
+
+test('the inline model filter sees models that arrive after a cold open', async () => {
+  const pending = [];
+  const r = createRenderer({
+    profiles: [storedProfile('ap-a', { name: 'Alpha', description: 'First', agent: 'codex', model: 'gpt-5' })],
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: (hostId, agent) => new Promise((resolve) => pending.push({ hostId, agent, resolve })),
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+  const chip = within(r.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip.listeners.click[0](clickEvent);
+  await tick();
+  const menu = within(r.node('rt-profiles-list'), 'agent-model-menu')[0];
+  assert.ok(menu);
+  const filter = within(menu, 'model-filter')[0];
+  assert.equal(r.runtimes.modelSnapshot('conn-1', 'codex').status, 'loading');
+  assert.equal(within(menu, 'model-option').length, 0);
+
+  // The reply lands while the menu is open and redraws the options in place.
+  pending[0].resolve({
+    hostId: 'conn-1',
+    agent: 'codex',
+    models: [
+      { id: 'gpt-5', label: 'GPT-5' },
+      { id: 'gpt-5-mini', label: 'GPT-5 mini', provider: 'openai' },
+    ],
+  });
+  await tick();
+  await tick();
+  await tick();
+  assert.equal(r.runtimes.modelSnapshot('conn-1', 'codex').status, 'ok');
+  assert.deepEqual(within(menu, 'model-option').map((item) => item['data-id']),
+    ['gpt-5', 'gpt-5-mini']);
+
+  // Typing after the reply must filter the new list, not the empty snapshot
+  // captured when the menu was cold-opened.
+  filter.value = 'mini';
+  filter.listeners.input[0]();
+  assert.deepEqual(within(menu, 'model-option').map((item) => item['data-id']), ['gpt-5-mini']);
+
+  filter.value = 'no-such-model';
+  filter.listeners.input[0]();
+  assert.equal(within(menu, 'model-option').length, 0);
+  assert.equal(within(menu, 'model-empty').length, 1);
+  assert.equal(within(menu, 'model-empty')[0].textContent, r.t('runtimes.models.noMatch'));
+
+  // Clearing restores the list and picking saves the current profile.
+  filter.value = '';
+  filter.listeners.input[0]();
+  assert.equal(within(menu, 'model-option').length, 2);
+  within(menu, 'model-option')[1].listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(r.calls.profileSave[r.calls.profileSave.length - 1].id, 'ap-a');
+  assert.equal(r.calls.profileSave[r.calls.profileSave.length - 1].model, 'gpt-5-mini');
+});
+
+test('scrolling the agent table repositions the inline portal menu via the capture listener', async () => {
+  const r = createRenderer({
+    profiles: [storedProfile('ap-a', { name: 'Alpha', agent: 'codex', model: 'gpt-5' })],
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: {
+      'conn-1|codex': {
+        hostId: 'conn-1',
+        agent: 'codex',
+        models: [{ id: 'gpt-5', label: 'GPT-5' }, { id: 'gpt-5-mini', label: 'GPT-5 mini' }],
+      },
+    },
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+
+  // The document-level capture scroll listener is registered once; a repeated
+  // init must not stack duplicates.
+  assert.equal((r.documentListeners.scroll || []).length, 1);
+  r.runtimes.init();
+  await tick();
+  assert.equal((r.documentListeners.scroll || []).length, 1, 're-init keeps one scroll listener');
+
+  r.documentStub.documentElement.clientWidth = 800;
+  r.documentStub.documentElement.clientHeight = 600;
+  const body = r.documentStub.body;
+  body.children = [];
+  body.appendChild = function appendChild(node) {
+    if (node.parent && Array.isArray(node.parent.children)) {
+      node.parent.children = node.parent.children.filter((child) => child !== node);
+    }
+    body.children.push(node);
+    node.parent = body;
+    return node;
+  };
+
+  const chip = within(r.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip.listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  const handle = r.runtimes._modelMenuHandle;
+  const menu = r.runtimes._modelMenuPortal;
+  assert.ok(handle && menu);
+  assert.equal(menu.parent, body);
+  menu.style = {};
+  menu.offsetWidth = 270;
+  menu.offsetHeight = 300;
+
+  // The agent table (and any nested scroller) does not bubble scroll events;
+  // the capture listener must still reposition the fixed portal.
+  let rect = { left: 20, top: 40, bottom: 68, right: 80 };
+  handle.chip.getBoundingClientRect = () => rect;
+  r.runtimes.positionAgentModelMenu();
+  assert.equal(menu.style.left, '20px');
+  assert.equal(menu.style.top, '72px');
+
+  const table = createNode();
+  table.className = 'agent-table';
+  const fireScroll = (target) => {
+    assert.ok((r.documentListeners.scroll || []).length > 0);
+    for (const handler of r.documentListeners.scroll || []) handler({ target });
+  };
+  rect = { left: 120, top: 40, bottom: 68, right: 180 };
+  fireScroll(table);
+  assert.equal(menu.style.left, '120px', 'horizontal table scroll moves the menu with its chip');
+  assert.equal(menu.style.top, '72px');
+
+  rect = { left: 120, top: 200, bottom: 228, right: 180 };
+  fireScroll(table);
+  assert.equal(menu.style.top, '232px', 'vertical table scroll moves the menu with its chip');
+
+  // A chip scrolled out of the table keeps the menu clamped inside the viewport.
+  rect = { left: -120, top: -260, bottom: -232, right: -60 };
+  fireScroll(table);
+  assert.equal(menu.style.left, '8px');
+  assert.equal(menu.style.top, '8px');
+  assert.equal(r.runtimes._modelMenuPortal, menu, 'the menu stays open and readable');
+});
+
+// Opens the inline portal menu on a body container that tracks children the
+// same way the real document does.
+async function openPortalMenu(options = {}) {
+  const r = createRenderer({
+    profiles: [storedProfile('ap-a', { name: 'Alpha', agent: 'codex', model: 'gpt-5' })],
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: {
+      'conn-1|codex': {
+        hostId: 'conn-1',
+        agent: 'codex',
+        models: [{ id: 'gpt-5', label: 'GPT-5' }, { id: 'gpt-5-mini', label: 'GPT-5 mini' }],
+      },
+    },
+    ...options,
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+  const body = r.documentStub.body;
+  body.children = [];
+  body.appendChild = function appendChild(node) {
+    if (node.parent && Array.isArray(node.parent.children)) {
+      node.parent.children = node.parent.children.filter((child) => child !== node);
+    }
+    body.children.push(node);
+    node.parent = body;
+    return node;
+  };
+  const chip = within(r.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip.listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  return {
+    r,
+    body,
+    chip,
+    handle: r.runtimes._modelMenuHandle,
+    menu: r.runtimes._modelMenuPortal,
+  };
+}
+
+function countingStyle() {
+  const values = {};
+  const writes = { left: 0, top: 0 };
+  const style = {};
+  for (const key of ['left', 'top']) {
+    Object.defineProperty(style, key, {
+      get() { return values[key]; },
+      set(value) { writes[key] += 1; values[key] = value; },
+    });
+  }
+  return { style, writes };
+}
+
+test('global listeners register once with capture and survive repeated init', async () => {
+  const r = createRenderer();
+  await r.ready;
+  const docCount = (type) => (r.documentListeners[type] || []).length;
+  const winCount = (type) => (r.windowListeners[type] || []).length;
+  assert.equal(docCount('scroll'), 1);
+  assert.equal(docCount('keydown'), 1);
+  assert.equal(docCount('click'), 1);
+  assert.equal(winCount('resize'), 1);
+  assert.deepEqual(r.documentListenerOptions.scroll, [true],
+    'scroll listens in the capture phase so nested scrollers are seen');
+  r.runtimes.init();
+  r.runtimes.init();
+  await tick();
+  assert.equal(docCount('scroll'), 1);
+  assert.equal(docCount('keydown'), 1);
+  assert.equal(docCount('click'), 1);
+  assert.equal(winCount('resize'), 1);
+  assert.deepEqual(r.documentListenerOptions.scroll, [true]);
+  assert.equal((r.windowListenerOptions.resize || []).length, 1);
+});
+
+test('positionAgentModelMenu clamps against the client width and skips unchanged style writes', async () => {
+  const { r, handle, menu } = await openPortalMenu();
+  r.documentStub.documentElement.clientWidth = 785;
+  r.documentStub.documentElement.clientHeight = 600;
+  r.window.innerWidth = 800;
+  r.window.innerHeight = 600;
+  menu.offsetWidth = 270;
+  menu.offsetHeight = 300;
+  const { style, writes } = countingStyle();
+  menu.style = style;
+  handle.chip.getBoundingClientRect = () => ({ left: 700, top: 40, bottom: 68, right: 760 });
+  r.runtimes.positionAgentModelMenu();
+  // 785 - 270 - 8 = 507: the scrollbar gutter is not usable viewport width.
+  assert.equal(style.left, '507px');
+  assert.equal(style.top, '72px');
+  assert.deepEqual(writes, { left: 1, top: 1 });
+  r.runtimes.positionAgentModelMenu();
+  r.runtimes.positionAgentModelMenu();
+  assert.deepEqual(writes, { left: 1, top: 1 }, 'unchanged position does not touch style again');
+  handle.chip.getBoundingClientRect = () => ({ left: 20, top: 40, bottom: 68, right: 80 });
+  r.runtimes.positionAgentModelMenu();
+  assert.equal(style.left, '20px');
+  assert.deepEqual(writes, { left: 2, top: 1 }, 'only the changed coordinate is written');
+  const carried = handle;
+  r.runtimes.closeModelMenus();
+  assert.equal(carried._modelMenuPosition, null, 'closing clears the cached position');
+});
+
+test('scrolling inside the portal does not reposition or rewrite the menu style', async () => {
+  const { r, handle, menu } = await openPortalMenu();
+  r.documentStub.documentElement.clientWidth = 800;
+  r.documentStub.documentElement.clientHeight = 600;
+  menu.offsetWidth = 270;
+  menu.offsetHeight = 300;
+  let rect = { left: 20, top: 40, bottom: 68, right: 80 };
+  handle.chip.getBoundingClientRect = () => rect;
+  const { style, writes } = countingStyle();
+  menu.style = style;
+  r.runtimes.positionAgentModelMenu();
+  assert.deepEqual(writes, { left: 1, top: 1 });
+  const scroll = (target) => {
+    for (const handler of r.documentListeners.scroll || []) handler({ target });
+  };
+  const option = within(menu, 'model-option')[0];
+  rect = { left: 120, top: 200, bottom: 228, right: 180 };
+  scroll(option);
+  scroll(menu);
+  assert.equal(style.left, '20px');
+  assert.equal(style.top, '72px');
+  assert.deepEqual(writes, { left: 1, top: 1 }, 'inside-portal scroll is ignored');
+  scroll(createNode());
+  assert.equal(style.left, '120px');
+  assert.equal(style.top, '232px');
+  assert.deepEqual(writes, { left: 2, top: 2 });
+});
+
+test('scroll and resize bursts coalesce to one reposition per animation frame', async () => {
+  const frames = [];
+  const { r, handle, menu } = await openPortalMenu({
+    requestAnimationFrame: (callback) => {
+      frames.push(callback);
+      return frames.length;
+    },
+  });
+  r.documentStub.documentElement.clientWidth = 800;
+  r.documentStub.documentElement.clientHeight = 600;
+  menu.offsetWidth = 270;
+  menu.offsetHeight = 300;
+  let rect = { left: 20, top: 40, bottom: 68, right: 80 };
+  handle.chip.getBoundingClientRect = () => rect;
+  const { style, writes } = countingStyle();
+  menu.style = style;
+  let positioned = 0;
+  const base = r.runtimes.positionAgentModelMenu;
+  r.runtimes.positionAgentModelMenu = function position() {
+    positioned += 1;
+    return base.call(this);
+  };
+  const scroll = (target) => {
+    for (const handler of r.documentListeners.scroll || []) handler({ target });
+  };
+  const table = createNode();
+  rect = { left: 120, top: 200, bottom: 228, right: 180 };
+  scroll(table);
+  scroll(table);
+  scroll(table);
+  for (const handler of r.windowListeners.resize || []) handler({});
+  assert.equal(frames.length, 1, 'bursts schedule a single frame');
+  assert.equal(positioned, 0, 'no layout read before the frame flushes');
+  frames.shift()();
+  assert.equal(positioned, 1);
+  assert.equal(style.left, '120px');
+  assert.equal(style.top, '232px');
+  assert.deepEqual(writes, { left: 1, top: 1 });
+  scroll(table);
+  assert.equal(frames.length, 1, 'a new scroll after the flush schedules again');
+  frames.shift()();
+  assert.equal(positioned, 2);
+  assert.deepEqual(writes, { left: 1, top: 1 }, 'unchanged position is not rewritten');
+});
+
+test('updateAgentModelMenu follows a renamed profile and drops the portal when deleted', async () => {
+  const { r, body, handle, menu } = await openPortalMenu();
+  const profile = r.runtimes.profiles.find((item) => item.id === 'ap-a');
+  profile.name = 'Alpha Renamed';
+  profile.model = 'gpt-5-mini';
+  assert.equal(r.runtimes.updateAgentModelMenu(), true);
+  assert.equal(handle.profileId, 'ap-a');
+  assert.deepEqual(within(menu, 'selected').map((item) => item['data-id']), ['gpt-5-mini'],
+    'the redraw uses the latest profile state');
+  r.runtimes.profiles.splice(0, 1);
+  assert.equal(r.runtimes.updateAgentModelMenu(), false);
+  assert.equal(r.runtimes._modelMenuProfileId, null);
+  assert.equal(r.runtimes._modelMenuPortal, null);
+  assert.equal(r.runtimes._modelMenuHandle, null);
+  assert.equal(body.children.includes(menu), false, 'the portal is removed from body');
+  assert.equal(body.children.length, 0);
+});
+
+test('model failures show the concrete reason as plain text in every model surface', async () => {
+  const rawError = 'Host local (本机) is denied by agent-policy.json hosts.deny <&>';
+  const r = createRenderer({
+    profiles: [storedProfile('ap-a', { name: 'Alpha', agent: 'codex', model: 'gpt-5' })],
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    modelsError: rawError,
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+  const expected = r.t('runtimes.models.errorReason', { message: rawError });
+
+  // Profile editor dropdown.
+  r.runtimes.openProfile(null);
+  r.node('profile-model-toggle').listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  const snap = r.runtimes.modelSnapshot('conn-1', 'codex');
+  assert.equal(snap.status, 'error');
+  assert.equal(snap.error, rawError);
+  const status = r.node('profile-model-status');
+  assert.equal(status.textContent, expected);
+  assert.ok(status.textContent.includes(rawError));
+  assert.equal(status.innerHTML, '', 'the reason is set as text, never as markup');
+  assert.equal(status.children.length, 0);
+  r.runtimes.closeProfile();
+
+  // Dispatch dialog reuses modelStatusText and gets the same reason.
+  const row = r.runtimes.rowByKey('builtin:codex', 'conn-1');
+  assert.equal(r.runtimes.openDispatch(row), true);
+  await tick();
+  await tick();
+  r.node('agents-model-toggle').listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(r.node('agents-model-status').textContent, expected);
+  r.runtimes.closeDispatch();
+
+  // Inline row menu.
+  r.runtimes.showView('agents');
+  const chip = within(r.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip.listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  const menu = within(r.node('rt-profiles-list'), 'agent-model-menu')[0];
+  assert.ok(menu);
+  const menuStatus = within(menu, 'model-status')[0];
+  assert.equal(menuStatus.textContent, expected);
+  assert.equal(menuStatus.innerHTML, '', 'no HTML sink is used for the reason');
+  assert.ok(menuStatus.children.every((child) => typeof child === 'string'),
+    'the reason is passed as text, not as element nodes');
+
+  // Without a reason the previous generic copy still applies.
+  assert.equal(r.runtimes.modelStatusText({ status: 'error', models: [], error: null }, 'codex'),
+    r.t('runtimes.models.error'));
+  const cachedAt = Date.now() - 45 * 60 * 1000;
+  assert.equal(r.runtimes.modelStatusText(
+    { status: 'error', models: [{ id: 'c-1' }], fromCache: true, at: cachedAt, error: '' }, 'codex'),
+    r.t('runtimes.models.errorCache', {
+      source: 'Codex',
+      minutes: r.runtimes.modelCacheMinutes(cachedAt),
+    }));
+
+  // Cached fallback combines the reason with the cache hint.
+  const cached = createRenderer({
+    storage: {
+      ...cacheStorage({ 'conn-1': [codexEntry] }),
+      ...modelCacheStorage({
+        'conn-1': { codex: modelCacheRecord(cachedAt, [{ id: 'cached-1', label: 'Cached One' }]) },
+      }),
+    },
+    modelsError: rawError,
+  });
+  await cached.ready;
+  cached.runtimes.openProfile(null);
+  cached.node('profile-model-toggle').listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(cached.node('profile-model-status').textContent,
+    cached.t('runtimes.models.errorCacheReason', {
+      message: rawError,
+      source: 'Codex',
+      minutes: cached.runtimes.modelCacheMinutes(cachedAt),
+    }));
+
+  // A very long backend message is truncated instead of flooding the menu.
+  const longError = 'policy ' + 'a'.repeat(300);
+  const long = createRenderer({
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    modelsError: longError,
+  });
+  await long.ready;
+  long.runtimes.openProfile(null);
+  long.node('profile-model-toggle').listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  const longSnap = long.runtimes.modelSnapshot('conn-1', 'codex');
+  assert.equal(longSnap.error, longError, 'the raw snapshot error is kept intact');
+  const reason = long.runtimes.modelErrorReason(longSnap);
+  assert.ok(reason.length <= 181, 'the displayed reason is truncated');
+  assert.equal(reason.slice(-1), '…');
+  assert.equal(long.runtimes.modelStatusText(longSnap, 'codex'),
+    long.t('runtimes.models.errorReason', { message: reason }));
+});
+
+test('ARIA roles and the narrow-view container layout are wired', async () => {
+  const html = read('index.html');
+  assert.equal((html.match(/class="agent-th" role="columnheader"/g) || []).length, 12);
+  assert.doesNotMatch(html, /class="task-stat-row[^"]*"[^>]*role="row"/);
+
+  const css = read('styles.css');
+  assert.match(css, /#view-agents\s*\{[^}]*container-type:\s*inline-size/s);
+  assert.match(css, /#view-agents\s*\{[^}]*container-name:\s*agents-view/s);
+  const cqStart = css.indexOf('@container agents-view (max-width: 980px)');
+  const cqEnd = css.indexOf('@media (max-width: 900px)', cqStart);
+  assert.ok(cqStart > 0 && cqEnd > cqStart, 'container query precedes the viewport media fallback');
+  const cq = css.slice(cqStart, cqEnd);
+  assert.match(cq, /\.rt-shell\s*\{[^}]*flex-direction:\s*column/s);
+  assert.match(cq, /\.rt-subnav\s*\{[^}]*flex-direction:\s*row[^}]*overflow-x:\s*auto/s);
+  assert.match(cq, /\.rt-props\s*\{[^}]*display:\s*none/s);
+  assert.match(cq, /\.rt-head\s*\{[^}]*flex-wrap:\s*wrap/s);
+  assert.match(cq, /\.rt-head \.rt-search\s*\{[^}]*order:\s*3[^}]*flex:\s*1 1 100%/s);
+  assert.match(cq, /\.rt-table\s*\{[^}]*min-width:\s*780px/s);
+  assert.match(cq, /\.agent-thead,\s*\.agent-row,\s*\.agent-row\.profile-card\s*\{[^}]*min-width:\s*746px/s);
+  assert.match(cq, /\.task-kpis\s*\{[^}]*grid-template-columns:\s*repeat\(2/s);
+  assert.match(cq, /\.task-stat-head,\s*\.task-stat-row\s*\{[^}]*min-width:\s*560px/s);
+  assert.match(css, /\.agent-row\.profile-card\s*\{[^}]*min-width:\s*844px/s);
+  assert.match(css, /#rt-panel-agents \.agent-table\s*\{[^}]*overflow:\s*auto/s);
+  assert.match(css, /\.model-menu\.model-menu-portal\s*\{[^}]*position:\s*fixed/s);
+  assert.match(css, /@media \(max-width: 900px\)\s*\{[\s\S]*?\.agent-thead,\s*\.agent-row,\s*\.agent-row\.profile-card/);
+
+  const stamp = Date.now();
+  const r = createRenderer({
+    profiles: [storedProfile('ap-a', { name: 'Alpha', agent: 'codex', model: 'gpt-5' })],
+    tasks: [{
+      id: 't1', hostId: 'conn-1', host: 'Prod', agent: 'codex', status: 'running',
+      profileId: 'ap-a', profileName: 'Alpha', startedAt: stamp, finishedAt: 0,
+    }],
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  r.runtimes.render();
+  const cards = within(r.node('rt-profiles-list'), 'profile-card');
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].role, 'row');
+  const cells = within(cards[0], 'agent-cell');
+  assert.equal(cells.length, 6);
+  assert.ok(cells.every((cell) => cell.role === 'cell'), 'every generated agent cell is a cell');
+  r.runtimes.showView('tasks');
+  const taskRows = within(r.node('rt-tasks-list'), 'task-stat-row');
+  assert.equal(taskRows.length, 1);
+  assert.equal(taskRows[0].role, undefined, 'task stats no longer claim table-row semantics');
 });

@@ -243,6 +243,7 @@ pub fn run() {
             api::agent_runtimes_inventory,
             api::agent_runtimes_probe,
             api::agent_runtimes_probe_local,
+            api::agent_runtime_models,
             api::agent_runtime_save,
             api::agent_runtime_delete,
             api::agent_profiles_list,

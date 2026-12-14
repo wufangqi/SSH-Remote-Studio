@@ -1,6 +1,6 @@
 ---
 name: srs
-version: 1.3.3
+version: 1.3.4
 description: "通过 SSH Remote Studio 的 srs CLI / srs-mcp 操作已保存的 SSH 主机：列主机、执行远端命令、发起/查看/停止持久任务、远程 Agent 任务与可复用 Agent Profile、本机串行委派、端口转发和审批队列。当用户要求使用 srs、srs-mcp、SSH Remote Studio Agent bridge，或在远端主机执行任务时使用。"
 metadata:
   requires:
@@ -30,6 +30,7 @@ metadata:
 |---|---|---|
 | 看主机 | `srs hosts list [--json]` | 拿 id/名称 |
 | 看运行时 | `srs runtimes [--host <id\|name>] [--probe] [--json]` | 内置 Codex/Pi + `agent-runtimes.json` 自定义；`--probe` 需 `--host`，执行固定探测脚本（`command -v` + `--version`，检测 codex/pi/claude/cursor-agent/qoderclicn/gemini），受 policy host 规则约束。内置 Codex/Pi 与检测到的 Claude/Cursor/Qoder 都可派发；Gemini 只检测；检测到只证明可执行文件存在 |
+| 看真实模型列表 | `srs runtimes models --host <id\|name\|local> --agent <codex\|pi\|cursor-agent\|qoderclicn> [--json]` | 只读：在目标主机上执行该运行时唯一的固定命令（`codex debug models` / `pi --list-models` / `cursor-agent --list-models` / `qoderclicn --list-models`），返回 `{hostId, agent, models: [{id, label, provider?}]}`；表格列为 `ID / LABEL / PROVIDER`（无 provider 时显示 `-`）。`claude`、`gemini`、`custom` 不支持自动获取，返回 `validation`；不缓存、不读任何凭据/配置文件，错误信息不含 CLI 原始输出。远端 CLI 不在非交互 PATH 时会像 `--probe` 一样回退到登录 shell 的 PATH；本机（`local`）跑固定命令并受 `localHost`、host 规则与 `localMode` 约束 |
 | 看 Agent Profile | `srs profiles [--json]` | 只读本地 `<data>/agent-profiles.json`，返回名称、Agent、模型、沙箱、目录、超时与 revision；不连远端。Prompt 与 instructions 的合计上限仍是 48 KiB |
 | 一次性远端命令 | `srs ssh exec --host <id\|name> -- "<command>"` | 与 srs 进程同生命周期，退出即取消 |
 | 长时间 / 需后台存活 | `srs task run --host <id\|name\|local> --command <command> [--cwd <dir>] [--shell posix\|cmd\|powershell] [--timeout <seconds>]` | srs 退出后任务继续，可查状态/日志/取消；`--host local` 在本机执行 |
@@ -82,6 +83,10 @@ srs task run --host win --command "npm test" --shell powershell --cwd 'C:\app'
 
 # 端口转发：5 分钟后自动关闭
 srs net open --host web --dest 127.0.0.1:5432 --ttl 5m
+
+# 真实模型列表：远端主机或本机（只读，不排队审批）
+srs runtimes models --host web --agent codex
+srs runtimes models --host local --agent pi --json
 ```
 
 ### detached 任务的状态 / 日志 / 取消
@@ -117,7 +122,8 @@ srs net open --host web --dest 127.0.0.1:5432 --ttl 5m
 - `--agent custom` 走 `--shell` 指定的 shell，prompt 放在 `<data>/agent/prompts` 下的私有文件里，命令通过 `SRS_AGENT_PROMPT_FILE` 读取（POSIX `$SRS_AGENT_PROMPT_FILE`、PowerShell `$env:SRS_AGENT_PROMPT_FILE`、cmd `%SRS_AGENT_PROMPT_FILE%`）。文件在策略与审批通过后才写入，任务结束或启动失败即删除；Unix 上是 0600（目录 0700），Windows 上依赖数据目录 ACL。
 - 目录：省略 `--cwd` 时在本机 `~/.srs/sessions`（自动创建，记录写绝对路径）；显式 `--cwd` 必须是本机已存在的绝对路径，相对路径或不存在直接 `validation` 拒绝。
 - `--detach` 在本机被拒绝（`validation`）：detached 是远端 POSIX runner，本机任务由 bridge 自己管理。
-- 策略：先过 `agent-policy.json` 的 host 规则（host id/名称是 `local`）与 command 规则，再过 `localMode`（`read-only` / `ask` / `allow`，默认 `read-only`）；**有效模式取全局 `mode` 与 `localMode` 中更严格的一个**，所以全局 `allow` 也可能在本机被拒。`read-only` 下 `hosts list`、`runtimes --probe` 这类只读操作仍可用，派发被拒。
+- 策略：先过 `agent-policy.json` 的 host 规则（host id/名称是 `local`）与 command 规则，再过 `localMode`（`read-only` / `ask` / `allow`，默认 `read-only`）；**有效模式取全局 `mode` 与 `localMode` 中更严格的一个**，所以全局 `allow` 也可能在本机被拒。`read-only` 下 `hosts list`、`runtimes --probe`、`runtimes models` 这类只读操作仍可用，派发被拒。
+- 模型列表：`srs runtimes models --host local --agent codex|pi|cursor-agent|qoderclicn` 只在本机跑对应的固定命令（Windows 经 `cmd.exe /D /S /C` 执行 `.cmd` shim，POSIX 直接执行并在需要时回退登录 shell PATH），同样先过 host 规则与 `localMode`，每次调用都真实执行、不缓存。
 - `ask` 与远端一样停在审批队列（`srs approvals list`），批准后才启动进程；每次派发都写审计（host 为 `local`）。
 - 任务记录的 `hostId` 是 `local`，`task status/logs/cancel/delete` 与远端一致；`task retry` 会在本机重放记录并重新过门禁与审批。
 
@@ -132,7 +138,7 @@ srs net open --host web --dest 127.0.0.1:5432 --ttl 5m
 
 ## 审批与策略
 
-- `read-only`：`ssh exec`、`net open`、`task run`、`task retry`、`agent run`、`task delegate`、`task cancel`、`task delete` 会被拒绝；`hosts list`、`runtimes`（不带 `--probe`）、`profiles`、`task list`、`task status`、`task logs` 可用。被拒绝时如实报告，不要尝试换命令绕过。
+- `read-only`：`ssh exec`、`net open`、`task run`、`task retry`、`agent run`、`task delegate`、`task cancel`、`task delete` 会被拒绝；`hosts list`、`runtimes`（不带 `--probe`）、`runtimes models`、`profiles`、`task list`、`task status`、`task logs` 可用。被拒绝时如实报告，不要尝试换命令绕过。
 - `ask`：写操作先通过 host/command/network 规则，然后停在审批队列，等人在应用顶部审批条批准；默认 300s 超时。`task cancel` 与 `task delete` 不会排队。
 - `srs approvals approve <id> [--by <label>]` / `deny <id> [--reason <text>]` **只在用户明确要求时执行**。默认让用户在应用里审批；不要自动批准自己的请求。
 - 审批队列是本地明文文件，`--by` 不校验；它是防误操作和留痕，**不是安全沙箱**。
@@ -163,6 +169,10 @@ MCP 的 `srs_task_run` / `srs_agent_run` / `srs_task_retry` 会立即返回 task
 | `task list` 的 `validation` | `--limit` 超出 1..=200 或 `--status` 不是已知状态；按提示改正，不要改用别的写法绕过 |
 | 退出码 124 / 130 | 124 超时；130 被取消；报告给用户 |
 | 远端缺少 pi/codex/claude/cursor-agent/qoderclicn | 让用户安装或在远端提供自定义命令，不要假装已执行 |
+| `runtimes models` 返回 `validation` | `--agent` 不是 codex/pi/cursor-agent/qoderclicn 之一（claude/gemini/custom 不支持自动获取），或缺少 `--host`/`--agent`；按提示改正，不要改用其他命令猜模型 |
+| `runtimes models` 返回 `agent_not_installed` | 该 CLI 不在目标的非交互 PATH 或登录 shell PATH 上；让用户安装或检查登录配置，不要伪造模型列表 |
+| `runtimes models` 返回 `agent_not_logged_in` | 该 CLI 在目标上未登录（Cursor 常见）；让用户在目标主机上先登录，不要读取或复制其凭据/配置文件 |
+| `runtimes models` 返回其他 error（含超时） | CLI 输出无法解析、为空、超过 1 MiB 或命令失败/超时（15s）；错误只有固定描述、不含原始输出；如实报告，不要读取配置文件或换命令绕过 |
 | `agent run` 停在登录/信任提示或报错 | 远端 CLI 未登录、模型不可用或工作目录未被信任（如 Cursor 默认 cwd 是新目录）；如实报告，不要用绕过信任的 flag“修复” |
 | `--detach` 的 `validation` | detached 只支持 POSIX shell 的 Linux/macOS 远端；Windows 远端改用普通 `task run`（会随 srs 退出而取消），如实说明限制 |
 | detached 的 `task.logs --follow` 报 notice | `output.log` 还没写、或日志被截断/轮转后从 0 重读；继续跟随即可，不要据此判断任务失败 |
@@ -172,7 +182,7 @@ MCP 的 `srs_task_run` / `srs_agent_run` / `srs_task_retry` 会立即返回 task
 
 ## 不要做
 
-- 不要读取、打印或上传 `endpoint.json`、token、`config.json`、keyring、SSH 私钥。
+- 不要读取、打印或上传 `endpoint.json`、token、`config.json`、keyring、SSH 私钥，也不要读取各运行时自己的凭据或配置文件（`endpoint.json`、`token`、`config.json` 等）来拼凑模型列表。
 - 不要在 `read-only` 下尝试“换一种写法”绕过 policy。
 - 不要自动执行 `srs approvals approve/deny`。
 - 不要把 `srs agent run` 说成本地 Agent：对已保存主机它是远端派发，只有显式 `--host local` 才在这台机器上执行。
