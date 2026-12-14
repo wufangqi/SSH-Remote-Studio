@@ -387,19 +387,125 @@
              and dispatch a task from the selected runtime. Task history lives
              in the statusbar task center, so this page holds no task list. -->
         <section id="view-agents" class="view" hidden>
-          <div id="runtimes-body">
-            <div id="runtimes-main">
+          <div id="runtimes-body" class="rt-shell">
+            <nav class="rt-subnav" data-i18n-aria="agents.nav.label" aria-label="智能体与资源">
+              <div class="rt-subnav-sec" data-i18n="agents.nav.agentsSection">智能体</div>
+              <button id="rt-nav-agents" class="rt-navitem active" type="button" aria-current="page">
+                <svg class="ic rt-nav-ic" aria-hidden="true"><use href="#i-tag"/></svg>
+                <span class="rt-nav-label" data-i18n="agents.nav.all">全部智能体</span>
+                <span id="rt-nav-agents-count" class="rt-nav-cnt">0</span>
+              </button>
+              <button id="rt-nav-recent" class="rt-navitem" type="button">
+                <svg class="ic rt-nav-ic" aria-hidden="true"><use href="#i-refresh"/></svg>
+                <span class="rt-nav-label" data-i18n="agents.nav.recent">最近使用</span>
+                <span id="rt-nav-recent-count" class="rt-nav-cnt">0</span>
+              </button>
+              <div class="rt-subnav-sec" data-i18n="agents.nav.resourcesSection">资源</div>
+              <button id="rt-nav-runtimes" class="rt-navitem" type="button">
+                <svg class="ic rt-nav-ic" aria-hidden="true"><use href="#i-server"/></svg>
+                <span class="rt-nav-label" data-i18n="agents.nav.runtimes">运行时</span>
+                <span id="rt-nav-runtimes-count" class="rt-nav-cnt">0/0</span>
+              </button>
+              <button id="rt-nav-tasks" class="rt-navitem" type="button">
+                <svg class="ic rt-nav-ic" aria-hidden="true"><use href="#i-activity"/></svg>
+                <span class="rt-nav-label" data-i18n="agents.nav.tasks">任务统计</span>
+                <span id="rt-nav-tasks-count" class="rt-nav-cnt">0</span>
+              </button>
+              <p class="rt-subnav-hint" data-i18n="agents.nav.hint">智能体是复用配置，不绑定主机；运行时与模型跟随当前主机获取。</p>
+            </nav>
+
+            <section id="rt-panel-agents" class="rt-panel" data-view="agents">
+              <div class="rt-head">
+                <div class="rt-head-text">
+                  <div class="rt-title" data-i18n="agents.all.title">全部智能体</div>
+                </div>
+                <span class="spacer"></span>
+                <label class="rt-search">
+                  <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+                  <input id="rt-agent-search" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="agents.searchPlaceholder" data-i18n-aria="agents.search" placeholder="搜索名称、描述、运行时或模型" />
+                </label>
+                <button id="rt-agents-refresh" class="ghost small" type="button" data-i18n-title="agents.refreshTitle">
+                  <svg class="ic"><use href="#i-refresh"/></svg><span data-i18n="agents.refresh">刷新</span>
+                </button>
+                <button id="rt-profile-add" class="primary small" type="button" data-i18n-title="profiles.addTitle">
+                  <svg class="ic"><use href="#i-plus"/></svg><span data-i18n="agents.new">新建智能体</span>
+                </button>
+              </div>
+              <div class="rt-hostline">
+                <span class="rt-hostline-label" data-i18n="agents.modelHostContext">模型列表的主机上下文</span>
+                <div id="rt-model-hosts" class="rt-hosts" role="tablist" data-i18n-aria="runtimes.hosts"></div>
+                <span id="rt-model-probe" class="rt-hostline-meta"></span>
+              </div>
+              <div id="rt-profiles" class="rt-profiles">
+                <div class="rt-profiles-head">
+                  <span class="rt-profiles-title" data-i18n="agents.all.title">全部智能体</span>
+                  <span id="rt-profiles-count" class="rt-profiles-count"></span>
+                </div>
+                <div class="agent-table" role="table" data-i18n-aria="profiles.list">
+                  <div class="agent-thead" role="row">
+                    <div class="agent-th" role="columnheader" data-i18n="agents.th.agent">智能体</div>
+                    <div class="agent-th" role="columnheader" data-i18n="agents.th.status">状态</div>
+                    <div class="agent-th" role="columnheader" data-i18n="agents.th.runtime">运行时</div>
+                    <div class="agent-th" role="columnheader" data-i18n="agents.th.model">模型</div>
+                    <div class="agent-th" role="columnheader" data-i18n="agents.th.recent">最近活跃</div>
+                    <div class="agent-th" role="columnheader" data-i18n="agents.th.actions">操作</div>
+                  </div>
+                  <div id="rt-profiles-list" class="rt-profiles-list agent-tbody" role="rowgroup"></div>
+                </div>
+                <div id="rt-profiles-empty" class="rt-empty rt-empty-inline" hidden>
+                  <p id="rt-profiles-empty-text" data-i18n="profiles.empty">还没有智能体。新建一个可复用的身份与默认配置，派发时直接选用。</p>
+                  <button id="rt-profiles-empty-add" class="primary small" type="button">
+                    <svg class="ic"><use href="#i-plus"/></svg><span data-i18n="agents.new">新建智能体</span>
+                  </button>
+                </div>
+                <p id="rt-profiles-error" class="rt-error" role="alert" hidden></p>
+              </div>
+            </section>
+
+            <section id="rt-panel-recent" class="rt-panel" data-view="recent" hidden>
+              <div class="rt-head">
+                <div class="rt-head-text">
+                  <div class="rt-title" data-i18n="agents.recent.title">最近使用</div>
+                </div>
+                <span class="spacer"></span>
+                <span id="rt-recent-count" class="rt-profiles-count"></span>
+                <label class="rt-search">
+                  <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+                  <input id="rt-recent-search" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="agents.searchPlaceholder" data-i18n-aria="agents.search" placeholder="搜索名称、描述、运行时或模型" />
+                </label>
+              </div>
+              <div class="agent-table" role="table" data-i18n-aria="profiles.list">
+                <div class="agent-thead" role="row">
+                  <div class="agent-th" role="columnheader" data-i18n="agents.th.agent">智能体</div>
+                  <div class="agent-th" role="columnheader" data-i18n="agents.th.status">状态</div>
+                  <div class="agent-th" role="columnheader" data-i18n="agents.th.runtime">运行时</div>
+                  <div class="agent-th" role="columnheader" data-i18n="agents.th.model">模型</div>
+                  <div class="agent-th" role="columnheader" data-i18n="agents.th.recent">最近活跃</div>
+                  <div class="agent-th" role="columnheader" data-i18n="agents.th.actions">操作</div>
+                </div>
+                <div id="rt-recent-list" class="rt-profiles-list agent-tbody" role="rowgroup"></div>
+              </div>
+              <div id="rt-recent-empty" class="rt-empty rt-empty-inline" hidden>
+                <p id="rt-recent-empty-text" data-i18n="agents.recent.empty">还没有使用过智能体。派发任务后会在这里按最近使用排序。</p>
+              </div>
+            </section>
+
+            <section id="rt-panel-runtimes" class="rt-panel" data-view="runtimes" hidden>
               <div class="rt-head">
                 <div class="rt-head-text">
                   <div class="rt-title" data-i18n="runtimes.title">运行时</div>
                   <div id="rt-sub" class="rt-sub"></div>
                 </div>
                 <span class="spacer"></span>
+                <label class="rt-search">
+                  <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+                  <input id="rt-runtime-search" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="runtimes.searchPlaceholder" data-i18n-aria="runtimes.search" placeholder="搜索运行时或命令" />
+                </label>
                 <button id="rt-refresh" class="ghost small" type="button" data-i18n-title="runtimes.refreshTitle">
                   <svg class="ic"><use href="#i-refresh"/></svg><span data-i18n="runtimes.refresh">刷新探测</span>
                 </button>
                 <button id="rt-add" class="primary small" type="button" data-i18n-title="runtimes.addTitle">
-                  <svg class="ic"><use href="#i-plus"/></svg><span data-i18n="runtimes.add">添加自定义运行时</span>
+                  <svg class="ic"><use href="#i-plus"/></svg><span data-i18n="runtimes.add.short">添加运行时</span>
                 </button>
               </div>
               <div id="rt-hosts" class="rt-hosts" role="tablist" data-i18n-aria="runtimes.hosts"></div>
@@ -412,21 +518,9 @@
                 <div class="rt-stats">
                   <div class="rt-stat"><div id="rt-stat-total" class="n">0</div><div class="l" data-i18n="runtimes.stat.total">运行时</div></div>
                   <div class="rt-stat"><div id="rt-stat-dispatch" class="n">0</div><div class="l" data-i18n="runtimes.stat.dispatch">可派发</div></div>
+                  <div class="rt-stat"><div id="rt-stat-models" class="n">0</div><div class="l" data-i18n="runtimes.stat.models">可用模型</div></div>
                   <div class="rt-stat"><div id="rt-stat-running" class="n">0</div><div class="l" data-i18n="runtimes.stat.running">进行中任务</div></div>
                 </div>
-              </div>
-              <div id="rt-profiles" class="rt-profiles">
-                <div class="rt-profiles-head">
-                  <span class="rt-profiles-title" data-i18n="profiles.title">Agent Profiles</span>
-                  <span id="rt-profiles-count" class="rt-profiles-count"></span>
-                  <span class="spacer"></span>
-                  <button id="rt-profile-add" class="ghost small" type="button" data-i18n-title="profiles.addTitle">
-                    <svg class="ic"><use href="#i-plus"/></svg><span data-i18n="profiles.add">新建 Profile</span>
-                  </button>
-                </div>
-                <div id="rt-profiles-list" class="rt-profiles-list" role="list" data-i18n-aria="profiles.list"></div>
-                <div id="rt-profiles-empty" class="rt-profiles-empty" hidden data-i18n="profiles.empty">还没有 Agent Profile。新建一个可复用的身份与默认配置，派发时直接选用。</div>
-                <p id="rt-profiles-error" class="rt-error" role="alert" hidden></p>
               </div>
               <p id="rt-notice" class="rt-notice">
                 <svg class="ic" aria-hidden="true"><use href="#i-info"/></svg>
@@ -439,11 +533,11 @@
                   <thead>
                     <tr>
                       <th data-i18n="runtimes.th.runtime">运行时</th>
-                      <th data-i18n="runtimes.th.source">来源</th>
-                      <th data-i18n="runtimes.th.health">健康度</th>
+                      <th data-i18n="runtimes.th.status">状态</th>
                       <th data-i18n="runtimes.th.version">版本</th>
+                      <th data-i18n="runtimes.th.models">模型</th>
+                      <th data-i18n="runtimes.th.source">来源</th>
                       <th data-i18n="runtimes.th.recent">最近任务</th>
-                      <th data-i18n="runtimes.th.week">近 7 天任务</th>
                       <th data-i18n="runtimes.th.actions">操作</th>
                     </tr>
                   </thead>
@@ -451,11 +545,42 @@
                 </table>
                 <div id="rt-empty" class="rt-empty" hidden>
                   <span class="empty-ic"><svg class="ic"><use href="#i-cpu"/></svg></span>
-                  <p data-i18n="runtimes.empty">这台主机上还没有可用的运行时。连接主机后刷新探测，或添加一个自定义运行时。</p>
+                  <p id="rt-empty-text" data-i18n="agents.probe.installedEmpty">未检测到已安装的运行时，可刷新探测或添加自定义运行时</p>
                 </div>
                 <div class="rt-table-note" data-i18n="runtimes.note">探测通过已连接的 SSH 会话执行 command -v 与 --version，结果缓存 30 分钟；离线主机显示上次探测结果。</div>
               </div>
-            </div>
+            </section>
+
+            <section id="rt-panel-tasks" class="rt-panel" data-view="tasks" hidden>
+              <div class="rt-head">
+                <div class="rt-head-text">
+                  <div class="rt-title" data-i18n="agents.tasks.title">任务统计</div>
+                  <div class="rt-sub" data-i18n="agents.tasks.sub">基于当前任务中心的任务记录</div>
+                </div>
+              </div>
+              <div class="task-kpis">
+                <div class="task-kpi"><div id="rt-tasks-total" class="n">0</div><div class="l" data-i18n="agents.tasks.total">任务总数</div></div>
+                <div class="task-kpi"><div id="rt-tasks-running" class="n">0</div><div class="l" data-i18n="agents.tasks.running">进行中</div></div>
+                <div class="task-kpi"><div id="rt-tasks-succeeded" class="n">0</div><div class="l" data-i18n="agents.tasks.succeeded">成功</div></div>
+                <div class="task-kpi"><div id="rt-tasks-failed" class="n">0</div><div class="l" data-i18n="agents.tasks.failed">失败</div></div>
+              </div>
+              <div class="task-stat-card">
+                <div class="task-stat-head">
+                  <span class="task-stat-title" data-i18n="agents.tasks.recentList">最近任务</span>
+                </div>
+                <div class="task-stat-row task-stat-row-head">
+                  <div class="task-stat-cell" data-i18n="agents.tasks.th.name">任务</div>
+                  <div class="task-stat-cell" data-i18n="agents.tasks.th.host">主机</div>
+                  <div class="task-stat-cell" data-i18n="agents.tasks.th.status">状态</div>
+                  <div class="task-stat-cell" data-i18n="agents.tasks.th.time">时间</div>
+                </div>
+                <div id="rt-tasks-list" class="task-stat-list"></div>
+                <div id="rt-tasks-empty" class="rt-empty rt-empty-inline" hidden>
+                  <p data-i18n="agents.tasks.empty">还没有任务记录。派发一个智能体任务后会显示在这里。</p>
+                </div>
+              </div>
+            </section>
+
             <aside id="rt-props" class="rt-props" hidden data-i18n-aria="runtimes.props">
               <div class="rt-props-head">
                 <h3 id="rt-props-title">—</h3>
@@ -705,7 +830,7 @@
        runtimes.js owns the behaviour and the profile list. -->
   <section id="profile-dialog" class="app-dialog wide" role="dialog" aria-modal="true" aria-labelledby="profile-title" hidden>
     <header class="app-dialog-head">
-      <h2 id="profile-title" data-i18n="profiles.add.title">新建 Agent Profile</h2>
+      <h2 id="profile-title" data-i18n="profiles.add.title">新建智能体</h2>
       <button id="profile-close" class="icon-btn" type="button" data-i18n-title="profiles.add.close"><svg class="ic"><use href="#i-x"/></svg></button>
     </header>
     <div class="app-dialog-body">
@@ -734,7 +859,24 @@
       <div class="field-row">
         <div class="field">
           <label for="profile-model" data-i18n="profiles.field.model">模型（可选）</label>
-          <input id="profile-model" type="text" spellcheck="false" data-i18n-placeholder="profiles.field.modelPlaceholder" placeholder="gpt-5" />
+          <div id="profile-model-combo" class="model-combo">
+            <div class="model-combo-line">
+              <input id="profile-model" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="profiles.field.modelPlaceholder" placeholder="gpt-5" aria-haspopup="listbox" aria-expanded="false" aria-controls="profile-model-menu" />
+              <button id="profile-model-toggle" class="icon-btn model-caret" type="button" data-i18n-title="runtimes.models.toggle" data-i18n-aria="runtimes.models.toggle" aria-label="展开模型列表" aria-controls="profile-model-menu" aria-expanded="false">
+                <svg class="ic" aria-hidden="true"><use href="#i-chevron"/></svg>
+              </button>
+            </div>
+            <div id="profile-model-menu" class="model-menu" role="dialog" hidden>
+              <input id="profile-model-filter" class="model-filter" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="runtimes.models.searchPlaceholder" data-i18n-aria="runtimes.models.filter" placeholder="筛选模型…" />
+              <div id="profile-model-options" class="model-options" role="listbox"></div>
+              <div id="profile-model-status" class="model-status" role="status"></div>
+              <div class="model-menu-foot">
+                <button id="profile-model-refresh" class="ghost tiny" type="button"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="runtimes.models.refresh">刷新</span></button>
+                <button id="profile-model-manual" class="link-btn tiny" type="button" data-i18n="runtimes.models.manual">手动输入…</button>
+              </div>
+            </div>
+          </div>
+          <div id="profile-model-hint" class="field-hint"></div>
         </div>
         <div class="field">
           <label for="profile-timeout" data-i18n="profiles.field.timeout">超时（秒）</label>
@@ -753,7 +895,7 @@
             <option value="workspace-write" data-i18n="agents.sandbox.workspace">workspace-write</option>
             <option value="read-only" data-i18n="agents.sandbox.readonly">read-only</option>
           </select>
-          <div class="field-hint" data-i18n="profiles.field.sandboxHint">始终随 Profile 保存；只有 Codex 模板会使用它。</div>
+          <div class="field-hint" data-i18n="profiles.field.sandboxHint">始终随智能体保存；只有 Codex 模板会使用它。</div>
         </div>
         <div id="profile-shell-field" class="field" hidden>
           <label for="profile-shell" data-i18n="profiles.field.shell">Shell</label>
@@ -792,7 +934,7 @@
       <div id="dispatch-runtime" class="dispatch-runtime"></div>
       <form id="agents-form" class="dispatch-form" novalidate>
         <div class="field">
-          <label for="agents-profile" data-i18n="profiles.field">Profile</label>
+          <label for="agents-profile" data-i18n="profiles.field">智能体</label>
           <select id="agents-profile"></select>
           <div id="agents-profile-hint" class="field-hint"></div>
         </div>
@@ -809,8 +951,8 @@
         <div id="agents-delegates-field" class="field dispatch-delegates" hidden>
           <label id="agents-delegates-label" data-i18n="runtimes.dispatch.delegates.label">可委派成员</label>
           <div id="agents-delegates-list" class="delegate-list" role="group" aria-labelledby="agents-delegates-label"></div>
-          <div id="agents-delegates-empty" class="field-hint" data-i18n="runtimes.dispatch.delegates.empty" hidden>没有其他已保存的 Profile 可委派。</div>
-          <div id="agents-delegates-hint" class="field-hint" data-i18n="runtimes.dispatch.delegates.hint">仅本机任务支持委派：leader 会串行调用所选成员的 Profile；默认 1 级（成员不能再委派），除非 agent-policy.json 允许 2 级。</div>
+          <div id="agents-delegates-empty" class="field-hint" data-i18n="runtimes.dispatch.delegates.empty" hidden>没有其他已保存的智能体可委派。</div>
+          <div id="agents-delegates-hint" class="field-hint" data-i18n="runtimes.dispatch.delegates.hint">仅本机任务支持委派：leader 会串行调用所选智能体；默认 1 级（成员不能再委派），除非 agent-policy.json 的 maxDelegationDepth 允许 2 级。</div>
         </div>
         <div class="field">
           <label for="agents-agent" data-i18n="agents.agent">Agent</label>
@@ -835,7 +977,24 @@
           </div>
           <div class="field">
             <label for="agents-model" data-i18n="agents.model">模型（可选）</label>
-            <input id="agents-model" type="text" spellcheck="false" data-i18n-placeholder="agents.model.placeholder" placeholder="gpt-5" />
+            <div id="agents-model-combo" class="model-combo">
+              <div class="model-combo-line">
+                <input id="agents-model" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="agents.model.placeholder" placeholder="gpt-5" aria-haspopup="listbox" aria-expanded="false" aria-controls="agents-model-menu" />
+                <button id="agents-model-toggle" class="icon-btn model-caret" type="button" data-i18n-title="runtimes.models.toggle" data-i18n-aria="runtimes.models.toggle" aria-label="展开模型列表" aria-controls="agents-model-menu" aria-expanded="false">
+                  <svg class="ic" aria-hidden="true"><use href="#i-chevron"/></svg>
+                </button>
+              </div>
+              <div id="agents-model-menu" class="model-menu" role="dialog" hidden>
+                <input id="agents-model-filter" class="model-filter" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="runtimes.models.searchPlaceholder" data-i18n-aria="runtimes.models.filter" placeholder="筛选模型…" />
+                <div id="agents-model-options" class="model-options" role="listbox"></div>
+                <div id="agents-model-status" class="model-status" role="status"></div>
+                <div class="model-menu-foot">
+                  <button id="agents-model-refresh" class="ghost tiny" type="button"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span data-i18n="runtimes.models.refresh">刷新</span></button>
+                  <button id="agents-model-manual" class="link-btn tiny" type="button" data-i18n="runtimes.models.manual">手动输入…</button>
+                </div>
+              </div>
+            </div>
+            <div id="agents-model-hint" class="field-hint"></div>
           </div>
         </div>
         <div class="field dispatch-follow">

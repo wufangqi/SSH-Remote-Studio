@@ -6,17 +6,17 @@
 
 Cross-platform desktop app (**Windows first; macOS / Linux beta**). Built on **Tauri 2** (Rust backend + WebView2 / WKWebView / WebKitGTK frontend), with native HTML/CSS/JS (no bundler) and a locally bundled `xterm.js`. The local terminal uses Windows ConPTY, so **Windows 10 1809 or newer is required** (older systems receive a clear error when opening a local terminal).
 
-> **Current release (0.6.0)**: [`tauri-v0.6.0` unsigned prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.0) (agent profiles, the local execution host and serial single-host delegation; the previous release is [`tauri-v0.5.2`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.2)). Electron v0.3.1 is discontinued and kept only as a historical release (see [History and migration](#history-and-migration)).
+> **Current release (0.6.1)**: [`tauri-v0.6.1` unsigned prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.1) (real runtime model lists with model dropdowns, refreshed agent/runtime management pages; the previous release is [`tauri-v0.6.0`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.0)). Electron v0.3.1 is discontinued and kept only as a historical release (see [History and migration](#history-and-migration)).
 
 ## Download
 
 | Platform | Artifact |
 |---|---|
-| Windows | `SSH.Remote.Studio_0.6.0_x64-setup.exe` (NSIS installer) |
-| macOS | `SSH.Remote.Studio_0.6.0_aarch64.dmg`, `.app.zip` (unsigned beta) |
-| Linux | `SSH.Remote.Studio_0.6.0_amd64.AppImage`, `.deb`, `.rpm` (unsigned beta) |
+| Windows | `SSH.Remote.Studio_0.6.1_x64-setup.exe` (NSIS installer) |
+| macOS | `SSH.Remote.Studio_0.6.1_aarch64.dmg`, `.app.zip` (unsigned beta) |
+| Linux | `SSH.Remote.Studio_0.6.1_amd64.AppImage`, `.deb`, `.rpm` (unsigned beta) |
 
-All artifacts and `SHA256SUMS` are available on the [tauri-v0.6.0 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.0). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
+All artifacts and `SHA256SUMS` are available on the [tauri-v0.6.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.1). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
 
 ## Who it is for
 
@@ -43,7 +43,7 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.6.0 release](https
 - **Port forwarding**: local `-L`, remote `-R` and dynamic SOCKS5 `-D`, with status, traffic, batch start/stop and persisted definitions.
 - **Transfer Station**: remote/local → local cache → any remote host; batch drag-and-drop, skip-by-default conflicts, rollback-safe overwrite.
 - **Markdown preview**: safe subset, tables, code blocks, Mermaid and local/remote image preview.
-- **AI agent tasks (optional)**: a local agent bridge (`srs` CLI, `srs-mcp` stdio MCP, `srsd` headless), optional remote adapters `pi` / `codex` / `claude` / `cursor-agent` / `qoderclicn` / a custom command, `read-only` / `ask` policy with an approval queue and audit log. A task center on the right of the status bar tracks running/finished tasks and flags failures plus pending approvals; the Runtimes page detects the agent CLIs installed on each host (cached for 30 minutes), dispatches the built-in Codex/Pi and the detected Claude/Cursor/Qoder runtimes, and lists Gemini as detection-only; custom runtimes stay local and can dispatch straight from a runtime row (optionally following the terminal directory). A local dispatch can also pick delegate profiles for serial delegation, and the task center indents delegated child tasks with their parent/child details. The base SSH workspace needs **no remote component**; the optional adapters require the matching CLI, or a custom command, on the target host.
+- **AI agent tasks (optional)**: a local agent bridge (`srs` CLI, `srs-mcp` stdio MCP, `srsd` headless), optional remote adapters `pi` / `codex` / `claude` / `cursor-agent` / `qoderclicn` / a custom command, `read-only` / `ask` policy with an approval queue and audit log. A task center on the right of the status bar tracks running/finished tasks and flags failures plus pending approvals; the Runtimes page detects the agent CLIs installed on each host (cached for 30 minutes and showing only installed CLIs), dispatches the built-in Codex/Pi and the detected Claude/Cursor/Qoder runtimes, and lists Gemini as detection-only; once a runtime is chosen the model field becomes a searchable dropdown that fetches that runtime's real model list (cached for 30 minutes, manual entry as fallback). Custom runtimes stay local and can dispatch straight from a runtime row (optionally following the terminal directory). A local dispatch can also pick delegate profiles for serial delegation, and the task center indents delegated child tasks with their parent/child details. The base SSH workspace needs **no remote component**; the optional adapters require the matching CLI, or a custom command, on the target host.
 
 ## Features
 
@@ -104,7 +104,7 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.6.0 release](https
 ### AI agent tasks (srs / srsd / srs-mcp)
 
 - **Local bridge**: the app exposes a token-protected IPC on the loopback interface (`agent/endpoint.json` plus a token file, `127.0.0.1` only). Three entry points share it: the `srs` CLI, `srs-mcp` (a stdio MCP server) and `srsd` (headless resident daemon). The base SSH workspace and local file features do not depend on them.
-- **Task API**: `task.run` / `task.list` / `task.status` / `task.logs` / `task.cancel` / `task.delete` / `task.retry`, `agent.run` and the read-only `runtimes.list`; the CLI maps them to `srs task ...`, `srs agent run ...` and `srs runtimes ...`, and `srs profiles` reads the stored Agent Profiles locally. MCP maps them to the `srs_task_run` / `srs_agent_run` / `srs_runtimes_list` tool set plus the read-only `srs_profiles_list`; `srs_agent_run` accepts a `profileId`. `task.delete` removes only the local record and logs, never anything on the remote host.
+- **Task API**: `task.run` / `task.list` / `task.status` / `task.logs` / `task.cancel` / `task.delete` / `task.retry`, `agent.run` and the read-only `runtimes.list` / `runtimes.models`; the CLI maps them to `srs task ...`, `srs agent run ...` and `srs runtimes ...` (including `srs runtimes models --host <id|name|local> --agent <codex|pi|cursor-agent|qoderclicn>`), and `srs profiles` reads the stored Agent Profiles locally. MCP maps them to the `srs_task_run` / `srs_agent_run` / `srs_runtimes_list` tool set plus the read-only `srs_profiles_list`; `srs_agent_run` accepts a `profileId`. `task.delete` removes only the local record and logs, never anything on the remote host.
 - **Remote adapters (optional)**: `agent.run` invokes `pi`, `codex`, `claude`, `cursor-agent`, `qoderclicn` or a `--custom-command` on the target host; the prompt is uploaded over SFTP and the remote side reads `SRS_AGENT_PROMPT_FILE`. A blank working directory runs in the remote `~/.srs/sessions` (created 0700 on first dispatch), and the record keeps the absolute path that ran. This requires the matching CLI, or a usable command, on the target—it is not a local model bundled with the app; detection only proves the executable exists, while login state and model availability still come from the remote CLI.
 - **Prompts are never persisted**: a prompt only travels in the request and in memory; task records keep no prompt text (an agent task keeps only the command template/path), so an agent task can only be re-run with `srs agent run` after re-entering the prompt.
 - **Policy, approval and audit**: `agent-policy.json` supports `read-only` (refuses `ssh exec` / forwarding / task writes) and `ask` (host/command/network rules first, then the request parks in the approval queue until a human answers, 300 s default timeout); every decision is appended to `logs/agent-audit.jsonl`. Approval guards against mistakes and leaves a trail; it is not a security sandbox.
@@ -112,7 +112,8 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.6.0 release](https
 - **Logs**: `task.logs` is a one-shot snapshot by default (exit 0 whether the task succeeded or failed); only `srs task logs --follow` keeps streaming and then returns the task's own exit status (124 timeout / 130 cancelled). A detached task can be followed too: the tail arrives first, then the bridge polls the remote `output.log` for new bytes until the remote runner writes its final state. The MCP `srs_task_logs` call always stays a snapshot.
 - **Remote task retention**: each host keeps at most the **50 newest finished** detached task directories and no finished directory older than **7 days** (either limit triggers cleanup); the pass runs at bridge startup and on every new detached task, and a new-task pass runs in the background and removes at most 100 directories. A running task, a task whose `state` is missing or unreadable, and an unknown state are never removed. The startup pass covers only the hosts the sweep actually touches; other hosts wait for their next new task. The local task record survives cleanup, but its remote log is no longer readable.
 - **Status-bar task center**: the right side of the status bar holds the task list and notification entries, polled once per second while the page is visible, with task detail, logs, cancel and delete. Failed / timed-out / errored / interrupted tasks and pending approvals raise a notification; successes stay quiet by default. Unread state is local only, and delete removes only the local record and logs (a running task must be cancelled first).
-- **Runtimes page (Agents)**: detects `codex` / `pi` / `claude` / `cursor-agent` / `qoderclicn` / `gemini` per host (cached for 30 minutes; an offline host shows its cache), dispatches the built-in Codex/Pi and the detected structured CLIs (Claude/Cursor/Qoder), and lists Gemini as detection-only; detection only proves the executable exists, while login state and model availability still come from the remote CLI. Custom runtimes live in `<data>/agent-runtimes.json`, and a runtime row or its properties panel opens a prefilled dispatch form.
+- **Runtimes page (Agents)**: detects `codex` / `pi` / `claude` / `cursor-agent` / `qoderclicn` / `gemini` per host (cached for 30 minutes; an offline host shows its cache) and lists only the runtimes **installed** on that host. It dispatches the built-in Codex/Pi and the detected structured CLIs (Claude/Cursor/Qoder), and lists Gemini as detection-only; detection only proves the executable exists, while login state and model availability still come from the remote CLI. Custom runtimes live in `<data>/agent-runtimes.json`, and a runtime row or its properties panel opens a prefilled dispatch form. The management pages provide the "All agents / Recent / Runtimes / Tasks" sub-navigation; on narrow windows (≤980px) the properties panel collapses and tables scroll horizontally.
+- **Real runtime model lists**: the read-only `runtimes.models` endpoint runs each runtime's single fixed listing command on the target host (Codex `codex debug models`; Pi / Cursor / Qoder `--list-models`) and parses `{id, label, provider?}`; 15 s timeout, 1 MiB output cap, output is parsed only and never echoed in errors. It is gated by the same `agent-policy.json` host rules and `localMode` as probing, and audited (command length and sha256 only). `claude`, `gemini` and custom runtimes cannot be listed automatically and fall back to manual entry; truncated custom model ids from Qoder are dropped with a "some models unavailable" hint. Profile editing, the dispatch dialog and the inline model column share a searchable dropdown (fixed portal that follows scrolling/resizing and clamps to the viewport), cached per host + runtime for 30 minutes with in-flight dedupe; failures show the concrete reason (plain text, clamped to 180 chars) and keep manual entry.
 - **Reusable Agent Profiles**: profiles live in `<data>/agent-profiles.json` and carry a name, agent, model, sandbox, shell, cwd, timeout, optional custom command and instructions. A profile is configuration, not a host binding: dispatch still targets a saved host, the page can use/edit/delete a profile, and explicit request fields win over its defaults. Its instructions are put in front of the prompt as a `<profile instructions: name>` block; the combined prompt keeps the 48 KiB bounds, while the prompt itself is still never persisted. The task record keeps the profile id, name and revision it ran with. A missing file is an empty list, an unreadable file is reported and never overwritten, and an unknown profile is refused before any SSH dial.
 - **Follow the terminal directory**: the dispatch form has its own remembered switch (on by default) that reads the current terminal directory at submit time and refuses to dispatch while it is waiting/unsupported; it does not touch the Files page switch.
 - **Local serial delegation (Squad-lite)**: the dispatch form shows "Delegates" only when the target host is this machine; it lists the other saved profiles (never the selected leader) as checkboxes, and a remote host neither shows the field nor sends a delegate list. While the leader runs it calls one member profile at a time via `srs task delegate`; delegation defaults to depth 1 (members cannot re-delegate) and `maxDelegationDepth` in `agent-policy.json` can raise it to 2. The task center indents delegated child tasks with a "Delegated" badge, and the detail drawer shows the parent/root task, delegation depth, delegates and a children summary (profile, status, exit code). Delegation is currently CLI/UI only and is not exposed as an `srs-mcp` tool.
@@ -137,7 +138,7 @@ tauri/
     transfer.js     # Transfer Station panel/events/conflicts/settings
     transfer-drag.js# Pointer-based internal drag + OS file drop
     task-center.js  # status-bar task center: task/notification popovers, drawer, delete and read state
-    runtimes.js     # Runtimes page: detection, display, custom config and the dispatch form (terminal-directory follow)
+    runtimes.js     # Agent/runtime management pages: sub-navigation, detection (installed only), model dropdown and cache, custom config and the dispatch form (terminal-directory follow)
     approvals.js    # Approval bar: approve/deny the pending queue
   test/             # Renderer/contract tests + in-process SSH/SFTP/PTY fixtures
   smoke-server.js   # Real SSH fixture launcher (smoke and startup acceptance)
@@ -156,8 +157,8 @@ The repository root contains only the Tauri app, README, LICENSE and CI; the roo
 npm --prefix tauri ci                    # Install Tauri CLI/API and ssh2 test deps only
 npm --prefix tauri run contract:check    # Contract snapshot check
 npm --prefix tauri run test:contract     # 4 contract tests
-npm --prefix tauri run test:renderer     # 469 renderer tests (task center/runtimes/agent profiles/dispatch cwd follow/approvals/Transfer Station, file preview, Markdown and Mermaid)
-npm --prefix tauri test                  # 469 renderer + 587 Rust tests (lib 571, host 8, srsd 8; 1 ignored; Linux full run, slightly fewer on Windows because of cfg(unix))
+npm --prefix tauri run test:renderer     # 492 renderer tests (task center/agent and runtime management/model dropdown and cache fallback/agent profiles/dispatch cwd follow/approvals/Transfer Station, file preview, Markdown and Mermaid)
+npm --prefix tauri test                  # 492 renderer + 615 Rust tests (lib 599, host 8, srsd 8; 1 ignored; Linux full run, slightly fewer on Windows because of cfg(unix))
 npm --prefix tauri run smoke             # Real SSH/SFTP/PTY smoke (76 checks as of v0.5.0; use the run output on this branch)
 npm --prefix tauri run smoke:transfer    # Transfer station fetch/send/conflict/cancel/disconnect/clear (12 checks as of v0.5.0)
 # Real local PTY smoke (ignored by default; run manually before Windows releases):
@@ -198,7 +199,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
   --expected-exe-sha256 <canonical EXE sha256> --evidence <evidence dir>
 ```
 
-`accept:startup` and `accept:installed` target Windows x64: the data root must be a **not-yet-existing** `startup-data` next to the EXE; acceptance cleans it up afterwards. `accept:installed` installs/uninstalls in an isolated directory and restores existing registry entries and shortcuts. macOS/Linux still have no equivalent automated install acceptance script; their 0.6.0 pre-acceptance and the remote detached/retention records are described under "Current evidence" below.
+`accept:startup` and `accept:installed` target Windows x64: the data root must be a **not-yet-existing** `startup-data` next to the EXE; acceptance cleans it up afterwards. `accept:installed` installs/uninstalls in an isolated directory and restores existing registry entries and shortcuts. macOS/Linux still have no equivalent automated install acceptance script; their 0.6.0 / 0.6.1 install acceptance and the remote detached/retention records are described under "Current evidence" below.
 
 ## Data directories and platforms
 
@@ -208,16 +209,27 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 
 ## Verification status (all three platforms)
 
-**Current evidence (0.6.0 release, 2026-12-14)**
+**Current evidence (0.6.1 release, 2026-12-14)**
+
+| Check | Result |
+|---|---|
+| Contract tests | 4/4 |
+| Renderer unit tests | 492/492 (model dropdown auto-fetch, 30-minute cache, manual fallback, races and in-flight dedupe, inline portal menu scroll-follow and cold-open filtering, refreshed agent/runtime management pages, narrow layout and ARIA, unified wording) |
+| Rust tests | lib 599 passed + 1 ignored (serial run; the ignored one is the real PTY smoke); bridge host 8 and srsd 8 passed in the same run, 615 in total |
+| Model-list feature acceptance (local WebView2 CDP) | Real local listings: Codex 6, Pi 8, Cursor Agent 369 models (qoderclicn is not installed here; its parser is unit-tested only). Cold-open filtering (`deepseek` 2/2, `gpt-5` 18/18, no-match hint), inline portal menu horizontal/vertical scroll follow and viewport clamping, rAF coalescing (5 scrolls in one frame → 1 positioning pass), menu-internal scroll does not reposition, policy denial shows the concrete reason while the audit keeps only commandLen/sha256 (leak scan 0 hits), dispatched model passthrough and cache dedupe, and profile delete/rename paths all passed with zero console errors |
+| 0.6.1 release artifacts | Built natively on all three platforms by the `tauri-v0.6.1` tag CI job and uploaded as a prerelease; artifact and `SHA256SUMS` verification results will be recorded in the release notes (to be filled in) |
+| 0.6.1 tri-platform install acceptance (CI artifacts) | All three machines uninstall the old build first, install 0.6.1 per-user without sudo; results to be filled in |
+
+**Historical evidence (0.6.0 release, 2026-12-14, kept for reference)**
 
 | Check | Result |
 |---|---|
 | Contract tests | 4/4 |
 | Renderer unit tests | 469/469 (agent profiles, the local execution host, task-center delegated children, notifications and delete, runtime detection/custom/dispatch, terminal cwd follow, Needs-you inbox) |
 | Rust tests | lib 571 passed + 1 ignored (serial run; the ignored one is the real PTY smoke); bridge host 8 and srsd 8 passed in the same run, 587 in total |
-| 0.6.0 release artifacts | Built natively on all three platforms by the `tauri-v0.6.0` tag CI job and uploaded as a prerelease; the six assets and merged `SHA256SUMS` are authoritative on the release page, and the tri-platform install acceptance results are appended to the release notes |
+| 0.6.0 release artifacts | Built natively on all three platforms by the `tauri-v0.6.0` tag CI job (run 49264829948 all green) and uploaded as a prerelease; the six assets and the 618-byte merged `SHA256SUMS` were downloaded and verified with `sha256sum -c` (all OK); tri-platform install acceptance results are recorded in the release notes |
 | Structured multi-CLI (real-device acceptance) | ZXdev detects five login-shell CLIs (Codex 0.162.1 / Pi 1.9.0 / Claude 2.1.296 / Cursor 2026.12.10 / Qoder 1.1.97); Mac has only Pi 1.8.0. Real structured tasks succeeded with events for ZXdev Pi/Claude/Qoder and Mac Pi; Cursor fails as expected on workspace trust and Codex is blocked by the remote not being logged in. UI probing, prefill, the event drawer and a UI-dispatched Pi task passed with zero console errors |
-| 0.6.0 tri-platform pre-acceptance | Windows created leader/member profiles through the UI and dispatched a real delegated task (parent/child records, childSummary, indented child row and drawer fields, log markers, zero console errors); Linux/macOS packaged sidecars ran the happy path, the unlisted-member refusal and the cancel cascade against a throwaway data directory. All installs are per-user without sudo; formal CI-artifact install acceptance is recorded afterwards |
+| 0.6.0 tri-platform install acceptance (CI artifacts) | All three machines uninstalled the old build first, then installed 0.6.0 per-user without sudo: Windows ran the old uninstaller and silently installed `x64-setup.exe` (registry and file version 0.6.0, all three sidecars 0.6.0) and passed the CDP UI delegation acceptance (parent/child succeeded, childSummary, indented child row and drawer fields, zero console errors); Linux removed the old 0.5.3 AppImage, installed to `~/Applications` with a `~/.local/bin` symlink, sidecars 0.6.0, xvfb launch alive for 15 s, packaged-binary delegation E2E 3/3 (12/4/8 checks); macOS replaced the old app in `~/Applications` with `xattr -cr`, Info.plist 0.6.0, arm64 binary, sidecars 0.6.0, process running, packaged-binary delegation E2E 3/3 (12/4/8 checks) |
 | Real detached acceptance (ZXdev / MacminiM6) | Start, `status`, log snapshot, `--follow` (exit 130 on cancel), cancel, timeout and post-restart reconcile all passed; policy `read-only` refused writes, `ask` timed out after 12 s and wrote the audit line, and the approval queue plus Needs-you bar/Agents page were visible |
 | Remote retention (7 days + 50 finished per host) | ZXdev start-triggered pass: 61 finished → 50 kept (11 oldest removed, 2 older than 7 days); app-startup sweep: 62 → 50 (12 removed). MacminiM6 start-triggered pass: 60 → 50 (10 removed). Stale `running` and stateless directories were always kept |
 | 0.5.2 install (Windows) | 2026-12-08: silent install succeeded; installed EXE matches the NSIS payload hash (`96f02a72…`); shortcuts and launch verified |
@@ -233,7 +245,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | Transfer Station focused acceptance | Main flow 60/60; degraded startup 16/16; hardening regression 41/42 (only failure was a harness picking the wrong job; focused rerun 2/2) |
 | Build | release + NSIS; 7z payload verification passed; `tauri-v0.5.0` CI verify/package succeeded on all three platforms |
 
-> Evidence lives under `tauri/evidence/` (gitignored; regenerate with the commands above). The 0.6.0 pre-acceptance covers packaged-sidecar delegation happy path, unlisted-member refusal and cancel cascade on all three platforms; Windows additionally completed the UI automation acceptance, while macOS/Linux still have not completed the Windows-equivalent UI automation acceptance and should not be described as feature-equivalent.
+> Evidence lives under `tauri/evidence/` (gitignored; regenerate with the commands above). The 0.6.0 / 0.6.1 tri-platform install acceptance covers UI automation on Windows and packaged-sidecar E2E on Linux/macOS; macOS/Linux still have not completed the Windows-equivalent UI automation acceptance and should not be described as feature-equivalent.
 
 ## Milestones
 
@@ -249,7 +261,8 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | AI-native M0–M1b-7 (`srs`/`srs-mcp`/`srsd`, policy/approval/audit, Agents page, cancel/retry, live log follow) | Done, merged into `main` (`48fe0f5`) |
 | AI-native release gate 0.5.1 | Released: `tauri-v0.5.1` prerelease (2026-12-07) |
 | File-preview and terminal experience release gate 0.5.2 | Released: `tauri-v0.5.2` prerelease (2026-12-08; six assets plus merged `SHA256SUMS` verified) |
-| Agent profiles, local execution host and serial delegation release gate 0.6.0 | Released: `tauri-v0.6.0` prerelease (2026-12-14; tri-platform build and install acceptance recorded afterwards) |
+| Agent profiles, local execution host and serial delegation release gate 0.6.0 | Released: `tauri-v0.6.0` prerelease (2026-12-14; tri-platform CI build and formal artifact install acceptance all passed) |
+| Real runtime model lists and refreshed agent/runtime management release gate 0.6.1 | Released: `tauri-v0.6.1` prerelease (2026-12-14; tri-platform install acceptance to be filled in) |
 | B6 macOS/Linux adaptation, signing and release gate | Beta / partial (CI native builds pass dmg/deb install-launch smoke; unsigned; no equivalent manual Windows UI acceptance) |
 
 Multi-tab terminals (8 per host, reconnect rebuild, rejection handling and zero-tab semantics) were merged and released as `tauri-v0.4.0` prerelease. The multi-host Transfer Station was merged and released as `tauri-v0.5.0` prerelease; AI-native M0–M1b-7 is merged but not yet released on its own, and 0.5.1 is its first prerelease.

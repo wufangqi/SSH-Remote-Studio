@@ -565,16 +565,16 @@ test('a task names the Agent Profile it ran with, in the drawer and on its row',
   // The drawer is the mandatory place: `name · rN`, right after the Agent row.
   const camel = await open(rows[0]);
   const agentAt = camel.findIndex((text) => text.startsWith('Agent'));
-  assert.equal(camel[agentAt + 1], 'ProfileReviewer · r3');
+  assert.equal(camel[agentAt + 1], 'AgentReviewer · r3');
   // snake_case payloads normalize to the same fields.
   const snake = await open(rows[1]);
-  assert.ok(snake.includes('ProfileDeploy bot · r1'), JSON.stringify(snake));
+  assert.ok(snake.includes('AgentDeploy bot · r1'), JSON.stringify(snake));
   // Without a stored name the id is shown, so an orphaned record still says what ran.
   const orphan = await open(rows[3]);
-  assert.ok(orphan.includes('Profileap-gone'), JSON.stringify(orphan));
-  // A task the backend recorded without a profile has no row at all.
+  assert.ok(orphan.includes('Agentap-gone'), JSON.stringify(orphan));
+  // A task the backend recorded without a profile has no profile row at all.
   const plain = await open(rows[2]);
-  assert.equal(plain.some((text) => text.startsWith('Profile')), false, JSON.stringify(plain));
+  assert.equal(plain.some((text) => /^Agent.+ · r\d+$/.test(text)), false, JSON.stringify(plain));
 });
 
 test('delegated child tasks indent by depth with a badge and normalize both field spellings', async () => {

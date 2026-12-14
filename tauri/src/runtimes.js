@@ -24,6 +24,15 @@
 (function () {
   const CACHE_KEY = 'srs.runtimes.cache.v1';
   const CACHE_TTL_MS = 30 * 60 * 1000;
+  // Runtime model lists are fetched through `agent_runtime_models`. The backend
+  // keeps no cache, so the page caches per host + runtime for 30 minutes in
+  // localStorage. Keys and shape are versioned so a future change can be told
+  // apart from this one without dropping the whole key store.
+  const MODELS_CACHE_KEY = 'srs.runtime-models.cache.v1';
+  const MODELS_CACHE_TTL_MS = 30 * 60 * 1000;
+  // Descriptors written before the `models` flag existed fall back to this
+  // whitelist, mirroring `agent::runtime_models`.
+  const MODEL_AGENTS = ['codex', 'pi', 'cursor-agent', 'qoderclicn'];
   // The dispatch dialog's "follow the terminal directory" switch is a renderer
   // preference only: no store key is added, so the Rust setting whitelist stays
   // untouched. It defaults to on; a host without a usable terminal turns the
@@ -134,6 +143,9 @@
       builtin: !!(builtinKeys && (builtinKeys.has(command) || builtinKeys.has(id))),
       dispatchable: record.dispatchable === true,
       structured: record.structured === true,
+      // The backend descriptor says whether this runtime can list models.
+      // Older descriptors have no flag, so the fixed whitelist stands in.
+      models: typeof record.models === 'boolean' ? record.models : MODEL_AGENTS.includes(id),
       capabilities: Array.isArray(record.capabilities)
         ? record.capabilities.map((capability) => String(capability)).filter((capability) => capability !== '')
         : [],
@@ -204,6 +216,55 @@
 
   const agentLabel = (agent) => (AGENT_KEYS[agent] ? t(AGENT_KEYS[agent]) : String(agent || ''));
 
+  // One entry of a runtime model list. The backend answers `{id, label?,
+  // provider?}`; an id alone is enough to offer a choice.
+  const normalizeModel = (record) => {
+    if (typeof record === 'string') {
+      const id = record.trim();
+      return id ? { id, label: id } : null;
+    }
+    if (!record || typeof record !== 'object') return null;
+    const id = typeof record.id === 'string' ? record.id.trim() : '';
+    if (!id) return null;
+    const label = typeof record.label === 'string' && record.label.trim() ? record.label.trim() : id;
+    const model = { id, label };
+    if (typeof record.provider === 'string' && record.provider.trim()) {
+      model.provider = record.provider.trim();
+    }
+    return model;
+  };
+
+  const normalizeModels = (list) => {
+    if (!Array.isArray(list)) return [];
+    return list.map(normalizeModel).filter(Boolean);
+  };
+
+  // The persisted model cache: `{version: 1, hosts: {[hostId]: {[agent]:
+  // {at, models}}}}`. Anything malformed is dropped rather than trusted.
+  const loadModelsCache = () => {
+    const empty = { version: 1, hosts: {} };
+    const store = storage();
+    if (!store) return empty;
+    let raw;
+    try { raw = store.getItem(MODELS_CACHE_KEY); } catch { return empty; }
+    if (typeof raw !== 'string' || !raw) return empty;
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { return empty; }
+    if (!parsed || typeof parsed !== 'object' || !parsed.hosts || typeof parsed.hosts !== 'object') return empty;
+    const hosts = {};
+    for (const [hostId, byAgent] of Object.entries(parsed.hosts)) {
+      if (!hostId || !byAgent || typeof byAgent !== 'object') continue;
+      const clean = {};
+      for (const [agent, entry] of Object.entries(byAgent)) {
+        if (!agent || !entry || typeof entry !== 'object') continue;
+        if (!Number.isFinite(entry.at) || !Array.isArray(entry.models)) continue;
+        clean[agent] = { at: entry.at, models: normalizeModels(entry.models) };
+      }
+      if (Object.keys(clean).length) hosts[hostId] = clean;
+    }
+    return { version: 1, hosts };
+  };
+
   const loadCache = () => {
     const store = storage();
     if (!store) return {};
@@ -271,6 +332,32 @@
     _followBlocked: false,
     _cwdOff: null,
     _cwdHost: null,
+    // Model lists: cached per host + runtime, with a per-key ticket so a slow
+    // reply can never overwrite the selection or host that replaced it.
+    _modelCache: loadModelsCache(),
+    _modelStates: {},
+    _modelTickets: {},
+    _modelInflight: {},
+    _modelGeneration: 0,
+    _profileModelKey: null,
+    _dispatchModelKey: null,
+    _profileModelMenuOpen: false,
+    _dispatchModelMenuOpen: false,
+    // Inline model menu on an agent-table row / expanded runtime model list.
+    _modelMenuProfileId: null,
+    _modelMenuHostId: null,
+    _modelMenuFilter: '',
+    _modelMenuHandle: null,
+    _modelMenuPortal: null,
+    _modelMenuPositionPending: false,
+    _viewportListenersBound: false,
+    _runtimeModelsOpen: null,
+    _runtimeModelsOpenHost: null,
+    // Management subview and search boxes (local state, not persisted).
+    _view: 'agents',
+    _agentSearch: '',
+    _recentSearch: '',
+    _runtimeSearch: '',
 
     // ---------- hosts / cache ----------
     connections() {
@@ -346,6 +433,256 @@
       try { store.setItem(CACHE_KEY, JSON.stringify({ version: 1, hosts })); } catch { /* quota */ }
     },
 
+    // ---------- runtime models (list + 30-minute cache) ----------
+    descriptorFor(agent) {
+      return this._inventory.find((descriptor) => descriptor.id === agent
+        || descriptor.command === agent) || null;
+    },
+
+    // Mirrors the backend: only runtimes that list models get called. The
+    // descriptor's `models` flag wins when present; the whitelist covers
+    // descriptors produced before that flag existed.
+    supportsModels(agent) {
+      if (!agent || agent === 'custom') return false;
+      const descriptor = this.descriptorFor(agent);
+      if (descriptor) return descriptor.models === true;
+      return MODEL_AGENTS.includes(agent);
+    },
+
+    modelKey(hostId, agent) {
+      return String(hostId || '') + '|' + String(agent || '');
+    },
+
+    modelCacheFor(hostId, agent) {
+      const byAgent = this._modelCache && this._modelCache.hosts
+        ? this._modelCache.hosts[hostId]
+        : null;
+      const entry = byAgent ? byAgent[agent] : null;
+      if (!entry || !Number.isFinite(entry.at) || !Array.isArray(entry.models)) return null;
+      return entry;
+    },
+
+    modelCacheFresh(hostId, agent) {
+      const entry = this.modelCacheFor(hostId, agent);
+      return !!entry && Date.now() - entry.at < MODELS_CACHE_TTL_MS;
+    },
+
+    modelCacheMinutes(at) {
+      if (!Number.isFinite(at)) return 0;
+      return Math.max(0, Math.floor((Date.now() - at) / 60000));
+    },
+
+    rememberModels(hostId, agent, models, at = Date.now()) {
+      if (!this._modelCache || typeof this._modelCache !== 'object') {
+        this._modelCache = { version: 1, hosts: {} };
+      }
+      if (!this._modelCache.hosts || typeof this._modelCache.hosts !== 'object') {
+        this._modelCache.hosts = {};
+      }
+      if (!this._modelCache.hosts[hostId] || typeof this._modelCache.hosts[hostId] !== 'object') {
+        this._modelCache.hosts[hostId] = {};
+      }
+      this._modelCache.hosts[hostId][agent] = { at, models: normalizeModels(models) };
+      const store = storage();
+      if (!store) return;
+      try {
+        store.setItem(MODELS_CACHE_KEY, JSON.stringify({
+          version: 1,
+          hosts: this._modelCache.hosts,
+        }));
+      } catch { /* quota or storage disabled */ }
+    },
+
+    // Snapshot for UI consumers. Never triggers I/O: `fetchModels` does that.
+    modelSnapshot(hostId, agent) {
+      const host = hostId || this.currentHostId();
+      const base = {
+        hostId: host,
+        agent,
+        models: [],
+        at: null,
+        fromCache: false,
+        error: null,
+      };
+      if (!host || !this.supportsModels(agent)) {
+        return { ...base, status: 'unsupported' };
+      }
+      const key = this.modelKey(host, agent);
+      const state = this._modelStates[key];
+      if (state) {
+        if (state.status !== 'loading' && state.status !== 'error' && state.at != null
+          && Date.now() - state.at >= MODELS_CACHE_TTL_MS) {
+          // The 30-minute cache expired; keep the last list available (with a
+          // cache marker) until a new fetch replaces it.
+          return { ...state, fromCache: true };
+        }
+        return { ...state };
+      }
+      const cached = this.modelCacheFor(host, agent);
+      if (cached) {
+        return {
+          ...base,
+          status: cached.models.length ? 'ok' : 'empty',
+          models: cached.models.slice(),
+          at: cached.at,
+          fromCache: true,
+        };
+      }
+      return { ...base, status: 'idle' };
+    },
+
+    // In-flight dedupe is per host|agent. Each request carries a ticket: if the
+    // dialog closed, the host/runtime changed, or a forced refresh started a
+    // newer request, the late reply sees a different ticket and is discarded
+    // without touching state or cache.
+    fetchModels(hostId, agent, options = {}) {
+      const force = !!(options && options.force === true);
+      const host = hostId || this.currentHostId();
+      const key = this.modelKey(host, agent);
+      if (!host || !agent || !this.supportsModels(agent)) {
+        const unsupported = {
+          status: 'unsupported', hostId: host, agent, models: [], at: null, fromCache: false, error: null,
+        };
+        if (host && agent) this._modelStates[key] = unsupported;
+        this.renderModelConsumers();
+        return Promise.resolve({ ...unsupported });
+      }
+      if (!force && this._modelInflight[key]) return this._modelInflight[key];
+      if (!force && this.modelCacheFresh(host, agent)) {
+        const cached = this.modelCacheFor(host, agent);
+        const snapshot = {
+          status: cached.models.length ? 'ok' : 'empty',
+          hostId: host,
+          agent,
+          models: cached.models.slice(),
+          at: cached.at,
+          fromCache: true,
+          error: null,
+        };
+        this._modelStates[key] = snapshot;
+        this.renderModelConsumers();
+        return Promise.resolve({ ...snapshot, models: snapshot.models.slice() });
+      }
+      const cached = this.modelCacheFor(host, agent);
+      const ticket = ++this._modelGeneration;
+      this._modelTickets[key] = ticket;
+      this._modelStates[key] = {
+        status: 'loading',
+        hostId: host,
+        agent,
+        models: cached ? cached.models.slice() : [],
+        at: cached ? cached.at : null,
+        fromCache: !!cached,
+        error: null,
+      };
+      this.renderModelConsumers();
+      const task = (async () => {
+        try {
+          // Yield once before calling the bridge so a synchronous throw can
+          // never run the finally block before `task` is assigned below.
+          const result = await Promise.resolve().then(() => {
+            const api = runtimesApi();
+            if (!api || typeof api.models !== 'function') {
+              throw new Error(t('agents.err.unavailable'));
+            }
+            return api.models(String(host), String(agent));
+          });
+          if (this._modelTickets[key] !== ticket) {
+            return { status: 'stale', hostId: host, agent, models: [], at: null, fromCache: false, error: null };
+          }
+          const raw = Array.isArray(result) ? result
+            : result && Array.isArray(result.models) ? result.models : [];
+          const models = normalizeModels(raw);
+          if (models.length === 0) {
+            const empty = {
+              status: 'empty', hostId: host, agent, models: [], at: null, fromCache: false, error: null,
+            };
+            this._modelStates[key] = empty;
+            this.renderModelConsumers();
+            return { ...empty };
+          }
+          const at = Date.now();
+          this.rememberModels(host, agent, models, at);
+          const snapshot = {
+            status: 'ok',
+            hostId: host,
+            agent,
+            models,
+            at,
+            fromCache: false,
+            error: null,
+          };
+          this._modelStates[key] = snapshot;
+          this.renderModelConsumers();
+          return { ...snapshot, models: snapshot.models.slice() };
+        } catch (error) {
+          if (this._modelTickets[key] !== ticket) {
+            return { status: 'stale', hostId: host, agent, models: [], at: null, fromCache: false, error: null };
+          }
+          const fallback = this.modelCacheFor(host, agent);
+          const snapshot = {
+            status: 'error',
+            hostId: host,
+            agent,
+            models: fallback ? fallback.models.slice() : [],
+            at: fallback ? fallback.at : null,
+            fromCache: !!fallback,
+            error: errorText(error),
+          };
+          this._modelStates[key] = snapshot;
+          this.renderModelConsumers();
+          return { ...snapshot, models: snapshot.models.slice() };
+        } finally {
+          if (this._modelInflight[key] === task) delete this._modelInflight[key];
+        }
+      })();
+      this._modelInflight[key] = task;
+      return task;
+    },
+
+    invalidateModelKey(key) {
+      if (!key) return;
+      const state = this._modelStates[key];
+      if (state && state.status === 'loading') delete this._modelStates[key];
+      delete this._modelTickets[key];
+      delete this._modelInflight[key];
+    },
+
+    invalidateModelsForHost(hostId) {
+      if (!hostId) return;
+      const prefix = String(hostId) + '|';
+      const keys = new Set([
+        ...Object.keys(this._modelTickets),
+        ...Object.keys(this._modelInflight),
+        ...Object.keys(this._modelStates),
+      ]);
+      for (const key of keys) {
+        if (key.startsWith(prefix)) this.invalidateModelKey(key);
+      }
+    },
+
+    // Notify every surface that shows model state. Dialog menus and the rows
+    // that display a model chip follow the same snapshot, so a late reply is
+    // reflected everywhere or nowhere.
+    renderModelConsumers() {
+      if (this._profileOpen) this.renderProfileModelUI();
+      if (this._dispatchOpen) this.renderDispatchModelUI();
+      if (this._view === 'agents' || this._view === 'recent') {
+        // A late model reply updates the open dropdown in place so the filter
+        // input keeps focus and its selection instead of rebuilding the table.
+        if (!this.updateAgentModelMenu()) {
+          this.renderProfiles();
+          this.renderRecent();
+        }
+      }
+      if (this._view === 'runtimes') {
+        this._tableKey = '';
+        this.renderTable();
+        this.renderSummary();
+      }
+      this.renderNav();
+    },
+
     // ---------- rows ----------
     tasks() {
       const center = App.tasks;
@@ -407,6 +744,7 @@
           hostId,
           dispatchable: !this.isLocal(hostId) || this.localHostEnabled(),
           editable: true,
+          models: false,
           record,
         }));
     },
@@ -428,9 +766,12 @@
       const rows = [];
       for (const descriptor of this._inventory) {
         const entry = entries.find((item) => item.cmd === descriptor.command) || null;
+        // Only runtimes actually installed on this host are listed. A built-in
+        // descriptor whose command no probe found is hidden; its adapter still
+        // exists in the backend, but offering it here would suggest a CLI is
+        // present when it is not.
+        if (!entry) continue;
         if (descriptor.builtin) {
-          // A built-in adapter is always listed: `agent.run` can dispatch to it
-          // even when the executable is not installed on this host.
           rows.push({
             key: 'builtin:' + descriptor.id,
             source: 'builtin',
@@ -439,6 +780,7 @@
             command: descriptor.command,
             family: descriptor.family,
             capabilities: descriptor.capabilities,
+            models: descriptor.models === true,
             args: [],
             cwd: null,
             timeoutSec: null,
@@ -447,15 +789,14 @@
             dispatchable: !local || this.localHostEnabled(),
             editable: false,
             entry,
-            health: healthOf(!!entry),
+            health: healthOf(true),
           });
           continue;
         }
-        // Any other descriptor only appears once a probe found its command.
-        // A dispatchable descriptor (claude, cursor-agent, qoderclicn) uses its
+        // Any other descriptor appears once a probe found its command. A
+        // dispatchable descriptor (claude, cursor-agent, qoderclicn) uses its
         // adapter id as the agent kind; a detect-only one (gemini) stays
         // read-only.
-        if (!entry) continue;
         rows.push({
           key: 'detected:' + descriptor.id,
           source: 'detected',
@@ -464,6 +805,7 @@
           command: descriptor.command,
           family: descriptor.family,
           capabilities: descriptor.capabilities,
+          models: descriptor.models === true,
           args: [],
           cwd: null,
           timeoutSec: null,
@@ -482,6 +824,7 @@
           || null;
         row.entry = entry;
         row.capabilities = [];
+        row.models = false;
         // The probe only runs the fixed candidate table. A custom command
         // outside that table was never looked for, so "missing" would be a
         // claim the probe cannot support; show unknown instead.
@@ -525,6 +868,10 @@
       this.closeDispatch();
       this.closeAdd();
       this.closeProfile();
+      this.closeModelMenus();
+      this._runtimeModelsOpen = null;
+      this._runtimeModelsOpenHost = null;
+      this._tableKey = '';
     },
 
     onSessionChange(hostId) {
@@ -607,6 +954,8 @@
           this.profiles = [];
           this.profilesError = t('profiles.err.unavailable');
           this.renderProfiles();
+          this.renderRecent();
+          this.renderNav();
           return;
         }
         try {
@@ -638,6 +987,8 @@
         // Candidates and pruned selections follow the refreshed profile list.
         if (this._dispatchOpen) this.renderDelegates();
         this.renderProfiles();
+        this.renderRecent();
+        this.renderNav();
       })().finally(() => {
         // Only the request that still owns the slot clears it; an older one
         // finishing late must not detach a newer in-flight request.
@@ -754,10 +1105,18 @@
         this.render();
         return;
       }
+      const previousHost = this.currentHostId();
+      this.closeModelMenus();
+      this._runtimeModelsOpen = null;
+      this._runtimeModelsOpenHost = null;
+      this.invalidateModelsForHost(previousHost);
       this.hostId = hostId;
       this._selectedKey = null;
       this._status = null;
+      this._tableKey = '';
       this.render();
+      if (this._profileOpen) this.refreshProfileModels({ force: false });
+      if (this._dispatchOpen) this.refreshDispatchModels({ force: false });
       if (this.canProbe(hostId) && !this.cacheFresh(hostId)) {
         this.probe(hostId, { force: false }).catch(() => {});
       }
@@ -772,14 +1131,15 @@
       this.renderStatus();
       this.renderError();
       this.renderProfiles();
+      this.renderRecent();
       this.renderTable();
+      this.renderTasks();
       this.renderProps();
+      this.renderNav();
+      this.renderView();
     },
 
     renderChips() {
-      const wrap = $('#rt-hosts');
-      if (!wrap) return;
-      wrap.innerHTML = '';
       const selected = this.currentHostId();
       const chips = [];
       for (const connection of this.connections()) {
@@ -792,18 +1152,31 @@
       }
       // The local machine can be probed like any host, so its dot is on.
       chips.push({ id: LOCAL_ID, label: t('local.hostName'), on: true, local: true });
-      for (const chip of chips) {
-        const node = el('button', {
-          class: 'rt-host' + (chip.id === selected ? ' active' : ''),
-          type: 'button',
-          role: 'tab',
-          'aria-pressed': String(chip.id === selected),
-          'data-host': chip.id,
-          onclick: () => this.selectHost(chip.id),
-        },
-          el('span', { class: 'dot' + (chip.on ? '' : ' off') }),
-          el('span', {}, chip.label));
-        wrap.append(node);
+      const fill = (wrap) => {
+        if (!wrap) return;
+        wrap.innerHTML = '';
+        for (const chip of chips) {
+          const node = el('button', {
+            class: 'rt-host' + (chip.id === selected ? ' active' : ''),
+            type: 'button',
+            role: 'tab',
+            'aria-pressed': String(chip.id === selected),
+            'data-host': chip.id,
+            onclick: () => this.selectHost(chip.id),
+          },
+            el('span', { class: 'dot' + (chip.on ? '' : ' off') }),
+            el('span', {}, chip.label));
+          wrap.append(node);
+        }
+      };
+      fill($('#rt-hosts'));
+      fill($('#rt-model-hosts'));
+      const probe = $('#rt-model-probe');
+      if (probe) {
+        const cache = this.cacheFor(selected);
+        probe.textContent = cache
+          ? t('agents.probeMeta', { time: fmtTime(cache.at) })
+          : t('runtimes.neverProbed');
       }
     },
 
@@ -852,6 +1225,7 @@
     },
 
     renderSummary() {
+      const hostId = this.currentHostId();
       const rows = this.rows();
       const set = (id, value) => {
         const node = $(id);
@@ -859,7 +1233,20 @@
       };
       set('#rt-stat-total', rows.length);
       set('#rt-stat-dispatch', rows.filter((row) => row.dispatchable).length);
-      const hostId = this.currentHostId();
+      // Available models are counted from this host's cache, deduplicated by
+      // model id, so the summary reflects what the page actually knows.
+      const byAgent = this._modelCache && this._modelCache.hosts
+        ? this._modelCache.hosts[hostId]
+        : null;
+      const modelIds = new Set();
+      if (byAgent) {
+        for (const [agent, entry] of Object.entries(byAgent)) {
+          if (!entry || !Array.isArray(entry.models)) continue;
+          if (this.descriptorFor(agent) && !this.supportsModels(agent)) continue;
+          for (const model of entry.models) if (model && model.id) modelIds.add(model.id);
+        }
+      }
+      set('#rt-stat-models', modelIds.size);
       const running = this.hostTasks(hostId).filter((task) => task.status === 'running'
         || task.status === 'cancel_requested').length;
       set('#rt-stat-running', running);
@@ -869,6 +1256,7 @@
         // the local chip has its own explanation in the status line.
         notice.hidden = this.isLocal(hostId) || !this.cacheFor(hostId);
       }
+      this.renderNav();
     },
 
     renderStatus() {
@@ -906,8 +1294,155 @@
       slot.hidden = !message;
     },
 
-    // ---------- profiles strip ----------
+    // ---------- management subviews ----------
+    setNav(node, active) {
+      if (!node) return;
+      node.className = 'rt-navitem' + (active ? ' active' : '');
+      node.setAttribute('aria-current', active ? 'page' : 'false');
+    },
+
+    renderNav() {
+      const profiles = this.profiles;
+      const recent = this.recentProfiles();
+      const rows = this.rows();
+      const online = rows.filter((row) => row.health === 'online').length;
+      const allTasks = this.tasks();
+      const runningTasks = allTasks.filter((task) => task.status === 'running'
+        || task.status === 'cancel_requested').length;
+      const set = (id, value) => {
+        const node = $('#' + id);
+        if (node) node.textContent = String(value);
+      };
+      set('rt-nav-agents-count', profiles.length);
+      set('rt-nav-recent-count', recent.length);
+      set('rt-nav-runtimes-count', online + '/' + rows.length);
+      set('rt-nav-tasks-count', runningTasks > 0 ? runningTasks : allTasks.length);
+      this.setNav($('#rt-nav-agents'), this._view === 'agents');
+      this.setNav($('#rt-nav-recent'), this._view === 'recent');
+      this.setNav($('#rt-nav-runtimes'), this._view === 'runtimes');
+      this.setNav($('#rt-nav-tasks'), this._view === 'tasks');
+    },
+
+    renderView() {
+      const views = {
+        agents: '#rt-panel-agents',
+        recent: '#rt-panel-recent',
+        runtimes: '#rt-panel-runtimes',
+        tasks: '#rt-panel-tasks',
+      };
+      for (const [name, id] of Object.entries(views)) {
+        const panel = $(id);
+        if (panel) panel.hidden = this._view !== name;
+      }
+    },
+
+    showView(view) {
+      if (!['agents', 'recent', 'runtimes', 'tasks'].includes(view)) return false;
+      if (this._view !== view) {
+        this.closeModelMenus();
+        this._runtimeModelsOpen = null;
+        this._runtimeModelsOpenHost = null;
+        this._view = view;
+        this._tableKey = '';
+      }
+      this.render();
+      this.refreshView(view);
+      return true;
+    },
+
+    refreshView(view) {
+      const hostId = this.currentHostId();
+      if (view === 'agents' || view === 'recent') {
+        this.loadProfiles().catch(() => {});
+        if (this.canProbe(hostId) && !this.cacheFresh(hostId)) {
+          this.probe(hostId, { force: false }).catch(() => {});
+        }
+        return;
+      }
+      if (view === 'runtimes') {
+        if (this.canProbe(hostId) && !this.cacheFresh(hostId)) {
+          this.probe(hostId, { force: false }).catch(() => {});
+        }
+      }
+    },
+
+    // ---------- tasks statistics ----------
+    taskStamp(task) {
+      if (!task || typeof task !== 'object') return 0;
+      const values = [task.finishedAt, task.startedAt, task.createdAt]
+        .filter((value) => Number.isFinite(value) && value > 0);
+      return values.length ? Math.max(...values) : 0;
+    },
+
+    taskStatusText(status) {
+      const key = 'agents.status.' + String(status || 'unknown');
+      const text = t(key);
+      return text === key ? String(status || '—') : text;
+    },
+
+    renderTasks() {
+      const all = this.tasks();
+      const running = all.filter((task) => task.status === 'running' || task.status === 'cancel_requested');
+      const succeeded = all.filter((task) => task.status === 'succeeded');
+      const failed = all.filter((task) => ['failed', 'timeout', 'error', 'interrupted'].includes(task.status));
+      const set = (id, value) => {
+        const node = $('#' + id);
+        if (node) node.textContent = String(value);
+      };
+      set('rt-tasks-total', all.length);
+      set('rt-tasks-running', running.length);
+      set('rt-tasks-succeeded', succeeded.length);
+      set('rt-tasks-failed', failed.length);
+      const list = $('#rt-tasks-list');
+      if (!list) return;
+      list.innerHTML = '';
+      const sorted = all.slice().sort((a, b) => this.taskStamp(b) - this.taskStamp(a));
+      for (const task of sorted.slice(0, 20)) list.append(this.renderTaskRow(task));
+      const empty = $('#rt-tasks-empty');
+      if (empty) empty.hidden = all.length > 0;
+    },
+
+    renderTaskRow(task) {
+      const stamp = this.taskStamp(task);
+      const name = task.profileName || task.agent || task.command || task.id || '—';
+      const host = task.hostId
+        ? (this.isLocal(task.hostId)
+          ? t('local.hostName')
+          : (task.host || this.hostName(task.hostId)))
+        : (task.host || '—');
+      const status = task.status || 'unknown';
+      return el('div', { class: 'task-stat-row' },
+        el('div', { class: 'task-stat-cell task-stat-name', title: String(name) }, String(name)),
+        el('div', { class: 'task-stat-cell task-stat-host', title: String(host) }, String(host)),
+        el('div', { class: 'task-stat-cell task-stat-status' },
+          el('span', { class: 'task-status ' + status }, this.taskStatusText(status))),
+        el('div', { class: 'task-stat-cell task-stat-time' }, stamp ? fmtTime(stamp) : '—'));
+    },
+
+    // ---------- profiles / agent table ----------
+    filterProfiles(list, query) {
+      const q = String(query || '').trim().toLowerCase();
+      const source = Array.isArray(list) ? list : [];
+      if (!q) return source.slice();
+      return source.filter((profile) => {
+        if (!profile) return false;
+        const haystack = [
+          profile.name,
+          profile.description,
+          profile.agent,
+          agentLabel(profile.agent),
+          profile.model,
+        ].filter(Boolean).join(' ').toLowerCase();
+        return haystack.includes(q);
+      });
+    },
+
     renderProfiles() {
+      if (this._modelMenuProfileId
+        && !this.profiles.some((profile) => profile.id === this._modelMenuProfileId)) {
+        this.closeModelMenus();
+      }
+      this.discardAgentModelPortal('agents');
       const count = $('#rt-profiles-count');
       if (count) count.textContent = t('profiles.count', { count: this.profiles.length });
       const error = $('#rt-profiles-error');
@@ -915,64 +1450,552 @@
         error.textContent = this.profilesError || '';
         error.hidden = !this.profilesError;
       }
+      const displayed = this.filterProfiles(this.profiles, this._agentSearch);
       const empty = $('#rt-profiles-empty');
-      if (empty) empty.hidden = this.profiles.length > 0;
+      if (empty) {
+        empty.hidden = displayed.length > 0;
+        const text = $('#rt-profiles-empty-text');
+        if (text) text.textContent = this.profiles.length > 0 ? t('agents.emptyFiltered') : t('profiles.empty');
+      }
       const list = $('#rt-profiles-list');
       if (!list) return;
       list.innerHTML = '';
-      for (const profile of this.profiles) list.append(this.renderProfileCard(profile));
+      const interactive = this._view === 'agents' ? 'agents' : null;
+      for (const profile of displayed) list.append(this.renderAgentRow(profile, interactive));
+      if (interactive) this.mountAgentModelMenu();
     },
 
-    renderProfileCard(profile) {
-      const meta = [];
-      if (profile.model) {
-        meta.push(el('span', { class: 'profile-meta-item', title: profile.model },
-          t('profiles.metaModel', { model: summarize(profile.model, 40) })));
+    // Recent view reuses the agent table: only profiles with a task record,
+    // newest activity first.
+    renderRecent() {
+      this.discardAgentModelPortal('recent');
+      const recent = this.recentProfiles();
+      const count = $('#rt-recent-count');
+      if (count) count.textContent = t('profiles.count', { count: recent.length });
+      const displayed = this.filterProfiles(recent.map((item) => item.profile), this._recentSearch);
+      const empty = $('#rt-recent-empty');
+      if (empty) {
+        empty.hidden = displayed.length > 0;
+        const text = $('#rt-recent-empty-text');
+        if (text) text.textContent = recent.length > 0 ? t('agents.emptyFiltered') : t('agents.recent.empty');
       }
-      if (profile.cwd) {
-        meta.push(el('span', { class: 'profile-meta-item', title: profile.cwd },
-          t('profiles.metaCwd', { cwd: summarize(profile.cwd, 40) })));
-      }
-      if (Number.isInteger(profile.timeoutSec)) {
-        meta.push(el('span', { class: 'profile-meta-item' },
-          t('profiles.metaTimeout', { sec: profile.timeoutSec })));
-      }
-      meta.push(el('span', { class: 'profile-meta-item' },
-        t('profiles.metaInstructions', { bytes: utf8Length(profile.instructions) })));
+      const list = $('#rt-recent-list');
+      if (!list) return;
+      list.innerHTML = '';
+      const interactive = this._view === 'recent' ? 'recent' : null;
+      for (const profile of displayed) list.append(this.renderAgentRow(profile, interactive));
+      if (interactive) this.mountAgentModelMenu();
+    },
 
-      const action = (event) => {
-        if (event && event.stopPropagation) event.stopPropagation();
+    // Model state lives on the row that opened the menu, but the host it was
+    // fetched for is captured too: switching hosts invalidates the menu.
+    renderAgentModelCell(profile, host, list) {
+      const supports = this.supportsModels(profile.agent);
+      const open = !!list && this._modelMenuProfileId === profile.id && this._modelMenuHostId === host;
+      const stop = (event) => { if (event && event.stopPropagation) event.stopPropagation(); };
+      const chip = el('button', {
+        class: 'agent-model-chip' + (open ? ' open' : ''),
+        type: 'button',
+        title: t('runtimes.models.toggle'),
+        'aria-haspopup': 'listbox',
+        'aria-expanded': String(open),
+        onclick: (event) => {
+          stop(event);
+          this.toggleAgentModelMenu(profile.id);
+        },
+      },
+        el('span', { class: 'agent-model-name' }, profile.model || t('runtimes.models.none')),
+        el('span', { class: 'model-tag ' + (supports ? 'live' : 'manual') },
+          supports ? t('runtimes.models.liveTag') : t('runtimes.models.manualTag')));
+      if (!open) return chip;
+      return [chip, this.renderAgentModelMenu(profile, host, chip, list)];
+    },
+
+    modelOptionsList(container, snapshot, currentValue, onPick, query) {
+      if (!container) return [];
+      container.innerHTML = '';
+      const models = snapshot && Array.isArray(snapshot.models) ? snapshot.models : [];
+      const q = String(query || '').trim().toLowerCase();
+      const visible = q
+        ? models.filter((model) => [model.id, model.label, model.provider || '']
+          .join(' ').toLowerCase().includes(q))
+        : models;
+      for (const model of visible) {
+        const selected = model.id === currentValue || model.label === currentValue;
+        container.append(el('button', {
+          class: 'model-option' + (selected ? ' selected' : ''),
+          type: 'button',
+          role: 'option',
+          'aria-selected': String(selected),
+          'data-id': model.id,
+          title: model.provider ? model.id + ' · ' + model.provider : model.id,
+          onclick: (event) => {
+            if (event && event.stopPropagation) event.stopPropagation();
+            if (typeof onPick === 'function') onPick(model);
+          },
+        },
+          el('span', { class: 'model-option-label' }, model.label),
+          model.label !== model.id ? el('span', { class: 'model-option-id' }, model.id) : null,
+          model.provider ? el('span', { class: 'model-option-provider' }, model.provider) : null));
+      }
+      if (models.length > 0 && visible.length === 0) {
+        container.append(el('div', { class: 'model-empty' }, t('runtimes.models.noMatch')));
+      }
+      return visible;
+    },
+
+    modelStatusText(snapshot, agent) {
+      if (!snapshot) return '';
+      const source = this.modelSourceName(agent);
+      if (snapshot.status === 'loading') return t('runtimes.models.loading');
+      if (snapshot.status === 'unsupported') return t('runtimes.models.unsupported');
+      if (snapshot.status === 'error') {
+        const reason = this.modelErrorReason(snapshot);
+        if (snapshot.models && snapshot.models.length && snapshot.fromCache && snapshot.at != null) {
+          const params = {
+            source,
+            minutes: this.modelCacheMinutes(snapshot.at),
+          };
+          return reason
+            ? t('runtimes.models.errorCacheReason', { ...params, message: reason })
+            : t('runtimes.models.errorCache', params);
+        }
+        return reason
+          ? t('runtimes.models.errorReason', { message: reason })
+          : t('runtimes.models.error');
+      }
+      if (snapshot.status === 'empty') return t('runtimes.models.empty');
+      if (snapshot.status === 'ok') {
+        if (snapshot.fromCache && snapshot.at != null) {
+          return t('runtimes.models.fromCache', {
+            source,
+            minutes: this.modelCacheMinutes(snapshot.at),
+          });
+        }
+        return t('runtimes.models.fromLive', { source });
+      }
+      return '';
+    },
+
+    // The failure text is shown verbatim (as plain text) next to the fallback
+    // hint, clamped so a long backend/policy message cannot flood the menu.
+    modelErrorReason(snapshot) {
+      const raw = snapshot && snapshot.error != null ? String(snapshot.error) : '';
+      if (!raw.trim()) return '';
+      return summarize(raw, 180);
+    },
+
+    modelSourceName(agent) {
+      const descriptor = this.descriptorFor(agent);
+      return descriptor && descriptor.name ? descriptor.name : agentLabel(agent);
+    },
+
+    modelStatusClass(status) {
+      if (status === 'error') return ' warn';
+      if (status === 'loading') return ' busy';
+      return '';
+    },
+
+    renderAgentModelMenu(profile, host, chip, list) {
+      const snapshot = this.modelSnapshot(host, profile.agent);
+      const supports = this.supportsModels(profile.agent);
+      const stop = (event) => { if (event && event.stopPropagation) event.stopPropagation(); };
+      const options = el('div', { class: 'model-options', role: 'listbox' });
+      const currentProfile = () => this.profiles.find((item) => item.id === profile.id) || profile;
+      // Resolve the snapshot on every draw: the menu opens while the model
+      // request is still loading, and the filter input must see the list that
+      // arrived afterwards instead of the initial empty snapshot.
+      const draw = (query) => {
+        const live = currentProfile();
+        return this.modelOptionsList(options, this.modelSnapshot(host, live.agent), live.model,
+          (model) => { this.saveProfileModel(live, model.id).catch(() => {}); }, query);
       };
-      return el('div', { class: 'profile-card', 'data-id': profile.id, role: 'listitem' },
-        el('div', { class: 'profile-card-head' },
-          el('span', { class: 'profile-name', title: profile.name }, profile.name),
-          el('span', { class: 'profile-rev' }, t('profiles.revision', { revision: profile.revision })),
-          el('span', { class: 'profile-agent' }, agentLabel(profile.agent))),
-        profile.description
-          ? el('div', { class: 'profile-desc', title: profile.description }, summarize(profile.description, 96))
-          : null,
-        el('div', { class: 'profile-meta' }, ...meta),
-        el('div', { class: 'profile-actions' },
-          el('button', {
-            class: 'link-btn',
-            type: 'button',
-            onclick: (event) => { action(event); this.useProfile(profile); },
-          }, t('profiles.action.use')),
-          el('span', { class: 'spacer' }),
-          el('button', {
-            class: 'icon-btn tiny',
-            type: 'button',
-            title: t('profiles.action.edit'),
-            'aria-label': t('profiles.action.edit'),
-            onclick: (event) => { action(event); this.openProfile(profile); },
-          }, icon('edit')),
-          el('button', {
-            class: 'icon-btn tiny danger',
-            type: 'button',
-            title: t('profiles.action.delete'),
-            'aria-label': t('profiles.action.delete'),
-            onclick: (event) => { action(event); this.removeProfile(profile).catch(() => {}); },
-          }, icon('trash'))));
+      draw(this._modelMenuFilter);
+      const filter = el('input', {
+        class: 'model-filter',
+        type: 'search',
+        placeholder: t('runtimes.models.searchPlaceholder'),
+        'aria-label': t('runtimes.models.filter'),
+        oninput: (event) => {
+          const value = event && event.target ? event.target.value : filter.value;
+          this._modelMenuFilter = value == null ? '' : String(value);
+          draw(this._modelMenuFilter);
+        },
+      });
+      filter.value = this._modelMenuFilter || '';
+      const foot = el('div', { class: 'model-menu-foot' });
+      if (supports) {
+        foot.append(el('button', {
+          class: 'ghost tiny',
+          type: 'button',
+          onclick: (event) => {
+            stop(event);
+            this.refreshAgentModels(profile.id);
+          },
+        }, icon('refresh'), el('span', {}, t('runtimes.models.refresh'))));
+      }
+      foot.append(el('button', {
+        class: 'link-btn tiny',
+        type: 'button',
+        onclick: (event) => {
+          stop(event);
+          this.closeModelMenus();
+          this.renderAgentLists();
+          this.openProfile(profile, { focusModel: true });
+        },
+      }, t('runtimes.models.manual')));
+      const status = el('div', { class: 'model-status' + this.modelStatusClass(snapshot.status) },
+        this.modelStatusText(snapshot, profile.agent));
+      const menu = el('div', {
+        class: 'model-menu agent-model-menu',
+        role: 'dialog',
+        onclick: (event) => stop(event),
+        onkeydown: (event) => {
+          if (event && event.key === 'Escape') {
+            stop(event);
+            this.closeModelMenus();
+            this.renderAgentLists();
+          }
+        },
+      },
+        filter,
+        options,
+        status,
+        foot);
+      this._modelMenuHandle = {
+        menu, options, status, draw, chip, list, profileId: profile.id, host, agent: profile.agent,
+        _modelMenuPosition: null,
+      };
+      return menu;
+    },
+
+    renderAgentLists() {
+      this.renderProfiles();
+      this.renderRecent();
+      this.renderNav();
+    },
+
+    // The inline dropdown is moved out of the scrollable table into a fixed
+    // portal on document.body so the row list can never clip it. The test DOM
+    // has no body container, so the menu simply stays inside the row there.
+    discardAgentModelPortal(list) {
+      const handle = this._modelMenuHandle;
+      if (!handle || (list && handle.list !== list)) return;
+      handle._modelMenuPosition = null;
+      const portal = this._modelMenuPortal;
+      this._modelMenuPortal = null;
+      this._modelMenuHandle = null;
+      if (portal && typeof portal.remove === 'function') portal.remove();
+    },
+
+    mountAgentModelMenu() {
+      const handle = this._modelMenuHandle;
+      if (!handle || !handle.menu || this._modelMenuPortal) return;
+      const body = typeof document !== 'undefined' ? document.body : null;
+      if (!body || typeof body.appendChild !== 'function') return;
+      const menu = handle.menu;
+      if (menu.classList) menu.classList.add('model-menu-portal');
+      this._modelMenuPortal = menu;
+      body.appendChild(menu);
+      this.positionAgentModelMenu();
+    },
+
+    // Scroll and resize can fire in bursts; coalesce them to one layout read
+    // per frame when the host supports rAF. Without rAF (the renderer test
+    // sandbox), position synchronously so behaviour stays deterministic.
+    scheduleAgentModelMenuPosition() {
+      if (!this._modelMenuPortal) return;
+      if (this._modelMenuPositionPending) return;
+      const host = typeof window !== 'undefined' && window
+        && typeof window.requestAnimationFrame === 'function' ? window : null;
+      if (!host) {
+        this.positionAgentModelMenu();
+        return;
+      }
+      this._modelMenuPositionPending = true;
+      host.requestAnimationFrame(() => {
+        this._modelMenuPositionPending = false;
+        this.positionAgentModelMenu();
+      });
+    },
+
+    positionAgentModelMenu() {
+      const handle = this._modelMenuHandle;
+      const menu = this._modelMenuPortal;
+      if (!menu || !handle || !handle.chip || !menu.style) return;
+      if (typeof handle.chip.getBoundingClientRect !== 'function') return;
+      const rect = handle.chip.getBoundingClientRect();
+      if (!rect) return;
+      const view = document.documentElement || {};
+      // The scrollbar makes innerWidth/innerHeight larger than the client area
+      // the fixed portal can actually occupy; clamp against the smaller one.
+      const dim = (inner, client) => {
+        if (inner > 0 && client > 0) return Math.min(inner, client);
+        return inner > 0 ? inner : (client > 0 ? client : 0);
+      };
+      const win = typeof window !== 'undefined' && window ? window : {};
+      const vw = dim(win.innerWidth || 0, view.clientWidth || 0);
+      const vh = dim(win.innerHeight || 0, view.clientHeight || 0);
+      if (!vw || !vh) return;
+      const margin = 8;
+      const gap = 4;
+      const width = menu.offsetWidth || 270;
+      const height = menu.offsetHeight || 300;
+      const maxLeft = Math.max(margin, vw - width - margin);
+      const maxTop = Math.max(margin, vh - height - margin);
+      let left = Math.min(Math.max(rect.left, margin), maxLeft);
+      let top = rect.bottom + gap;
+      if (top + height > vh - margin) {
+        const above = rect.top - height - gap;
+        top = above >= margin ? above : maxTop;
+      }
+      // A chip scrolled out of the table keeps the menu readable inside the
+      // viewport instead of parking it off-screen with the row.
+      top = Math.min(Math.max(top, margin), maxTop);
+      const nextLeft = Math.round(left) + 'px';
+      const nextTop = Math.round(top) + 'px';
+      const style = menu.style;
+      const prev = handle._modelMenuPosition;
+      const unchanged = !!prev && prev.menu === menu
+        && prev.left === nextLeft && prev.top === nextTop
+        && style.left === nextLeft && style.top === nextTop;
+      if (unchanged) return;
+      if (style.left !== nextLeft) style.left = nextLeft;
+      if (style.top !== nextTop) style.top = nextTop;
+      handle._modelMenuPosition = { menu, left: nextLeft, top: nextTop };
+    },
+
+    updateAgentModelMenu() {
+      const handle = this._modelMenuHandle;
+      if (!handle || this._modelMenuProfileId !== handle.profileId
+        || this._modelMenuHostId !== handle.host) return false;
+      const profile = this.profiles.find((item) => item.id === handle.profileId);
+      if (!profile) {
+        // The profile disappeared while its menu was open: drop the portal so
+        // it cannot linger as an orphan attached to the body.
+        this.closeModelMenus();
+        return false;
+      }
+      const snapshot = this.modelSnapshot(handle.host, profile.agent);
+      handle.draw(this._modelMenuFilter);
+      if (handle.status) {
+        handle.status.textContent = this.modelStatusText(snapshot, profile.agent);
+        handle.status.className = 'model-status' + this.modelStatusClass(snapshot.status);
+      }
+      this.positionAgentModelMenu();
+      return true;
+    },
+
+    eventInsideAny(target, nodes) {
+      if (!target || typeof target !== 'object') return false;
+      for (const node of nodes || []) {
+        if (!node) continue;
+        if (node === target) return true;
+        if (typeof node.contains === 'function') {
+          try {
+            if (node.contains(target)) return true;
+          } catch { /* target outside this document */ }
+          continue;
+        }
+        let current = target;
+        while (current) {
+          if (current === node) return true;
+          current = current.parent || current.parentNode || null;
+        }
+      }
+      return false;
+    },
+
+    modelHint(agent, hostId) {
+      if (agent === 'custom') return t('agents.customNoModel');
+      if (!this.supportsModels(agent)) return t('runtimes.models.unsupported');
+      return t('runtimes.models.hostHint', { host: this.hostName(hostId || this.currentHostId()) });
+    },
+
+    closeModelMenus() {
+      // Closing or switching the dropdown keeps the host-level model state and
+      // in-flight request alive: reopening reuses the same dedupe/cache instead
+      // of dropping the reply and asking the bridge again.
+      this._modelMenuProfileId = null;
+      this._modelMenuHostId = null;
+      this._modelMenuFilter = '';
+      this.discardAgentModelPortal(null);
+    },
+
+    toggleAgentModelMenu(profileId) {
+      const profile = this.profiles.find((item) => item.id === profileId) || null;
+      if (!profile) return;
+      const host = this.currentHostId();
+      if (this._modelMenuProfileId === profileId && this._modelMenuHostId === host) {
+        this.closeModelMenus();
+        this.renderAgentLists();
+        return;
+      }
+      this.closeModelMenus();
+      this._modelMenuProfileId = profileId;
+      this._modelMenuHostId = host;
+      this._modelMenuFilter = '';
+      this.renderAgentLists();
+      this.fetchModels(host, profile.agent, { force: false }).catch(() => {});
+    },
+
+    refreshAgentModels(profileId) {
+      const profile = this.profiles.find((item) => item.id === profileId);
+      if (!profile) return Promise.resolve(null);
+      const host = this._modelMenuHostId || this.currentHostId();
+      return this.fetchModels(host, profile.agent, { force: true });
+    },
+
+    agentStatus(profile) {
+      if (!profile) return 'saved';
+      if (profile.agent === 'custom') return 'saved';
+      const row = this.runtimeForAgent(profile.agent);
+      if (!row) return 'saved';
+      if (row.local && !this.localHostEnabled()) return 'localOff';
+      if (row.health !== 'online') return 'saved';
+      if (profile.agent === 'cursor-agent') return 'needLogin';
+      if (profile.agent === 'gemini') return 'detectOnly';
+      return 'online';
+    },
+
+    agentStatusTone(status) {
+      if (status === 'online') return 'ok';
+      if (status === 'needLogin' || status === 'detectOnly') return 'warn';
+      if (status === 'localOff') return 'off';
+      return 'muted';
+    },
+
+    runtimeForAgent(agent) {
+      return this.rows().find((row) => (row.source === 'builtin' || row.source === 'detected')
+        && row.kind === agent) || null;
+    },
+
+    renderAgentRow(profile, list) {
+      const host = this.currentHostId();
+      const status = this.agentStatus(profile);
+      const runtime = this.runtimeForAgent(profile.agent);
+      const latest = this.profileLatest(profile);
+      const stop = (event) => { if (event && event.stopPropagation) event.stopPropagation(); };
+      const state = el('span', {
+        class: 'agent-state ' + this.agentStatusTone(status),
+        title: t('agents.status.' + status),
+      }, el('span', { class: 'dot' }), t('agents.status.' + status));
+      return el('div', {
+        class: 'agent-row profile-card' + (this._modelMenuProfileId === profile.id ? ' menu-open' : ''),
+        'data-id': profile.id,
+        role: 'row',
+        onclick: () => this.openProfile(profile),
+      },
+        el('div', { class: 'agent-cell agent-main', role: 'cell' },
+          el('div', { class: 'agent-name-line' },
+            el('span', { class: 'profile-name', title: profile.name }, profile.name),
+            el('span', { class: 'profile-rev' }, t('profiles.revision', { revision: profile.revision })),
+            el('span', { class: 'profile-agent' }, agentLabel(profile.agent))),
+          el('div', { class: 'profile-desc', title: profile.description || profile.id },
+            profile.description ? summarize(profile.description, 96) : profile.id)),
+        el('div', { class: 'agent-cell', role: 'cell' }, state),
+        el('div', { class: 'agent-cell agent-runtime', role: 'cell' },
+          el('span', { class: 'agent-runtime-name', title: runtime ? runtime.name : agentLabel(profile.agent) },
+            runtime ? runtime.name : agentLabel(profile.agent)),
+          el('span', { class: 'agent-runtime-host' }, this.hostName(host))),
+        el('div', { class: 'agent-cell agent-model-cell', role: 'cell' }, this.renderAgentModelCell(profile, host, list)),
+        el('div', { class: 'agent-cell agent-recent', role: 'cell', title: latest ? this.relative(latest) : '' },
+          latest ? this.relative(latest) : '—'),
+        el('div', { class: 'agent-cell agent-actions', role: 'cell' },
+          el('div', { class: 'profile-actions' },
+            el('button', {
+              class: 'link-btn',
+              type: 'button',
+              onclick: (event) => { stop(event); this.useProfile(profile); },
+            }, t('profiles.action.use')),
+            el('button', {
+              class: 'icon-btn tiny',
+              type: 'button',
+              title: t('profiles.action.edit'),
+              'aria-label': t('profiles.action.edit'),
+              onclick: (event) => { stop(event); this.openProfile(profile); },
+            }, icon('edit')),
+            el('button', {
+              class: 'icon-btn tiny danger',
+              type: 'button',
+              title: t('profiles.action.delete'),
+              'aria-label': t('profiles.action.delete'),
+              onclick: (event) => { stop(event); this.removeProfile(profile).catch(() => {}); },
+            }, icon('trash')))));
+    },
+
+    // Profile task activity, by `profileId` or `profileName`.
+    profileLatest(profile) {
+      if (!profile) return 0;
+      let latest = 0;
+      for (const task of this.tasks()) {
+        if (!task || typeof task !== 'object') continue;
+        if (task.profileId !== profile.id && task.profileName !== profile.name) continue;
+        latest = Math.max(latest, this.taskStamp(task));
+      }
+      return latest;
+    },
+
+    recentProfiles() {
+      return this.profiles
+        .map((profile) => ({ profile, stamp: this.profileLatest(profile) }))
+        .filter((item) => item.stamp > 0)
+        .sort((a, b) => b.stamp - a.stamp || String(a.profile.name).localeCompare(String(b.profile.name)));
+    },
+
+    profilePayload(profile, overrides = {}) {
+      if (!profile) return { error: t('profiles.err.unavailable') };
+      const agent = AGENTS.includes(overrides.agent) ? overrides.agent : profile.agent;
+      const custom = agent === 'custom';
+      const rawModel = overrides.model != null ? String(overrides.model).trim() : String(profile.model || '').trim();
+      const model = custom ? '' : rawModel;
+      if (model && (model.startsWith('-') || utf8Length(model) > PROFILE_MODEL_MAX_BYTES)) {
+        return { error: t('profiles.err.model') };
+      }
+      const payload = {
+        name: profile.name,
+        description: profile.description || null,
+        agent,
+        model: custom ? null : (model || null),
+        sandbox: SANDBOXES.includes(profile.sandbox) ? profile.sandbox : 'workspace-write',
+        shell: custom && SHELLS.includes(profile.shell) ? profile.shell : 'posix',
+        cwd: profile.cwd || null,
+        timeoutSec: Number.isInteger(profile.timeoutSec) ? profile.timeoutSec : null,
+        customCommand: custom ? profile.customCommand : null,
+        instructions: profile.instructions || '',
+      };
+      if (profile.id) payload.id = profile.id;
+      return { profile: payload };
+    },
+
+    // Selecting a model from a row's dropdown saves the profile through the
+    // same store call as the editor. On failure the list is re-rendered from
+    // the unchanged store, so the chip falls back to the previous model.
+    async saveProfileModel(profile, modelId) {
+      if (!profile || !profile.id) return false;
+      if (profile.agent === 'custom') return false;
+      const checked = this.profilePayload(profile, { model: modelId });
+      if (checked.error) {
+        App.toast(checked.error, { type: 'error' });
+        return false;
+      }
+      const api = profilesApi();
+      if (!api || typeof api.save !== 'function') {
+        App.toast(t('profiles.saveError', { message: t('profiles.err.unavailable') }), { type: 'error' });
+        return false;
+      }
+      try {
+        await api.save(checked.profile);
+        this.closeModelMenus();
+        await this.reloadProfiles();
+        this.render();
+        App.toast(t('profiles.saved', { name: checked.profile.name }), { type: 'success' });
+        return true;
+      } catch (error) {
+        App.toast(t('profiles.saveError', { message: errorText(error) }), { type: 'error' });
+        this.renderAgentLists();
+        return false;
+      }
     },
 
     // A profile is dispatched to a saved remote host: the page's current host
@@ -1009,7 +2032,7 @@
     },
 
     // ---------- profile editor ----------
-    openProfile(record) {
+    openProfile(record, options = {}) {
       const profile = record && record.id ? normalizeProfile(record) : null;
       this._editingProfile = profile ? profile.id : null;
       const set = (id, value) => {
@@ -1029,14 +2052,33 @@
       const title = $('#profile-title');
       if (title) title.textContent = t(profile ? 'profiles.edit.title' : 'profiles.add.title');
       this.profileError('');
+      // Opening the editor is a new model-list context: drop any older
+      // in-flight request and start from the current host + runtime.
+      if (this._profileModelKey) this.invalidateModelKey(this._profileModelKey);
+      this._profileModelKey = null;
+      this._profileModelMenuOpen = false;
+      const profileFilter = $('#profile-model-filter');
+      if (profileFilter) profileFilter.value = '';
       this.renderProfileAgentFields();
       this.updateProfileInstructionsCount();
       this._profileOpen = true;
       this.syncScrim();
       const dialog = $('#profile-dialog');
       if (dialog) dialog.hidden = false;
-      const name = $('#profile-name');
-      if (name && typeof name.focus === 'function') name.focus();
+      this.refreshProfileModels({ force: false });
+      // Manual model entry from a row dropdown lands on the model field with
+      // its current value selected; opening the editor from a row still starts
+      // at the name field.
+      if (options && options.focusModel) {
+        const modelInput = $('#profile-model');
+        if (modelInput && typeof modelInput.focus === 'function') {
+          modelInput.focus();
+          if (typeof modelInput.select === 'function') modelInput.select();
+        }
+      } else {
+        const name = $('#profile-name');
+        if (name && typeof name.focus === 'function') name.focus();
+      }
       return true;
     },
 
@@ -1044,6 +2086,11 @@
       if (!this._profileOpen) return;
       this._profileOpen = false;
       this._editingProfile = null;
+      if (this._profileModelKey) this.invalidateModelKey(this._profileModelKey);
+      this._profileModelKey = null;
+      this._profileModelMenuOpen = false;
+      const menu = $('#profile-model-menu');
+      if (menu) menu.hidden = true;
       const dialog = $('#profile-dialog');
       if (dialog) dialog.hidden = true;
       this.syncScrim();
@@ -1051,11 +2098,87 @@
 
     renderProfileAgentFields() {
       const select = $('#profile-agent');
-      const custom = !!select && select.value === 'custom';
+      const agent = select ? select.value : 'codex';
+      const custom = agent === 'custom';
       const shellField = $('#profile-shell-field');
       if (shellField) shellField.hidden = !custom;
       const customField = $('#profile-custom-field');
       if (customField) customField.hidden = !custom;
+      const modelInput = $('#profile-model');
+      const toggle = $('#profile-model-toggle');
+      const combo = $('#profile-model-combo');
+      const menu = $('#profile-model-menu');
+      if (modelInput) {
+        modelInput.disabled = custom;
+        if (custom) modelInput.value = '';
+      }
+      if (toggle) toggle.disabled = custom;
+      if (combo) combo.className = 'model-combo' + (custom ? ' is-disabled' : '');
+      if (custom) {
+        this._profileModelMenuOpen = false;
+        if (menu) menu.hidden = true;
+      }
+      this.renderProfileModelUI();
+    },
+
+    refreshProfileModels(options = {}) {
+      const force = !!(options && options.force === true);
+      const input = $('#profile-model');
+      if (!input) return Promise.resolve(null);
+      const agentSelect = $('#profile-agent');
+      const agent = agentSelect ? agentSelect.value : 'codex';
+      const host = this.currentHostId();
+      const key = this.modelKey(host, agent);
+      if (agent === 'custom') {
+        if (this._profileModelKey && this._profileModelKey !== key) this.invalidateModelKey(this._profileModelKey);
+        this._profileModelKey = null;
+        this.renderProfileModelUI();
+        return Promise.resolve(this.modelSnapshot(host, agent));
+      }
+      if (this._profileModelKey && this._profileModelKey !== key) {
+        this.invalidateModelKey(this._profileModelKey);
+      }
+      this._profileModelKey = key;
+      this.renderProfileModelUI();
+      return this.fetchModels(host, agent, { force });
+    },
+
+    renderProfileModelUI() {
+      const agentSelect = $('#profile-agent');
+      const agent = agentSelect ? agentSelect.value : 'codex';
+      const custom = agent === 'custom';
+      const hint = $('#profile-model-hint');
+      if (hint) hint.textContent = this.modelHint(agent, this.currentHostId());
+      const combo = $('#profile-model-combo');
+      if (combo) combo.className = 'model-combo' + (custom ? ' is-disabled' : '');
+      const toggle = $('#profile-model-toggle');
+      const menu = $('#profile-model-menu');
+      const open = this._profileModelMenuOpen && !custom;
+      if (toggle) {
+        toggle.disabled = custom;
+        toggle.setAttribute('aria-expanded', String(open));
+      }
+      if (menu) menu.hidden = !open;
+      if (!open) return;
+      const host = this.currentHostId();
+      const snapshot = this.modelSnapshot(host, agent);
+      const input = $('#profile-model');
+      const current = input ? String(input.value == null ? '' : input.value).trim() : '';
+      const filter = $('#profile-model-filter');
+      const options = $('#profile-model-options');
+      this.modelOptionsList(options, snapshot, current, (model) => {
+        if (input) input.value = model.id;
+        this._profileModelMenuOpen = false;
+        this.renderProfileModelUI();
+        if (input && typeof input.focus === 'function') input.focus();
+      }, filter ? filter.value : '');
+      const status = $('#profile-model-status');
+      if (status) {
+        status.textContent = this.modelStatusText(snapshot, agent);
+        status.className = 'model-status' + this.modelStatusClass(snapshot.status);
+      }
+      const refresh = $('#profile-model-refresh');
+      if (refresh) refresh.disabled = !this.supportsModels(agent);
     },
 
     updateProfileInstructionsCount() {
@@ -1098,7 +2221,10 @@
       }
       const agent = value('profile-agent');
       if (!AGENTS.includes(agent)) return { error: t('profiles.err.agent') };
-      const model = value('profile-model');
+      const custom = agent === 'custom';
+      // A custom command never uses a model: the field is disabled and cleared,
+      // and the payload always sends null whatever was typed before switching.
+      const model = custom ? '' : value('profile-model');
       if (model) {
         if (model.startsWith('-') || utf8Length(model) > PROFILE_MODEL_MAX_BYTES) {
           return { error: t('profiles.err.model') };
@@ -1123,7 +2249,6 @@
       if (!SANDBOXES.includes(sandbox)) return { error: t('profiles.err.sandbox') };
       // A non-custom profile always runs POSIX: the built-in command templates
       // use POSIX redirection, so the backend refuses anything else.
-      const custom = agent === 'custom';
       const shell = custom ? (value('profile-shell') || 'posix') : 'posix';
       if (!SHELLS.includes(shell)) return { error: t('profiles.err.shell') };
       const customCommand = custom ? value('profile-custom-command') : '';
@@ -1145,7 +2270,7 @@
         name,
         description: description || null,
         agent,
-        model: model || null,
+        model: custom ? null : (model || null),
         sandbox,
         shell,
         cwd: cwd || null,
@@ -1215,12 +2340,55 @@
       return t('runtimes.health.' + health);
     },
 
+    filterRuntimeRows(rows, query) {
+      const q = String(query || '').trim().toLowerCase();
+      const source = Array.isArray(rows) ? rows : [];
+      if (!q) return source.slice();
+      return source.filter((row) => {
+        if (!row) return false;
+        const haystack = [
+          row.name,
+          row.kind,
+          row.command,
+          row.entry ? row.entry.path : '',
+          row.entry ? row.entry.version : '',
+          row.entry ? row.entry.source : '',
+          t('runtimes.source.' + row.source),
+        ].filter(Boolean).join(' ').toLowerCase();
+        return haystack.includes(q);
+      });
+    },
+
+    modelBrief(host, agent) {
+      const snapshot = this.modelSnapshot(host, agent);
+      return [
+        snapshot.status,
+        snapshot.models.length,
+        snapshot.at,
+        snapshot.fromCache,
+        snapshot.models.map((model) => model.id).join(','),
+      ];
+    },
+
     renderTable() {
       const body = $('#rt-rows');
       if (!body) return;
-      const rows = this.rows();
+      const hostId = this.currentHostId();
+      const all = this.rows();
+      const rows = this.filterRuntimeRows(all, this._runtimeSearch);
+      const openKey = this._runtimeModelsOpenHost === hostId ? this._runtimeModelsOpen : null;
+      const empty = $('#rt-empty');
+      const emptyText = $('#rt-empty-text');
+      if (empty) empty.hidden = rows.length > 0;
+      if (emptyText) {
+        if (this._probing === hostId) emptyText.textContent = t('agents.probe.loading');
+        else if (this._runtimeSearch && all.length > 0) emptyText.textContent = t('runtimes.emptySearch');
+        else emptyText.textContent = t('agents.probe.installedEmpty');
+      }
       const key = JSON.stringify({
-        host: this.currentHostId(),
+        host: hostId,
+        query: this._runtimeSearch,
+        probing: this._probing === hostId,
         // The entry's own fields are part of the key: a probe that only moves a
         // CLI to another path, source or version must still repaint the row.
         rows: rows.map((row) => [
@@ -1229,34 +2397,51 @@
           row.health,
           row.source,
           row.dispatchable,
+          row.models === true,
           row.entry ? row.entry.path : '',
           row.entry ? row.entry.version : '',
           row.entry ? row.entry.source : '',
+          this.modelBrief(hostId, row.kind),
         ]),
         selected: this._selectedKey,
+        openModels: openKey,
+        openBrief: openKey && rows.some((row) => row.key === openKey)
+          ? this.modelBrief(hostId, (rows.find((row) => row.key === openKey) || {}).kind)
+          : null,
       });
-      if (key === this._tableKey) {
-        const empty = $('#rt-empty');
-        if (empty) empty.hidden = rows.length > 0;
-        return;
-      }
+      if (key === this._tableKey) return;
       this._tableKey = key;
       body.innerHTML = '';
-      for (const row of rows) body.append(this.renderRow(row));
-      const empty = $('#rt-empty');
-      if (empty) empty.hidden = rows.length > 0;
+      for (const row of rows) {
+        body.append(this.renderRow(row));
+        if (openKey === row.key) body.append(this.renderRuntimeModelRow(row));
+      }
+    },
+
+    modelChipLabel(snapshot, supports) {
+      if (!supports) return t('runtimes.models.manualInput');
+      if (snapshot && snapshot.models && snapshot.models.length > 0) {
+        return t('runtimes.models.count', { count: snapshot.models.length });
+      }
+      if (snapshot && snapshot.status === 'loading') return t('runtimes.models.loadingShort');
+      return t('runtimes.models.manualInput');
     },
 
     renderRow(row) {
+      const hostId = this.currentHostId();
       const stats = this.taskStats(row);
       const version = row.entry && row.entry.version ? summarize(row.entry.version, 60) : '';
+      const supports = row.models === true || this.supportsModels(row.kind);
+      const snapshot = this.modelSnapshot(hostId, row.kind);
+      const open = this._runtimeModelsOpen === row.key && this._runtimeModelsOpenHost === hostId;
+      const stop = (event) => { if (event && event.stopPropagation) event.stopPropagation(); };
       const actions = [];
       if (row.dispatchable) {
         actions.push(el('button', {
           class: 'link-btn',
           type: 'button',
           onclick: (event) => {
-            if (event && event.stopPropagation) event.stopPropagation();
+            stop(event);
             this.openDispatch(row);
           },
         }, t('runtimes.action.dispatch')));
@@ -1277,7 +2462,7 @@
           title: t('runtimes.action.edit'),
           'aria-label': t('runtimes.action.edit'),
           onclick: (event) => {
-            if (event && event.stopPropagation) event.stopPropagation();
+            stop(event);
             this.openAdd(row.record);
           },
         }, icon('edit')));
@@ -1287,11 +2472,16 @@
           title: t('runtimes.action.delete'),
           'aria-label': t('runtimes.action.delete'),
           onclick: (event) => {
-            if (event && event.stopPropagation) event.stopPropagation();
+            stop(event);
             this.removeCustom(row.record).catch(() => {});
           },
         }, icon('trash')));
       }
+      const healthNote = row.health === 'online' && row.kind === 'cursor-agent'
+        ? t('runtimes.health.needLogin')
+        : row.health === 'online' && row.kind === 'gemini'
+          ? t('runtimes.health.detectOnly')
+          : '';
 
       return el('tr', {
         class: row.key === this._selectedKey ? 'selected' : '',
@@ -1305,15 +2495,91 @@
             el('div', { class: 'rt-name-text' },
               el('div', { class: 'rt-name-n' }, row.name),
               el('div', { class: 'rt-name-c', title: row.entry ? row.entry.path : row.command }, row.command)))),
-        el('td', {}, el('span', { class: 'rt-src ' + row.source }, t('runtimes.source.' + row.source))),
         el('td', {},
-          el('span', {
-            class: 'rt-health' + (row.health === 'missing' ? ' warn' : row.health === 'online' ? '' : ' off'),
-          }, el('span', { class: 'dot' }), this.healthLabel(row.health))),
+          el('div', { class: 'rt-health-wrap' },
+            el('span', {
+              class: 'rt-health' + (row.health === 'missing' ? ' warn' : row.health === 'online' ? '' : ' off'),
+            }, el('span', { class: 'dot' }), this.healthLabel(row.health)),
+            healthNote ? el('span', { class: 'rt-health-note' }, healthNote) : null)),
         el('td', {}, el('span', { class: 'rt-cell-mono', title: version }, version || t('runtimes.unknownVersion'))),
+        el('td', {},
+          el('button', {
+            class: 'rt-mchip' + (open ? ' open' : '') + (supports && snapshot.models.length ? ' live' : ' manual'),
+            type: 'button',
+            title: t('runtimes.models.title'),
+            'aria-expanded': String(open),
+            'data-key': row.key,
+            onclick: (event) => {
+              stop(event);
+              this.toggleRuntimeModels(row);
+            },
+          }, this.modelChipLabel(snapshot, supports))),
+        el('td', {}, el('span', { class: 'rt-src ' + row.source }, t('runtimes.source.' + row.source))),
         el('td', {}, el('span', { class: 'rt-cell-mono' }, stats.recent || t('runtimes.noTasks'))),
-        el('td', {}, el('span', { class: 'rt-cell-mono' }, stats.week || t('runtimes.noTasks'))),
         el('td', {}, el('div', { class: 'rt-actions' }, ...actions)));
+    },
+
+    toggleRuntimeModels(row) {
+      if (!row) return;
+      const hostId = this.currentHostId();
+      if (this._runtimeModelsOpen === row.key && this._runtimeModelsOpenHost === hostId) {
+        this._runtimeModelsOpen = null;
+        this._runtimeModelsOpenHost = null;
+        this._tableKey = '';
+        this.renderTable();
+        return;
+      }
+      this._runtimeModelsOpen = row.key;
+      this._runtimeModelsOpenHost = hostId;
+      this._tableKey = '';
+      this.renderTable();
+      this.fetchModels(hostId, row.kind, { force: false }).catch(() => {});
+    },
+
+    refreshRuntimeModels(row) {
+      if (!row) return Promise.resolve(null);
+      return this.fetchModels(this.currentHostId(), row.kind, { force: true });
+    },
+
+    renderRuntimeModelRow(row) {
+      return el('tr', { class: 'rt-model-row', 'data-key': 'models:' + row.key },
+        el('td', { colspan: '7' }, this.renderRuntimeModelPanel(row)));
+    },
+
+    renderRuntimeModelPanel(row) {
+      const hostId = this.currentHostId();
+      const snapshot = this.modelSnapshot(hostId, row.kind);
+      const supports = row.models === true || this.supportsModels(row.kind);
+      const stop = (event) => { if (event && event.stopPropagation) event.stopPropagation(); };
+      const models = Array.isArray(snapshot.models) ? snapshot.models : [];
+      const chips = models.length
+        ? el('div', { class: 'rt-model-chips' },
+          ...models.map((model) => el('span', {
+            class: 'model-chip',
+            title: model.provider ? model.id + ' · ' + model.provider : model.id,
+          },
+            el('span', { class: 'model-chip-name' }, model.label),
+            model.provider ? el('span', { class: 'model-chip-provider' }, model.provider) : null)))
+        : null;
+      return el('div', { class: 'rt-model-panel' },
+        el('div', { class: 'rt-model-panel-head' },
+          el('span', { class: 'rt-model-title' }, t('runtimes.models.title')),
+          el('span', { class: 'rt-model-command', title: row.command }, row.command),
+          el('span', { class: 'spacer' }),
+          supports
+            ? el('button', {
+              class: 'ghost tiny',
+              type: 'button',
+              onclick: (event) => {
+                stop(event);
+                this.refreshRuntimeModels(row);
+              },
+            }, icon('refresh'), el('span', {}, t('runtimes.models.reload')))
+            : null),
+        el('div', { class: 'rt-model-meta' + this.modelStatusClass(snapshot.status) },
+          this.modelStatusText(snapshot, row.kind)),
+        chips,
+        el('p', { class: 'rt-model-note' }, t('runtimes.models.sourceNote')));
     },
 
     selectRow(key) {
@@ -1328,19 +2594,38 @@
       const title = $('#rt-props-title');
       const body = $('#rt-props-body');
       const actions = $('#rt-props-actions');
+      const close = $('#rt-props-close');
       if (!panel || !body) return;
-      const row = this._selectedKey ? this.rowByKey(this._selectedKey) : null;
-      if (!row) {
+      if (this._view !== 'runtimes') {
         panel.hidden = true;
         if (actions) { actions.hidden = true; actions.innerHTML = ''; }
         return;
       }
-      panel.hidden = false;
-      if (title) title.textContent = row.name;
-      body.innerHTML = '';
       const prop = (label, value) => el('div', { class: 'rt-prop' },
         el('span', { class: 'k' }, label),
         el('span', { class: 'v' }, value));
+      const row = this._selectedKey ? this.rowByKey(this._selectedKey) : null;
+      if (!row) {
+        // No row selected: the panel becomes the probe-policy card, so the
+        // right rail keeps explaining what probing and model lists cost.
+        panel.hidden = false;
+        if (title) title.textContent = t('runtimes.policy.title');
+        if (close) close.hidden = true;
+        if (actions) { actions.hidden = true; actions.innerHTML = ''; }
+        body.innerHTML = '';
+        body.append(
+          prop(t('runtimes.policy.timeoutLabel'), t('runtimes.policy.timeoutValue')),
+          prop(t('runtimes.policy.outputLabel'), t('runtimes.policy.outputValue')),
+          prop(t('runtimes.policy.cacheLabel'), t('runtimes.policy.cacheValue')),
+          prop(t('runtimes.policy.probeLabel'), t('runtimes.policy.probeValue')),
+          el('p', { class: 'rt-prop-note' }, t('runtimes.policy.qoder')),
+          el('p', { class: 'rt-prop-note' }, t('runtimes.policy.models')));
+        return;
+      }
+      panel.hidden = false;
+      if (close) close.hidden = false;
+      if (title) title.textContent = row.name;
+      body.innerHTML = '';
       body.append(
         prop(t('runtimes.props.state'), this.healthLabel(row.health)),
         prop(t('runtimes.props.source'), t('runtimes.source.' + row.source)),
@@ -1574,6 +2859,88 @@
       if (shellField) shellField.hidden = !custom;
       const customField = $('#agents-custom-field');
       if (customField) customField.hidden = !custom;
+      const modelInput = $('#agents-model');
+      const toggle = $('#agents-model-toggle');
+      const combo = $('#agents-model-combo');
+      const menu = $('#agents-model-menu');
+      if (modelInput) {
+        modelInput.disabled = custom;
+        if (custom) modelInput.value = '';
+      }
+      if (toggle) toggle.disabled = custom;
+      if (combo) combo.className = 'model-combo' + (custom ? ' is-disabled' : '');
+      if (custom) {
+        this._dispatchModelMenuOpen = false;
+        if (menu) menu.hidden = true;
+      }
+      this.renderDispatchModelUI();
+    },
+
+    dispatchModelHost() {
+      const select = $('#agents-host');
+      if (select && select.value) return select.value;
+      if (this.localHostEnabled()) return LOCAL_ID;
+      return this.currentHostId() || LOCAL_ID;
+    },
+
+    refreshDispatchModels(options = {}) {
+      const force = !!(options && options.force === true);
+      const input = $('#agents-model');
+      if (!input) return Promise.resolve(null);
+      const agentSelect = $('#agents-agent');
+      const agent = agentSelect ? agentSelect.value : 'codex';
+      const host = this.dispatchModelHost();
+      const key = this.modelKey(host, agent);
+      if (agent === 'custom') {
+        if (this._dispatchModelKey && this._dispatchModelKey !== key) this.invalidateModelKey(this._dispatchModelKey);
+        this._dispatchModelKey = null;
+        this.renderDispatchModelUI();
+        return Promise.resolve(this.modelSnapshot(host, agent));
+      }
+      if (this._dispatchModelKey && this._dispatchModelKey !== key) {
+        this.invalidateModelKey(this._dispatchModelKey);
+      }
+      this._dispatchModelKey = key;
+      this.renderDispatchModelUI();
+      return this.fetchModels(host, agent, { force });
+    },
+
+    renderDispatchModelUI() {
+      const agentSelect = $('#agents-agent');
+      const agent = agentSelect ? agentSelect.value : 'codex';
+      const custom = agent === 'custom';
+      const host = this.dispatchModelHost();
+      const hint = $('#agents-model-hint');
+      if (hint) hint.textContent = this.modelHint(agent, host);
+      const combo = $('#agents-model-combo');
+      if (combo) combo.className = 'model-combo' + (custom ? ' is-disabled' : '');
+      const toggle = $('#agents-model-toggle');
+      const menu = $('#agents-model-menu');
+      const open = this._dispatchModelMenuOpen && !custom;
+      if (toggle) {
+        toggle.disabled = custom;
+        toggle.setAttribute('aria-expanded', String(open));
+      }
+      if (menu) menu.hidden = !open;
+      if (!open) return;
+      const snapshot = this.modelSnapshot(host, agent);
+      const input = $('#agents-model');
+      const current = input ? String(input.value == null ? '' : input.value).trim() : '';
+      const filter = $('#agents-model-filter');
+      const options = $('#agents-model-options');
+      this.modelOptionsList(options, snapshot, current, (model) => {
+        if (input) input.value = model.id;
+        this._dispatchModelMenuOpen = false;
+        this.renderDispatchModelUI();
+        if (input && typeof input.focus === 'function') input.focus();
+      }, filter ? filter.value : '');
+      const status = $('#agents-model-status');
+      if (status) {
+        status.textContent = this.modelStatusText(snapshot, agent);
+        status.className = 'model-status' + this.modelStatusClass(snapshot.status);
+      }
+      const refresh = $('#agents-model-refresh');
+      if (refresh) refresh.disabled = !this.supportsModels(agent);
     },
 
     updatePromptCount() {
@@ -1843,7 +3210,12 @@
       set('agents-sandbox', SANDBOXES.includes(profile.sandbox) ? profile.sandbox : 'workspace-write');
       set('agents-shell', SHELLS.includes(profile.shell) ? profile.shell : 'posix');
       set('agents-custom-command', profile.customCommand || '');
+      this._dispatchModelMenuOpen = false;
       this.renderAgentFields();
+      // Choosing a profile changes the runtime (and possibly its model list):
+      // refresh against the dialog's current host. While openDispatch is still
+      // filling the form it calls the refresh itself once the dialog is shown.
+      if (this._dispatchOpen) this.refreshDispatchModels({ force: false });
     },
 
     applyProfileHint(profile) {
@@ -2001,6 +3373,12 @@
       this._dispatchFollow = false;
       this._followBlocked = false;
       this._dispatchDelegates = [];
+      // A new dialog starts a new model-list context for its host + runtime.
+      if (this._dispatchModelKey) this.invalidateModelKey(this._dispatchModelKey);
+      this._dispatchModelKey = null;
+      this._dispatchModelMenuOpen = false;
+      const dispatchFilter = $('#agents-model-filter');
+      if (dispatchFilter) dispatchFilter.value = '';
       const set = (id, value) => {
         const node = $('#' + id);
         if (node) node.value = value;
@@ -2043,6 +3421,7 @@
       this.syncScrim();
       const dialog = $('#dispatch-dialog');
       if (dialog) dialog.hidden = false;
+      this.refreshDispatchModels({ force: false });
       this.bindDispatchCwd();
       const prompt = $('#agents-prompt');
       if (prompt && typeof prompt.focus === 'function') prompt.focus();
@@ -2054,6 +3433,11 @@
       this._dispatchOpen = false;
       this._dispatch = null;
       this._dispatchProfile = null;
+      if (this._dispatchModelKey) this.invalidateModelKey(this._dispatchModelKey);
+      this._dispatchModelKey = null;
+      this._dispatchModelMenuOpen = false;
+      const menu = $('#agents-model-menu');
+      if (menu) menu.hidden = true;
       this.resetDelegates();
       this.unbindDispatchCwd();
       this._dispatchFollow = false;
@@ -2121,17 +3505,23 @@
       }
 
       const customCommand = String($('#agents-custom-command') ? $('#agents-custom-command').value : '').trim();
-      if (agent === 'custom' && !customCommand) return { error: t('agents.err.custom') };
+      const custom = agent === 'custom';
+      if (custom && !customCommand) return { error: t('agents.err.custom') };
+      // A custom command does not take a model. For the rest, the same limit
+      // the backend applies to a profile model is checked before the request.
+      const model = custom ? '' : String($('#agents-model') ? $('#agents-model').value : '').trim();
+      if (model && (model.startsWith('-') || utf8Length(model) > PROFILE_MODEL_MAX_BYTES)) {
+        return { error: t('agents.err.model') };
+      }
 
       const request = { host, agent, prompt };
       const cwd = String($('#agents-cwd') ? $('#agents-cwd').value : '').trim();
       if (cwd) request.cwd = cwd;
-      const model = String($('#agents-model') ? $('#agents-model').value : '').trim();
       if (model) request.model = model;
       if (agent === 'codex') {
         request.sandbox = ($('#agents-sandbox') && $('#agents-sandbox').value) || 'workspace-write';
       }
-      if (agent === 'custom') {
+      if (custom) {
         request.shell = ($('#agents-shell') && $('#agents-shell').value) || 'posix';
         request.customCommand = customCommand;
       }
@@ -2201,8 +3591,114 @@
       if (refresh) refresh.addEventListener('click', () => { this.probe(this.currentHostId(), { force: true }).catch(() => {}); });
       const add = $('#rt-add');
       if (add) add.addEventListener('click', () => this.openAdd(null));
+      // Management subview navigation (local state; not persisted).
+      for (const [id, view] of [
+        ['rt-nav-agents', 'agents'],
+        ['rt-nav-recent', 'recent'],
+        ['rt-nav-runtimes', 'runtimes'],
+        ['rt-nav-tasks', 'tasks'],
+      ]) {
+        const node = $('#' + id);
+        if (node) node.addEventListener('click', () => this.showView(view));
+      }
       const profileAdd = $('#rt-profile-add');
       if (profileAdd) profileAdd.addEventListener('click', () => this.openProfile(null));
+      const emptyAdd = $('#rt-profiles-empty-add');
+      if (emptyAdd) emptyAdd.addEventListener('click', () => this.openProfile(null));
+      const agentSearch = $('#rt-agent-search');
+      if (agentSearch) {
+        agentSearch.addEventListener('input', () => {
+          this._agentSearch = agentSearch.value || '';
+          this.renderProfiles();
+          this.renderNav();
+        });
+      }
+      const recentSearch = $('#rt-recent-search');
+      if (recentSearch) {
+        recentSearch.addEventListener('input', () => {
+          this._recentSearch = recentSearch.value || '';
+          this.renderRecent();
+          this.renderNav();
+        });
+      }
+      const runtimeSearch = $('#rt-runtime-search');
+      if (runtimeSearch) {
+        runtimeSearch.addEventListener('input', () => {
+          this._runtimeSearch = runtimeSearch.value || '';
+          this._tableKey = '';
+          this.renderTable();
+        });
+      }
+      // The inline model menu is a fixed portal; keep it anchored when any
+      // scroll container (the agent table itself scrolls, not just the page)
+      // or the window changes. Scroll events do not bubble, so listen in the
+      // capture phase to see scrolling from every nested container.
+      if (!this._viewportListenersBound) {
+        this._viewportListenersBound = true;
+        if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+          document.addEventListener('scroll', (event) => {
+            const portal = this._modelMenuPortal;
+            // Scrolling inside the dropdown itself does not move its anchor.
+            if (!portal) return;
+            if (event && event.target && this.eventInsideAny(event.target, [portal])) return;
+            this.scheduleAgentModelMenuPosition();
+          }, true);
+          document.addEventListener('keydown', (event) => {
+            if (!event || event.key !== 'Escape') return;
+            if (this._profileModelMenuOpen) {
+              this._profileModelMenuOpen = false;
+              this.renderProfileModelUI();
+              return;
+            }
+            if (this._dispatchModelMenuOpen) {
+              this._dispatchModelMenuOpen = false;
+              this.renderDispatchModelUI();
+              return;
+            }
+            if (this._modelMenuProfileId) {
+              this.closeModelMenus();
+              this.renderAgentLists();
+              return;
+            }
+            if (this._profileOpen) { this.closeProfile(); return; }
+            if (this._addOpen) { this.closeAdd(); return; }
+            if (this._dispatchOpen) this.closeDispatch();
+          });
+          document.addEventListener('click', (event) => {
+            const target = event && event.target;
+            if (!target) return;
+            if (this._profileModelMenuOpen
+              && !this.eventInsideAny(target, [$('#profile-model-combo'), $('#profile-model-toggle'), $('#profile-model-menu')])) {
+              this._profileModelMenuOpen = false;
+              this.renderProfileModelUI();
+            }
+            if (this._dispatchModelMenuOpen
+              && !this.eventInsideAny(target, [$('#agents-model-combo'), $('#agents-model-toggle'), $('#agents-model-menu')])) {
+              this._dispatchModelMenuOpen = false;
+              this.renderDispatchModelUI();
+            }
+            if (this._modelMenuProfileId) {
+              const handle = this._modelMenuHandle;
+              const inside = handle && this.eventInsideAny(target, [handle.menu, handle.chip]);
+              if (!inside) {
+                this.closeModelMenus();
+                this.renderAgentLists();
+              }
+            }
+          });
+        }
+        if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+          window.addEventListener('resize', () => this.scheduleAgentModelMenuPosition());
+        }
+      }
+      const agentsRefresh = $('#rt-agents-refresh');
+      if (agentsRefresh) {
+        agentsRefresh.addEventListener('click', () => {
+          this.loadProfiles().catch(() => {});
+          const host = this.currentHostId();
+          if (this.canProbe(host)) this.probe(host, { force: true }).catch(() => {});
+        });
+      }
       const profileClose = $('#profile-close');
       if (profileClose) profileClose.addEventListener('click', () => this.closeProfile());
       const profileCancel = $('#profile-cancel');
@@ -2210,7 +3706,49 @@
       const profileSave = $('#profile-save');
       if (profileSave) profileSave.addEventListener('click', () => { this.saveProfile().catch(() => {}); });
       const profileAgent = $('#profile-agent');
-      if (profileAgent) profileAgent.addEventListener('change', () => this.renderProfileAgentFields());
+      if (profileAgent) {
+        profileAgent.addEventListener('change', () => {
+          this._profileModelMenuOpen = false;
+          const filter = $('#profile-model-filter');
+          if (filter) filter.value = '';
+          this.renderProfileAgentFields();
+          this.refreshProfileModels({ force: false });
+        });
+      }
+      const profileModelToggle = $('#profile-model-toggle');
+      if (profileModelToggle) {
+        profileModelToggle.addEventListener('click', () => {
+          const select = $('#profile-agent');
+          if (select && select.value === 'custom') return;
+          this._profileModelMenuOpen = !this._profileModelMenuOpen;
+          if (this._profileModelMenuOpen) {
+            const filter = $('#profile-model-filter');
+            if (filter) filter.value = '';
+            this.refreshProfileModels({ force: false });
+          } else {
+            this.renderProfileModelUI();
+          }
+        });
+      }
+      const profileModelFilter = $('#profile-model-filter');
+      if (profileModelFilter) {
+        profileModelFilter.addEventListener('input', () => this.renderProfileModelUI());
+      }
+      const profileModelRefresh = $('#profile-model-refresh');
+      if (profileModelRefresh) {
+        profileModelRefresh.addEventListener('click', () => {
+          this.refreshProfileModels({ force: true }).catch(() => {});
+        });
+      }
+      const profileModelManual = $('#profile-model-manual');
+      if (profileModelManual) {
+        profileModelManual.addEventListener('click', () => {
+          this._profileModelMenuOpen = false;
+          this.renderProfileModelUI();
+          const input = $('#profile-model');
+          if (input && typeof input.focus === 'function') input.focus();
+        });
+      }
       const profileInstructions = $('#profile-instructions');
       if (profileInstructions) {
         profileInstructions.addEventListener('input', () => this.updateProfileInstructionsCount());
@@ -2233,7 +3771,49 @@
       const dispatchClose = $('#dispatch-close');
       if (dispatchClose) dispatchClose.addEventListener('click', () => this.closeDispatch());
       const agentSelect = $('#agents-agent');
-      if (agentSelect) agentSelect.addEventListener('change', () => this.renderAgentFields());
+      if (agentSelect) {
+        agentSelect.addEventListener('change', () => {
+          this._dispatchModelMenuOpen = false;
+          const filter = $('#agents-model-filter');
+          if (filter) filter.value = '';
+          this.renderAgentFields();
+          this.refreshDispatchModels({ force: false });
+        });
+      }
+      const dispatchModelToggle = $('#agents-model-toggle');
+      if (dispatchModelToggle) {
+        dispatchModelToggle.addEventListener('click', () => {
+          const select = $('#agents-agent');
+          if (select && select.value === 'custom') return;
+          this._dispatchModelMenuOpen = !this._dispatchModelMenuOpen;
+          if (this._dispatchModelMenuOpen) {
+            const filter = $('#agents-model-filter');
+            if (filter) filter.value = '';
+            this.refreshDispatchModels({ force: false });
+          } else {
+            this.renderDispatchModelUI();
+          }
+        });
+      }
+      const dispatchModelFilter = $('#agents-model-filter');
+      if (dispatchModelFilter) {
+        dispatchModelFilter.addEventListener('input', () => this.renderDispatchModelUI());
+      }
+      const dispatchModelRefresh = $('#agents-model-refresh');
+      if (dispatchModelRefresh) {
+        dispatchModelRefresh.addEventListener('click', () => {
+          this.refreshDispatchModels({ force: true }).catch(() => {});
+        });
+      }
+      const dispatchModelManual = $('#agents-model-manual');
+      if (dispatchModelManual) {
+        dispatchModelManual.addEventListener('click', () => {
+          this._dispatchModelMenuOpen = false;
+          this.renderDispatchModelUI();
+          const input = $('#agents-model');
+          if (input && typeof input.focus === 'function') input.focus();
+        });
+      }
       const profileSelect = $('#agents-profile');
       if (profileSelect) {
         profileSelect.addEventListener('change', () => this.selectDispatchProfile(profileSelect.value));
@@ -2258,6 +3838,7 @@
             set('agents-cwd', this._dispatchFollow ? '' : (this._dispatch && this._dispatch.cwd ? this._dispatch.cwd : ''));
             set('agents-model', '');
             set('agents-timeout', '300');
+            this.refreshDispatchModels({ force: false });
           }
           this.formError('');
           this.updatePromptCount();
@@ -2272,9 +3853,15 @@
       const hostSelect = $('#agents-host');
       if (hostSelect) {
         hostSelect.addEventListener('change', () => {
+          this._dispatchModelMenuOpen = false;
+          const filter = $('#agents-model-filter');
+          if (filter) filter.value = '';
           this.bindDispatchCwd();
           // A remote host never delegates; leaving local prunes the selection.
           this.renderDelegates();
+          // The model list follows the host, and the old host's in-flight
+          // request is discarded by the changed host|agent key.
+          this.refreshDispatchModels({ force: false });
         });
       }
       const newConn = $('#agents-new-conn');
@@ -2291,14 +3878,6 @@
         this.closeDispatch();
       });
 
-      if (typeof document !== 'undefined' && document.addEventListener) {
-        document.addEventListener('keydown', (event) => {
-          if (!event || event.key !== 'Escape') return;
-          if (this._profileOpen) { this.closeProfile(); return; }
-          if (this._addOpen) { this.closeAdd(); return; }
-          if (this._dispatchOpen) this.closeDispatch();
-        });
-      }
       this.updatePromptCount();
       this.updateProfileInstructionsCount();
       // Profiles are page-level configuration: load them once at boot so the

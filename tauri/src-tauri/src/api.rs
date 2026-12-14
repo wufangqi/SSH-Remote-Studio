@@ -5,6 +5,7 @@ use tauri::{AppHandle, Manager, State};
 use crate::agent::cli;
 use crate::agent::client::AgentClient;
 use crate::agent::protocol::{self, Event, TaskRecord};
+use crate::agent::runtime_models;
 use crate::agent::runtime_registry;
 use crate::agent::profiles;
 use crate::agent::runtimes;
@@ -1792,11 +1793,20 @@ pub fn agent_profile_delete(app: AppHandle, profile_id: String) -> Result<bool, 
 /// macOS/Linux reuse the login-shell script through the user's `$SHELL`. The
 /// answer has the same shape as the remote `probe` member (`hostId` is
 /// `local`), and every entry carries the `source` that found it.
+/// The probe goes through the same shared gates and audit trail as the bridge:
+/// the policy is loaded (fail closed), `localHost` must be enabled, the host
+/// rules may hide `local`, and the `localMode` gate runs before any process.
+/// The audit row is identified as `tauri-<millis>`; the caller passes no text.
 #[tauri::command]
-pub async fn agent_runtimes_probe_local() -> Result<runtime_registry::RuntimeProbe, AppError> {
-    runtime_registry::probe_local_runtimes()
+pub async fn agent_runtimes_probe_local(
+    app: AppHandle,
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<runtime_registry::RuntimeProbe, AppError> {
+    let data_dir = agent_data_dir(&app)?;
+    let audit_id = format!("tauri-{}", tasks::now_millis());
+    crate::agent::runtime_probe_local_checked(state.inner(), &data_dir, &audit_id)
         .await
-        .map_err(|message| AppError::new("internal", message))
+        .map_err(probe_error)
 }
 
 /// The runtime inventory the page renders: the legacy `builtins` inventory and
@@ -1815,13 +1825,16 @@ pub fn agent_runtimes_inventory() -> serde_json::Value {
 
 /// Detect the agent CLIs on one host (`codex`, `pi`, …).
 ///
-/// The host has to be known but need not be connected: the session is ensured
-/// first through [`commands::session_connect_transient`], exactly what the
-/// renderer relies on, so a probe never fails just because the page was opened
-/// before the session tab. The local machine is not a host id here; it has its
-/// own command ([`agent_runtimes_probe_local`]).
+/// `host_id` may be a saved host id or a unique saved host name; the answer's
+/// `hostId` is always the resolved saved connection id. The shared helper loads
+/// the policy (fail closed) and runs the host rules before anything connects,
+/// then ensures the session through [`commands::session_connect_transient`] and
+/// runs the fixed probe scripts. Denials are audited as `tauri-<millis>`. The
+/// local machine is not a host id here; it has its own command
+/// ([`agent_runtimes_probe_local`]).
 #[tauri::command]
 pub async fn agent_runtimes_probe(
+    app: AppHandle,
     state: State<'_, std::sync::Arc<AppState>>,
     host_id: String,
 ) -> Result<runtime_registry::RuntimeProbe, AppError> {
@@ -1835,22 +1848,78 @@ pub async fn agent_runtimes_probe(
             "Local runtime probing uses agent_runtimes_probe_local",
         ));
     }
-    commands::session_connect_transient(
-        state.inner(),
-        ConnectRequest {
-            connection_id: host_id.clone(),
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(ssh_error)?;
-    let entries = runtime_registry::probe_remote_runtimes(state.inner(), &host_id)
+    let data_dir = agent_data_dir(&app)?;
+    let audit_id = format!("tauri-{}", tasks::now_millis());
+    crate::agent::runtime_probe_remote_checked(state.inner(), &data_dir, &audit_id, &host_id)
         .await
-        .map_err(exec_error)?;
-    Ok(runtime_registry::RuntimeProbe {
-        host_id,
-        entries,
-    })
+        .map_err(probe_error)
+}
+
+/// The real model list one runtime reports on one host (`runtimes.models`).
+///
+/// `host_id` is a saved host id, a unique saved host name or `local`; the
+/// answer's `hostId` is the resolved saved connection id (or `local`), never
+/// the raw lookup text. `agent` is a built-in runtime whose descriptor has
+/// `models: true` (`codex`, `pi`, `cursor-agent`, `qoderclicn`). The backend
+/// runs the one fixed command of [`runtime_models`] — on this machine for
+/// `local`, through a transient SSH session for a saved host — and caches
+/// nothing. `claude`, `gemini` and custom definitions are refused with
+/// `validation` before any process or session is touched.
+///
+/// The call goes through the same shared helper as the bridge: the policy is
+/// loaded (fail closed), the host rules decide before any process or session,
+/// and the audit trail records the host, the runtime, the fixed command's
+/// digest and the reason as `tauri-<millis>`. Errors are fixed descriptions and
+/// never carry CLI output.
+#[tauri::command]
+pub async fn agent_runtime_models(
+    app: AppHandle,
+    state: State<'_, std::sync::Arc<AppState>>,
+    host_id: String,
+    agent: String,
+) -> Result<runtime_models::RuntimeModels, AppError> {
+    let host_id = host_id.trim().to_string();
+    if host_id.is_empty() {
+        return Err(AppError::new("validation", "Host id must not be empty"));
+    }
+    let data_dir = agent_data_dir(&app)?;
+    let audit_id = format!("tauri-{}", tasks::now_millis());
+    crate::agent::runtime_models_checked(state.inner(), &data_dir, &audit_id, &host_id, &agent)
+        .await
+        .map_err(model_error)
+}
+
+/// Map a shared runtime failure onto the Tauri error vocabulary.
+///
+/// Both `runtimes.models` and the two runtime probes answer the same protocol
+/// codes, so they map through one table: the codes the contract names keep their
+/// meaning (`validation`, `not_found`, `authentication`, `ETIMEDOUT`,
+/// `internal`), and the rest (`policy_denied`, `policy_error`, `not_ready`,
+/// `agent_not_installed`, `agent_not_logged_in`) become `agent`. The message is
+/// fixed text from the backend and never carries CLI output.
+fn runtime_error_code(code: &str) -> &'static str {
+    match code {
+        protocol::CODE_VALIDATION => "validation",
+        protocol::CODE_NOT_FOUND => "not_found",
+        protocol::CODE_AUTHENTICATION => "authentication",
+        protocol::CODE_TIMEOUT => "ETIMEDOUT",
+        protocol::CODE_INTERNAL => "internal",
+        _ => "agent",
+    }
+}
+
+/// Map a model-list failure onto the Tauri error vocabulary. The contract's
+/// `error.codes` carries every target code; errors without one (policy denials,
+/// a missing CLI, a missing login) are `agent` failures here, and the fixed
+/// message says which without echoing CLI output.
+fn model_error(error: runtime_models::ModelError) -> AppError {
+    AppError::new(runtime_error_code(error.code), error.message)
+}
+
+/// Map a shared runtime probe failure onto the Tauri error vocabulary; see
+/// [`runtime_error_code`]. The message is fixed text from the backend.
+fn probe_error(error: crate::agent::CheckedError) -> AppError {
+    AppError::new(runtime_error_code(error.code), error.message)
 }
 
 /// Recent agent tasks, newest first. Only `agent.run` records are listed: the
@@ -2772,6 +2841,54 @@ mod tests {
             exec_error("Could not open SSH channel: connection lost".into()).code,
             "exec"
         );
+    }
+
+    #[test]
+    fn runtime_errors_map_to_their_contract_codes() {
+        // The model list and both probes share one mapping: contract codes keep
+        // their meaning and the fixed backend message passes through untouched.
+        for (protocol_code, contract_code) in [
+            (protocol::CODE_VALIDATION, "validation"),
+            (protocol::CODE_NOT_FOUND, "not_found"),
+            (protocol::CODE_AUTHENTICATION, "authentication"),
+            (protocol::CODE_TIMEOUT, "ETIMEDOUT"),
+            (protocol::CODE_INTERNAL, "internal"),
+            (crate::agent::policy::CODE_POLICY_DENIED, "agent"),
+            (crate::agent::policy::CODE_POLICY_ERROR, "agent"),
+            (protocol::CODE_NOT_READY, "agent"),
+            (protocol::CODE_AGENT_NOT_INSTALLED, "agent"),
+            (protocol::CODE_AGENT_NOT_LOGGED_IN, "agent"),
+        ] {
+            let model = model_error(runtime_models::ModelError {
+                code: protocol_code,
+                message: "fixed message".into(),
+            });
+            assert_eq!(model.code, contract_code, "model {protocol_code}");
+            assert_eq!(model.message, "fixed message");
+            let probe = probe_error(crate::agent::CheckedError {
+                code: protocol_code,
+                message: "fixed message".into(),
+            });
+            assert_eq!(probe.code, contract_code, "probe {protocol_code}");
+            assert_eq!(probe.message, "fixed message");
+        }
+        // Every mapped code is one the contract's `error.codes` names.
+        let contract = crate::contract::contract_info().expect("embedded contract must parse");
+        for protocol_code in [
+            protocol::CODE_VALIDATION,
+            protocol::CODE_NOT_FOUND,
+            protocol::CODE_AUTHENTICATION,
+            protocol::CODE_TIMEOUT,
+            protocol::CODE_INTERNAL,
+            crate::agent::policy::CODE_POLICY_DENIED,
+            protocol::CODE_AGENT_NOT_INSTALLED,
+        ] {
+            let code = runtime_error_code(protocol_code);
+            assert!(
+                contract.error_codes.iter().any(|entry| entry == code),
+                "{protocol_code} maps to `{code}`, which the contract does not name"
+            );
+        }
     }
 }
 
