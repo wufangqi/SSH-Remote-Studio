@@ -381,6 +381,7 @@ test('styles place the popovers above toasts, the drawer above them and hide the
     '.status-tasks', '.status-item', '.status-badge', '.status-ping',
     '.status-popover', '.pop-head', '.pop-chip', '.pop-confirm',
     '.task-list', '.task-row', '.task-state', '.task-unread',
+    '.task-delegated-badge', '.task-child', '.task-depth-2', '.task-drawer-child',
     '.notify-list', '.notify-row', '.notify-ico',
     '.drawer-scrim', '.task-drawer', '.task-drawer-log',
     '.task-drawer-events', '.task-event', '.task-event-kind', '.task-event-text',
@@ -438,6 +439,8 @@ test('both locales carry every tasks/notify key and stay symmetric', () => {
     'notify.approvalTitle', 'notify.approvalBody', 'notify.empty', 'notify.hint',
     'notify.openTasks', 'agents.status.running', 'agents.exit', 'agents.started',
     'agents.finished', 'tab.agents',
+    'tasks.delegated', 'tasks.parentRef', 'agents.parentTask', 'agents.rootTask',
+    'agents.delegationDepth', 'agents.delegates', 'agents.children',
   ];
   for (const key of keysUsed) {
     assert.equal(sandbox.hasText(key), true, key);
@@ -494,11 +497,13 @@ test('rows show the resolved host, agent, time and exit code, and only terminal 
       task('task-run', { status: 'running', finishedAt: undefined, exitCode: undefined, agent: undefined }),
       task('task-gone', { hostId: 'conn-gone', host: 'legacy.example' }),
       task('task-id-only', { hostId: 'conn-gone', host: '' }),
+      // P0.2: a task dispatched to this machine records hostId "local".
+      task('task-local', { hostId: 'local', host: 'local' }),
     ],
   });
   await r.tasks.refresh();
   const rows = within(r.node('task-list'), 'task-row');
-  assert.equal(rows.length, 4);
+  assert.equal(rows.length, 5);
   assert.equal(r.node('task-empty').hidden, true);
 
   const meta = within(rows[0], 'task-meta')[0];
@@ -512,6 +517,8 @@ test('rows show the resolved host, agent, time and exit code, and only terminal 
   assert.equal(within(rows[2], 'task-meta')[0].textContent.includes('legacy.example'), true,
     'an unknown id keeps the stored host text');
   assert.equal(within(rows[3], 'task-meta')[0].textContent.includes('conn-gone'), true);
+  assert.equal(within(rows[4], 'task-meta')[0].textContent.includes('This machine'), true,
+    'a local task shows the host name of this machine, not the terminal label or the raw hostId');
 
   const buttons = (row) => within(row, 'task-actions')[0].children
     .filter((child) => child.tagName === 'BUTTON');
@@ -529,6 +536,161 @@ test('rows show the resolved host, agent, time and exit code, and only terminal 
   assert.ok(metaRows.some((text) => /FinishedT4000/.test(text)));
   assert.deepEqual(r.logCalls, [['task-1', 65536]]);
   assert.equal(r.node('task-drawer-log').textContent, 'line for task-1');
+});
+
+test('a task names the Agent Profile it ran with, in the drawer and on its row', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('task-camel', { profileId: 'ap-1', profileRevision: 3, profileName: 'Reviewer' }),
+      task('task-snake', { profile_id: 'ap-2', profile_revision: 1, profile_name: 'Deploy bot' }),
+      task('task-plain'),
+      task('task-orphan', { profileId: 'ap-gone' }),
+    ],
+  });
+  await r.tasks.refresh();
+  const rows = within(r.node('task-list'), 'task-row');
+
+  // The row badge is optional but the name is what it shows.
+  assert.equal(within(rows[0], 'task-profile-badge')[0].textContent, 'Reviewer');
+  assert.equal(within(rows[0], 'task-profile-badge')[0].title, 'ap-1');
+  assert.equal(within(rows[1], 'task-profile-badge')[0].textContent, 'Deploy bot');
+  assert.equal(within(rows[2], 'task-profile-badge').length, 0, 'a plain task keeps no badge');
+
+  const open = async (row) => {
+    await row.listeners.click[0]();
+    return within(r.node('task-drawer-meta'), 'task-drawer-meta-row').map((item) => item.textContent);
+  };
+
+  // The drawer is the mandatory place: `name · rN`, right after the Agent row.
+  const camel = await open(rows[0]);
+  const agentAt = camel.findIndex((text) => text.startsWith('Agent'));
+  assert.equal(camel[agentAt + 1], 'ProfileReviewer · r3');
+  // snake_case payloads normalize to the same fields.
+  const snake = await open(rows[1]);
+  assert.ok(snake.includes('ProfileDeploy bot · r1'), JSON.stringify(snake));
+  // Without a stored name the id is shown, so an orphaned record still says what ran.
+  const orphan = await open(rows[3]);
+  assert.ok(orphan.includes('Profileap-gone'), JSON.stringify(orphan));
+  // A task the backend recorded without a profile has no row at all.
+  const plain = await open(rows[2]);
+  assert.equal(plain.some((text) => text.startsWith('Profile')), false, JSON.stringify(plain));
+});
+
+test('delegated child tasks indent by depth with a badge and normalize both field spellings', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('leader', { delegates: ['ap-reviewer'], childSummary: [] }),
+      task('child-1', { parentTaskId: 'leader', rootTaskId: 'leader', delegationDepth: 1 }),
+      task('child-snake', {
+        parent_task_id: 'leader', root_task_id: 'leader', delegation_depth: 2,
+        profile_id: 'ap-deploy', profile_name: 'Deploy bot',
+      }),
+      task('child-parent-only', { parent_task_id: 'leader' }),
+      task('plain'),
+    ],
+  });
+  await r.tasks.refresh();
+  const rows = within(r.node('task-list'), 'task-row');
+  assert.equal(rows.length, 5);
+
+  // Leader and plain tasks stay ordinary rows.
+  assert.equal(hasClass(rows[0], 'task-child'), false);
+  assert.equal(within(rows[0], 'task-delegated-badge').length, 0);
+  assert.equal(hasClass(rows[4], 'task-child'), false);
+  assert.equal(within(rows[4], 'task-delegated-badge').length, 0);
+
+  // A depth-1 child carries the child class, the depth class and the badge;
+  // its title names the parent, and the profile badge stays intact.
+  assert.equal(hasClass(rows[1], 'task-child'), true);
+  assert.equal(hasClass(rows[1], 'task-depth-1'), true);
+  assert.equal(hasClass(rows[1], 'task-depth-2'), false);
+  const badge = within(rows[1], 'task-delegated-badge')[0];
+  assert.equal(badge.textContent, 'Delegated');
+  assert.equal(badge.title, 'Parent leader');
+
+  // snake_case depth 2 normalizes to the deeper class and the existing
+  // snake_case profile fields keep their badge.
+  assert.equal(hasClass(rows[2], 'task-child'), true);
+  assert.equal(hasClass(rows[2], 'task-depth-2'), true);
+  assert.equal(within(rows[2], 'task-profile-badge')[0].textContent, 'Deploy bot');
+
+  // A parent alone (no depth field) still reads as a depth-1 child.
+  assert.equal(hasClass(rows[3], 'task-child'), true);
+  assert.equal(hasClass(rows[3], 'task-depth-1'), true);
+  assert.equal(within(rows[3], 'task-delegated-badge')[0].title, 'Parent leader');
+
+  // Normalized records carry the camelCase fields even from snake_case input.
+  const snake = r.tasks.taskById('child-snake');
+  assert.equal(snake.parentTaskId, 'leader');
+  assert.equal(snake.rootTaskId, 'leader');
+  assert.equal(snake.delegationDepth, 2);
+  const plain = r.tasks.taskById('plain');
+  assert.equal(plain.parentTaskId, null);
+  assert.equal(plain.rootTaskId, null);
+  assert.equal(plain.delegationDepth, null);
+  assert.equal(plain.delegates, null);
+  assert.equal(plain.childSummary, null);
+});
+
+test('the drawer shows parent, root, depth, delegates and the children summary', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('leader', {
+        delegates: ['ap-reviewer', 'ap-deploy', 'ap-gone'],
+        childSummary: [
+          { id: 'child-1', profileId: 'ap-reviewer', profileName: 'Reviewer', status: 'succeeded', exitCode: 0 },
+          { id: 'child-2', profileId: 'ap-deploy', status: 'failed', exitCode: 2 },
+          { id: 'child-3', profileName: 'Orphan', status: 'timeout' },
+        ],
+      }),
+      task('child-1', { parentTaskId: 'leader', rootTaskId: 'leader', delegationDepth: 1 }),
+      task('child-snake', {
+        parent_task_id: 'leader', root_task_id: 'leader', delegation_depth: 2,
+        delegates: [],
+      }),
+    ],
+  });
+  await r.tasks.refresh();
+  const rows = within(r.node('task-list'), 'task-row');
+  const open = async (row) => {
+    await row.listeners.click[0]();
+    return within(r.node('task-drawer-meta'), 'task-drawer-meta-row').map((item) => item.textContent);
+  };
+
+  // Leader: delegate ids resolve to the name a child summary kept for the same
+  // id and stay bare ids otherwise; the children list shows profile, status
+  // and exit code (none when the child has no exit code).
+  const leader = await open(rows[0]);
+  assert.ok(leader.includes('DelegatesReviewer, ap-deploy, ap-gone'), JSON.stringify(leader));
+  assert.ok(leader.some((text) => text.startsWith('Child tasks')), JSON.stringify(leader));
+  const children = within(r.node('task-drawer-meta'), 'task-drawer-child').map((item) => item.textContent);
+  assert.deepEqual(children, [
+    'Reviewer · Succeeded · exit 0',
+    'ap-deploy · Failed · exit 2',
+    'Orphan · Timed out',
+  ]);
+  assert.equal(within(r.node('task-drawer-meta'), 'task-drawer-children').length, 1);
+  assert.equal(leader.some((text) => text.startsWith('Parent task')), false);
+  assert.equal(leader.some((text) => text.startsWith('Delegation depth')), false);
+
+  // A child shows parent, root and depth, and no delegates/children rows.
+  const child = await open(rows[1]);
+  assert.ok(child.includes('Parent taskleader'), JSON.stringify(child));
+  assert.ok(child.includes('Root taskleader'), JSON.stringify(child));
+  assert.ok(child.includes('Delegation depth1'), JSON.stringify(child));
+  assert.equal(child.some((text) => text.startsWith('Delegates')), false, JSON.stringify(child));
+  assert.equal(child.some((text) => text.startsWith('Child tasks')), false, JSON.stringify(child));
+  assert.equal(within(r.node('task-drawer-meta'), 'task-drawer-child').length, 0);
+
+  // snake_case fields normalize the same way; an empty delegates array adds no row.
+  const snake = await open(rows[2]);
+  assert.ok(snake.includes('Parent taskleader'), JSON.stringify(snake));
+  assert.ok(snake.includes('Root taskleader'), JSON.stringify(snake));
+  assert.ok(snake.includes('Delegation depth2'), JSON.stringify(snake));
+  assert.equal(snake.some((text) => text.startsWith('Delegates')), false, JSON.stringify(snake));
 });
 
 test('the structured-event timeline polls by seq, appends, and stays text-only', async () => {
@@ -578,6 +740,36 @@ test('the structured-event timeline polls by seq, appends, and stays text-only',
   await old.tasks.refresh();
   await old.tasks.openTask('task-old');
   assert.equal(old.node('task-drawer-events').hidden, true);
+});
+
+test('adjacent message deltas read as one row, another kind ends the group', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-delta')] });
+  r.setEvents(async () => ({
+    events: [
+      { seq: 1, at: 10, kind: 'session', text: 'session started' },
+      { seq: 2, at: 20, kind: 'message', text: 'SRS-' },
+      { seq: 3, at: 21, kind: 'message', text: 'DELTA-' },
+      { seq: 4, at: 22, kind: 'message', text: 'OK' },
+      { seq: 5, at: 30, kind: 'tool', text: 'ran ls' },
+      { seq: 6, at: 31, kind: 'message', text: 'done' },
+    ],
+    next: 6,
+    truncated: false,
+    available: true,
+  }));
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-delta');
+  const items = within(r.node('task-drawer-event-list'), 'task-event');
+  // A delta stream is one answer for a reader: the three `message` deltas are
+  // one row, and the `tool` row between the groups stays its own row.
+  assert.deepEqual(items.map((item) => item['data-kind']), ['session', 'message', 'tool', 'message']);
+  assert.deepEqual(
+    items.map((item) => item.children.find((child) => hasClass(child, 'task-event-text')).textContent),
+    ['session started', 'SRS-DELTA-OK', 'ran ls', 'done'],
+  );
+  // The count and the paging still speak in events, not in rendered rows.
+  assert.match(r.node('task-drawer-events-count').textContent, /6/);
+  assert.equal(r.tasks._events.length, 6);
 });
 
 test('a finished task drains all event pages before it settles', async () => {

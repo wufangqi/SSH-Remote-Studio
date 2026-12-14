@@ -1,6 +1,6 @@
 [package]
 name = "ssh-remote-studio-tauri"
-version = "0.5.3"
+version = "0.6.0"
 description = "Production Tauri v2 baseline for SSH Remote Studio"
 default-run = "ssh-remote-studio-tauri"
 edition = "2021"
@@ -78,6 +78,9 @@ dbus-secret-service-keyring-store = { version = "=1.1.0", features = ["crypto-ru
 # that call it directly are compiled out there.
 [target.'cfg(unix)'.dependencies]
 ring = "0.17"
+# A local agent task leads its own process group so stopping it reaches the
+# children a wrapper script started (`kill(-pid)`). Windows uses `taskkill /T`.
+libc = "0.2"
 
 [profile.release]
 opt-level = "s"

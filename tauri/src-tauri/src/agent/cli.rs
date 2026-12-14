@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 
 use crate::agent::approvals;
 use crate::agent::client::{self, AgentClient};
+use crate::agent::profiles;
 use crate::agent::protocol::{self, Event, TaskRecord};
 use crate::agent::tasks;
 
@@ -59,16 +60,19 @@ srs — local agent bridge for SSH Remote Studio
 Usage:
   srs hosts list [--json]
   srs runtimes [--host <id|name>] [--probe] [--json]
+  srs profiles [list] [--json]
   srs ssh exec --host <id|name> [--timeout <seconds>] -- <command>
   srs net open --host <id|name> --dest <host:port> [--ttl <duration>]
-  srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>] [--detach]
-  srs agent run --host <id|name> --agent pi|codex|claude|cursor-agent|qoderclicn|custom --prompt-file <file> [--cwd <dir>] [--model <model>] [--sandbox read-only|workspace-write] [--shell posix|cmd|powershell] [--timeout <seconds>] [--custom-command <cmd>] [--json]
+  srs task run --host <id|name|local> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>] [--detach]
+  srs agent run --host <id|name|local> --agent pi|codex|claude|cursor-agent|qoderclicn|custom --prompt-file <file> [--cwd <dir>] [--model <model>] [--sandbox read-only|workspace-write] [--shell posix|cmd|powershell] [--timeout <seconds>] [--custom-command <cmd>] [--delegate <profile-id>]... [--json]
+                (--profile <id> replaces --agent: the stored profile names the agent and fills the other fields)
   srs task status <task-id> [--json]
   srs task logs <task-id> [--follow]
   srs task list [--limit N] [--host <id|name>] [--status <status>] [--json]
   srs task cancel <task-id> [--json]
   srs task delete <task-id> [--json]
   srs task retry <task-id>
+  srs task delegate --profile <profile-id> --prompt-file <file> [--parent-task-id <id>] [--cwd <dir>] [--timeout <seconds>] [--json]
   srs approvals list [--json]
   srs approvals approve <id> [--by <label>]
   srs approvals deny <id> [--reason <text>] [--by <label>]
@@ -85,6 +89,15 @@ Options:
                         `--shell powershell`.
   --agent <name>        Agent an `agent run` dispatches on the remote host:
                         pi, codex, claude, cursor-agent, qoderclicn or custom.
+                        Optional when --profile names an agent; an explicit
+                        --agent overrides the profile.
+  --profile <id>        Stored Agent Profile (`srs profiles`) whose agent,
+                        model, sandbox, shell, cwd, timeout and customCommand
+                        fill the fields `agent run` leaves out, and whose
+                        instructions are put in front of the prompt. An
+                        explicit option wins over the profile. The profile is
+                        read from the app data directory before any SSH dial,
+                        so an unknown id is a local error.
   --prompt-file <path>  Local UTF-8 file holding the prompt (at most 48 KiB,
                         not empty). The prompt reaches the bridge byte for
                         byte; the bound is 49152 bytes, not characters. pi
@@ -92,7 +105,8 @@ Options:
                         dropped on the remote side.
   --model <model>       Optional model name passed to the remote agent.
   --sandbox <mode>      read-only or workspace-write (default
-                        workspace-write) for `agent run`.
+                        workspace-write); with --profile, an omitted value
+                        lets the profile choose its own level.
   --custom-command <cmd>  Command `agent run --agent custom` runs remotely;
                         required for that agent, refused for the built-in
                         agents. It
@@ -103,9 +117,15 @@ Options:
                         (the path is substituted into the command that runs).
                         A wrapper .bat also sees the variable, but needs
                         `call wrapper.bat` or `cmd /c wrapper.bat` to return.
+  --delegate <profile-id>  Repeatable, `agent run --host local` only: name a
+                        member Agent Profile the leader may delegate subtasks
+                        to with `srs task delegate`. At most 6 subtasks per
+                        parent, serially, and nesting defaults to one level
+                        (policy maxDelegationDepth, 1 or 2).
   --json                Print the raw JSON result instead of a table. For
                         `agent run` it replaces the streamed output with the
-                        final task record.
+                        final task record; `task delegate --json` prints only
+                        the delegation result JSON.
   --limit <n>           `task list` returns at most n records, newest first
                         (1..=200, default 50). Out of range is an error, not a
                         silent clamp.
@@ -184,11 +204,16 @@ them. Stop one explicitly with `srs task cancel <task-id>`: its SSH channel is
 closed, the record ends as cancelled, and a `task run` or `agent run` viewer
 exits 130.
 
-`agent run` dispatches an Agent task to the remote host (pi, codex, claude,
-cursor-agent, qoderclicn or a custom command) and streams its output. It is
-remote dispatch, not a local agent: a local Pi or Codex terminal hands work to a
-remote host through srs-mcp (srs_agent_run) or through this command, and nothing
-here starts a local agent.
+`agent run` dispatches an Agent task to a saved host (pi, codex, claude,
+cursor-agent, qoderclicn or a custom command) and streams its output. A local Pi
+or Codex terminal hands work to a remote host through srs-mcp (srs_agent_run) or
+through this command. `--host local` runs the agent on this machine instead,
+when the app's local host is enabled and the policy allows it.
+`--profile <id>` names a stored Agent Profile instead of repeating the fields:
+its agent is used when `--agent` is omitted, its other fields fill what the
+command leaves out, and its instructions are put in front of the prompt.
+`srs profiles` lists them; both read `<data dir>/agent-profiles.json` directly,
+so neither needs a running bridge (or its token).
 A policy in mode \"ask\" may park the dispatch until a human approves it.
 
 The installed app ships srs next to the app binary, and the app's local terminal
@@ -227,13 +252,14 @@ network.maxTtlSec, which may also refuse a TTL above its maximum).
 ";
 
 const TASK_HELP: &str = "\
-srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>] [--detach]
+srs task run --host <id|name|local> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>] [--detach]
 srs task status <task-id> [--json]
 srs task logs <task-id> [--follow]
 srs task list [--limit N] [--host <id|name>] [--status <status>] [--json]
 srs task cancel <task-id> [--json]
 srs task delete <task-id> [--json]
 srs task retry <task-id>
+srs task delegate --profile <profile-id> --prompt-file <file> [--parent-task-id <id>] [--cwd <dir>] [--timeout <seconds>] [--json]
 
 `task run` persists the record and its logs in the app data directory, prints
 `task: <id>` on stderr and streams the output. It is a persistent task: if srs
@@ -311,7 +337,31 @@ timeout, error, interrupted); a running or succeeded one answers
 task_not_retryable, and so does an agent task, because an agent prompt is never
 persisted and the retry would have none. A retry is gated by the policy exactly
 like `task run`: the recorded host must still exist and pass the host/command
-rules, and mode \"ask\" parks it for approval again.
+rules, and mode \"ask\" parks it for approval again. A record of host `local` is
+retried on this machine through the same local gate (recorded shell and cwd,
+localMode included); with the local host switched off in the meantime the retry
+answers not_found instead of dialling anything.
+
+`task delegate` runs one subtask inside a running local leader task
+(`agent run --host local --delegate <member-id>`). The calling task is the one
+behind the bridge-provided SRS_TASK_TOKEN and SRS_TASK_ID in this command's
+environment, so the command must run inside the leader's own process;
+`--parent-task-id` is
+optional and, when given, must name that same task (the bridge refuses any other
+id, so a task cannot delegate with another task's identity). The named member
+must be in the parent record's `delegates` list, the parent must still be
+running on host `local`, and the member runs as an ordinary local agent task in
+its own record (with `parentTaskId`, `rootTaskId` and `delegationDepth` set).
+Delegation is serial: a parent with a running child (or a concurrent delegation
+in flight) answers a conflict, at most 6 children are allowed, and the default
+delegation depth is 1 (nesting can be raised to 2 by `maxDelegationDepth` in
+agent-policy.json). A child inherits the parent's remaining wall-clock time and
+cwd when the request leaves them out, and a child whose leader is no longer
+running is not started. Without `--json` the child's output is printed to stdout
+and the child task id, profile and status go to stderr; the exit status is the
+child's (0 succeeded, 1 failed/error, 124 timeout, 130 cancelled). The child's
+own `agent.run` still passes the full host/command/localMode gates, so in mode
+\"ask\" it waits in the approval queue like any other local dispatch.
 
 `task cancel` asks the bridge to stop a task that is still running in that
 process; it answers `cancel_requested` at once and prints the id and status
@@ -345,6 +395,17 @@ state.
 
 `--command` is one argument, handed to the remote shell verbatim.
 
+`--host local` runs the command on this machine instead of a saved host: no SSH
+session is opened, the command line goes to the shell named by --shell (cmd on
+Windows by default, posix elsewhere), and the task is recorded and audited like
+a remote one under host `local`. The host exists only while the app's
+settings.localHost is on and its gate adds the local mode
+(agent-policy.json localMode, default read-only) on top of the global host and
+command rules, whichever is stricter. An omitted --cwd runs in ~/.srs/sessions,
+created on demand, and an explicit --cwd must be absolute and already exist.
+`--detach` is refused here as a validation error, because a detached runner is a
+remote shell script.
+
 `--cwd` runs the command from that remote directory. The default `--shell posix`
 produces `cd '<dir>' && <command>`, which is what a Unix host understands. A
 Windows remote needs `--shell cmd` (`cd /d \"<dir>\" && <command>`) or
@@ -356,22 +417,42 @@ passing --cwd, or invoke srs from cmd/PowerShell.
 ";
 
 const AGENT_HELP: &str = "\
-srs agent run --host <id|name> --agent pi|codex|claude|cursor-agent|qoderclicn|custom --prompt-file <local file>
+srs agent run --host <id|name|local> --agent pi|codex|claude|cursor-agent|qoderclicn|custom --prompt-file <local file>
               [--cwd <dir>] [--model <model>] [--sandbox read-only|workspace-write]
               [--shell posix|cmd|powershell] [--timeout <seconds>]
-              [--custom-command <cmd>] [--json]
+              [--custom-command <cmd>] [--delegate <profile-id>]... [--json]
+srs agent run --host <id|name|local> --profile <id> --prompt-file <local file> [options]
+              (the stored profile names the agent and fills the other fields)
 
-Dispatches an Agent task to a saved host: the app starts the agent there with
-the prompt as its input, prints `task: <id>` on stderr and streams the task's
-output until it ends. The exit status is the task's exit status (124 when the
-bridge timed it out, 130 when `srs task cancel` stopped it), exactly like
-`srs task run`.
+Dispatches an Agent task to a saved host, or to `local`, this machine: the app
+starts the agent there with the prompt as its input, prints `task: <id>` on
+stderr and streams the task's output until it ends. The exit status is the
+task's exit status (124 when the bridge timed it out, 130 when `srs task cancel`
+stopped it), exactly like `srs task run`.
 
-This is remote dispatch. The agent runs on the remote host through the app's
-already saved connection and credentials; nothing here starts a local Pi or
-Codex terminal. A local Pi/Codex session drives the same bridge through
-`srs-mcp` (its srs_agent_run tool) or through this command, so it can hand work
-to a remote host without a second SSH stack of its own.
+`--host local` runs the agent on this machine instead of a saved host; `hosts
+list` shows it as \"This machine\" (本机 in Chinese) once the app's
+settings.localHost is on, and it cannot be deleted. Nothing is dialled: a
+built-in agent is started directly with the argv the remote template would use
+(no shell, the prompt on stdin or as an argument), so --shell matters only for
+--agent custom. The policy gate is the host/command rules plus the stricter of
+the global mode and the local mode (agent-policy.json localMode, default
+read-only), so a
+dispatch the global mode allows can still be refused here; a parked approval is
+asked once for this machine. An omitted --cwd runs in ~/.srs/sessions, created
+on demand, and an explicit --cwd must be absolute and already exist. A local
+custom command reads the prompt from SRS_AGENT_PROMPT_FILE in a private file
+below <data dir>/agent/prompts, which the bridge removes when the run ends or
+fails to start. The file is written only after the policy gates and any
+approval allowed the request, so a refused dispatch writes nothing. On Unix it
+is 0600 inside a 0700 directory; on Windows it inherits the data directory's
+ACL, so it is as private as that directory. Local runs are recorded and audited
+like remote ones and are stopped with `srs task cancel`.
+
+A saved host is remote dispatch: the agent runs there through the app's already
+saved connection and credentials. A local Pi/Codex session drives the same
+bridge through `srs-mcp` (its srs_agent_run tool) or through this command, so it
+can hand work to a remote host without a second SSH stack of its own.
 
 --prompt-file is required and read on this machine: UTF-8, at most 48 KiB and
 not empty. The prompt is sent to the bridge byte for byte (no trimming,
@@ -386,6 +467,20 @@ refused here too, because the request line is capped at 64 KiB. The srs-mcp
 schema advertises 12288 characters instead — the largest character count that
 cannot exceed the byte budget — so a multi-byte prompt can legitimately need
 fewer characters than that.
+
+--profile <id> names a stored Agent Profile (`srs profiles` lists them) instead
+of repeating the settings: its agent is used when --agent is omitted, its model,
+sandbox, shell, cwd, timeout and customCommand fill what this command leaves
+out, and its instructions are put in front of the prompt as a
+`<profile instructions: name>` block followed by the task prompt. An explicit
+option always wins, so `--agent` together with `--profile` overrides the
+profile's agent. The combined instructions and prompt share the 48 KiB bounds
+above. The profile is read from the app data directory (SRS_DATA_DIR, the
+endpoint's data directory, or the platform default) before any SSH connection,
+so an unknown id, a broken agent-profiles.json or an invalid combination is a
+local error and never a remote failure. The agent/customCommand pairing is
+checked here when --agent is given; with only --profile, the bridge checks it
+against the agent the profile names.
 
 --agent pi and --agent codex run that agent's own command on the remote host;
 --custom-command is refused for them and required for --agent custom. The
@@ -417,7 +512,9 @@ show what the agent was asked instead of only the command template that names
 the prompt file.
 
 --sandbox is read-only or workspace-write (default workspace-write) and is
-forwarded to the agents that support a sandbox level. codex always runs as
+forwarded to the agents that support a sandbox level. An omitted --sandbox is
+left for the bridge to default, so with --profile the profile's own level
+applies. codex always runs as
 `codex exec --json --sandbox <level> --skip-git-repo-check`: that flag only skips
 codex's trusted-directory/git-repo check, so a remote directory outside a git
 checkout (a plain home directory) works, and it does not weaken the sandbox.
@@ -426,11 +523,26 @@ checkout (a plain home directory) works, and it does not weaken the sandbox.
 --cwd runs the agent from that remote directory, exactly like `srs task run`,
 and the same --shell (posix, cmd, powershell) selects the `cd` syntax; a
 Windows remote needs --shell cmd or --shell powershell. On Git Bash/MSYS2 quote
-a POSIX --cwd or set MSYS2_ARG_CONV_EXCL='*', as for `task run`.
+a POSIX --cwd or set MSYS2_ARG_CONV_EXCL='*', as for `task run`. With --host
+local the directory is a path on this machine and --shell only picks the
+interpreter that runs a custom command; the default directory is
+~/.srs/sessions.
 
 --json does not stream the task's output; it prints the final task record as
 JSON on stdout once the task ends. The task id still goes to stderr, so a
 script can poll `srs task status`/`srs task logs` instead.
+
+--delegate <profile-id> (repeatable, `--host local` only) lets this leader task
+hand subtasks to the named member Profiles with `srs task delegate`. Each
+member id is validated against the stored profiles before anything runs, and a
+<delegation> block listing the members and the exact `srs task delegate
+--profile <id> --prompt-file <file>` form is appended to the prompt. The
+leader's environment carries SRS_TASK_ID, SRS_TASK_DEPTH and SRS_TASK_TOKEN, so
+a delegated command is bound to its own task by the token instead of naming a
+parent id; a delegated member's token names the member, so the bridge refuses
+attempts to delegate with the leader's identity. Delegation is serial, at most
+6 subtasks per parent, and the default depth is 1 (a member cannot delegate
+again; `maxDelegationDepth` up to 2 in agent-policy.json raises it).
 
 A policy in mode \"ask\" parks the dispatch in the app's Approvals queue until a
 human answers it (approvalTimeoutSec, default 300 seconds), so this command can
@@ -441,6 +553,24 @@ text (agent, host, a prompt preview, then cwd/model/sandbox), so the panel and
 whether the dispatch may start: the remote agent's own behaviour is not
 controlled by it. The task keeps running after srs exits, and `srs task
 status`/`srs task logs` still reach it.
+";
+
+const PROFILES_HELP: &str = "\
+srs profiles [list] [--json]
+
+Lists the stored Agent Profiles (`agent-profiles.json` in the app data
+directory) that `srs agent run --profile <id>` can name. Read-only and local: it
+never connects to the bridge, reads agent-policy.json or opens SSH, so it works
+while the app and srsd are down.
+
+The table shows id, name, agent, model, cwd, timeout, revision and the byte size
+of the instructions. `--json` prints the complete list ({ \"profiles\": [...],
+\"error\": ... }) — the same payload the app's profile page reads. A file that
+cannot be parsed is reported as an empty list plus `error` with exit 0: the file
+is still there to fix, and nothing is rewritten.
+
+Data directory: SRS_DATA_DIR, otherwise the directory named by
+SRS_AGENT_ENDPOINT, and otherwise the platform default the app uses.
 ";
 
 const APPROVALS_HELP: &str = "\
@@ -511,6 +641,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<
         }
         "hosts" => hosts(&args[1..], out),
         "runtimes" => runtimes(&args[1..], out, err),
+        "profiles" => profiles_cmd(&args[1..], out, err),
         "ssh" => ssh(&args[1..], out, err),
         "net" => net(&args[1..], out, err),
         "task" => task(&args[1..], out, err),
@@ -660,6 +791,107 @@ fn runtimes(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
     }
 }
 
+/// List the stored Agent Profiles: a local file read, so it works without the
+/// bridge and never consults the policy or opens SSH.
+fn profiles_cmd(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
+    const USAGE_LINE: &str = "usage: srs profiles [list] [--json]";
+    if wants_help(args) {
+        emit(out, PROFILES_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    // `list` may be omitted; an option may stand in its place, which keeps
+    // `srs profiles --json` working.
+    let mut rest = args;
+    if let Some(first) = args.first() {
+        if first == "list" {
+            rest = &args[1..];
+        } else if !first.starts_with('-') {
+            return Err(format!(
+                "unknown command `profiles {first}`; expected `profiles list`"
+            ));
+        }
+    }
+    let flags = parse_flags(rest, &[], &["json"])?;
+    if !flags.rest.is_empty() {
+        return Err(USAGE_LINE.into());
+    }
+    // The data directory is the one the app writes `agent-profiles.json` in;
+    // `srs approvals` resolves it the same way, so both work while the app is
+    // down.
+    let dir = approvals::resolve_data_dir()?;
+    let listed = profiles::list(&dir);
+    if flags.switch("json") {
+        emit_line(
+            out,
+            &serde_json::to_string_pretty(&listed)
+                .map_err(|error| format!("could not encode the profile list: {error}"))?,
+        )?;
+        return Ok(0);
+    }
+    if let Some(error) = listed.error.as_deref() {
+        // A broken file is a read failure, not a reason to fail the command:
+        // the list really is empty until the file is fixed, and the exit status
+        // says "the configuration was read", exactly as `--json` reports it.
+        emit_line(
+            err,
+            &format!("srs: agent profiles could not be read: {error}"),
+        )?;
+    }
+    if listed.profiles.is_empty() {
+        emit_line(
+            out,
+            &format!(
+                "No agent profiles in {}",
+                dir.join(profiles::PROFILES_FILE).display()
+            ),
+        )?;
+        return Ok(0);
+    }
+    emit_line(
+        out,
+        "ID\tNAME\tAGENT\tMODEL\tCWD\tTIMEOUT\tREV\tINSTRUCTIONS",
+    )?;
+    for profile in &listed.profiles {
+        let model = profile
+            .model
+            .as_deref()
+            .map(clean)
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        let cwd = profile
+            .cwd
+            .as_deref()
+            .map(summarise)
+            .unwrap_or_else(|| "-".to_string());
+        let timeout = profile
+            .timeout_sec
+            .map(|seconds| format!("{seconds}s"))
+            .unwrap_or_else(|| "-".to_string());
+        // The instructions themselves are multi-line prose; the table shows the
+        // size the prompt will carry instead of trying to fit it on one row.
+        let instructions = if profile.instructions.is_empty() {
+            "-".to_string()
+        } else {
+            format!("{}B", profile.instructions.len())
+        };
+        emit_line(
+            out,
+            &format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                clean(&profile.id),
+                clean(&profile.name),
+                clean(&profile.agent),
+                model,
+                cwd,
+                timeout,
+                profile.revision,
+                instructions
+            ),
+        )?;
+    }
+    Ok(0)
+}
+
 fn ssh(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
     let Some(sub) = args.first() else {
         return Err("usage: srs ssh exec --host <id|name> -- <command>".into());
@@ -796,7 +1028,9 @@ fn net_open(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
 
 fn task(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
     let Some(sub) = args.first() else {
-        return Err("usage: srs task run|status|logs|list|cancel|delete|retry ...".into());
+        return Err(
+            "usage: srs task run|status|logs|list|cancel|delete|retry|delegate ...".into(),
+        );
     };
     match sub.as_str() {
         "run" => task_run(&args[1..], out, err),
@@ -806,8 +1040,9 @@ fn task(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8,
         "cancel" => task_cancel(&args[1..], out),
         "delete" => task_delete(&args[1..], out),
         "retry" => task_retry(&args[1..], out, err),
+        "delegate" => task_delegate(&args[1..], out, err),
         other => Err(format!(
-            "unknown command `task {other}`; expected `task run`, `task status`, `task logs`, `task list`, `task cancel`, `task delete` or `task retry`"
+            "unknown command `task {other}`; expected `task run`, `task status`, `task logs`, `task list`, `task cancel`, `task delete`, `task retry` or `task delegate`"
         )),
     }
 }
@@ -901,6 +1136,147 @@ fn task_retry(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Resu
     let mut client = AgentClient::connect()?;
     let id = client.request(protocol::METHOD_TASK_RETRY, json!({ "id": task_id }))?;
     stream_task(&mut client, &id, out, err)
+}
+
+/// Run one subtask of a running local leader task through `task.delegate`.
+/// The child is its own task record; the bridge answers once it finishes with
+/// `{ childTaskId, status, exitCode, profileId, profileName }`. Without
+/// `--json` the child's log is read on a separate connection (each `connect()`
+/// is its own request stream) and printed to stdout, while the child summary
+/// and exit mapping follow `task run`'s conventions.
+fn task_delegate(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
+    if wants_help(args) {
+        emit(out, TASK_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    let flags = parse_flags(
+        args,
+        &["profile", "prompt-file", "parent-task-id", "cwd", "timeout"],
+        &["json"],
+    )?;
+    if !flags.rest.is_empty() {
+        return Err(
+            "unexpected positional arguments; pass the prompt through --prompt-file <path>".into(),
+        );
+    }
+    let profile_id = flags.required("profile")?.trim().to_string();
+    let prompt_file = flags.required("prompt-file")?.to_string();
+    // The bridge issues `SRS_TASK_TOKEN` for every task it starts; presenting it
+    // is what binds the delegation to the calling task. `--parent-task-id` is
+    // optional: when given, the bridge requires it to name the token's task.
+    let caller_token = non_empty(std::env::var("SRS_TASK_TOKEN").ok().as_deref());
+    let parent_task_id = non_empty(flags.value("parent-task-id"))
+        .or_else(|| non_empty(std::env::var("SRS_TASK_ID").ok().as_deref()));
+    if caller_token.is_none() && parent_task_id.is_none() {
+        return Err(
+            "no task identity: run this command inside a dispatched task, whose environment carries SRS_TASK_TOKEN (and SRS_TASK_ID), or pass --parent-task-id <task-id> with that task's token"
+                .to_string(),
+        );
+    }
+    let cwd = non_empty(flags.value("cwd"));
+    let timeout = match flags.value("timeout") {
+        Some(raw) => Some(parse_seconds(raw, "--timeout")?),
+        None => None,
+    };
+    let prompt = read_prompt_file(&prompt_file)?;
+    let mut params = json!({
+        "profileId": profile_id,
+        "prompt": prompt,
+    });
+    if let Some(token) = caller_token {
+        params["callerToken"] = json!(token);
+    }
+    if let Some(parent_task_id) = parent_task_id {
+        params["parentTaskId"] = json!(parent_task_id);
+    }
+    if let Some(cwd) = cwd {
+        params["cwd"] = json!(cwd);
+    }
+    if let Some(timeout) = timeout {
+        params["timeoutSec"] = json!(timeout);
+    }
+    let mut client = AgentClient::connect()?;
+    let id = client.request(protocol::METHOD_TASK_DELEGATE, params)?;
+    let result = loop {
+        match client.read_for(&id)?.event {
+            Event::Result { data } => break data,
+            Event::Notice { message } => emit_line(err, &format!("srs: {message}"))?,
+            Event::Error { code, message } => return Err(format!("{message} ({code})")),
+            Event::Closed { reason } => {
+                return Err(format!(
+                    "the agent closed the request before the delegation finished ({reason})"
+                ))
+            }
+            _ => {}
+        }
+    };
+    let child_id = result["childTaskId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "the agent did not report the delegated child task".to_string())?
+        .to_string();
+    let status = text(&result, "status");
+    if flags.switch("json") {
+        emit_line(
+            out,
+            &serde_json::to_string_pretty(&result)
+                .map_err(|error| format!("could not encode the result: {error}"))?,
+        )?;
+        return Ok(delegation_exit_code(&status));
+    }
+    if let Err(error) = print_delegated_output(&child_id, out) {
+        // The result is already known; a log read failure should not hide the
+        // child's status or turn a finished delegation into a bridge error.
+        emit_line(err, &format!("srs: could not read child logs: {error}"))?;
+    }
+    let exit = match result["exitCode"].as_i64() {
+        Some(code) => code.to_string(),
+        None => "-".to_string(),
+    };
+    emit_line(
+        err,
+        &format!(
+            "delegated: {} status={} exit={} profile={}",
+            child_id,
+            status,
+            exit,
+            text(&result, "profileId")
+        ),
+    )?;
+    Ok(delegation_exit_code(&status))
+}
+
+/// Print the finished child's output through a fresh bridge connection. The
+/// delegate request's own stream is already consumed, and every `connect()`
+/// is a separate request stream over loopback.
+fn print_delegated_output(task_id: &str, out: &mut dyn Write) -> Result<(), String> {
+    let mut client = AgentClient::connect()?;
+    let id = client.request(protocol::METHOD_TASK_LOGS, json!({ "id": task_id }))?;
+    loop {
+        match client.read_for(&id)?.event {
+            Event::Stdout { data } => write_stream(out, &data)?,
+            Event::Exit { .. } => return Ok(()),
+            Event::Notice { .. } => {}
+            Event::Error { code, message } => return Err(format!("{message} ({code})")),
+            Event::Closed { reason } => {
+                return Err(format!("the agent closed the log request ({reason})"))
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Exit status of `task delegate`, following the task-command convention:
+/// the child's own outcome decides it (0 succeeded, 1 failed/error, 124
+/// timeout, 130 cancelled).
+fn delegation_exit_code(status: &str) -> u8 {
+    match status {
+        "succeeded" => 0,
+        "timeout" => 124,
+        "cancelled" => EXIT_CANCELLED,
+        _ => 1,
+    }
 }
 
 /// The streamed body `task run` and `task retry` share: the new task's id once
@@ -1251,7 +1627,7 @@ fn agent(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8
     }
     let Some(sub) = args.first() else {
         return Err(
-            "usage: srs agent run --host <id|name> --agent pi|codex|claude|cursor-agent|qoderclicn|custom --prompt-file <file>"
+            "usage: srs agent run --host <id|name> (--agent pi|codex|claude|cursor-agent|qoderclicn|custom | --profile <id>) --prompt-file <file>"
                 .into(),
         );
     };
@@ -1273,6 +1649,7 @@ fn agent_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Resul
         &[
             "host",
             "agent",
+            "profile",
             "prompt-file",
             "cwd",
             "model",
@@ -1280,6 +1657,7 @@ fn agent_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Resul
             "shell",
             "timeout",
             "custom-command",
+            "delegate",
         ],
         &["json"],
     )?;
@@ -1289,7 +1667,20 @@ fn agent_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Resul
         );
     }
     let host = flags.required("host")?.to_string();
-    let agent = parse_agent(flags.required("agent")?)?;
+    // An omitted `--agent` is not an error on its own any more: a profile fills
+    // it in. It stays optional on the wire as an empty string, which the bridge
+    // replaces with the profile's agent before validating the request.
+    let agent = match non_empty(flags.value("agent")) {
+        Some(raw) => Some(parse_agent(&raw)?),
+        None => None,
+    };
+    let profile_id = non_empty(flags.value("profile"));
+    if agent.is_none() && profile_id.is_none() {
+        return Err(
+            "--agent or --profile is required: name the agent to dispatch, or a stored profile that names one (`srs profiles` lists them)"
+                .into(),
+        );
+    }
     let prompt_file = flags.required("prompt-file")?.to_string();
     let sandbox = parse_sandbox(flags.value("sandbox"))?;
     let shell = parse_shell(flags.value("shell"))?;
@@ -1299,41 +1690,56 @@ fn agent_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Resul
     };
     let model = non_empty(flags.value("model"));
     let custom_command = non_empty(flags.value("custom-command"));
-    // Which agents accept a custom command is part of the shared contract, so a
-    // mismatch is refused before the prompt file is read or the bridge is
-    // contacted: reporting it later would look like a remote failure.
-    match (agent, custom_command.is_some()) {
-        ("custom", false) => {
-            return Err(
-                "--agent custom requires --custom-command <cmd>: the remote host runs the command you name"
-                    .into(),
-            )
+    // The pairing is part of the shared contract, so a mismatch is refused
+    // before the prompt file is read or the bridge is contacted. With only
+    // `--profile` the effective agent is the profile's and is not known here;
+    // the bridge checks the pairing against it after resolving the profile.
+    if let Some(agent) = agent {
+        match (agent, custom_command.is_some()) {
+            ("custom", false) => {
+                return Err(
+                    "--agent custom requires --custom-command <cmd>: the remote host runs the command you name"
+                        .into(),
+                )
+            }
+            ("custom", true) => {}
+            (_, true) => {
+                return Err(
+                    "--custom-command is only valid with --agent custom; the built-in agents run their own command on the remote host"
+                        .into(),
+                )
+            }
+            (_, false) => {}
         }
-        ("custom", true) => {}
-        (_, true) => {
-            return Err(
-                "--custom-command is only valid with --agent custom; the built-in agents run their own command on the remote host"
-                    .into(),
-            )
+    }
+    let mut delegates = Vec::new();
+    for (_, raw) in flags.values.iter().filter(|(key, _)| key == "delegate") {
+        let id = raw.trim();
+        if id.is_empty() {
+            return Err("--delegate requires a non-empty profile id".into());
         }
-        (_, false) => {}
+        delegates.push(id.to_string());
     }
     let prompt = read_prompt_file(&prompt_file)?;
+    let mut params = json!({
+        "host": host,
+        "agent": agent.unwrap_or(""),
+        "profileId": profile_id,
+        "prompt": prompt,
+        "cwd": flags.value("cwd"),
+        "model": model,
+        "sandbox": sandbox,
+        "shell": shell,
+        "customCommand": custom_command,
+        "timeoutSec": timeout,
+    });
+    // An ordinary dispatch stays byte-for-byte the request it always was; the
+    // optional delegation list only appears when --delegate was given.
+    if !delegates.is_empty() {
+        params["delegates"] = json!(delegates);
+    }
     let mut client = AgentClient::connect()?;
-    let id = client.request(
-        protocol::METHOD_AGENT_RUN,
-        json!({
-            "host": host,
-            "agent": agent,
-            "prompt": prompt,
-            "cwd": flags.value("cwd"),
-            "model": model,
-            "sandbox": sandbox,
-            "shell": shell,
-            "customCommand": custom_command,
-            "timeoutSec": timeout,
-        }),
-    )?;
+    let id = client.request(protocol::METHOD_AGENT_RUN, params)?;
     stream_agent_run(&mut client, &id, out, err, flags.switch("json"))
 }
 
@@ -1936,14 +2342,16 @@ fn parse_agent(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-/// `--sandbox` narrows what the remote agent may touch. An omitted value sends
-/// the documented default ([`DEFAULT_AGENT_SANDBOX`]) instead of leaving the
-/// choice to the bridge, so `srs` and `srs-mcp` callers do not differ silently.
-fn parse_sandbox(raw: Option<&str>) -> Result<&'static str, String> {
+/// `--sandbox` narrows what the remote agent may touch. An omitted value stays
+/// omitted on the wire: the bridge applies the documented default
+/// ([`DEFAULT_AGENT_SANDBOX`]), exactly as `srs-mcp` leaves it, and a stored
+/// profile can fill its own level that way. Sending the default here would
+/// silently override a profile's `read-only` before the bridge ever saw it.
+fn parse_sandbox(raw: Option<&str>) -> Result<Option<&'static str>, String> {
     match raw.map(str::trim) {
-        None | Some("") => Ok(DEFAULT_AGENT_SANDBOX),
-        Some("read-only") => Ok("read-only"),
-        Some("workspace-write") => Ok("workspace-write"),
+        None | Some("") => Ok(None),
+        Some("read-only") => Ok(Some("read-only")),
+        Some("workspace-write") => Ok(Some("workspace-write")),
         Some(other) => Err(format!(
             "--sandbox must be read-only or workspace-write, got `{other}`"
         )),
@@ -2101,6 +2509,8 @@ mod tests {
             custom_command: Some("my-agent --print".into()),
             shell: None,
             timeout_sec: None,
+            profile_id: None,
+            delegates: Vec::new(),
         };
         let display = crate::agent::adapters::AgentRequest::parse(&raw)
             .expect("parameters must validate")
@@ -2293,6 +2703,116 @@ mod tests {
 
     // ----------------------------------------------------------------- agent
 
+    /// `srs profiles` is a local read: it needs no bridge, prints a table or the
+    /// same `ProfileList` JSON the app reads, and reports a broken file as an
+    /// empty list plus an error while still exiting 0 ("the configuration was
+    /// read").
+    #[test]
+    fn profiles_lists_the_stored_profiles_without_a_bridge() {
+        use std::fs;
+
+        let _env = env_guard();
+        let dir = test_dir("profiles-list");
+        let _data_dir = EnvGuard::set("SRS_DATA_DIR", dir.to_str().expect("UTF-8"));
+        let file = dir.join(profiles::PROFILES_FILE);
+
+        // A fresh install has no profiles: an explicit hint, not an empty table.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["profiles"]), &mut out, &mut err).expect("profiles must answer");
+        assert_eq!(code, 0);
+        let text = String::from_utf8(out).expect("UTF-8");
+        assert!(text.contains("No agent profiles in"), "{text}");
+        assert!(text.contains(profiles::PROFILES_FILE), "{text}");
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+
+        let saved = profiles::save(
+            &dir,
+            profiles::ProfileInput {
+                name: "Reviewer".into(),
+                agent: "claude".into(),
+                cwd: Some("/srv/app".into()),
+                timeout_sec: Some(600),
+                instructions: "You review code.".into(),
+                ..profiles::ProfileInput::default()
+            },
+        )
+        .expect("a profile must save");
+
+        // `list` is optional; without --json the row carries the fields a
+        // caller needs to pick one, including the instruction size.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["profiles"]), &mut out, &mut err).expect("profiles must answer");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let table = String::from_utf8(out).expect("UTF-8");
+        assert!(
+            table.starts_with("ID\tNAME\tAGENT\tMODEL\tCWD\tTIMEOUT\tREV\tINSTRUCTIONS"),
+            "{table}"
+        );
+        assert!(table.contains(&saved.id), "{table}");
+        assert!(table.contains("Reviewer\tclaude\t-\t/srv/app\t600s\t1\t"), "{table}");
+        assert!(
+            table.contains(&format!("{}B", saved.instructions.len())),
+            "{table}"
+        );
+
+        // --json is the complete payload the app's profile page reads.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["profiles", "list", "--json"]), &mut out, &mut err)
+            .expect("profiles list --json must answer");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let listed: Value = serde_json::from_slice(&out).expect("--json prints the payload");
+        assert_eq!(listed["profiles"][0]["id"], saved.id.as_str());
+        assert_eq!(listed["profiles"][0]["name"], "Reviewer");
+        assert_eq!(listed["profiles"][0]["instructions"], "You review code.");
+        assert!(listed.get("error").is_none(), "{listed}");
+
+        // A broken file is answered, not rewritten: the bytes stay as they were
+        // so whatever is still inside can be recovered.
+        let broken = "{ not json";
+        fs::write(&file, broken).expect("broken file");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["profiles"]), &mut out, &mut err)
+            .expect("a broken file is still a readable configuration");
+        assert_eq!(code, 0);
+        let text = String::from_utf8(out).expect("UTF-8");
+        assert!(text.contains("No agent profiles in"), "{text}");
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(stderr.contains("could not be read"), "{stderr}");
+        assert!(stderr.contains(profiles::PROFILES_FILE), "{stderr}");
+        assert_eq!(fs::read_to_string(&file).expect("file"), broken);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&["profiles", "list", "--json"]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a broken file is still a readable configuration");
+        assert_eq!(code, 0);
+        let listed: Value = serde_json::from_slice(&out).expect("--json prints the payload");
+        assert_eq!(listed["profiles"], json!([]));
+        assert!(
+            listed["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(profiles::PROFILES_FILE)),
+            "{listed}"
+        );
+
+        // An unknown subcommand is a usage error, and help stays reachable.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["profiles", "bogus"]), &mut out, &mut err)
+            .expect_err("an unknown subcommand is refused");
+        assert!(error.contains("profiles bogus"), "{error}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A scripted stand-in for the bridge: greeting, then the request's echoed
     /// id on every scripted event. Returns the address and the requests it
     /// received, so a test can lock the exact wire contract (`agent.run` and its
@@ -2362,9 +2882,11 @@ mod tests {
             let help = String::from_utf8(out).expect("help output must be UTF-8");
             let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(help.contains("srs agent run --host"), "{help}");
-            // Remote dispatch, not a local agent: a local Pi/Codex session hands
-            // work over through the same bridge.
-            assert!(flat.contains("This is remote dispatch"), "{help}");
+            // A saved host is remote dispatch; `local` is this machine. A local
+            // Pi/Codex session hands work over through the same bridge.
+            assert!(flat.contains("A saved host is remote dispatch"), "{help}");
+            assert!(flat.contains("`--host local` runs the agent on this machine"), "{help}");
+            assert!(flat.contains("agent-policy.json localMode"), "{help}");
             assert!(flat.contains("srs-mcp"), "{help}");
             assert!(flat.contains("srs_agent_run"), "{help}");
             // The prompt bound and the agent/custom-command rule.
@@ -2387,7 +2909,24 @@ mod tests {
             assert!(flat.contains("approval_timeout"), "{help}");
             // --json replaces the stream with the record.
             assert!(flat.contains("does not stream"), "{help}");
+            // A profile may stand in for --agent, and the two are explained
+            // together so a caller knows which fields win.
+            assert!(flat.contains("--profile <id>"), "{help}");
+            assert!(flat.contains("srs profiles"), "{help}");
+            assert!(flat.contains("explicit option always wins"), "{help}");
         }
+
+        // `srs profiles --help` is a local read, and the help says so.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["profiles", "--help"]), &mut out, &mut err)
+            .expect("profiles help must be reachable");
+        assert_eq!(code, 0);
+        let help = String::from_utf8(out).expect("help output must be UTF-8");
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("srs profiles [list] [--json]"), "{help}");
+        assert!(flat.contains("never connects to the bridge"), "{help}");
+        assert!(flat.contains("agent-profiles.json"), "{help}");
 
         // `srs --help` lists the command next to the policy that can refuse it.
         let mut out = Vec::new();
@@ -2396,6 +2935,11 @@ mod tests {
         let usage = String::from_utf8(out).expect("usage must be UTF-8");
         let flat = usage.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(usage.contains("srs agent run"), "{usage}");
+        assert!(usage.contains("srs profiles [list] [--json]"), "{usage}");
+        assert!(
+            usage.contains("--profile <id> replaces --agent"),
+            "{usage}"
+        );
         // The read-only refusal lists every command it stops, `task retry`
         // included: a retry re-runs a command, so it is a write like `task run`.
         assert!(
@@ -2418,7 +2962,7 @@ mod tests {
             ),
             (
                 vec!["agent", "run", "--host", "web", "--prompt-file", "p.md"],
-                "--agent is required",
+                "--agent or --profile is required",
             ),
             (
                 vec![
@@ -2702,7 +3246,8 @@ mod tests {
         assert!(stderr.contains("warn"), "{stderr}");
 
         // `--json` keeps stdout for the final record; a custom command is the
-        // only agent that may carry one and the default sandbox is sent.
+        // only agent that may carry one, and an omitted sandbox stays omitted so
+        // the bridge (or a profile) owns the default.
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run(
@@ -2752,11 +3297,98 @@ mod tests {
         let custom = &requests[1]["params"];
         assert_eq!(custom["agent"], "custom");
         assert_eq!(custom["customCommand"], "/usr/local/bin/my-agent --print");
-        assert_eq!(custom["sandbox"], DEFAULT_AGENT_SANDBOX);
+        // An omitted --sandbox stays omitted: the bridge applies its default,
+        // and a profile can still fill a level of its own.
+        assert!(custom["sandbox"].is_null(), "{custom}");
         assert!(custom["cwd"].is_null(), "{custom}");
         assert!(custom["model"].is_null(), "{custom}");
         assert!(custom["shell"].is_null(), "{custom}");
         assert!(custom["timeoutSec"].is_null(), "{custom}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `--profile` reaches the bridge as `profileId`; without `--agent` the
+    /// request carries an empty agent, which the bridge replaces with the
+    /// profile's own. An explicit `--agent` still wins.
+    #[test]
+    fn agent_run_sends_a_profile_and_lets_it_name_the_agent() {
+        use std::fs;
+
+        let _env = env_guard();
+        let dir = test_dir("agent-profile");
+        let prompt_path = dir.join("prompt.md");
+        fs::write(&prompt_path, "Review the diff\n").expect("prompt file");
+        let prompt_arg = prompt_path.to_string_lossy().into_owned();
+
+        let scripted = || {
+            vec![
+                json!({ "event": "task", "task": agent_task("running", None) }),
+                json!({ "event": "task", "task": agent_task("succeeded", Some(0)) }),
+                json!({ "event": "exit", "code": 0, "signal": null, "timedOut": false }),
+            ]
+        };
+        let (address, server) = fake_bridge(vec![scripted(), scripted()]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        // Profile only: the agent is left for the bridge to fill.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "agent",
+                "run",
+                "--host",
+                "Fixture",
+                "--profile",
+                "ap-0123456789ab",
+                "--prompt-file",
+                &prompt_arg,
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("agent run --profile must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+
+        // An explicit --agent overrides the profile without dropping the id.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "agent",
+                "run",
+                "--host",
+                "Fixture",
+                "--profile",
+                "ap-0123456789ab",
+                "--agent",
+                "codex",
+                "--prompt-file",
+                &prompt_arg,
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("agent run --profile --agent must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let profile_only = &requests[0]["params"];
+        assert_eq!(profile_only["agent"], "");
+        assert_eq!(profile_only["profileId"], "ap-0123456789ab");
+        assert_eq!(profile_only["prompt"], "Review the diff\n");
+        // The CLI must not send its own sandbox default here: a profile may
+        // name `read-only`, and the bridge fills the default only when both the
+        // request and the profile leave it out.
+        assert!(profile_only["sandbox"].is_null(), "{profile_only}");
+        assert!(profile_only["model"].is_null(), "{profile_only}");
+
+        let overridden = &requests[1]["params"];
+        assert_eq!(overridden["agent"], "codex");
+        assert_eq!(overridden["profileId"], "ap-0123456789ab");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3689,5 +4321,575 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out)
         );
+    }
+
+    // ------------------------------------------------- delegation (Squad-lite)
+
+    /// `--delegate` is repeatable and reaches `agent.run` as the camelCase
+    /// `delegates` list; a plain dispatch stays byte-for-byte the request it
+    /// always was and carries no `delegates` key at all. Blank member ids are
+    /// refused locally.
+    #[test]
+    fn agent_run_forwards_repeated_delegates_only_when_given() {
+        use std::fs;
+
+        let _env = env_guard();
+        let dir = test_dir("agent-delegates");
+        let prompt_path = dir.join("prompt.md");
+        fs::write(&prompt_path, "Lead the squad.\n").expect("prompt file");
+        let prompt_arg = prompt_path.to_string_lossy().into_owned();
+
+        let scripted = || {
+            vec![
+                json!({ "event": "task", "task": agent_task("running", None) }),
+                json!({ "event": "task", "task": agent_task("succeeded", Some(0)) }),
+                json!({ "event": "exit", "code": 0, "signal": null, "timedOut": false }),
+            ]
+        };
+        let (address, server) = fake_bridge(vec![scripted(), scripted()]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "agent",
+                "run",
+                "--host",
+                "local",
+                "--profile",
+                "leader",
+                "--delegate",
+                "member-one",
+                "--delegate",
+                " member-two ",
+                "--prompt-file",
+                &prompt_arg,
+                "--json",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("delegated dispatch must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "agent",
+                "run",
+                "--host",
+                "local",
+                "--profile",
+                "leader",
+                "--prompt-file",
+                &prompt_arg,
+                "--json",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("plain dispatch must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0]["method"], protocol::METHOD_AGENT_RUN);
+        assert_eq!(
+            requests[0]["params"]["delegates"],
+            json!(["member-one", "member-two"])
+        );
+        assert_eq!(requests[0]["params"]["profileId"], "leader");
+        assert_eq!(requests[1]["method"], protocol::METHOD_AGENT_RUN);
+        assert!(
+            requests[1]["params"].get("delegates").is_none(),
+            "an ordinary dispatch must not send the list: {}",
+            requests[1]
+        );
+
+        // A blank member id is caught before any connection is attempted.
+        let (address, server) = fake_bridge(Vec::new());
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(
+            &args(&[
+                "agent",
+                "run",
+                "--host",
+                "local",
+                "--profile",
+                "leader",
+                "--delegate",
+                "  ",
+                "--prompt-file",
+                &prompt_arg,
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("a blank delegate must be refused");
+        assert!(
+            error.contains("--delegate requires a non-empty profile id"),
+            "{error}"
+        );
+        let requests = server.join().expect("fake bridge must end");
+        assert!(requests.is_empty(), "{requests:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `task delegate` validates its mandatory flags, prompt file and task
+    /// identity locally; nothing is sent to the bridge on a usage error.
+    #[test]
+    fn task_delegate_requires_profile_prompt_file_and_a_task_identity() {
+        use std::fs;
+
+        let _env = env_guard();
+        std::env::remove_var("SRS_TASK_ID");
+        std::env::remove_var("SRS_TASK_TOKEN");
+        let dir = test_dir("task-delegate-usage");
+        let prompt_path = dir.join("prompt.md");
+        fs::write(&prompt_path, "Do the subtask.\n").expect("prompt file");
+        let prompt_arg = prompt_path.to_string_lossy().into_owned();
+        let missing_arg = dir.join("absent.md").to_string_lossy().into_owned();
+
+        let run_err = |argv: &[&str]| {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            run(&args(argv), &mut out, &mut err).expect_err("usage error")
+        };
+
+        let error = run_err(&["task", "delegate", "--prompt-file", &prompt_arg]);
+        assert!(error.contains("--profile is required"), "{error}");
+        let error = run_err(&["task", "delegate", "--profile", "member"]);
+        assert!(error.contains("--prompt-file is required"), "{error}");
+        let error = run_err(&[
+            "task",
+            "delegate",
+            "--profile",
+            "member",
+            "--prompt-file",
+            &prompt_arg,
+        ]);
+        assert!(error.contains("no task identity"), "{error}");
+        assert!(error.contains("SRS_TASK_TOKEN"), "{error}");
+        let error = run_err(&[
+            "task",
+            "delegate",
+            "--profile",
+            "member",
+            "--prompt-file",
+            &missing_arg,
+            "--parent-task-id",
+            "task-1",
+        ]);
+        assert!(error.contains("--prompt-file"), "{error}");
+        let error = run_err(&[
+            "task",
+            "delegate",
+            "--profile",
+            "member",
+            "--prompt-file",
+            &prompt_arg,
+            "--parent-task-id",
+            "task-1",
+            "positional",
+        ]);
+        assert!(error.contains("unexpected positional arguments"), "{error}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The parent id falls back to `SRS_TASK_ID`, while the caller token from
+    /// `SRS_TASK_TOKEN` is what binds the request to the task;
+    /// `--parent-task-id` is forwarded when given (the bridge enforces that it
+    /// matches the token). Optional flags are forwarded only when given,
+    /// `--json` prints just the result JSON, and the child's status becomes the
+    /// exit code.
+    #[test]
+    fn task_delegate_uses_the_env_task_identity_and_maps_the_child_status() {
+        use std::fs;
+
+        let _env = env_guard();
+        let dir = test_dir("task-delegate-json");
+        let prompt_path = dir.join("prompt.md");
+        fs::write(&prompt_path, "Investigate the flake.\n").expect("prompt file");
+        let prompt_arg = prompt_path.to_string_lossy().into_owned();
+        let _task_env = EnvGuard::set("SRS_TASK_ID", "task-parent-env");
+        let _token_env = EnvGuard::set("SRS_TASK_TOKEN", "task-token-env");
+
+        let result_script = |child: &str, status: &str, exit: Option<i32>| {
+            vec![json!({
+                "event": "result",
+                "data": {
+                    "childTaskId": child,
+                    "status": status,
+                    "exitCode": exit,
+                    "profileId": "ap-member",
+                    "profileName": "Member",
+                }
+            })]
+        };
+        let (address, server) = fake_bridge(vec![
+            result_script("task-child-1", "succeeded", Some(0)),
+            result_script("task-child-2", "timeout", None),
+            result_script("task-child-3", "cancelled", None),
+            result_script("task-child-4", "failed", Some(7)),
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "task",
+                "delegate",
+                "--profile",
+                "ap-member",
+                "--prompt-file",
+                &prompt_arg,
+                "--json",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("env-parent delegation must succeed");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let printed: Value = serde_json::from_slice(&out).expect("--json prints the result");
+        assert_eq!(printed["childTaskId"], "task-child-1");
+        assert_eq!(printed["status"], "succeeded");
+        assert_eq!(printed["exitCode"], 0);
+        assert!(
+            String::from_utf8_lossy(&err).is_empty(),
+            "--json keeps stderr free of the summary: {}",
+            String::from_utf8_lossy(&err)
+        );
+
+        // Explicit --parent-task-id wins over SRS_TASK_ID and the optional
+        // cwd/timeout flags are forwarded; a timed-out child maps to 124.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "task",
+                "delegate",
+                "--profile",
+                "ap-member",
+                "--prompt-file",
+                &prompt_arg,
+                "--parent-task-id",
+                "task-parent-flag",
+                "--cwd",
+                "/srv/work",
+                "--timeout",
+                "45",
+                "--json",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("explicit-parent delegation must finish");
+        assert_eq!(code, 124, "a timeout child exits 124");
+        let printed: Value = serde_json::from_slice(&out).expect("--json prints the result");
+        assert_eq!(printed["childTaskId"], "task-child-2");
+        assert_eq!(printed["status"], "timeout");
+        assert!(printed["exitCode"].is_null(), "{printed}");
+
+        // Cancelled maps to 130 and failed to 1.
+        for (expected_code, child) in [(130u8, "task-child-3"), (1, "task-child-4")] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(
+                &args(&[
+                    "task",
+                    "delegate",
+                    "--profile",
+                    "ap-member",
+                    "--prompt-file",
+                    &prompt_arg,
+                    "--json",
+                ]),
+                &mut out,
+                &mut err,
+            )
+            .expect("--json delegation must finish");
+            assert_eq!(code, expected_code, "child {child}");
+            let printed: Value = serde_json::from_slice(&out).expect("--json prints the result");
+            assert_eq!(printed["childTaskId"], child);
+        }
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        for request in &requests {
+            assert_eq!(request["method"], protocol::METHOD_TASK_DELEGATE);
+            assert_eq!(request["params"]["profileId"], "ap-member");
+            assert_eq!(request["params"]["prompt"], "Investigate the flake.\n");
+        }
+        assert_eq!(requests[0]["params"]["parentTaskId"], "task-parent-env");
+        assert_eq!(requests[0]["params"]["callerToken"], "task-token-env");
+        assert!(requests[0]["params"].get("cwd").is_none(), "{}", requests[0]);
+        assert!(
+            requests[0]["params"].get("timeoutSec").is_none(),
+            "{}",
+            requests[0]
+        );
+        assert_eq!(requests[1]["params"]["parentTaskId"], "task-parent-flag");
+        assert_eq!(requests[1]["params"]["callerToken"], "task-token-env");
+        assert_eq!(requests[1]["params"]["cwd"], "/srv/work");
+        assert_eq!(requests[1]["params"]["timeoutSec"], 45);
+        assert_eq!(requests[2]["params"]["parentTaskId"], "task-parent-env");
+        assert_eq!(requests[2]["params"]["callerToken"], "task-token-env");
+        assert_eq!(requests[3]["params"]["parentTaskId"], "task-parent-env");
+        assert_eq!(requests[3]["params"]["callerToken"], "task-token-env");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Without `SRS_TASK_TOKEN` the CLI does not invent one: `callerToken` is
+    /// omitted and the bridge is the authority that refuses the request.
+    #[test]
+    fn task_delegate_omits_the_caller_token_when_the_environment_has_none() {
+        use std::fs;
+
+        let _env = env_guard();
+        std::env::remove_var("SRS_TASK_TOKEN");
+        let dir = test_dir("task-delegate-no-token");
+        let prompt_path = dir.join("prompt.md");
+        fs::write(&prompt_path, "Do the subtask.\n").expect("prompt file");
+        let prompt_arg = prompt_path.to_string_lossy().into_owned();
+        let _task_env = EnvGuard::set("SRS_TASK_ID", "task-parent-env");
+        let (address, server) = fake_bridge(vec![vec![json!({
+            "event": "result",
+            "data": {
+                "childTaskId": "task-child-1",
+                "status": "succeeded",
+                "exitCode": 0,
+                "profileId": "ap-member",
+                "profileName": "Member",
+            }
+        })]]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(
+            &args(&[
+                "task",
+                "delegate",
+                "--profile",
+                "ap-member",
+                "--prompt-file",
+                &prompt_arg,
+                "--json",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("delegation without a token must still reach the bridge");
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0]["params"]["parentTaskId"], "task-parent-env");
+        assert!(
+            requests[0]["params"].get("callerToken").is_none(),
+            "{}",
+            requests[0]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Without `--json` the child's output is printed through `task.logs` on a
+    /// fresh connection and the status summary goes to stderr. A failed log
+    /// read is reported but does not hide the delegation result.
+    #[test]
+    fn task_delegate_prints_the_child_output_and_summarises_on_stderr() {
+        use std::fs;
+
+        let _env = env_guard();
+        let dir = test_dir("task-delegate-output");
+        let prompt_path = dir.join("prompt.md");
+        fs::write(&prompt_path, "Do the subtask.\n").expect("prompt file");
+        let prompt_arg = prompt_path.to_string_lossy().into_owned();
+
+        let delegate_script = |child: &str, status: &str, exit: Option<i32>| {
+            vec![json!({
+                "event": "result",
+                "data": {
+                    "childTaskId": child,
+                    "status": status,
+                    "exitCode": exit,
+                    "profileId": "ap-member",
+                    "profileName": "Member",
+                }
+            })]
+        };
+        let logs_script = |chunks: &[&str], exit: i32| {
+            let mut events = chunks
+                .iter()
+                .map(|chunk| json!({ "event": "stdout", "data": encoded(chunk) }))
+                .collect::<Vec<_>>();
+            events.push(json!({ "event": "exit", "code": exit, "signal": null, "timedOut": false }));
+            events
+        };
+        let (address, server) = fake_bridge(vec![
+            delegate_script("task-child-9", "succeeded", Some(0)),
+            logs_script(&["child says hi\n", "second line\n"], 0),
+            delegate_script("task-child-10", "failed", Some(7)),
+            logs_script(&["partial output\n"], 7),
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "task",
+                "delegate",
+                "--profile",
+                "ap-member",
+                "--prompt-file",
+                &prompt_arg,
+                "--parent-task-id",
+                "task-parent",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("delegation must print the child output");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "child says hi\nsecond line\n"
+        );
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        assert!(
+            stderr.contains("delegated: task-child-9 status=succeeded exit=0 profile=ap-member"),
+            "{stderr}"
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "task",
+                "delegate",
+                "--profile",
+                "ap-member",
+                "--prompt-file",
+                &prompt_arg,
+                "--parent-task-id",
+                "task-parent",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a failed child still reports its result");
+        assert_eq!(code, 1, "a failed child exits 1");
+        assert_eq!(String::from_utf8_lossy(&out), "partial output\n");
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        assert!(
+            stderr.contains("delegated: task-child-10 status=failed exit=7 profile=ap-member"),
+            "{stderr}"
+        );
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert_eq!(requests[0]["method"], protocol::METHOD_TASK_DELEGATE);
+        assert_eq!(requests[1]["method"], protocol::METHOD_TASK_LOGS);
+        assert_eq!(requests[1]["params"]["id"], "task-child-9");
+        assert_eq!(requests[2]["method"], protocol::METHOD_TASK_DELEGATE);
+        assert_eq!(requests[3]["method"], protocol::METHOD_TASK_LOGS);
+        assert_eq!(requests[3]["params"]["id"], "task-child-10");
+
+        // When the logs cannot be read the summary and exit code survive.
+        let (address, server) = fake_bridge(vec![
+            delegate_script("task-child-11", "succeeded", Some(0)),
+            vec![json!({
+                "event": "error",
+                "code": "not_found",
+                "message": "task task-child-11 has no logs"
+            })],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "task",
+                "delegate",
+                "--profile",
+                "ap-member",
+                "--prompt-file",
+                &prompt_arg,
+                "--parent-task-id",
+                "task-parent",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a log failure must not hide the result");
+        assert_eq!(code, 0);
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        assert!(stderr.contains("could not read child logs"), "{stderr}");
+        assert!(
+            stderr.contains("delegated: task-child-11 status=succeeded exit=0 profile=ap-member"),
+            "{stderr}"
+        );
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+
+        // The status table itself, independent of any bridge.
+        assert_eq!(delegation_exit_code("succeeded"), 0);
+        assert_eq!(delegation_exit_code("failed"), 1);
+        assert_eq!(delegation_exit_code("error"), 1);
+        assert_eq!(delegation_exit_code("timeout"), 124);
+        assert_eq!(delegation_exit_code("cancelled"), EXIT_CANCELLED);
+        assert_eq!(delegation_exit_code(""), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The help surfaces mention `--delegate` and the `task delegate` command.
+    #[test]
+    fn help_documents_local_delegation() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["task", "delegate", "--help"]), &mut out, &mut err)
+            .expect("task delegate help must be reachable");
+        assert_eq!(code, 0);
+        let help = String::from_utf8(out).expect("help output must be UTF-8");
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("[--parent-task-id <id>]"), "{help}");
+        assert!(flat.contains("srs task delegate --profile <profile-id> --prompt-file <file>"), "{help}");
+        assert!(flat.contains("SRS_TASK_ID"), "{help}");
+        assert!(flat.contains("SRS_TASK_TOKEN"), "{help}");
+        assert!(flat.contains("maxDelegationDepth"), "{help}");
+        assert!(flat.contains("a task cannot delegate with another task's identity"), "{help}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["agent", "run", "--help"]), &mut out, &mut err)
+            .expect("agent run help must be reachable");
+        assert_eq!(code, 0);
+        let help = String::from_utf8(out).expect("help output must be UTF-8");
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("[--delegate <profile-id>]..."), "{help}");
+        assert!(flat.contains("SRS_TASK_ID, SRS_TASK_DEPTH and SRS_TASK_TOKEN"), "{help}");
+        assert!(flat.contains("<delegation> block"), "{help}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["--help"]), &mut out, &mut err).expect("usage must be reachable");
+        assert_eq!(code, 0);
+        let usage = String::from_utf8(out).expect("usage must be UTF-8");
+        assert!(usage.contains("srs task delegate"), "{usage}");
+        assert!(usage.contains("[--delegate <profile-id>]..."), "{usage}");
     }
 }

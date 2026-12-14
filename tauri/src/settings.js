@@ -9,11 +9,67 @@
   let poll = null;
   let busy = false;
   let lastStatus = null;
+  // P0.2: "this machine" as an execution host is opt-in. The persisted key is
+  // `localHost`; App.state.localHostEnabled is the one shared copy the runtimes
+  // page and the dispatch form read, so the switch and the host list cannot
+  // disagree.
+  const LOCAL_HOST_KEY = 'localHost';
+  let localBusy = false;
 
   function el(id) { return document.getElementById(id); }
 
   function setHidden(node, hidden) {
     if (node) node.hidden = hidden;
+  }
+
+  function localEnabled() {
+    return !!(App.state && App.state.localHostEnabled === true);
+  }
+
+  function renderLocalHost(enabled) {
+    const toggle = el('local-host');
+    if (!toggle) return;
+    toggle.setAttribute('aria-checked', String(!!enabled));
+  }
+
+  // The switch reflects the store, which is the truth. A read failure keeps it
+  // off (the default) rather than claiming a value the panel could not read.
+  async function refreshLocalHost() {
+    renderLocalHost(localEnabled());
+    if (!api || !api.settings) return;
+    try {
+      const stored = await api.settings.get(LOCAL_HOST_KEY, false);
+      const enabled = stored === true;
+      App.state.localHostEnabled = enabled;
+      renderLocalHost(enabled);
+    } catch {
+      App.state.localHostEnabled = false;
+      renderLocalHost(false);
+    }
+  }
+
+  async function toggleLocalHost() {
+    const toggle = el('local-host');
+    if (!toggle || localBusy) return;
+    const next = toggle.getAttribute('aria-checked') !== 'true';
+    localBusy = true;
+    renderLocalHost(next);
+    try {
+      await api.settings.set(LOCAL_HOST_KEY, next);
+      App.state.localHostEnabled = next;
+    } catch (error) {
+      // Nothing was persisted: put the switch back and say why.
+      renderLocalHost(!next);
+      App.toast(App.errMsg(error), { type: 'error', title: t('settings.localHost.failed') });
+      return;
+    } finally {
+      localBusy = false;
+    }
+    // The runtimes page owns the host list: repaint it so the local entry
+    // appears (or disappears) without reopening the page.
+    if (App.runtimes && typeof App.runtimes.refresh === 'function') {
+      try { App.runtimes.refresh(); } catch { /* the page keeps its last render */ }
+    }
   }
 
   function renderAutoStart(enabled) {
@@ -206,6 +262,7 @@
     const menuBtn = el('app-menu-btn');
     if (menuBtn) menuBtn.setAttribute('aria-expanded', 'false');
     refresh();
+    refreshLocalHost();
     if (poll) clearInterval(poll);
     poll = setInterval(refresh, 2000);
     const close = el('settings-close');
@@ -241,6 +298,8 @@
     if (scrim) scrim.addEventListener('click', close);
     const auto = el('svc-auto');
     if (auto) auto.addEventListener('click', toggleAutoStart);
+    const localHost = el('local-host');
+    if (localHost) localHost.addEventListener('click', () => { toggleLocalHost().catch(() => {}); });
     const mcpCopy = el('svc-mcp-copy');
     if (mcpCopy) mcpCopy.addEventListener('click', copyMcpConfig);
     const action = el('svc-action');

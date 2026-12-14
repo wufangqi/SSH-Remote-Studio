@@ -1,7 +1,7 @@
 ---
 name: srs
-version: 1.2.1
-description: "通过 SSH Remote Studio 的 srs CLI / srs-mcp 操作已保存的 SSH 主机：列主机、执行远端命令、发起/查看/停止持久任务、远程 Agent 任务、端口转发和审批队列。当用户要求使用 srs、srs-mcp、SSH Remote Studio Agent bridge，或在远端主机执行任务时使用。"
+version: 1.3.3
+description: "通过 SSH Remote Studio 的 srs CLI / srs-mcp 操作已保存的 SSH 主机：列主机、执行远端命令、发起/查看/停止持久任务、远程 Agent 任务与可复用 Agent Profile、本机串行委派、端口转发和审批队列。当用户要求使用 srs、srs-mcp、SSH Remote Studio Agent bridge，或在远端主机执行任务时使用。"
 metadata:
   requires:
     bins: ["srs"]
@@ -22,7 +22,7 @@ metadata:
 2. 先拿到主机 id 或名称。主机不明确时问用户，不要猜。
 3. 任何写操作都可能被 `agent-policy.json` 拒绝或要求人工审批。**不要绕过**，也不要自动批准。
 4. `ssh exec` 的命令是 `--` 之后的**一个参数**；请把整条命令放在一对引号里。
-5. `agent run` 是**远程派发**，不是本地模型；远端必须有 `pi`、`codex`、`claude`、`cursor-agent`、`qoderclicn` 之一或可用的自定义命令。可派发不等于已登录：登录状态与模型可用性以远端 CLI 自己的输出为准。
+5. `agent run --host <已保存主机>` 是**远程派发**，不是本地模型；远端必须有 `pi`、`codex`、`claude`、`cursor-agent`、`qoderclicn` 之一或可用的自定义命令。`--host local` 是例外：它在本机启动同一个 CLI，见下文「本机执行主机（local）」。可派发不等于已登录：登录状态与模型可用性以 CLI 自己的输出为准。
 
 ## 命令选择
 
@@ -30,10 +30,12 @@ metadata:
 |---|---|---|
 | 看主机 | `srs hosts list [--json]` | 拿 id/名称 |
 | 看运行时 | `srs runtimes [--host <id\|name>] [--probe] [--json]` | 内置 Codex/Pi + `agent-runtimes.json` 自定义；`--probe` 需 `--host`，执行固定探测脚本（`command -v` + `--version`，检测 codex/pi/claude/cursor-agent/qoderclicn/gemini），受 policy host 规则约束。内置 Codex/Pi 与检测到的 Claude/Cursor/Qoder 都可派发；Gemini 只检测；检测到只证明可执行文件存在 |
+| 看 Agent Profile | `srs profiles [--json]` | 只读本地 `<data>/agent-profiles.json`，返回名称、Agent、模型、沙箱、目录、超时与 revision；不连远端。Prompt 与 instructions 的合计上限仍是 48 KiB |
 | 一次性远端命令 | `srs ssh exec --host <id\|name> -- "<command>"` | 与 srs 进程同生命周期，退出即取消 |
-| 长时间 / 需后台存活 | `srs task run --host <id\|name> --command <command> [--cwd <dir>] [--shell posix\|cmd\|powershell] [--timeout <seconds>]` | srs 退出后任务继续，可查状态/日志/取消 |
+| 长时间 / 需后台存活 | `srs task run --host <id\|name\|local> --command <command> [--cwd <dir>] [--shell posix\|cmd\|powershell] [--timeout <seconds>]` | srs 退出后任务继续，可查状态/日志/取消；`--host local` 在本机执行 |
 | 应用退出后仍要活的命令 | `srs task run ... --detach` | 远端 detached runner：srs 打印 `task: <id>` 即返回 0；**只支持 Linux/macOS POSIX 远端**，`--shell cmd/powershell` 被拒绝；取消/超时尽力杀进程树 |
-| 远端 Agent 任务 | `srs agent run --host <id\|name> --agent pi\|codex\|claude\|cursor-agent\|qoderclicn\|custom --prompt-file <file> [--cwd <dir>] [--model <model>] [--sandbox read-only\|workspace-write] [--shell ...] [--timeout <seconds>] [--custom-command <cmd>]` | prompt 上传到远端；远端需有对应 CLI。`--cwd` 留空时在远端 `~/.srs/sessions`（自动创建）中运行，记录的 cwd 是该绝对路径 |
+| Agent 任务（远端或本机） | `srs agent run --host <id\|name\|local> (--agent pi\|codex\|claude\|cursor-agent\|qoderclicn\|custom \| --profile <profile-id>) --prompt-file <file> [--cwd <dir>] [--model <model>] [--sandbox read-only\|workspace-write] [--shell ...] [--timeout <seconds>] [--custom-command <cmd>] [--delegate <profile-id>]...` | prompt 上传到远端；`--host local` 则交给本机的同一 CLI。目标需有对应 CLI。`--profile` 用已保存 Profile 填未显式给出的字段，其 instructions 拼在 prompt 之前；显式参数优先，`--sandbox` 省略时跟随 Profile（无 Profile 时由 bridge 用 `workspace-write`）。任务记录保留 profile id/name/revision，但 prompt 与 instructions 不落盘。`--cwd` 留空时在目标的 `~/.srs/sessions`（自动创建）中运行，记录的 cwd 是该绝对路径。`--delegate` 见下文「本机串行委派」 |
+| 委派子任务（仅本机 leader） | `srs task delegate --profile <profile-id> --prompt-file <file> [--parent-task-id <id>] [--cwd <dir>] [--timeout <seconds>] [--json]` | 在运行中的 local leader 任务下串行执行一个成员 Profile；调用身份由环境变量 `SRS_TASK_TOKEN` 绑定（`--parent-task-id` 可选，给出时须与之一致）；输出子任务结果，退出码按子任务状态（0/1/124/130） |
 | 查任务 | `srs task status <task-id> [--json]` / `srs task logs <task-id> [--follow]` | `--follow` 持续跟随；快照日志退出 0。detached 任务：status 先读远端 runner 状态，logs 读远端 `output.log` 的尾部，`--follow` 同样可用（轮询远端日志，直到 runner 写出终态） |
 | 列任务 | `srs task list [--limit N] [--host <id\|name>] [--status <status>] [--json]` | 只读；按 startedAt 倒序，默认 50 条（1..=200）；policy 拒绝的主机记录在截断前被剔除 |
 | 停任务 | `srs task cancel <task-id> [--json]` | 只对 running 有效；`ask` 模式下不会排队等审批。detached 任务先 reconcile，仍 running 才写远端 `cancel` 文件，记录等 runner 自己变成 cancelled |
@@ -71,6 +73,10 @@ srs agent run --host web --agent codex --prompt-file "$TMPDIR/srs-prompt.md" \
   --cwd /srv/app --sandbox read-only --timeout 600
 rm -f "$TMPDIR/srs-prompt.md"
 
+# 已有 Profile：先看 id，再按 Profile 填默认值
+srs profiles --json
+srs agent run --host web --profile ap-0123456789ab --prompt-file "$TMPDIR/srs-prompt.md"
+
 # Windows 远端：shell 必须匹配
 srs task run --host win --command "npm test" --shell powershell --cwd 'C:\app'
 
@@ -94,14 +100,39 @@ srs net open --host web --dest 127.0.0.1:5432 --ttl 5m
 ### Agent prompt 约束
 
 - 本地文件必须是 UTF-8、非空，原始大小 **≤ 49152 字节**；JSON 转义后也 ≤ 49152 字节。
+- 使用 `--profile` 时，Profile 的 instructions 会在本地拼在 prompt 之前（`<profile instructions: 名称>…</profile instructions>`），**合计**仍受上述两个 48 KiB 上限约束。
+- prompt 与 instructions 都不会写入任务记录；任务只保留 profile id/name/revision。
 - prompt 不要包含 token、私钥、密码；不要为了“让它记住”而把敏感内容写进 prompt 文件。
 - 远端 `custom` 命令必须提供 `--custom-command`，并从 `SRS_AGENT_PROMPT_FILE` 读取 prompt（POSIX：`$SRS_AGENT_PROMPT_FILE`；PowerShell：`$env:SRS_AGENT_PROMPT_FILE`；cmd：`%SRS_AGENT_PROMPT_FILE%`）。任务通道的 stdin 一直打开，自定义命令不能等待 stdin；会读 stdin 的命令需自行加 `</dev/null`。
 - 内置 Codex/Pi 与检测到的 Claude/Cursor/Qoder 都能派发；Gemini 只检测。检测到 CLI 只说明可执行文件存在，登录状态、模型与 workspace 信任仍由远端 CLI 决定，失败要如实转述。
 - `agent run` 启动后，远端 Agent 在该主机上的后续行为不再受本应用 policy 约束；高风险场景先提醒用户。
 
+## 本机执行主机（local）
+
+`local` 是**合成主机**：运行应用 / `srsd` 的这台机器，不是已保存的连接，没有 profile 也没有凭据。id 就是 `local`，任何保存的连接都不会被路由到这里。
+
+- 开关：应用「设置 → 允许本机作为执行主机」（`settings.localHost`）。关着时 `--host local` 与未知主机一样返回 `not_found`；打开后 `srs hosts list` 多出一行 `id: local`、`authType: local` 的「本机」（英文界面为 This machine），不可删除。
+- 派发：`srs task run --host local --command "<command>"` 在本机 shell 执行（Windows 默认 cmd、其他默认 posix，`--shell` 选解释器）；`srs agent run --host local ...` 在本机跑 Agent。
+- 内置 Agent（pi/codex/claude/cursor-agent/qoderclicn）**直接以 argv 启动**，不经过 shell：prompt 走 stdin 或作为位置参数，所以 `--shell` 只对 `--agent custom` 有意义。
+- `--agent custom` 走 `--shell` 指定的 shell，prompt 放在 `<data>/agent/prompts` 下的私有文件里，命令通过 `SRS_AGENT_PROMPT_FILE` 读取（POSIX `$SRS_AGENT_PROMPT_FILE`、PowerShell `$env:SRS_AGENT_PROMPT_FILE`、cmd `%SRS_AGENT_PROMPT_FILE%`）。文件在策略与审批通过后才写入，任务结束或启动失败即删除；Unix 上是 0600（目录 0700），Windows 上依赖数据目录 ACL。
+- 目录：省略 `--cwd` 时在本机 `~/.srs/sessions`（自动创建，记录写绝对路径）；显式 `--cwd` 必须是本机已存在的绝对路径，相对路径或不存在直接 `validation` 拒绝。
+- `--detach` 在本机被拒绝（`validation`）：detached 是远端 POSIX runner，本机任务由 bridge 自己管理。
+- 策略：先过 `agent-policy.json` 的 host 规则（host id/名称是 `local`）与 command 规则，再过 `localMode`（`read-only` / `ask` / `allow`，默认 `read-only`）；**有效模式取全局 `mode` 与 `localMode` 中更严格的一个**，所以全局 `allow` 也可能在本机被拒。`read-only` 下 `hosts list`、`runtimes --probe` 这类只读操作仍可用，派发被拒。
+- `ask` 与远端一样停在审批队列（`srs approvals list`），批准后才启动进程；每次派发都写审计（host 为 `local`）。
+- 任务记录的 `hostId` 是 `local`，`task status/logs/cancel/delete` 与远端一致；`task retry` 会在本机重放记录并重新过门禁与审批。
+
+### 本机串行委派（Squad-lite）
+
+- Leader 用 `srs agent run --host local --profile <leader> --delegate <member-id> [--delegate <member-id> ...] --prompt-file <file>` 派发；`--delegate` 只接受已保存的成员 Profile id（不可重复、不能是 leader 自己），非 `local` 主机带 `--delegate` 会 `validation` 拒绝。
+- 派发时 prompt 末尾会追加 `<delegation>` 块，列出可委派成员和调用方式（成员名/描述里的尖括号会被替换，无法伪造块结束标签）；leader 环境里有 `SRS_TASK_ID`、`SRS_TASK_DEPTH`、`SRS_TASK_TOKEN`、`SRS_DATA_DIR`，同目录有 `srs(.exe)` 时该目录会被放到 `PATH` 最前。
+- 成员调用 `srs task delegate --profile <member-id> --prompt-file <file> [--timeout <seconds>]`；调用身份由环境里的 `SRS_TASK_TOKEN` 决定（桥接器为每个本机任务注入并在任务结束时撤销），`--parent-task-id` 可选，若给出必须与 token 所属任务一致。因此成员无法用父任务的 id 冒名委派（`validation` + `member_denied`）。每次只委派一个并等它结束；同一父任务有运行中的子任务或并发委派请求会冲突，最多 6 个子任务；默认委派深度 1（成员不能再委派），`agent-policy.json` 的 `maxDelegationDepth` 可设为 2。
+- `task.delegate` 本身不排队审批，但受 host/command/localMode 静态门禁；实际子任务 `agent.run` 仍走完整策略与审批（`ask` 时子任务在审批队列等待），并写入独立任务记录（带 `parentTaskId`、`rootTaskId`、`delegationDepth`、`delegates`）。
+- 子任务继承父任务剩余超时与 cwd（未显式给出时），审批等待结束后会按父任务剩余时间再次收紧；父任务已结束/取消时子任务不会启动。父任务进入终态时写 `childSummary`（等待约 2s 让被取消的子任务写入终态，仍未结束的记为 `cancelled`）并取消仍在运行的子任务；`task cancel <parent>` 会级联取消所有运行中的后代任务。
+- 子任务失败不会自动让父任务失败：`task delegate` 如实返回 `{childTaskId, status, exitCode, profileId, profileName}`，由 leader 决定下一步。`--json` 只输出该结果 JSON。
+
 ## 审批与策略
 
-- `read-only`：`ssh exec`、`net open`、`task run`、`task retry`、`agent run`、`task cancel`、`task delete` 会被拒绝；`hosts list`、`runtimes`（不带 `--probe`）、`task list`、`task status`、`task logs` 可用。被拒绝时如实报告，不要尝试换命令绕过。
+- `read-only`：`ssh exec`、`net open`、`task run`、`task retry`、`agent run`、`task delegate`、`task cancel`、`task delete` 会被拒绝；`hosts list`、`runtimes`（不带 `--probe`）、`profiles`、`task list`、`task status`、`task logs` 可用。被拒绝时如实报告，不要尝试换命令绕过。
 - `ask`：写操作先通过 host/command/network 规则，然后停在审批队列，等人在应用顶部审批条批准；默认 300s 超时。`task cancel` 与 `task delete` 不会排队。
 - `srs approvals approve <id> [--by <label>]` / `deny <id> [--reason <text>]` **只在用户明确要求时执行**。默认让用户在应用里审批；不要自动批准自己的请求。
 - 审批队列是本地明文文件，`--by` 不校验；它是防误操作和留痕，**不是安全沙箱**。
@@ -110,11 +141,13 @@ srs net open --host web --dest 127.0.0.1:5432 --ttl 5m
 
 如果 Agent 暴露了 srs-mcp 工具，优先用结构化 MCP 调用，而不是拼 CLI：
 
-- 只读：`srs_hosts_list`、`srs_runtimes_list`（不带 `probe`）、`srs_task_list`、`srs_task_status`、`srs_task_logs`
+- 只读：`srs_hosts_list`、`srs_runtimes_list`（不带 `probe`）、`srs_profiles_list`、`srs_task_list`、`srs_task_status`、`srs_task_logs`
 - `srs_runtimes_list` 带 `"probe": true` 且给 `host` 时会在远端跑一次固定探测脚本，需要 `srs-mcp --allow-exec`
 - 写操作（需要 `srs-mcp --allow-exec`）：`srs_ssh_exec`、`srs_net_open`、`srs_task_run`、`srs_agent_run`、`srs_task_cancel`、`srs_task_retry`
 
-MCP 的 `srs_task_run` / `srs_agent_run` / `srs_task_retry` 会立即返回 task id，不会等命令结束；用 `srs_task_status` / `srs_task_logs` 轮询。`srs_task_run` 可加 `"detached": true`，命令在远端后台 runner 中执行（应用退出后仍存活），返回的记录带 `remotePid` / `remoteDir`；同样只支持 POSIX shell（Linux/macOS 远端），`cmd`/`powershell` 会被 validation 拒绝。`srs_task_list` 与 `srs task list --json` 返回同一份 `{ "tasks": [...] }`，参数为 `limit` / `host` / `status`。`srs-mcp` 不能批准自己的请求；`ask` 模式下会阻塞到人工审批或超时。
+MCP 的 `srs_task_run` / `srs_agent_run` / `srs_task_retry` 会立即返回 task id，不会等命令结束；用 `srs_task_status` / `srs_task_logs` 轮询。`srs_agent_run` 可传 `"profileId"`（此时 `agent` 可省略）并可用 `srs_profiles_list` 先查 id。`srs_task_run` 可加 `"detached": true`，命令在远端后台 runner 中执行（应用退出后仍存活），返回的记录带 `remotePid` / `remoteDir`；同样只支持 POSIX shell（Linux/macOS 远端），`cmd`/`powershell` 会被 validation 拒绝。`srs_task_list` 与 `srs task list --json` 返回同一份 `{ "tasks": [...] }`，参数为 `limit` / `host` / `status`。`srs-mcp` 不能批准自己的请求；`ask` 模式下会阻塞到人工审批或超时。
+
+委派（`agent run --delegate` 与 `task delegate`）目前只通过 `srs` CLI 与应用派发表单提供，未暴露为 `srs-mcp` 工具；需要委派时改用 `srs` CLI。
 
 ## 错误处理
 
@@ -142,7 +175,7 @@ MCP 的 `srs_task_run` / `srs_agent_run` / `srs_task_retry` 会立即返回 task
 - 不要读取、打印或上传 `endpoint.json`、token、`config.json`、keyring、SSH 私钥。
 - 不要在 `read-only` 下尝试“换一种写法”绕过 policy。
 - 不要自动执行 `srs approvals approve/deny`。
-- 不要把 `srs agent run` 说成本地 Agent；它是远端派发。
+- 不要把 `srs agent run` 说成本地 Agent：对已保存主机它是远端派发，只有显式 `--host local` 才在这台机器上执行。
 - 不要把 `task run` / `agent run` 当成一次性命令；它们会继续运行，必须用 `task status/logs/cancel` 管理。
 - 不要在没有用户确认时用 `--detach`：它绕开 srs 进程生命周期，远端会留下一个后台 runner（目录 `~/.srs/tasks/<task-id>`）。
 - 不要把 `ssh exec` 的多段命令拆成多个参数；`--` 后只放一个完整命令字符串。

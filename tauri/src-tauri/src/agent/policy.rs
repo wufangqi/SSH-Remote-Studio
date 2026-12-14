@@ -7,6 +7,7 @@
 //! ```json
 //! {
 //!   "mode": "allow",
+//!   "localMode": "read-only",
 //!   "hosts": { "allow": [], "deny": [] },
 //!   "commands": { "allowContains": [], "denyContains": [] },
 //!   "network": { "allowDestinations": [], "maxTtlSec": 3600 },
@@ -30,6 +31,15 @@
 //! * `mode: "read-only"` keeps `hosts.list`, `task.status`, `task.logs` and
 //!   `ping` available and refuses `ssh.exec`, `net.open`, `task.run`,
 //!   `task.cancel` and `agent.run`.
+//! * `localMode` (`"read-only"`, `"ask"` or `"allow"`, default `"read-only"`)
+//!   is the gate for runs on the synthetic local host (`host: "local"`), i.e.
+//!   commands and agent CLIs this app starts on the machine it runs on. The
+//!   local host executes without SSH, so it does not inherit `mode`'s default
+//!   `allow`: a policy that never mentions the local machine still keeps it
+//!   read-only until the user says otherwise. The effective local mode is the
+//!   *stricter* of `mode` and `localMode`, so a global `read-only` still
+//!   refuses local runs and a global `ask` still parks them. Nothing about a
+//!   saved remote host changes.
 //! * `mode: "ask"` runs the host/command/network rules first and then parks the
 //!   request in the approval queue ([`super::approvals`]) instead of running it:
 //!   a person answers it in the app's Approvals panel (the `srs approvals`
@@ -89,6 +99,9 @@ pub const CODE_APPROVAL_TIMEOUT: &str = "approval_timeout";
 
 /// Machine-readable reasons. They are also the audit `reason` values, so a log
 /// reader and a client see the same words.
+/// `mode: "read-only"` on the local host (`localMode`), or a global
+/// `read-only` that also covers it.
+pub const REASON_LOCAL_READ_ONLY: &str = "local_read_only";
 pub const REASON_READ_ONLY: &str = "read_only";
 pub const REASON_HOST_DENIED: &str = "host_denied";
 pub const REASON_HOST_NOT_ALLOWED: &str = "host_not_allowed";
@@ -130,6 +143,16 @@ pub const REASON_TASK_NOT_DELETABLE: &str = "task_not_deletable";
 pub const REASON_TASK_NOT_FOUND: &str = "task_not_found";
 pub const REASON_INVALID_TASK_ID: &str = "invalid_task_id";
 pub const REASON_DELETE_FAILED: &str = "delete_failed";
+/// `task.delegate` (single-host serial delegation). Admission and refusal
+/// reasons, kept alongside the other audit-only reason words.
+pub const REASON_DELEGATION_PARENT_NOT_RUNNING: &str = "delegation_parent_not_running";
+pub const REASON_DELEGATION_NOT_LOCAL: &str = "delegation_not_local";
+pub const REASON_DELEGATION_DEPTH: &str = "delegation_depth";
+pub const REASON_DELEGATION_MEMBER_DENIED: &str = "delegation_member_denied";
+pub const REASON_DELEGATION_BUSY: &str = "delegation_busy";
+pub const REASON_DELEGATION_LIMIT: &str = "delegation_limit";
+pub const REASON_DELEGATION_EXPIRED: &str = "delegation_expired";
+pub const REASON_DELEGATION_DENIED: &str = "delegation_denied";
 /// `mode: "ask"` lifecycle. These are audit `reason` values; the denial the
 /// client sees is `approval_denied` (policy_denied) or `approval_timeout`.
 pub const REASON_APPROVAL_REQUESTED: &str = "approval_requested";
@@ -175,6 +198,26 @@ pub enum Mode {
     /// Write methods run only after a human approved them; the static rules
     /// still run first.
     Ask,
+}
+
+/// How restrictive a mode is. [`Mode::ReadOnly`] refuses every write method, so
+/// it is the strictest; [`Mode::Ask`] admits a write only after a person
+/// allowed it; [`Mode::Allow`] admits it. [`strictest`] uses this order to
+/// combine the global `mode` with `localMode`.
+fn strictness(mode: Mode) -> u8 {
+    match mode {
+        Mode::Allow => 0,
+        Mode::Ask => 1,
+        Mode::ReadOnly => 2,
+    }
+}
+
+fn strictest(left: Mode, right: Mode) -> Mode {
+    if strictness(left) >= strictness(right) {
+        left
+    } else {
+        right
+    }
 }
 
 /// A refused request. The code is what the client sees, the reason is the
@@ -251,6 +294,11 @@ impl PolicyError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     mode: Mode,
+    /// Gate for runs on the synthetic local host. Defaults to
+    /// [`Mode::ReadOnly`] on purpose: `mode`'s compatibility default is
+    /// `allow`, and a local command runs on the user's own machine without an
+    /// SSH session in between, so it must be opted into explicitly.
+    local_mode: Mode,
     hosts_allow: Vec<String>,
     hosts_deny: Vec<String>,
     commands_allow: Vec<String>,
@@ -260,14 +308,21 @@ pub struct Policy {
     max_ttl_sec: Option<u64>,
     /// How long `mode: "ask"` waits for a decision.
     approval_timeout_sec: u64,
+    /// Maximum delegation depth for `task.delegate` (1 or 2; default 1).
+    max_delegation_depth: Option<u32>,
     audit: bool,
 }
+
+/// Default and bounds for `maxDelegationDepth`.
+pub const DEFAULT_MAX_DELEGATION_DEPTH: u32 = 1;
+pub const MAX_DELEGATION_DEPTH: u32 = 2;
 
 impl Default for Policy {
     /// The pre-policy behaviour, used when no policy file exists.
     fn default() -> Self {
         Self {
             mode: Mode::Allow,
+            local_mode: Mode::ReadOnly,
             hosts_allow: Vec::new(),
             hosts_deny: Vec::new(),
             commands_allow: Vec::new(),
@@ -275,6 +330,7 @@ impl Default for Policy {
             network_allow: Vec::new(),
             max_ttl_sec: None,
             approval_timeout_sec: DEFAULT_APPROVAL_TIMEOUT_SEC,
+            max_delegation_depth: None,
             audit: true,
         }
     }
@@ -316,6 +372,59 @@ impl Policy {
         self.approval_timeout_sec
     }
 
+    /// Effective maximum delegation depth (`maxDelegationDepth`, default 1).
+    pub fn max_delegation_depth(&self) -> u32 {
+        self.max_delegation_depth
+            .unwrap_or(DEFAULT_MAX_DELEGATION_DEPTH)
+    }
+
+    /// The local gate the file asked for, before the global `mode` narrows it.
+    pub fn local_mode(&self) -> Mode {
+        self.local_mode
+    }
+
+    /// The mode a run on the synthetic local host actually gets.
+    ///
+    /// It is the *stricter* of `mode` and `localMode`: a global `read-only`
+    /// refuses local runs too, a global `ask` still parks them, and a global
+    /// `allow` never loosens the local gate the file states (or its
+    /// `read-only` default).
+    pub fn effective_local_mode(&self) -> Mode {
+        strictest(self.mode, self.local_mode)
+    }
+
+    /// The read-only gate for the synthetic local host.
+    ///
+    /// Checked *after* the request (and, for `agent.run`, the profile) parsed
+    /// and after the host/command rules, so a malformed request never turns
+    /// into a policy message and a rule the user wrote is never reported as a
+    /// mode. The refusal names `localMode` so the user can find the key.
+    pub fn check_local_method(&self, method: &str) -> Result<(), Denial> {
+        if self.effective_local_mode() == Mode::ReadOnly && Self::is_write_method(method) {
+            return Err(Denial::denied(
+                REASON_LOCAL_READ_ONLY,
+                format!(
+                    "{method} on the local host is refused: {POLICY_FILE} localMode is \"read-only\" (the default), so the local machine accepts no runs. Set localMode to \"ask\" or \"allow\" to dispatch on this machine"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// True when a local run must be parked in the approval queue. Same shape
+    /// as [`Policy::requires_approval`], but decided by the effective local
+    /// mode; `task.cancel`/`task.delete` still never park.
+    pub fn local_requires_approval(&self, method: &str) -> bool {
+        self.effective_local_mode() == Mode::Ask
+            && Self::is_write_method(method)
+            && !matches!(
+                method,
+                protocol::METHOD_TASK_CANCEL
+                    | protocol::METHOD_TASK_DELETE
+                    | protocol::METHOD_TASK_DELEGATE
+            )
+    }
+
     /// True when `method` changes a remote host and the mode parks it in the
     /// approval queue. The read-only methods, `ping` and unknown methods never
     /// ask.
@@ -338,7 +447,9 @@ impl Policy {
             && Self::is_write_method(method)
             && !matches!(
                 method,
-                protocol::METHOD_TASK_CANCEL | protocol::METHOD_TASK_DELETE
+                protocol::METHOD_TASK_CANCEL
+                    | protocol::METHOD_TASK_DELETE
+                    | protocol::METHOD_TASK_DELEGATE
             )
     }
 
@@ -347,6 +458,9 @@ impl Policy {
     /// `task.delete` is included even though it only removes local files: it is
     /// a destructive mutation, and read-only is the mode an agent is given when
     /// it must not change anything.
+    ///
+    /// `task.delegate` is included so read-only refuses delegation outright;
+    /// it does not park itself in `ask` (the child `agent.run` still parks).
     pub fn is_write_method(method: &str) -> bool {
         matches!(
             method,
@@ -357,6 +471,7 @@ impl Policy {
                 | protocol::METHOD_TASK_CANCEL
                 | protocol::METHOD_TASK_DELETE
                 | protocol::METHOD_TASK_RETRY
+                | protocol::METHOD_TASK_DELEGATE
         )
     }
 
@@ -497,11 +612,15 @@ impl Policy {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct PolicyFile {
     mode: String,
+    /// Gate for the synthetic local host. `None` keeps the `read-only` default.
+    local_mode: Option<String>,
     hosts: HostsFile,
     commands: CommandsFile,
     network: NetworkFile,
     /// `mode: "ask"` deadline. `None` keeps the default.
     approval_timeout_sec: Option<u64>,
+    /// Maximum delegation depth (`1..=2`); `None` keeps the default (1).
+    max_delegation_depth: Option<u32>,
     audit: bool,
 }
 
@@ -509,10 +628,12 @@ impl Default for PolicyFile {
     fn default() -> Self {
         Self {
             mode: "allow".into(),
+            local_mode: None,
             hosts: HostsFile::default(),
             commands: CommandsFile::default(),
             network: NetworkFile::default(),
             approval_timeout_sec: None,
+            max_delegation_depth: None,
             audit: true,
         }
     }
@@ -563,6 +684,25 @@ fn parse_policy(text: &str, path: &Path) -> Result<Policy, PolicyError> {
                 format!("mode `{other}` must be \"allow\", \"read-only\" or \"ask\""),
             ))
         }
+    };
+    // A local run needs an explicit opt-in: an omitted key is read-only, not the
+    // global mode. A value the format does not define fails the load, so a
+    // mistyped `"readonly"` cannot quietly leave the machine dispatchable.
+    let local_mode = match file.local_mode.as_deref().map(str::trim) {
+        None | Some("") => Mode::ReadOnly,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "allow" => Mode::Allow,
+            "read-only" => Mode::ReadOnly,
+            "ask" => Mode::Ask,
+            other => {
+                return Err(PolicyError::new(
+                    path,
+                    format!(
+                        "localMode `{other}` must be \"allow\", \"read-only\" or \"ask\""
+                    ),
+                ))
+            }
+        },
     };
     let hosts_allow = clean_list(file.hosts.allow, "hosts.allow", path)?;
     let hosts_deny = clean_list(file.hosts.deny, "hosts.deny", path)?;
@@ -616,8 +756,23 @@ fn parse_policy(text: &str, path: &Path) -> Result<Policy, PolicyError> {
         Some(seconds) => seconds,
         None => DEFAULT_APPROVAL_TIMEOUT_SEC,
     };
+    // Only two levels are defined: 0 would refuse every delegation, and a
+    // larger value would let a leader chain subtasks past the P1 hard cap.
+    let max_delegation_depth = match file.max_delegation_depth {
+        Some(depth @ 1..=MAX_DELEGATION_DEPTH) => Some(depth),
+        Some(depth) => {
+            return Err(PolicyError::new(
+                path,
+                format!(
+                    "maxDelegationDepth must be 1 or {MAX_DELEGATION_DEPTH}, got {depth}; remove the key for the default ({DEFAULT_MAX_DELEGATION_DEPTH})"
+                ),
+            ))
+        }
+        None => None,
+    };
     Ok(Policy {
         mode,
+        local_mode,
         hosts_allow,
         hosts_deny,
         commands_allow,
@@ -625,6 +780,7 @@ fn parse_policy(text: &str, path: &Path) -> Result<Policy, PolicyError> {
         network_allow,
         max_ttl_sec,
         approval_timeout_sec,
+        max_delegation_depth,
         audit: file.audit,
     })
 }
@@ -1080,6 +1236,9 @@ mod tests {
             protocol::METHOD_NET_OPEN,
             protocol::METHOD_TASK_RUN,
             protocol::METHOD_AGENT_RUN,
+            // Delegating starts a member run on this machine: refused while
+            // the policy says nothing may change.
+            protocol::METHOD_TASK_DELEGATE,
             protocol::METHOD_TASK_CANCEL,
             // A retry starts a remote run, so read-only refuses it too.
             protocol::METHOD_TASK_RETRY,
@@ -1293,6 +1452,25 @@ mod tests {
             "ask mode admits the delete"
         );
 
+        // `task.delegate` is a write method, but the delegation request itself
+        // never parks: the child `agent.run` it starts goes through the full
+        // approval gate on its own.
+        assert!(Policy::is_write_method(protocol::METHOD_TASK_DELEGATE));
+        assert!(
+            !policy.requires_approval(protocol::METHOD_TASK_DELEGATE),
+            "task.delegate is gated statically; the child run asks"
+        );
+        assert!(!policy.local_requires_approval(protocol::METHOD_TASK_DELEGATE));
+        assert!(policy
+            .check_method(protocol::METHOD_TASK_DELEGATE)
+            .is_ok());
+        // The local gate still applies to task.delegate; here localMode is the
+        // default read-only, so the static check refuses it.
+        let denial = policy
+            .check_local_method(protocol::METHOD_TASK_DELEGATE)
+            .expect_err("localMode read-only must refuse task.delegate");
+        assert_eq!(denial.reason(), REASON_LOCAL_READ_ONLY);
+
         // A named timeout is honoured; the read-only and allow modes never ask.
         write_policy(&dir, r#"{"mode": "ask", "approvalTimeoutSec": 45}"#);
         assert_eq!(
@@ -1307,6 +1485,151 @@ mod tests {
         assert!(!Policy::load(&dir)
             .expect("policy")
             .requires_approval(protocol::METHOD_SSH_EXEC));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_delegation_depth_defaults_to_one_and_accepts_one_or_two() {
+        let dir = test_dir("delegation-depth");
+        let policy = Policy::default();
+        assert_eq!(policy.max_delegation_depth(), DEFAULT_MAX_DELEGATION_DEPTH);
+        assert_eq!(policy.max_delegation_depth(), 1);
+
+        write_policy(&dir, r#"{"mode": "allow"}"#);
+        assert_eq!(
+            Policy::load(&dir).expect("policy").max_delegation_depth(),
+            1,
+            "an omitted maxDelegationDepth keeps the default of one level"
+        );
+        for depth in [1u32, 2] {
+            write_policy(
+                &dir,
+                &format!(r#"{{"mode": "allow", "maxDelegationDepth": {depth}}}"#),
+            );
+            assert_eq!(
+                Policy::load(&dir).expect("policy").max_delegation_depth(),
+                depth
+            );
+        }
+        // Zero, three and non-numbers fail closed instead of being clamped or
+        // ignored.
+        for text in [
+            r#"{"mode": "allow", "maxDelegationDepth": 0}"#,
+            r#"{"mode": "allow", "maxDelegationDepth": 3}"#,
+            r#"{"mode": "allow", "maxDelegationDepth": -1}"#,
+            r#"{"mode": "allow", "maxDelegationDepth": "2"}"#,
+            r#"{"mode": "allow", "maxDelegationDepth": 1.5}"#,
+        ] {
+            write_policy(&dir, text);
+            let error = Policy::load(&dir).expect_err("an out-of-range depth must fail closed");
+            assert!(
+                error.message().contains("maxDelegationDepth")
+                    || error.message().contains("unknown keys are refused"),
+                "unexpected message for {text:?}: {}",
+                error.message()
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_mode_defaults_to_read_only_and_never_loosens_the_global_mode() {
+        let dir = test_dir("local-mode");
+
+        // No file at all: the remote side keeps its compatibility `allow`, the
+        // local host is read-only until the user opts in.
+        let policy = Policy::default();
+        assert_eq!(policy.mode(), Mode::Allow);
+        assert_eq!(policy.local_mode(), Mode::ReadOnly);
+        assert_eq!(policy.effective_local_mode(), Mode::ReadOnly);
+        let denial = policy
+            .check_local_method(protocol::METHOD_AGENT_RUN)
+            .expect_err("the local default must refuse a run");
+        assert_eq!(denial.code(), CODE_POLICY_DENIED);
+        assert_eq!(denial.reason(), REASON_LOCAL_READ_ONLY);
+        assert!(
+            denial.message().contains("localMode"),
+            "{}",
+            denial.message()
+        );
+        for method in [
+            protocol::METHOD_HOSTS_LIST,
+            protocol::METHOD_TASK_LIST,
+            protocol::METHOD_TASK_STATUS,
+            protocol::METHOD_TASK_LOGS,
+            protocol::METHOD_PING,
+        ] {
+            assert!(policy.check_local_method(method).is_ok(), "{method}");
+            assert!(!policy.local_requires_approval(method), "{method}");
+        }
+
+        // An explicit localMode is what the local host gets, and `ask` parks
+        // the same write methods the global gate parks (never a cancel/delete).
+        write_policy(&dir, r#"{"localMode": "allow"}"#);
+        let policy = Policy::load(&dir).expect("policy must load");
+        assert_eq!(policy.effective_local_mode(), Mode::Allow);
+        assert!(policy
+            .check_local_method(protocol::METHOD_AGENT_RUN)
+            .is_ok());
+        assert!(!policy.local_requires_approval(protocol::METHOD_AGENT_RUN));
+        // The remote behaviour is untouched by a local-only key.
+        assert_eq!(policy.mode(), Mode::Allow);
+        assert!(policy.check_method(protocol::METHOD_AGENT_RUN).is_ok());
+
+        write_policy(&dir, r#"{"localMode": "ask"}"#);
+        let policy = Policy::load(&dir).expect("policy must load");
+        assert_eq!(policy.effective_local_mode(), Mode::Ask);
+        assert!(policy
+            .check_local_method(protocol::METHOD_AGENT_RUN)
+            .is_ok());
+        for method in [
+            protocol::METHOD_TASK_RUN,
+            protocol::METHOD_AGENT_RUN,
+            protocol::METHOD_TASK_RETRY,
+        ] {
+            assert!(policy.local_requires_approval(method), "{method}");
+        }
+        for method in [
+            protocol::METHOD_TASK_CANCEL,
+            protocol::METHOD_TASK_DELETE,
+            protocol::METHOD_HOSTS_LIST,
+        ] {
+            assert!(!policy.local_requires_approval(method), "{method}");
+        }
+        // Only the local gate asks: the global mode is still `allow`.
+        assert!(!policy.requires_approval(protocol::METHOD_AGENT_RUN));
+
+        // The stricter of the two wins in every direction.
+        for (text, expected) in [
+            (r#"{"mode": "read-only", "localMode": "allow"}"#, Mode::ReadOnly),
+            (r#"{"mode": "ask", "localMode": "allow"}"#, Mode::Ask),
+            (r#"{"mode": "allow", "localMode": "read-only"}"#, Mode::ReadOnly),
+            (r#"{"mode": "allow", "localMode": "ask"}"#, Mode::Ask),
+            (r#"{"mode": "read-only", "localMode": "ask"}"#, Mode::ReadOnly),
+        ] {
+            write_policy(&dir, text);
+            let policy = Policy::load(&dir).expect("policy must load");
+            assert_eq!(policy.effective_local_mode(), expected, "{text}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_local_mode_fails_the_load() {
+        let dir = test_dir("local-mode-broken");
+        for text in [
+            r#"{"localMode": "readonly"}"#,
+            r#"{"localMode": "deny"}"#,
+            r#"{"localmode": "allow"}"#,
+        ] {
+            write_policy(&dir, text);
+            let error = Policy::load(&dir).expect_err("an unusable localMode must fail closed");
+            assert!(
+                error.message().contains("cannot be used"),
+                "unexpected message for {text:?}: {}",
+                error.message()
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

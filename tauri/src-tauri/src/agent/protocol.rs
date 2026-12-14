@@ -56,6 +56,12 @@ pub const METHOD_TASK_DELETE: &str = "task.delete";
 /// same `task`/stdout/stderr/exit events as `task.run`; the new record carries
 /// `retryOf`. An agent task is refused because its prompt is never persisted.
 pub const METHOD_TASK_RETRY: &str = "task.retry";
+/// Delegate one subtask from a running local leader task to an explicit member
+/// Profile (single-host serial delegation). The child runs as an independent
+/// local `agent.run` task carrying `parentTaskId`/`rootTaskId`/`delegationDepth`.
+/// Answers with the child's final status once it finishes; the child's own
+/// `agent.run` still goes through the full local gates and approval queue.
+pub const METHOD_TASK_DELEGATE: &str = "task.delegate";
 /// Run one prompt through a `codex`/`pi`/custom CLI on a saved remote host
 /// (M1b-5a). Streams the same `task`/stdout/stderr/exit events as `task.run`.
 pub const METHOD_AGENT_RUN: &str = "agent.run";
@@ -311,6 +317,10 @@ impl TaskListParams {
 /// `read-only`/`workspace-write` (default `workspace-write`), and the prompt is
 /// capped at 48 KiB raw and at 48 KiB after JSON escaping by the service layer
 /// (the request line itself is 64 KiB).
+///
+/// `profileId` (P0 profiles) names a stored profile whose fields fill the ones
+/// this request leaves out and whose `instructions` are prepended to `prompt`;
+/// the merged request then goes through the same validation above.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunParams {
@@ -331,6 +341,20 @@ pub struct AgentRunParams {
     pub shell: Option<String>,
     #[serde(default)]
     pub timeout_sec: Option<u64>,
+    /// Stored Agent Profile to resolve defaults from (P0 profiles).
+    ///
+    /// The profile fills only the fields this request left out; anything sent
+    /// here wins. Its `instructions` are put in front of `prompt` before the
+    /// request is validated, so the size caps apply to the combined text.
+    /// Absent (or blank) keeps every pre-profile caller byte-for-byte.
+    /// Resolution fails with `not_found`/`ECONFLICT`/`internal` and never dials.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// Explicit member Profile ids this leader may delegate subtasks to via
+    /// `task.delegate`. Optional and empty for ordinary runs; only the `local`
+    /// host accepts a non-empty list.
+    #[serde(default)]
+    pub delegates: Vec<String>,
 }
 
 /// One `runtimes.list` request. Without `host` the answer is the built-ins,
@@ -420,6 +444,22 @@ pub struct TaskRecord {
     /// tasks regardless, because that prompt file is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_command: Option<String>,
+    /// Agent Profile this task was started from (P0 profiles).
+    ///
+    /// Only metadata: the profile's `instructions` were merged into the prompt,
+    /// and a prompt is never written to a record, so these three fields are all
+    /// a record keeps. They let a later reader say which stored profile and
+    /// which *revision* of it produced a task, even after the profile changed or
+    /// was deleted. All three are optional, so a record written before profiles
+    /// existed still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// `revision` the profile had when the task started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_revision: Option<u64>,
+    /// Profile `name` at that revision, for a display that outlives the profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
     /// Id of the task this record was created from by `task.retry`. `None` for
     /// a task started from scratch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,6 +486,27 @@ pub struct TaskRecord {
     /// reader can tell how stale a `running` detached record is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<u64>,
+    /// Id of the parent task that delegated this task (single-host serial
+    /// delegation). `None` for a task started directly by a caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    /// Id of the root leader task in the delegation tree; equals the leader's
+    /// own id for a directly dispatched leader task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_task_id: Option<String>,
+    /// Distance from the root leader: `0`/`None` for the root, `1` for a
+    /// directly delegated member, and so on up to the policy's maximum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_depth: Option<u32>,
+    /// Explicit member Profile ids this task may delegate to. Written on a
+    /// leader task from the dispatch request; a child inherits the parent's
+    /// list minus itself while it is still below the depth limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegates: Option<Vec<String>>,
+    /// Summary of delegated child tasks, written on a parent record when the
+    /// parent reaches a terminal state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_summary: Option<Vec<DelegatedChild>>,
     pub status: String,
     #[serde(default)]
     pub exit_code: Option<i32>,
@@ -460,6 +521,41 @@ pub struct TaskRecord {
     pub log_path: String,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// One delegated child row in a parent task's `childSummary`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedChild {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+/// One `task.delegate` request: a running local leader task asks the bridge to
+/// run one subtask through an explicit member Profile. `caller_token` is the
+/// per-task token the bridge injected into the calling task's environment
+/// (`SRS_TASK_TOKEN`); the server binds the request to that task, so a member
+/// cannot delegate as its parent by naming the parent's id. `parent_task_id` is
+/// optional; when given it must name the same task the token is bound to.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDelegateParams {
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub caller_token: Option<String>,
+    pub profile_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
 }
 
 /// Every status a [`TaskRecord`] can hold, in the order the state machine
@@ -674,12 +770,20 @@ mod tests {
             model: Some("gpt-5".into()),
             sandbox: Some("read-only".into()),
             custom_command: Some("my-agent --print".into()),
+            profile_id: Some("ap-0123456789ab".into()),
+            profile_revision: Some(3),
+            profile_name: Some("Reviewer".into()),
             retry_of: Some("task-0".into()),
             detached: false,
             runtime: None,
             remote_pid: None,
             remote_dir: None,
             last_checked_at: None,
+            parent_task_id: None,
+            root_task_id: None,
+            delegation_depth: None,
+            delegates: None,
+            child_summary: None,
             status: "succeeded".into(),
             exit_code: Some(0),
             signal: None,
@@ -698,6 +802,11 @@ mod tests {
         assert_eq!(parsed.timeout_sec, Some(120));
         assert_eq!(parsed.retry_of.as_deref(), Some("task-0"));
         assert_eq!(parsed.custom_command.as_deref(), Some("my-agent --print"));
+        // P0 profiles: which profile (and which revision of it) produced the
+        // task, and the name it had then.
+        assert_eq!(parsed.profile_id.as_deref(), Some("ap-0123456789ab"));
+        assert_eq!(parsed.profile_revision, Some(3));
+        assert_eq!(parsed.profile_name.as_deref(), Some("Reviewer"));
         assert!(!parsed.detached, "a legacy-shaped record is not detached");
     }
 
@@ -732,6 +841,11 @@ mod tests {
         for key in ["\"runtime\"", "\"remotePid\"", "\"remoteDir\"", "\"lastCheckedAt\""] {
             assert!(!text.contains(key), "{key} must stay absent: {text}");
         }
+        // A record written before profiles existed has none of their metadata,
+        // and the fields stay absent instead of becoming nulls.
+        for key in ["\"profileId\"", "\"profileRevision\"", "\"profileName\""] {
+            assert!(!text.contains(key), "{key} must stay absent: {text}");
+        }
     }
 
     /// M2-2a: a detached task keeps its remote runner coordinates through a
@@ -750,12 +864,20 @@ mod tests {
             model: None,
             sandbox: None,
             custom_command: None,
+            profile_id: None,
+            profile_revision: None,
+            profile_name: None,
             retry_of: None,
             detached: true,
             runtime: Some("remote-detached".into()),
             remote_pid: Some(4321),
             remote_dir: Some("~/.srs/tasks/task-2".into()),
             last_checked_at: Some(1_700_000_000_000),
+            parent_task_id: None,
+            root_task_id: None,
+            delegation_depth: None,
+            delegates: None,
+            child_summary: None,
             status: "running".into(),
             exit_code: None,
             signal: None,
@@ -896,5 +1018,113 @@ mod tests {
 
         let text = serde_json::to_string(&parsed).expect("record must serialize");
         assert!(!text.contains("\"agent\""), "{text}");
+    }
+
+    /// Delegation fields are new and optional: a record written before them
+    /// still parses with every field absent, and they round-trip in camelCase
+    /// when present.
+    #[test]
+    fn delegation_fields_round_trip_and_older_records_still_parse() {
+        let legacy = r#"{
+            "id": "task-1",
+            "hostId": "local",
+            "host": "local",
+            "command": "echo ok",
+            "status": "succeeded",
+            "startedAt": 1,
+            "stdoutPath": "a",
+            "stderrPath": "b",
+            "logPath": "c"
+        }"#;
+        let parsed: TaskRecord = serde_json::from_str(legacy).expect("legacy record must parse");
+        assert_eq!(parsed.parent_task_id, None);
+        assert_eq!(parsed.root_task_id, None);
+        assert_eq!(parsed.delegation_depth, None);
+        assert_eq!(parsed.delegates, None);
+        assert_eq!(parsed.child_summary, None);
+        let text = serde_json::to_string(&parsed).expect("record must serialize");
+        for key in [
+            "\"parentTaskId\"",
+            "\"rootTaskId\"",
+            "\"delegationDepth\"",
+            "\"delegates\"",
+            "\"childSummary\"",
+        ] {
+            assert!(!text.contains(key), "{key} must stay absent: {text}");
+        }
+
+        let mut leader = parsed.clone();
+        leader.parent_task_id = Some("task-1".into());
+        leader.root_task_id = Some("task-0".into());
+        leader.delegation_depth = Some(1);
+        leader.delegates = Some(vec!["ap-member".into()]);
+        leader.child_summary = Some(vec![DelegatedChild {
+            id: "task-2".into(),
+            profile_id: Some("ap-member".into()),
+            profile_name: Some("Member".into()),
+            status: "succeeded".into(),
+            exit_code: Some(0),
+        }]);
+        let text = serde_json::to_string(&leader).expect("record must serialize");
+        for key in [
+            "\"parentTaskId\":\"task-1\"",
+            "\"rootTaskId\":\"task-0\"",
+            "\"delegationDepth\":1",
+            "\"delegates\":[\"ap-member\"]",
+            "\"childSummary\":[{\"id\":\"task-2\",\"profileId\":\"ap-member\",\"profileName\":\"Member\",\"status\":\"succeeded\",\"exitCode\":0}]",
+        ] {
+            assert!(text.contains(key), "{key} must be written: {text}");
+        }
+        let round_trip: TaskRecord = serde_json::from_str(&text).expect("record must parse");
+        assert_eq!(round_trip, leader);
+
+        let child = DelegatedChild {
+            id: "task-3".into(),
+            profile_id: None,
+            profile_name: None,
+            status: "failed".into(),
+            exit_code: None,
+        };
+        let value = serde_json::to_value(&child).expect("child must serialize");
+        assert_eq!(value["id"], "task-3");
+        assert_eq!(value["status"], "failed");
+        assert!(value.get("profileId").is_none());
+        assert!(value.get("exitCode").is_none());
+    }
+
+    #[test]
+    fn agent_run_params_default_delegates_to_empty_and_parse_the_list() {
+        let plain: AgentRunParams =
+            serde_json::from_str(r#"{"host":"local","agent":"pi","prompt":"p"}"#)
+                .expect("params must parse");
+        assert!(plain.delegates.is_empty());
+
+        let delegated: AgentRunParams = serde_json::from_str(
+            r#"{"host":"local","agent":"pi","prompt":"p","profileId":"ap-lead","delegates":["ap-a","ap-b"]}"#,
+        )
+        .expect("params must parse");
+        assert_eq!(delegated.delegates, vec!["ap-a", "ap-b"]);
+    }
+
+    #[test]
+    fn task_delegate_params_parse_camel_case_and_optional_fields() {
+        let params: TaskDelegateParams = serde_json::from_str(
+            r#"{"parentTaskId":"task-1","callerToken":"tok-1","profileId":"ap-a","prompt":"do it","cwd":"/tmp","timeoutSec":30}"#,
+        )
+        .expect("delegate params must parse");
+        assert_eq!(params.parent_task_id.as_deref(), Some("task-1"));
+        assert_eq!(params.caller_token.as_deref(), Some("tok-1"));
+        assert_eq!(params.profile_id, "ap-a");
+        assert_eq!(params.prompt, "do it");
+        assert_eq!(params.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(params.timeout_sec, Some(30));
+
+        let minimal: TaskDelegateParams =
+            serde_json::from_str(r#"{"profileId":"ap-a","prompt":"p"}"#)
+                .expect("minimal params must parse");
+        assert_eq!(minimal.parent_task_id, None);
+        assert_eq!(minimal.caller_token, None);
+        assert_eq!(minimal.cwd, None);
+        assert_eq!(minimal.timeout_sec, None);
     }
 }

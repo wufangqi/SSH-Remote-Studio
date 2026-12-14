@@ -282,6 +282,43 @@ pub(crate) struct AgentRequest {
     pub(crate) timeout_sec: Option<u64>,
 }
 
+/// Validate one agent prompt without a host: non-empty, within the raw 48 KiB
+/// cap, no NUL byte, and within the JSON-escaped 48 KiB cap. Shared by
+/// `agent.run` and `task.delegate` (the child `run_agent` re-checks the merged
+/// profile + delegation prompt itself).
+pub(crate) fn validate_prompt(prompt: &str) -> Result<(), String> {
+    if prompt.trim().is_empty() {
+        return Err("prompt must not be empty".into());
+    }
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(format!(
+            "prompt is {} bytes, which is more than the {} KiB agent limit; shorten it",
+            prompt.len(),
+            MAX_PROMPT_BYTES / 1024
+        ));
+    }
+    if prompt.contains('\0') {
+        return Err("prompt must not contain a NUL byte".into());
+    }
+    // The request travels as one JSON line. The reader answers a line over
+    // 64 KiB with `bad_request` and closes the connection before the line is
+    // parsed, so an escaped prompt that big is refused here as a validation
+    // error instead. This cannot rescue a caller that writes such a line
+    // straight to the bridge: the line cap fires first. `srs`/`srs-mcp`
+    // check the escaped size on their side for that case.
+    let escaped = serde_json::to_string(prompt)
+        .map_err(|error| format!("prompt could not be JSON-encoded: {error}"))?;
+    // `serde_json` always wraps the string in quotes; count the content.
+    let escaped_len = escaped.len().saturating_sub(2);
+    if escaped_len > MAX_PROMPT_ESCAPED_BYTES {
+        return Err(format!(
+            "prompt is {escaped_len} bytes after JSON escaping, which is more than the {} KiB agent limit; shorten it or remove characters a JSON string has to escape",
+            MAX_PROMPT_ESCAPED_BYTES / 1024
+        ));
+    }
+    Ok(())
+}
+
 impl AgentRequest {
     /// Validate and normalise the wire parameters.
     ///
@@ -292,35 +329,7 @@ impl AgentRequest {
     pub(crate) fn parse(raw: &AgentRunParams) -> Result<Self, String> {
         let kind = AgentKind::parse(&raw.agent)?;
         let prompt = raw.prompt.clone();
-        if prompt.trim().is_empty() {
-            return Err("prompt must not be empty".into());
-        }
-        if prompt.len() > MAX_PROMPT_BYTES {
-            return Err(format!(
-                "prompt is {} bytes, which is more than the {} KiB agent limit; shorten it",
-                prompt.len(),
-                MAX_PROMPT_BYTES / 1024
-            ));
-        }
-        if prompt.contains('\0') {
-            return Err("prompt must not contain a NUL byte".into());
-        }
-        // The request travels as one JSON line. The reader answers a line over
-        // 64 KiB with `bad_request` and closes the connection before the line is
-        // parsed, so an escaped prompt that big is refused here as a validation
-        // error instead. This cannot rescue a caller that writes such a line
-        // straight to the bridge: the line cap fires first. `srs`/`srs-mcp`
-        // check the escaped size on their side for that case.
-        let escaped = serde_json::to_string(&prompt)
-            .map_err(|error| format!("prompt could not be JSON-encoded: {error}"))?;
-        // `serde_json` always wraps the string in quotes; count the content.
-        let escaped_len = escaped.len().saturating_sub(2);
-        if escaped_len > MAX_PROMPT_ESCAPED_BYTES {
-            return Err(format!(
-                "prompt is {escaped_len} bytes after JSON escaping, which is more than the {} KiB agent limit; shorten it or remove characters a JSON string has to escape",
-                MAX_PROMPT_ESCAPED_BYTES / 1024
-            ));
-        }
+        validate_prompt(&prompt)?;
         let cwd = clean_field(raw.cwd.as_deref(), "cwd", MAX_CWD_BYTES)?;
         let model = clean_field(raw.model.as_deref(), "model", MAX_MODEL_BYTES)?;
         if model.as_deref().is_some_and(|value| value.starts_with('-')) {
@@ -591,7 +600,18 @@ impl AgentRequest {
     /// command template. The preview is bounded so a large prompt cannot make
     /// the pending document unreadable.
     pub(crate) fn approval_display(&self, host_label: &str) -> String {
-        let mut text = format!("Remote agent `{}`", self.kind.as_str());
+        self.approval_display_scoped("Remote agent", host_label)
+    }
+
+    /// The same text for a local dispatch (P0.2). The CLI starts on this
+    /// machine, so the first line must not call the run remote; every following
+    /// line is identical, because the person deciding reads the same fields.
+    pub(crate) fn local_approval_display(&self, host_label: &str) -> String {
+        self.approval_display_scoped("Local agent", host_label)
+    }
+
+    fn approval_display_scoped(&self, scope: &str, host_label: &str) -> String {
+        let mut text = format!("{scope} `{}`", self.kind.as_str());
         // Every field but the agent kind is caller text: flatten it to one line
         // and drop bidi controls, or a newline/bidi override in `cwd` could
         // forge an extra approval row.
@@ -1055,6 +1075,8 @@ mod tests {
             custom_command: None,
             shell: None,
             timeout_sec: None,
+            profile_id: None,
+            delegates: Vec::new(),
         }
     }
 

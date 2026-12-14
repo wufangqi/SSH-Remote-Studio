@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::agent::protocol::{self, TaskRecord};
+use crate::agent::protocol::{self, DelegatedChild, TaskRecord};
 
 static NEXT_TASK: AtomicU64 = AtomicU64::new(1);
 
@@ -68,6 +68,13 @@ pub struct TaskDraft {
     pub sandbox: Option<String>,
     /// `agent.run --agent custom` command (no prompt text).
     pub custom_command: Option<String>,
+    /// Agent Profile the task was started from, and the revision/name it had
+    /// then. Metadata only: the profile's instructions were merged into the
+    /// prompt, and a prompt never reaches a record. `task.retry` does not copy
+    /// them (an agent task is not retryable) and `task.run` has none.
+    pub profile_id: Option<String>,
+    pub profile_revision: Option<u64>,
+    pub profile_name: Option<String>,
     /// Id of the task this one retries, for a `task.retry` record.
     pub retry_of: Option<String>,
     /// Run in a detached remote runner instead of this bridge's SSH stream
@@ -83,6 +90,14 @@ pub struct TaskDraft {
     pub remote_dir: Option<String>,
     /// Last successful reconcile (Unix ms).
     pub last_checked_at: Option<u64>,
+    /// Delegation tree coordinates and explicit member list (single-host
+    /// serial delegation). Filled internally by the bridge, never from the wire
+    /// draft directly; `task.run`/`agent.run` leave them `None`.
+    pub parent_task_id: Option<String>,
+    pub root_task_id: Option<String>,
+    pub delegation_depth: Option<u32>,
+    pub delegates: Option<Vec<String>>,
+    pub child_summary: Option<Vec<DelegatedChild>>,
 }
 
 /// Persistence port. `JsonTaskRepository` is the M0 implementation; a future
@@ -189,12 +204,20 @@ impl TaskRepository for JsonTaskRepository {
             model: draft.model,
             sandbox: draft.sandbox,
             custom_command: draft.custom_command,
+            profile_id: draft.profile_id,
+            profile_revision: draft.profile_revision,
+            profile_name: draft.profile_name,
             retry_of: draft.retry_of,
             detached: draft.detached,
             runtime: draft.runtime,
             remote_pid: draft.remote_pid,
             remote_dir: draft.remote_dir,
             last_checked_at: draft.last_checked_at,
+            parent_task_id: draft.parent_task_id,
+            root_task_id: draft.root_task_id,
+            delegation_depth: draft.delegation_depth,
+            delegates: draft.delegates,
+            child_summary: draft.child_summary,
             status: "running".into(),
             exit_code: None,
             signal: None,
@@ -378,6 +401,87 @@ fn list_task_records_where(
     });
     records.truncate(limit);
     Ok(records)
+}
+
+/// Delegated children of one task, oldest first. Read-only like the other list
+/// helpers: broken records are skipped and a missing root is an empty list.
+/// No limit is applied here because a parent's summary and the serial/count
+/// guards must see every child.
+pub fn list_child_task_records(root: &Path, parent_id: &str) -> Result<Vec<TaskRecord>, String> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "Could not read the task directory {}: {error}",
+                root.display()
+            ))
+        }
+    };
+    let mut records = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path().join(META_FILE)) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<TaskRecord>(&bytes) else {
+            continue;
+        };
+        if record.parent_task_id.as_deref() == Some(parent_id) {
+            records.push(record);
+        }
+    }
+    records.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+    Ok(records)
+}
+
+/// Every descendant of `task_id` reachable through `parent_task_id` links,
+/// depth-first, unsorted (callers only cancel or filter them). Read-only; a
+/// missing or unreadable directory yields an empty list.
+pub fn list_descendant_task_records(
+    root: &Path,
+    task_id: &str,
+) -> Result<Vec<TaskRecord>, String> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "Could not read the task directory {}: {error}",
+                root.display()
+            ))
+        }
+    };
+    let mut all = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path().join(META_FILE)) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<TaskRecord>(&bytes) else {
+            continue;
+        };
+        if record.parent_task_id.is_some() {
+            all.push(record);
+        }
+    }
+    let mut found = Vec::new();
+    let mut frontier = vec![task_id.to_string()];
+    while let Some(current) = frontier.pop() {
+        for record in &all {
+            if record.parent_task_id.as_deref() == Some(current.as_str())
+                && !found.iter().any(|existing: &TaskRecord| existing.id == record.id)
+            {
+                found.push(record.clone());
+                frontier.push(record.id.clone());
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Read the tail of one task's `output.log` (M1b-5b).
@@ -681,12 +785,20 @@ mod tests {
             model: None,
             sandbox: None,
             custom_command: None,
+            profile_id: None,
+            profile_revision: None,
+            profile_name: None,
             retry_of: None,
             detached: false,
             runtime: None,
             remote_pid: None,
             remote_dir: None,
             last_checked_at: None,
+            parent_task_id: None,
+            root_task_id: None,
+            delegation_depth: None,
+            delegates: None,
+            child_summary: None,
             status: status.into(),
             exit_code: Some(0),
             signal: None,
@@ -722,12 +834,20 @@ mod tests {
             model: None,
             sandbox: None,
             custom_command: None,
+            profile_id: None,
+            profile_revision: None,
+            profile_name: None,
             retry_of: None,
             detached: true,
             runtime: Some("remote-detached".into()),
             remote_pid: Some(4321),
             remote_dir: Some(format!("/home/deploy/.srs/tasks/{id}")),
             last_checked_at: None,
+            parent_task_id: None,
+            root_task_id: None,
+            delegation_depth: None,
+            delegates: None,
+            child_summary: None,
             status: status.into(),
             exit_code: None,
             signal: None,

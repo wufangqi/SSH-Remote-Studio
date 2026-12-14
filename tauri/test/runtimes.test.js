@@ -110,8 +110,19 @@ const NODE_IDS = [
   'rt-add-dialog', 'rt-add-title', 'rt-name', 'rt-kind', 'rt-command', 'rt-args',
   'rt-cwd', 'rt-timeout', 'rt-add-error', 'rt-add-close', 'rt-add-cancel',
   'rt-add-save',
+  'rt-profiles', 'rt-profiles-count', 'rt-profiles-list', 'rt-profiles-empty',
+  'rt-profiles-error', 'rt-profile-add',
+  'profile-dialog', 'profile-title', 'profile-name', 'profile-description',
+  'profile-agent', 'profile-model', 'profile-cwd', 'profile-timeout',
+  'profile-sandbox', 'profile-shell', 'profile-shell-field',
+  'profile-custom-command', 'profile-custom-field', 'profile-instructions',
+  'profile-instructions-count', 'profile-error', 'profile-close',
+  'profile-cancel', 'profile-save',
   'dispatch-dialog', 'dispatch-close', 'dispatch-runtime', 'agents-form',
+  'agents-profile', 'agents-profile-hint',
   'agents-host', 'agents-no-host', 'agents-agent', 'agents-prompt',
+  'agents-delegates-field', 'agents-delegates-list', 'agents-delegates-empty',
+  'agents-delegates-hint',
   'agents-prompt-count', 'agents-cwd', 'agents-model', 'agents-timeout',
   'agents-sandbox', 'agents-shell', 'agents-custom-command', 'agents-sandbox-field',
   'agents-shell-field', 'agents-custom-field', 'agents-form-error',
@@ -235,8 +246,15 @@ function createRenderer(options = {}) {
     inventory: 0,
     probe: [],
     probeLocal: 0,
+    profileList: 0,
+    profileSave: [],
+    profileRemove: [],
   };
   let listResult = options.custom || [];
+  // `profiles` may be a plain list or a `ProfileList` answer (`profiles` +
+  // `error`), which is what a corrupt `agent-profiles.json` returns.
+  let profileResult = options.profiles || [];
+  let releaseProfileList = null;
   const inventoryPayload = options.inventory === undefined ? DEFAULT_INVENTORY : options.inventory;
   let probeEntries = options.probeEntries || [];
   let localProbeEntries = options.localProbeEntries || [];
@@ -271,6 +289,30 @@ function createRenderer(options = {}) {
       },
       remove: async (id) => { calls.remove.push(id); return true; },
     },
+    // <data>/agent-profiles.json through the three `agent_profile_*` commands.
+    profiles: {
+      list: async () => {
+        calls.profileList += 1;
+        // Snapshot at call time: a deferred first reply carries the list as it
+        // was before the save, which is exactly what must not overwrite it.
+        const snapshot = JSON.parse(JSON.stringify(profileResult));
+        if (options.deferFirstProfileList && calls.profileList === 1) {
+          await new Promise((resolve) => { releaseProfileList = resolve; });
+        }
+        if (options.profilesError) throw new Error(options.profilesError);
+        return snapshot;
+      },
+      save: async (profile) => {
+        calls.profileSave.push(JSON.parse(JSON.stringify(profile)));
+        if (options.profileSaveError) throw new Error(options.profileSaveError);
+        return { ...profile, id: profile.id || 'ap-new', revision: 1 };
+      },
+      remove: async (id) => {
+        calls.profileRemove.push(String(id));
+        if (options.profileRemoveError) throw new Error(options.profileRemoveError);
+        return true;
+      },
+    },
     agents: {
       start: async (request) => {
         calls.start.push(JSON.parse(JSON.stringify(request)));
@@ -300,6 +342,9 @@ function createRenderer(options = {}) {
       sessions,
       activeId: options.activeId === undefined ? 'conn-1' : options.activeId,
       localActive: options.localActive === true,
+      // P0.2: the local machine is a dispatch host only after the Settings
+      // opt-in; the page reads this one shared flag.
+      localHostEnabled: options.localHost === true,
     },
     errFrom: (error) => ({
       code: (error && error.code) || null,
@@ -370,6 +415,14 @@ function createRenderer(options = {}) {
     setLocalProbeEntries(next) { localProbeEntries = next; },
     setProbeError(message) { probeError = message; },
     setCustom(records) { listResult = records; },
+    setProfiles(next) { profileResult = next; },
+    releaseProfileList() {
+      if (releaseProfileList) {
+        const release = releaseProfileList;
+        releaseProfileList = null;
+        release();
+      }
+    },
   };
 }
 
@@ -381,14 +434,40 @@ test('index markup, styles, locales and the welcome card describe the runtimes p
   assert.match(html, /<section id="view-agents" class="view" hidden>/);
   assert.ok(html.indexOf('id="view-agents"') > html.indexOf('id="workspace"'));
   for (const id of ['rt-hosts', 'rt-rows', 'rt-props', 'rt-add-dialog', 'dispatch-dialog',
-    'chk-dispatch-follow', 'dispatch-follow-state', 'agents-cwd', 'agents-start']) {
+    'chk-dispatch-follow', 'dispatch-follow-state', 'agents-cwd', 'agents-start',
+    'rt-profiles', 'rt-profiles-list', 'rt-profiles-empty', 'rt-profiles-error',
+    'rt-profile-add', 'profile-dialog', 'profile-save', 'agents-profile',
+    'agents-profile-hint', 'agents-delegates-field', 'agents-delegates-list',
+    'agents-delegates-empty', 'agents-delegates-hint']) {
     assert.ok(html.includes(`id="${id}"`), id);
+  }
+  // The profiles strip sits between the runtime summary and the detection note.
+  assert.ok(html.indexOf('id="rt-profiles"') > html.indexOf('class="rt-summary"'));
+  assert.ok(html.indexOf('id="rt-profiles"') < html.indexOf('id="rt-notice"'));
+  // The dispatch dialog offers the profile before the host it targets.
+  const dispatchStart = html.indexOf('id="dispatch-dialog"');
+  const hostField = html.indexOf('id="agents-host"', dispatchStart);
+  assert.ok(html.indexOf('id="agents-profile"', dispatchStart) > dispatchStart);
+  assert.ok(html.indexOf('id="agents-profile"', dispatchStart) < hostField);
+  const dialogStart = html.indexOf('id="profile-dialog"');
+  for (const id of ['profile-name', 'profile-agent', 'profile-model', 'profile-cwd',
+    'profile-timeout', 'profile-sandbox', 'profile-shell', 'profile-custom-command',
+    'profile-instructions']) {
+    assert.ok(html.indexOf(`id="${id}"`, dialogStart) > dialogStart, id);
   }
   // The dispatch dialog is the old compose form; it carries the follow switch
   // right above the sandbox/shell fields.
-  const dialog = html.slice(html.indexOf('id="dispatch-dialog"'));
+  const dialog = html.slice(dispatchStart);
   assert.ok(dialog.indexOf('id="chk-dispatch-follow"') < dialog.indexOf('id="agents-custom-field"'));
   assert.ok(dialog.indexOf('id="chk-dispatch-follow"') > dialog.indexOf('id="agents-cwd"'));
+  // The delegates field is local-only, sits after the host select and carries
+  // i18n labels for the list, the empty state and the local/serial hint.
+  assert.ok(dialog.indexOf('id="agents-delegates-field"') > dialog.indexOf('id="agents-host"'));
+  assert.ok(dialog.indexOf('id="agents-delegates-field"') < dialog.indexOf('id="agents-agent"'));
+  assert.match(dialog, /id="agents-delegates-field"[^>]*hidden/);
+  assert.match(html, /data-i18n="runtimes\.dispatch\.delegates\.label"/);
+  assert.match(html, /data-i18n="runtimes\.dispatch\.delegates\.empty"/);
+  assert.match(html, /data-i18n="runtimes\.dispatch\.delegates\.hint"/);
   assert.doesNotMatch(html, /style="/);
   assert.doesNotMatch(html, /<script(?![^>]*src=)/);
 
@@ -398,7 +477,9 @@ test('index markup, styles, locales and the welcome card describe the runtimes p
 
   const css = read('styles.css');
   for (const needle of ['#view-agents', '.rt-table', '.rt-hosts', '.rt-props', '.rt-host',
-    '.dispatch-follow-switch', '.welcome-cards']) {
+    '.dispatch-follow-switch', '.welcome-cards', '.rt-profiles',
+    '.rt-profiles-list', '.profile-card', '.profile-meta', '.task-profile-badge',
+    '.dispatch-delegates', '.delegate-list']) {
     assert.ok(css.includes(needle), needle);
   }
   assert.match(css, /\.welcome-cards\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
@@ -417,7 +498,11 @@ test('index markup, styles, locales and the welcome card describe the runtimes p
   const en = [...new Set(keys(source.slice(enStart, end)))].sort();
   assert.deepEqual(zh, en);
   for (const key of ['welcome.agents.title', 'welcome.agents.desc', 'runtimes.title',
-    'runtimes.dispatch.follow.label', 'runtimes.dispatch.follow.noTerminal']) {
+    'runtimes.dispatch.follow.label', 'runtimes.dispatch.follow.noTerminal',
+    'runtimes.dispatch.delegates.label', 'runtimes.dispatch.delegates.hint',
+    'runtimes.dispatch.delegates.empty',
+    'profiles.title', 'profiles.empty', 'profiles.field', 'profiles.none',
+    'profiles.err.combined', 'agents.profile']) {
     assert.ok(zh.includes(key), key);
   }
 });
@@ -511,13 +596,16 @@ test('rows: built-ins and structured detected CLIs dispatch, detection-only ones
   assert.deepEqual(plain(offline.map((row) => row.key)), ['builtin:codex', 'builtin:pi', 'custom:rt-2']);
   assert.deepEqual([...new Set(offline.map((row) => row.health))], ['offline']);
 
-  // The local chip is probeable now, but its rows never dispatch.
+  // The local chip is probeable now, but its rows dispatch only after the
+  // Settings switch; the default is off.
   const local = hostRows(r.runtimes, 'local');
   assert.deepEqual([...new Set(local.map((row) => row.dispatchable))], [false]);
   assert.deepEqual([...new Set(local.map((row) => row.health))], ['unknown'],
     'nothing is known before the local probe runs');
   assert.equal(r.runtimes.openDispatch(local[0]), false);
   assert.equal(r.calls.toast.length, 1);
+  assert.equal(r.calls.toast[0][0], r.t('runtimes.local.offHint'),
+    'the refusal says where the switch lives');
   assert.equal(r.calls.start.length, 0);
 });
 
@@ -700,7 +788,7 @@ test('a remote probe that needed the login shell says so', async () => {
   assert.equal(r.node('rt-status').textContent, r.t('runtimes.probedLogin', { count: 2, login: 1 }));
 });
 
-test('the local chip is probed locally, caches its entries and still cannot dispatch', async () => {
+test('the local chip is probed locally, caches its entries and is view-only until Settings enables it', async () => {
   const r = createRenderer({
     sessions: {},
     localProbeEntries: [
@@ -732,7 +820,119 @@ test('the local chip is probed locally, caches its entries and still cannot disp
   const chip = r.node('rt-hosts').children.find((item) => item['data-host'] === 'local');
   assert.ok(chip, 'the local chip is rendered');
   assert.equal(hasClass(chip.children[0], 'off'), false);
-  assert.equal(r.runtimes.openDispatch(rows[0]), false, 'local rows still never dispatch');
+  assert.equal(chip.textContent, r.t('local.hostName'),
+    'the chip names the machine, not the local terminal entry');
+
+  // The rows stay view-only and name the setting that would allow them.
+  r.runtimes.selectHost('local');
+  const readOnly = within(r.node('rt-rows'), 'rt-readonly');
+  assert.deepEqual(readOnly.map((node) => node.textContent), ['Local off', 'Local off']);
+  assert.equal(readOnly[0].title, r.t('runtimes.local.offHint'));
+  assert.equal(r.runtimes.openDispatch(rows[0]), false, 'local rows do not dispatch while the switch is off');
+  assert.equal(r.calls.start.length, 0);
+});
+
+test('the local machine dispatches once Settings enables it, without an SSH session', async () => {
+  const r = createRenderer({
+    localHost: true,
+    sessions: {},
+    localProbeEntries: [probeEntry('codex', 'C:/bin/codex.cmd', 'codex 0.9', 'local')],
+  });
+  await r.ready;
+  await r.runtimes.probe('local', { force: true });
+  const rows = hostRows(r.runtimes, 'local');
+  assert.deepEqual([...new Set(rows.map((row) => row.dispatchable))], [true]);
+
+  const row = r.runtimes.rowByKey('builtin:codex', 'local');
+  assert.equal(r.runtimes.openDispatch(row), true);
+  const values = r.node('agents-host').children.map((option) => option.value);
+  assert.deepEqual(plain(values), ['conn-1', 'conn-2', 'local'],
+    'the machine is listed once, after the saved connections');
+  assert.equal(r.node('agents-host').children.at(-1).textContent, r.t('local.hostName'),
+    'the local option names the machine, the same text hosts.list returns');
+  assert.equal(r.node('agents-host').value, 'local');
+  assert.equal(r.node('agents-host').disabled, false);
+  assert.equal(r.node('agents-agent').value, 'codex');
+  assert.equal(r.node('agents-no-host').hidden, true);
+  assert.equal(r.node('agents-start').disabled, false);
+  // A local run never waits for a terminal: follow stays off and the directory
+  // stays empty for the backend's own ~/.srs/sessions.
+  assert.equal(r.node('chk-dispatch-follow').disabled, true);
+  assert.equal(r.node('chk-dispatch-follow').checked, false);
+  assert.equal(r.node('agents-cwd').value, '');
+  assert.equal(r.node('agents-cwd').readOnly, false);
+  assert.equal(r.node('dispatch-follow-state').textContent, r.t('runtimes.dispatch.follow.local'));
+
+  r.node('agents-prompt').value = 'list the repo';
+  await r.runtimes.start();
+  assert.deepEqual(r.calls.start, [{
+    host: 'local',
+    agent: 'codex',
+    prompt: 'list the repo',
+    sandbox: 'workspace-write',
+    timeoutSec: 300,
+  }]);
+  assert.equal(r.calls.probe.length, 0, 'local dispatch never opens an SSH session');
+});
+
+test('with no saved connection the form and Use fall back to the local machine', async () => {
+  const r = createRenderer({
+    connections: [],
+    localHost: true,
+    sessions: {},
+    activeId: null,
+    localActive: true,
+    profiles: [storedProfile('ap-1')],
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  assert.equal(r.runtimes.profileHost(), 'local');
+  assert.equal(r.runtimes.useProfile(r.runtimes.profiles[0]), true);
+  assert.equal(r.node('agents-host').value, 'local');
+  assert.deepEqual(plain(r.node('agents-host').children.map((option) => option.value)), ['local']);
+  assert.equal(r.node('agents-no-host').hidden, true);
+  assert.equal(r.node('agents-start').disabled, false);
+
+  r.node('agents-prompt').value = 'review';
+  await r.runtimes.start();
+  assert.equal(r.calls.start[0].host, 'local');
+  assert.equal(r.calls.start[0].profileId, 'ap-1');
+  // The profile cwd is passed through untouched: a remote-only path is the
+  // backend's validation to reject, not something the form rewrites.
+  assert.equal(r.calls.start[0].cwd, '/srv/app');
+});
+
+test('flipping the local switch repaints the host list and the open form', async () => {
+  const r = createRenderer({ sessions: {} });
+  await r.ready;
+  assert.equal(r.runtimes.hasHosts(), true);
+  r.runtimes.openDispatch(r.runtimes.rowByKey('builtin:codex', 'conn-1'));
+  assert.deepEqual(plain(r.node('agents-host').children.map((option) => option.value)), ['conn-1', 'conn-2']);
+
+  // The Settings switch writes App.state, then asks the page to refresh.
+  r.App.state.localHostEnabled = true;
+  r.runtimes.refresh();
+  assert.deepEqual(plain(r.node('agents-host').children.map((option) => option.value)),
+    ['conn-1', 'conn-2', 'local']);
+  assert.equal(r.node('agents-host').value, 'conn-1', 'the form keeps its host');
+  assert.deepEqual([...new Set(hostRows(r.runtimes, 'local').map((row) => row.dispatchable))], [true]);
+
+  // Turning it off again drops the option; a form left on local falls back.
+  r.node('agents-host').value = 'local';
+  r.App.state.localHostEnabled = false;
+  r.runtimes.refresh();
+  assert.deepEqual(plain(r.node('agents-host').children.map((option) => option.value)), ['conn-1', 'conn-2']);
+  assert.equal(r.node('agents-host').value, 'conn-1');
+  assert.deepEqual([...new Set(hostRows(r.runtimes, 'local').map((row) => row.dispatchable))], [false]);
+
+  // With no saved connection and the switch off nothing can be dispatched.
+  const bare = createRenderer({ connections: [], sessions: {}, activeId: null });
+  await bare.ready;
+  assert.equal(bare.runtimes.hasHosts(), false);
+  assert.equal(bare.runtimes.fillHosts(), null);
+  assert.equal(bare.node('agents-no-host').hidden, false);
+  assert.equal(bare.node('agents-host').disabled, true);
+  assert.equal(bare.node('agents-start').disabled, true);
 });
 
 test('showing the page loads the inventory and probes local when it is the active host', async () => {
@@ -1057,7 +1257,7 @@ test('the follow preference persists and is restored on the next dispatch', asyn
   assert.equal(r.node('agents-cwd').readOnly, false, 'a manual directory is editable again');
   assert.equal(
     r.node('dispatch-follow-state').textContent,
-    'Follow is off; type a directory, or leave it blank for the remote ~/.srs/sessions/',
+    'Follow is off; type a directory, or leave it blank for ~/.srs/sessions/',
   );
 
   // A reload with the stored preference keeps following off.
@@ -1158,6 +1358,474 @@ test('the custom runtime editor validates input and sends the stored record', as
   assert.deepEqual(cancelled.calls.remove, []);
 });
 
+// A stored profile as `agent-profiles.json` answers it: `revision` is the
+// backend counter, `sandbox`/`shell` are always stored even when the agent
+// ignores them.
+const storedProfile = (id, extra) => ({
+  id,
+  name: 'Reviewer',
+  description: 'Read-only review of the diff and tests',
+  agent: 'claude',
+  model: 'sonnet',
+  sandbox: 'read-only',
+  shell: 'posix',
+  cwd: '/srv/app',
+  timeoutSec: 600,
+  instructions: 'Cite files.',
+  revision: 3,
+  ...extra,
+});
+
+test('the profiles strip lists stored profiles, the empty state and a broken file', async () => {
+  const r = createRenderer({
+    profiles: [
+      storedProfile('ap-1'),
+      storedProfile('ap-2', {
+        name: 'Deploy bot',
+        description: '',
+        agent: 'custom',
+        model: null,
+        cwd: null,
+        timeoutSec: null,
+        sandbox: 'workspace-write',
+        shell: 'cmd',
+        customCommand: 'deploy-bot "${SRS_AGENT_PROMPT_FILE}"',
+        instructions: '',
+        revision: 1,
+      }),
+    ],
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  assert.ok(r.calls.profileList >= 1, 'the page loads the profiles on entry');
+  assert.equal(r.node('rt-profiles-count').textContent, '2');
+  assert.equal(r.node('rt-profiles-empty').hidden, true);
+  assert.equal(r.node('rt-profiles-error').hidden, true);
+
+  const cards = within(r.node('rt-profiles-list'), 'profile-card');
+  assert.equal(cards.length, 2);
+  assert.deepEqual(cards.map((card) => card['data-id']), ['ap-1', 'ap-2']);
+  const first = cards[0];
+  assert.equal(within(first, 'profile-name')[0].textContent, 'Reviewer');
+  assert.equal(within(first, 'profile-rev')[0].textContent, 'r3');
+  assert.equal(within(first, 'profile-agent')[0].textContent, 'Claude');
+  assert.equal(within(first, 'profile-desc')[0].textContent, 'Read-only review of the diff and tests');
+  assert.deepEqual(
+    within(first, 'profile-meta')[0].children.map((item) => item.textContent),
+    ['model sonnet', 'cwd /srv/app', 'timeout 600s', 'instructions 11 B'],
+  );
+  assert.deepEqual(
+    within(first, 'profile-actions')[0].children
+      .filter((item) => item.tagName === 'BUTTON').length,
+    3,
+    'Use, edit and delete are offered on every card',
+  );
+
+  // A profile without description, model, cwd or timeout shows only what it set.
+  const second = cards[1];
+  assert.equal(within(second, 'profile-agent')[0].textContent, 'Custom');
+  assert.equal(within(second, 'profile-desc').length, 0);
+  assert.deepEqual(
+    within(second, 'profile-meta')[0].children.map((item) => item.textContent),
+    ['instructions 0 B'],
+  );
+
+  // No profiles at all: a real empty state, not a silent gap.
+  const empty = createRenderer({ profiles: [] });
+  await empty.ready;
+  await empty.runtimes.loadProfiles();
+  assert.equal(empty.node('rt-profiles-list').children.length, 0);
+  // The message itself is static markup (`data-i18n="profiles.empty"`); the
+  // page only reveals it.
+  assert.equal(empty.node('rt-profiles-empty').hidden, false);
+  assert.equal(empty.node('rt-profiles-count').textContent, '0');
+
+  // A file the backend could not read answers `{profiles: [], error}`. Saying
+  // "no profiles" would hide a file the user has to fix.
+  const corrupt = createRenderer({
+    profiles: { profiles: [], error: 'agent-profiles.json is not valid JSON' },
+  });
+  await corrupt.ready;
+  await corrupt.runtimes.loadProfiles();
+  assert.equal(corrupt.runtimes.profilesError, 'agent-profiles.json is not valid JSON');
+  assert.equal(corrupt.node('rt-profiles-error').hidden, false);
+  assert.equal(corrupt.node('rt-profiles-error').textContent, 'agent-profiles.json is not valid JSON');
+  assert.equal(corrupt.node('rt-profiles-empty').hidden, false);
+
+  // A thrown list call lands in the same slot instead of failing the page.
+  const failing = createRenderer({ profilesError: 'io error' });
+  await failing.ready;
+  await failing.runtimes.loadProfiles();
+  assert.equal(failing.node('rt-profiles-error').textContent, 'io error');
+  assert.equal(failing.node('rt-profiles-error').hidden, false);
+});
+
+test('a profile fills the dispatch form and travels with the request as profileId', async () => {
+  const r = createRenderer({ profiles: [storedProfile('ap-1')] });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  const card = within(r.node('rt-profiles-list'), 'profile-card')[0];
+  const useButton = within(card, 'profile-actions')[0].children[0];
+  assert.equal(useButton.textContent, 'Use');
+
+  // "Use" answers in the dispatch dialog: the page's current host is remote.
+  useButton.listeners.click[0]({});
+  assert.equal(r.node('dispatch-dialog').hidden, false);
+  assert.equal(r.node('agents-host').value, 'conn-1');
+  assert.equal(r.node('agents-profile').value, 'ap-1');
+  assert.deepEqual(
+    r.node('agents-profile').children.map((option) => option.textContent),
+    ['None', 'Reviewer · Claude'],
+  );
+  assert.equal(r.node('agents-agent').value, 'claude');
+  assert.equal(r.node('agents-model').value, 'sonnet');
+  assert.equal(r.node('agents-cwd').value, '/srv/app');
+  assert.equal(r.node('agents-timeout').value, '600');
+  // claude runs through its own adapter: no sandbox/shell/custom fields.
+  assert.equal(r.node('agents-sandbox-field').hidden, true);
+  assert.equal(r.node('agents-shell-field').hidden, true);
+  assert.equal(r.node('agents-custom-field').hidden, true);
+  assert.equal(r.node('agents-prompt').value, '', 'a profile never fills the prompt');
+  assert.equal(r.node('dispatch-runtime').textContent, 'Profile: Reviewer · Claude');
+  assert.equal(
+    r.node('agents-profile-hint').textContent,
+    'Read-only review of the diff and tests · instructions 11 B',
+  );
+
+  // Clear keeps the profile: its defaults come back, the prompt goes away.
+  r.node('agents-model').value = 'gpt-5';
+  r.node('agents-clear').listeners.click[0]();
+  assert.equal(r.node('agents-prompt').value, '');
+  assert.equal(r.node('agents-model').value, 'sonnet');
+  assert.equal(r.runtimes._dispatchProfile.id, 'ap-1');
+
+  r.node('agents-prompt').value = 'fix the failing test';
+  await r.runtimes.start();
+  assert.deepEqual(r.calls.start, [{
+    host: 'conn-1',
+    agent: 'claude',
+    prompt: 'fix the failing test',
+    cwd: '/srv/app',
+    model: 'sonnet',
+    timeoutSec: 600,
+    profileId: 'ap-1',
+  }]);
+  assert.equal(r.node('dispatch-dialog').hidden, true);
+
+  // Choosing None forgets the selection only: the fields keep their explicit
+  // values and the request no longer names a profile.
+  const row = r.runtimes.rowByKey('builtin:codex', 'conn-1');
+  assert.equal(r.runtimes.openDispatch(row, r.runtimes.profiles[0]), true);
+  assert.equal(r.node('agents-profile').value, 'ap-1');
+  r.node('agents-profile').value = '';
+  r.node('agents-profile').listeners.change[0]();
+  assert.equal(r.runtimes._dispatchProfile, null);
+  assert.equal(r.node('agents-profile-hint').textContent, '');
+  assert.equal(r.node('agents-model').value, 'sonnet', 'None does not reset the fields');
+  assert.equal(r.node('dispatch-runtime').textContent, 'Runtime: Claude');
+  r.node('agents-prompt').value = 'review the repo';
+  await r.runtimes.start();
+  assert.equal('profileId' in r.calls.start[1], false);
+  // None keeps the fields the profile (or the user) left in place; only the
+  // selection and the hint are forgotten.
+  assert.equal(r.calls.start[1].agent, 'claude');
+  assert.equal(r.calls.start[1].model, 'sonnet');
+});
+
+test('a slow pre-save list reply cannot overwrite the reloaded profiles', async () => {
+  const r = createRenderer({ profiles: [], deferFirstProfileList: true });
+  await r.ready;
+  const stale = r.runtimes.loadProfiles();
+  // The profile is saved while the first read is still in flight.
+  r.setProfiles([storedProfile('ap-1')]);
+  const fresh = r.runtimes.reloadProfiles();
+  await fresh;
+  assert.equal(r.runtimes.profiles.length, 1);
+  assert.equal(r.runtimes.profiles[0].id, 'ap-1');
+  // The older reply now lands with the empty pre-save list; it must be ignored
+  // and must not render an empty strip over the saved profile.
+  r.releaseProfileList();
+  await stale;
+  assert.equal(r.runtimes.profiles.length, 1);
+  assert.equal(
+    within(r.node('rt-profiles-list'), 'profile-card').length,
+    1,
+  );
+});
+
+test('a profile prefers a saved connection and needs one when the local switch is off', async () => {
+  // The page's current host is local: "Use" falls back to the first saved
+  // connection instead of refusing.
+  const localFirst = createRenderer({
+    profiles: [storedProfile('ap-1')],
+    sessions: {},
+    activeId: null,
+    localActive: true,
+  });
+  await localFirst.ready;
+  await localFirst.runtimes.loadProfiles();
+  assert.equal(localFirst.runtimes.currentHostId(), 'local');
+  assert.equal(localFirst.runtimes.profileHost(), 'conn-1');
+  assert.equal(localFirst.runtimes.useProfile(localFirst.runtimes.profiles[0]), true);
+  assert.equal(localFirst.node('agents-host').value, 'conn-1');
+
+  // No connection at all and local dispatch off: the card says so and opens
+  // nothing.
+  const noHosts = createRenderer({
+    profiles: [storedProfile('ap-1')],
+    connections: [],
+    sessions: {},
+    activeId: null,
+    localActive: true,
+  });
+  await noHosts.ready;
+  await noHosts.runtimes.loadProfiles();
+  assert.equal(noHosts.runtimes.profileHost(), null);
+  assert.equal(noHosts.runtimes.useProfile(noHosts.runtimes.profiles[0]), false);
+  assert.equal(noHosts.runtimes._dispatchOpen, false);
+  assert.equal(noHosts.calls.toast[0][0], noHosts.t('runtimes.err.host'));
+
+  // No connection at all but the switch is on: the local machine is the target.
+  const localOnly = createRenderer({
+    profiles: [storedProfile('ap-1')],
+    connections: [],
+    sessions: {},
+    activeId: null,
+    localActive: true,
+    localHost: true,
+  });
+  await localOnly.ready;
+  await localOnly.runtimes.loadProfiles();
+  assert.equal(localOnly.runtimes.profileHost(), 'local');
+  assert.equal(localOnly.runtimes.useProfile(localOnly.runtimes.profiles[0]), true);
+  assert.equal(localOnly.node('agents-host').value, 'local');
+});
+
+test('explicit dispatch fields still win over the profile defaults', async () => {
+  const r = createRenderer({
+    profiles: [storedProfile('ap-1', {
+      name: 'Codex review',
+      agent: 'codex',
+      model: 'gpt-5',
+      sandbox: 'read-only',
+      instructions: '',
+    })],
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  assert.equal(r.runtimes.useProfile(r.runtimes.profiles[0]), true);
+  assert.equal(r.node('agents-agent').value, 'codex');
+  assert.equal(r.node('agents-sandbox').value, 'read-only');
+  assert.equal(r.node('agents-sandbox-field').hidden, false);
+  assert.equal(r.node('agents-profile-hint').textContent, 'Read-only review of the diff and tests · this profile has no instructions');
+
+  r.node('agents-model').value = 'gpt-5-mini';
+  r.node('agents-timeout').value = '120';
+  r.node('agents-sandbox').value = 'workspace-write';
+  r.node('agents-cwd').value = '/srv/other';
+  r.node('agents-prompt').value = 'review';
+  await r.runtimes.start();
+  assert.deepEqual(r.calls.start, [{
+    host: 'conn-1',
+    agent: 'codex',
+    prompt: 'review',
+    cwd: '/srv/other',
+    model: 'gpt-5-mini',
+    sandbox: 'workspace-write',
+    timeoutSec: 120,
+    profileId: 'ap-1',
+  }]);
+});
+
+test('the composed instructions plus prompt are measured against the prompt cap', async () => {
+  // The textarea holds 33 000 bytes and the stored instructions 16 384: each
+  // fits the 48 KiB cap, the composed prompt does not.
+  const instructions = 'x'.repeat(16384);
+  const profile = storedProfile('ap-1', { name: 'Verbose', instructions });
+  const r = createRenderer({ profiles: [profile] });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  assert.equal(r.runtimes.useProfile(r.runtimes.profiles[0]), true);
+  r.node('agents-prompt').value = 'y'.repeat(33000);
+  await r.runtimes.start();
+  assert.equal(r.calls.start.length, 0);
+  const combined = '<profile instructions: Verbose>\n' + instructions
+    + '\n</profile instructions>\n\n' + 'y'.repeat(33000);
+  assert.equal(r.node('agents-form-error').textContent,
+    r.t('profiles.err.combined', { bytes: combined.length, max: 49152 }));
+  assert.match(r.node('agents-form-error').textContent, /profile instructions and the prompt/i,
+    'the error blames the composed prompt, not the textarea');
+
+  // The same prompt without a profile is accepted, so the profile is why.
+  const plainRun = createRenderer();
+  await plainRun.ready;
+  plainRun.runtimes.openDispatch(plainRun.runtimes.rowByKey('builtin:codex', 'conn-1'));
+  plainRun.node('agents-prompt').value = 'y'.repeat(33000);
+  await plainRun.runtimes.start();
+  assert.equal(plainRun.calls.start.length, 1);
+
+  // Quotes are escaped in the JSON request, so they count twice: 16 000 bytes
+  // of instructions plus 20 000 quotes stay under the raw cap but not the
+  // escaped one.
+  const quotes = createRenderer({
+    profiles: [storedProfile('ap-1', { name: 'Verbose', instructions: 'x'.repeat(16000) })],
+  });
+  await quotes.ready;
+  await quotes.runtimes.loadProfiles();
+  quotes.runtimes.useProfile(quotes.runtimes.profiles[0]);
+  const prompt = '"'.repeat(20000);
+  quotes.node('agents-prompt').value = prompt;
+  await quotes.runtimes.start();
+  assert.equal(quotes.calls.start.length, 0);
+  const escapedCombined = '<profile instructions: Verbose>\n' + 'x'.repeat(16000)
+    + '\n</profile instructions>\n\n' + prompt;
+  assert.ok(escapedCombined.length <= 49152, 'the raw size fits');
+  const escaped = JSON.stringify(escapedCombined).length - 2;
+  assert.ok(escaped > 49152, 'the escaped size does not');
+  assert.equal(quotes.node('agents-form-error').textContent,
+    quotes.t('profiles.err.combinedEscaped', { bytes: escaped, max: 49152 }));
+});
+
+test('the profile editor validates input and saves camelCase fields without a revision', async () => {
+  const r = createRenderer({ profiles: [storedProfile('ap-1')] });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+
+  // A new profile starts from the form's own defaults.
+  assert.equal(r.runtimes.openProfile(null), true);
+  assert.equal(r.node('profile-dialog').hidden, false);
+  assert.equal(r.node('rt-scrim').hidden, false);
+  assert.equal(r.node('profile-title').textContent, 'New agent profile');
+  assert.equal(r.node('profile-agent').value, 'codex');
+  assert.equal(r.node('profile-timeout').value, '300');
+  assert.equal(r.node('profile-sandbox').value, 'workspace-write');
+  assert.equal(r.node('profile-shell-field').hidden, true);
+  assert.equal(r.node('profile-custom-field').hidden, true);
+  assert.equal(r.node('profile-instructions-count').textContent,
+    r.t('profiles.instructionsBytes', { bytes: 0, max: 16384 }));
+
+  // Every limit the backend enforces is named before the IPC call.
+  assert.equal(await r.runtimes.saveProfile(), false);
+  assert.equal(r.node('profile-error').textContent, r.t('profiles.err.name'));
+  // The name is the instructions header: a break or NUL would forge its
+  // boundary, so the page refuses it before the IPC call exactly like the
+  // backend does.
+  for (const badName of ['Deploy\nbot', 'Deploy\rbot', 'Deploy\0bot', 'Deploy<bot', 'Deploy>bot']) {
+    r.node('profile-name').value = badName;
+    assert.equal(await r.runtimes.saveProfile(), false, JSON.stringify(badName));
+    assert.equal(r.node('profile-error').textContent, r.t('profiles.err.name'));
+  }
+  r.node('profile-name').value = 'Deploy bot';
+  r.node('profile-model').value = '-bad';
+  assert.equal(await r.runtimes.saveProfile(), false);
+  assert.equal(r.node('profile-error').textContent, r.t('profiles.err.model'));
+  r.node('profile-model').value = '';
+  r.node('profile-cwd').value = 'two\nlines';
+  assert.equal(await r.runtimes.saveProfile(), false);
+  assert.equal(r.node('profile-error').textContent, r.t('profiles.err.cwd'));
+  r.node('profile-cwd').value = '/srv/app';
+  r.node('profile-timeout').value = '90000';
+  assert.equal(await r.runtimes.saveProfile(), false);
+  assert.equal(r.node('profile-error').textContent, r.t('profiles.err.timeout'));
+  r.node('profile-timeout').value = '60';
+  r.node('profile-agent').value = 'custom';
+  r.node('profile-agent').listeners.change[0]();
+  assert.equal(r.node('profile-shell-field').hidden, false);
+  assert.equal(r.node('profile-custom-field').hidden, false);
+  assert.equal(await r.runtimes.saveProfile(), false);
+  assert.equal(r.node('profile-error').textContent, r.t('profiles.err.customCommand'));
+  r.node('profile-custom-command').value = 'deploy-bot "${SRS_AGENT_PROMPT_FILE}"';
+  r.node('profile-shell').value = 'powershell';
+  r.node('profile-instructions').value = 'z'.repeat(17000);
+  r.node('profile-instructions').listeners.input[0]();
+  assert.match(r.node('profile-instructions-count').textContent, /17000 \/ 16384/);
+  assert.equal(await r.runtimes.saveProfile(), false);
+  assert.equal(r.node('profile-error').textContent,
+    r.t('profiles.err.instructions', { bytes: 17000, max: 16384 }));
+  assert.equal(r.calls.profileSave.length, 0, 'nothing invalid reaches the backend');
+
+  // A valid new profile sends camelCase fields only, with no revision.
+  r.node('profile-description').value = ' Ships the build ';
+  r.node('profile-instructions').value = '  Ship carefully.  ';
+  r.node('profile-timeout').value = '0';
+  const listsBefore = r.calls.profileList;
+  assert.equal(await r.runtimes.saveProfile(), true);
+  assert.equal(r.calls.profileSave.length, 1);
+  assert.deepEqual(r.calls.profileSave[0], {
+    name: 'Deploy bot',
+    description: 'Ships the build',
+    agent: 'custom',
+    model: null,
+    sandbox: 'workspace-write',
+    shell: 'powershell',
+    cwd: '/srv/app',
+    timeoutSec: 0,
+    customCommand: 'deploy-bot "${SRS_AGENT_PROMPT_FILE}"',
+    instructions: 'Ship carefully.',
+  });
+  assert.equal(r.node('profile-dialog').hidden, true);
+  assert.equal(r.node('rt-scrim').hidden, true);
+  assert.ok(r.calls.profileList > listsBefore, 'the strip reloads after a save');
+  assert.equal(r.calls.toast[0][0], 'Saved profile Deploy bot');
+
+  // Editing keeps the id, always stores POSIX (the built-ins need it) and
+  // never sends the display-only revision back.
+  assert.equal(r.runtimes.openProfile(r.runtimes.profiles[0]), true);
+  assert.equal(r.node('profile-title').textContent, 'Edit agent profile');
+  assert.equal(r.node('profile-name').value, 'Reviewer');
+  assert.equal(r.node('profile-shell-field').hidden, true);
+  assert.equal(await r.runtimes.saveProfile(), true);
+  const edited = r.calls.profileSave[1];
+  assert.deepEqual(edited, {
+    name: 'Reviewer',
+    description: 'Read-only review of the diff and tests',
+    agent: 'claude',
+    model: 'sonnet',
+    sandbox: 'read-only',
+    shell: 'posix',
+    cwd: '/srv/app',
+    timeoutSec: 600,
+    customCommand: null,
+    instructions: 'Cite files.',
+    id: 'ap-1',
+  });
+  assert.equal('revision' in edited, false);
+});
+
+test('a failed profile save stays in the dialog with the backend message', async () => {
+  const r = createRenderer({ profileSaveError: 'disk full' });
+  await r.ready;
+  r.runtimes.openProfile(null);
+  r.node('profile-name').value = 'Reviewer';
+  assert.equal(await r.runtimes.saveProfile(), false);
+  assert.equal(r.node('profile-dialog').hidden, false, 'the dialog stays open to fix it');
+  assert.equal(r.node('profile-error').textContent, r.t('profiles.saveError', { message: 'disk full' }));
+  assert.equal(r.calls.toast.length, 0);
+});
+
+test('deleting a profile confirms first, then calls remove with its id', async () => {
+  const r = createRenderer({ profiles: [storedProfile('ap-1')] });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  assert.equal(await r.runtimes.removeProfile(r.runtimes.profiles[0]), true);
+  assert.deepEqual(r.calls.profileRemove, ['ap-1']);
+  assert.equal(r.calls.toast[r.calls.toast.length - 1][0], 'Deleted profile Reviewer');
+
+  const cancelled = createRenderer({ profiles: [storedProfile('ap-1')], confirm: false });
+  await cancelled.ready;
+  await cancelled.runtimes.loadProfiles();
+  assert.equal(await cancelled.runtimes.removeProfile(cancelled.runtimes.profiles[0]), false);
+  assert.deepEqual(cancelled.calls.profileRemove, []);
+
+  const failing = createRenderer({ profiles: [storedProfile('ap-1')], profileRemoveError: 'disk full' });
+  await failing.ready;
+  await failing.runtimes.loadProfiles();
+  assert.equal(await failing.runtimes.removeProfile(failing.runtimes.profiles[0]), false);
+  assert.deepEqual(failing.calls.profileRemove, ['ap-1']);
+  assert.equal(failing.calls.toast[failing.calls.toast.length - 1][0],
+    failing.t('profiles.deleteError', { message: 'disk full' }));
+});
+
 test('the bridge sends the camelCase runtime arguments the backend expects', async () => {
   const calls = [];
   const context = vm.createContext({
@@ -1184,6 +1852,16 @@ test('the bridge sends the camelCase runtime arguments the backend expects', asy
   await context.window.api.runtimes.inventory();
   await context.window.api.runtimes.probe('conn-1');
 
+  const profile = { id: 'ap-1', name: 'Reviewer', agent: 'claude' };
+  await context.window.api.profiles.save(profile);
+  // The id is a string on the wire even when the caller passes a number.
+  await context.window.api.profiles.remove(7);
+  await context.window.api.profiles.list();
+
+  assert.deepEqual(calls[5], ['agent_profile_save', { profile }]);
+  assert.deepEqual(calls[6], ['agent_profile_delete', { profileId: '7' }]);
+  assert.deepEqual(calls[7], ['agent_profiles_list', {}]);
+
   assert.deepEqual(calls[0], ['agent_runtime_save', { runtime }]);
   assert.deepEqual(calls[1], ['agent_runtime_delete', { runtimeId: 'rt-1' }],
     'api.rs declares agent_runtime_delete(runtime_id), which Tauri exposes as runtimeId');
@@ -1192,4 +1870,110 @@ test('the bridge sends the camelCase runtime arguments the backend expects', asy
     'the descriptor table comes from the backend, not from a renderer copy');
   assert.deepEqual(calls[4], ['agent_runtimes_probe', { hostId: 'conn-1' }],
     'api.rs declares agent_runtimes_probe(host_id), which Tauri exposes as hostId');
+});
+
+test('delegates are offered for local dispatches only and forwarded when non-empty', async () => {
+  const r = createRenderer({
+    localHost: true,
+    sessions: {},
+    profiles: [
+      storedProfile('ap-lead', { name: 'Leader', agent: 'codex' }),
+      storedProfile('ap-a', { name: 'Reviewer', agent: 'claude' }),
+      storedProfile('ap-b', { name: 'Deploy bot', agent: 'custom' }),
+    ],
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  const localRow = r.runtimes.rowByKey('builtin:codex', 'local');
+
+  // A remote dispatch neither shows the field nor sends the key.
+  const remoteRow = r.runtimes.rowByKey('builtin:codex', 'conn-1');
+  assert.equal(r.runtimes.openDispatch(remoteRow), true);
+  assert.equal(r.node('agents-host').value, 'conn-1');
+  assert.equal(r.node('agents-delegates-field').hidden, true);
+  assert.equal(r.node('agents-delegates-list').children.length, 0);
+  // Even a selection smuggled in never reaches a remote request.
+  r.runtimes._dispatchDelegates = ['ap-a'];
+  r.node('agents-prompt').value = 'remote work';
+  const remoteChecked = r.runtimes.validate();
+  assert.equal(remoteChecked.error, undefined);
+  assert.equal('delegates' in remoteChecked.request, false);
+  r.runtimes.closeDispatch();
+  assert.deepEqual(plain(r.runtimes._dispatchDelegates), []);
+
+  // Local: every saved profile is a candidate while there is no leader profile.
+  assert.equal(r.runtimes.openDispatch(localRow), true);
+  assert.equal(r.node('agents-host').value, 'local');
+  assert.equal(r.node('agents-delegates-field').hidden, false);
+  const rowsOf = () => r.node('agents-delegates-list').children.map((label) => label.children[1].textContent);
+  assert.deepEqual(rowsOf(), ['Leader · Codex', 'Reviewer · Claude', 'Deploy bot · Custom']);
+  assert.equal(r.node('agents-delegates-empty').hidden, true);
+
+  const box = (index) => r.node('agents-delegates-list').children[index].children[0];
+  box(1).checked = true;
+  box(1).listeners.change[0]();
+  box(2).checked = true;
+  box(2).listeners.change[0]();
+  r.node('agents-prompt').value = 'delegate the review';
+  await r.runtimes.start();
+  assert.deepEqual(r.calls.start, [{
+    host: 'local',
+    agent: 'codex',
+    prompt: 'delegate the review',
+    sandbox: 'workspace-write',
+    timeoutSec: 300,
+    delegates: ['ap-a', 'ap-b'],
+  }]);
+  // Closing resets the selection so the next dialog starts clean.
+  assert.deepEqual(plain(r.runtimes._dispatchDelegates), []);
+  assert.equal(r.node('agents-delegates-field').hidden, true);
+
+  // With a leader profile the leader itself is not a candidate, and switching
+  // to a selected member prunes it (a leader cannot delegate to itself).
+  assert.equal(r.runtimes.openDispatch(localRow, r.runtimes.profiles[0]), true);
+  assert.deepEqual(rowsOf(), ['Reviewer · Claude', 'Deploy bot · Custom']);
+  box(0).checked = true;
+  box(0).listeners.change[0]();
+  assert.deepEqual(plain(r.runtimes._dispatchDelegates), ['ap-a']);
+  r.node('agents-profile').value = 'ap-a';
+  r.node('agents-profile').listeners.change[0]();
+  assert.deepEqual(rowsOf(), ['Leader · Codex', 'Deploy bot · Custom']);
+  assert.deepEqual(plain(r.runtimes._dispatchDelegates), []);
+  assert.equal(r.node('agents-delegates-list').children[0].children[0].checked, false);
+  box(1).checked = true;
+  box(1).listeners.change[0]();
+  r.node('agents-prompt').value = 'review with a helper';
+  const localChecked = r.runtimes.validate();
+  assert.deepEqual(plain(localChecked.request.delegates), ['ap-b']);
+  assert.equal(localChecked.request.profileId, 'ap-a');
+
+  // Leaving local hides the field and prunes the selections.
+  r.node('agents-host').value = 'conn-1';
+  r.node('agents-host').listeners.change[0]();
+  assert.equal(r.node('agents-delegates-field').hidden, true);
+  assert.deepEqual(plain(r.runtimes._dispatchDelegates), []);
+  r.runtimes.closeDispatch();
+});
+
+test('a local dispatch without other profiles says there is nobody to delegate to', async () => {
+  const r = createRenderer({
+    localHost: true,
+    sessions: {},
+    profiles: [storedProfile('ap-lead')],
+  });
+  await r.ready;
+  await r.runtimes.loadProfiles();
+  const localRow = r.runtimes.rowByKey('builtin:codex', 'local');
+  assert.equal(r.runtimes.openDispatch(localRow, r.runtimes.profiles[0]), true);
+  assert.equal(r.node('agents-delegates-field').hidden, false);
+  assert.equal(r.node('agents-delegates-list').children.length, 0);
+  assert.equal(r.node('agents-delegates-empty').hidden, false);
+  // Without a leader profile the only saved profile is a valid member.
+  r.runtimes.closeDispatch();
+  assert.equal(r.runtimes.openDispatch(localRow), true);
+  assert.deepEqual(
+    r.node('agents-delegates-list').children.map((label) => label.children[1].textContent),
+    ['Reviewer · Claude'],
+  );
+  assert.equal(r.node('agents-delegates-empty').hidden, true);
 });

@@ -618,6 +618,16 @@
       // "unsupported" and keeps the list intact.
       deleteTask: (taskId) => invoke('agent_task_delete', { taskId: String(taskId) }),
     },
+    // Agent Profiles live in <data>/agent-profiles.json: a stored identity and
+    // default configuration a dispatch can name instead of repeating every
+    // field. `save` answers the stored profile (with its generated id and new
+    // revision); `remove` answers `false` for an id that is already gone, which
+    // is not an error.
+    profiles: {
+      list: () => invoke('agent_profiles_list'),
+      save: (profile) => invoke('agent_profile_save', { profile }),
+      remove: (profileId) => invoke('agent_profile_delete', { profileId: String(profileId) }),
+    },
     // Custom runtimes live in <data>/agent-runtimes.json. Only the custom list
     // is persisted here; the known CLIs and their capabilities are the backend's
     // descriptor table (`inventory`), and a probe is a backend detection run on

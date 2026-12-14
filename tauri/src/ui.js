@@ -21,6 +21,9 @@ window.App = {
     // separate local-terminal view: it never reuses activeId or sessions.
     activeId: null,
     localActive: false,
+    // P0.2: `local` may be a dispatch host only when the user turned it on in
+    // Settings. Loaded once at boot (app.js) and kept in sync by settings.js.
+    localHostEnabled: false,
     sessions: {},        // id -> { state }
     cwd: null,
     selected: null,      // selected remote entry path

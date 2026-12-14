@@ -1228,6 +1228,10 @@ fn validate_setting_key(key: &str) -> Result<(), String> {
         // Agent service (M1b): start the local bridge with the app. `autoStart`
         // above is the OS login item, not this.
         "agentAutoStart",
+        // The synthetic local host (P0.2): a dispatch target is only offered
+        // once the user turned it on here. Off by default, so an untouched
+        // install never lists or runs anything on this machine.
+        "localHost",
         "miniPinned",
         // Follow-terminal state (M0) and the per-document Markdown mode map
         // reserved for the deferred M3 work. Both stay narrow booleans/maps;

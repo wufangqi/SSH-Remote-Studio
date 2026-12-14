@@ -404,6 +404,20 @@ pub fn probe_audit_command() -> String {
     )
 }
 
+/// Audit text for a probe of this machine (the synthetic local host).
+///
+/// The local probe runs the platform's own probe script through PowerShell or
+/// the login shell, so there is no single SSH command line to record. The
+/// audit row still names what was detected, without the script body: the
+/// candidates come from the same table the remote probe uses, and a probe is a
+/// read, so it carries no caller text.
+pub fn probe_local_audit_command() -> String {
+    format!(
+        "for each of: {}  # --version on this machine, no SSH",
+        probe_candidates().join(" ")
+    )
+}
+
 /// Parse `SRSRT|cmd|path|version` lines, tagging every entry with `path` (the
 /// plain non-interactive pass). This is the shape a caller that has only one
 /// pass needs; [`parse_runtime_probe_with_source`] names another source.
