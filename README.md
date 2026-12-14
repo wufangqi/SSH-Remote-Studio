@@ -221,8 +221,8 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | renderer 单元测试 | 492/492（含模型下拉自动获取、30 分钟缓存、失败回退手动输入、竞态与并发去重、行内菜单 portal 滚动跟随与冷开筛选、智能体与运行时管理页重构、窄屏布局与 ARIA、i18n 文案统一） |
 | Rust 单元测试 | lib 599 passed + 1 ignored（单线程运行；ignored 为真实 PTY smoke）；bridge host 8、srsd 8 同轮通过，合计 615 |
 | 模型列表功能真机验收（本地 WebView2 CDP） | 本机真实列举 Codex 6、Pi 8、Cursor Agent 369 个模型（qoderclicn 本机未安装，解析仅单测覆盖）；冷开筛选（`deepseek` 2/2、`gpt-5` 18/18、无匹配提示）、行内 portal 菜单横向/纵向滚动跟随与视口钳制、rAF 合并（同帧 5 次滚动只定位 1 次）、菜单内滚动不重位、策略拒绝时状态条展示原因且审计仅含 commandLen/sha256（泄露扫描 0 命中）、派发模型透传与缓存去重、profile 删除/改名路径均通过；零控制台错误 |
-| 0.6.1 发布产物 | 由 `tauri-v0.6.1` 标签 CI 在三平台原生构建并上传，产物与 `SHA256SUMS` 校验结果见 release 说明（随后补记） |
-| 0.6.1 三平台安装验收（正式 CI 产物） | 三台机器均先卸载旧版、用户级安装 0.6.1、无 sudo；结果随后补记 |
+| 0.6.1 发布产物 | 由 `tauri-v0.6.1` 标签 CI 在三平台原生构建并上传（run `49322150348`；macOS 打包因 GitHub 托管 runner 容量问题在第 4 次尝试成功）；六项产物 + 合并 `SHA256SUMS` 全部下载并通过 `sha256sum -c`（6/6 OK）：`x64-setup.exe` `b59d2c3ee230fd610dcf4f4727d4e8ea7436c5606e0e410a79bed740c2a331e4`、`aarch64.dmg` `049a7cd10fa5a463d5629772b67fe62cbde06f29ec6e7d9d177e4728a0187d33`、`arm64.app.zip` `11ee7c122e735734a28d052ddf5027383bc5053bd7a89cfd52f516fd753da61e`、`amd64.AppImage` `54669cb6161a70d42e16bcf2c58389c656b29aaa8db0fdf8a386d751414d4624`、`amd64.deb` `1c21ae4526bfca78aa8067618d48ba37c390de21faaaf513017cadc3a2f92adf`、`x86_64.rpm` `8a67531016a709fdb6945fe8d278389d644049a2f5e869100b837c141363be07` |
+| 0.6.1 三平台安装验收（正式 CI 产物） | 2026-12-15 完成：三台机器均先卸载 0.6.0、用户级安装 0.6.1、无 sudo。Windows：注册表 `DisplayVersion`、EXE 版本与 `srs` / `srsd` / `srs-mcp` 均为 0.6.1；安装版 WebView2 CDP 冒烟（智能体页、运行时 4 个子页、派发弹窗模型下拉拉到 6 个 Codex 模型、零控制台错误）通过；隔离数据目录下安装版 sidecar 真实列举 Codex 6 / Pi 62 / Cursor Agent 369（qoderclicn 未安装按预期返回 `agent_not_installed`）。Linux：移除 0.6.0 AppImage 并重建软链，sidecar 0.6.1，xvfb 启动 EXIT=124，安装版 sidecar 真实列举 Codex 6 / Pi 14 / Cursor Agent 369 / Qoder 29。macOS：旧 app 替换并 `xattr -cr`，Info.plist 0.6.1、arm64 Mach-O、sidecar 0.6.1、进程运行，安装版 sidecar 真实列举 Pi 7（其余未安装按预期返回 `agent_not_installed`） |
 
 **历史证据（0.6.0 发布，2026-12-14，保留备查）**
 
@@ -264,7 +264,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | AI-native 发布门 0.5.1 | 已发布：`tauri-v0.5.1` prerelease（2026-12-07） |
 | 文件预览与终端体验发布门 0.5.2 | 已发布：`tauri-v0.5.2` prerelease（2026-12-08；六项产物与合并 `SHA256SUMS` 校验通过） |
 | Agent Profile、本机执行主机与串行委派发布门 0.6.0 | 已发布：`tauri-v0.6.0` prerelease（2026-12-14；三平台 CI 构建与正式产物安装验收全部通过） |
-| 运行时真实模型列表与智能体/运行时管理页发布门 0.6.1 | 已发布：`tauri-v0.6.1` prerelease（2026-12-14；三平台安装验收随后补记） |
+| 运行时真实模型列表与智能体/运行时管理页发布门 0.6.1 | 已发布：`tauri-v0.6.1` prerelease（2026-12-14；六项产物与合并 `SHA256SUMS` 校验通过，三平台卸载旧版安装 0.6.1 验收通过） |
 | B6 macOS / Linux 适配、签名与发布门 | beta / 部分完成（CI 原生构建并通过 dmg/deb 安装启动冒烟；未签名、未做 Windows 等价人工 UI 验收） |
 
 多标签终端（每主机 8 个、重连恢复、拒绝处理与 0 标签语义）已合并并以 `tauri-v0.4.0` prerelease 发布。多主机文件中转站已合并并以 `tauri-v0.5.0` prerelease 发布；AI-native M0–M1b-7 已合并但尚未单独发版，0.5.1 是它们的第一个 prerelease。
