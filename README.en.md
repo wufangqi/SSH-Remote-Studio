@@ -198,7 +198,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
   --expected-exe-sha256 <canonical EXE sha256> --evidence <evidence dir>
 ```
 
-`accept:startup` and `accept:installed` target Windows x64: the data root must be a **not-yet-existing** `startup-data` next to the EXE; acceptance cleans it up afterwards. `accept:installed` installs/uninstalls in an isolated directory and restores existing registry entries and shortcuts. macOS/Linux still have no equivalent automated install acceptance script; their packaged-sidecar delegation E2E is described under "Current evidence" below.
+`accept:startup` and `accept:installed` target Windows x64: the data root must be a **not-yet-existing** `startup-data` next to the EXE; acceptance cleans it up afterwards. `accept:installed` installs/uninstalls in an isolated directory and restores existing registry entries and shortcuts. macOS/Linux still have no equivalent automated install acceptance script; their 0.6.0 pre-acceptance and the remote detached/retention records are described under "Current evidence" below.
 
 ## Data directories and platforms
 
@@ -206,7 +206,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 - **macOS / Linux**: `tauri.macos.conf.json` / `tauri.linux.conf.json` use the standard `com.sshremotestudio.tauri` locations under `$CONFIG/$DATA/$LOCALDATA/$CACHE`; credentials use Keychain / Secret Service, and oversized non-Windows keys use AES-256-GCM overflow.
 - Unix data directories are `0700`, config files `0600`; configuration uses temp-file + rename atomic writes.
 
-## Verification status (Windows x64)
+## Verification status (all three platforms)
 
 **Current evidence (0.6.0 release, 2026-12-14)**
 
@@ -233,7 +233,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | Transfer Station focused acceptance | Main flow 60/60; degraded startup 16/16; hardening regression 41/42 (only failure was a harness picking the wrong job; focused rerun 2/2) |
 | Build | release + NSIS; 7z payload verification passed; `tauri-v0.5.0` CI verify/package succeeded on all three platforms |
 
-> Evidence lives under `tauri/evidence/` (gitignored; regenerate with the commands above). The 0.5.3 manual records cover uninstall/install, launch and the remote detached/retention path on all three platforms; macOS/Linux still have not completed the Windows-equivalent UI automation acceptance and should not be described as feature-equivalent.
+> Evidence lives under `tauri/evidence/` (gitignored; regenerate with the commands above). The 0.6.0 pre-acceptance covers packaged-sidecar delegation happy path, unlisted-member refusal and cancel cascade on all three platforms; Windows additionally completed the UI automation acceptance, while macOS/Linux still have not completed the Windows-equivalent UI automation acceptance and should not be described as feature-equivalent.
 
 ## Milestones
 

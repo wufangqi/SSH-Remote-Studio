@@ -202,7 +202,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
   --expected-exe-sha256 <canonical EXE sha256> --evidence <证据目录>
 ```
 
-`accept:startup` 与 `accept:installed` 面向 Windows x64：要求数据根为 EXE 同目录下**预先不存在**的 `startup-data`，验收结束会清理；`accept:installed` 在隔离目录安装/卸载并恢复既有注册表与快捷方式。macOS / Linux 仍没有等价的自动化安装验收脚本；0.5.3 的人工实机升级与远端 detached / 留存验收记录见下方“当前证据”。
+`accept:startup` 与 `accept:installed` 面向 Windows x64：要求数据根为 EXE 同目录下**预先不存在**的 `startup-data`，验收结束会清理；`accept:installed` 在隔离目录安装/卸载并恢复既有注册表与快捷方式。macOS / Linux 仍没有等价的自动化安装验收脚本；0.6.0 的三平台预验收与远端 detached / 留存验收记录见下方“当前证据”。
 
 ## 数据目录与平台
 
@@ -210,7 +210,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 - **macOS / Linux**：通过 `tauri.macos.conf.json` / `tauri.linux.conf.json` 使用标准 `$CONFIG/$DATA/$LOCALDATA/$CACHE` 下的 `com.sshremotestudio.tauri`；凭据使用 Keychain / Secret Service，非 Windows 大私钥使用 AES-256-GCM overflow。
 - Unix 数据目录 `0700`、配置文件 `0600`；配置为临时文件 + rename 原子写入。
 
-## 验证状态（Windows x64）
+## 验证状态（三平台）
 
 **当前证据（0.6.0 发布，2026-12-14）**
 
@@ -224,8 +224,6 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 0.6.0 三平台预验收 | Windows 通过 UI 创建 leader/member Profile 并派发真实委派任务（父/子任务、childSummary、子行缩进与抽屉字段、日志标记、控制台 0 错误）；Linux/macOS 安装包内 sidecar 以临时数据目录跑通 happy path、未列成员拒绝与取消级联；均为用户级安装、无 sudo。正式 CI 产物安装验收随后补记 |
 | 真实 detached 验收（ZXdev / MacminiM6） | 启动、`status`、日志快照、`--follow`（取消时退出 130）、取消、超时、整进程重启后的运行态核对均通过；策略 `read-only` 拒绝写操作、`ask` 12s 超时并写入审计、审批队列与 Needs-you 栏/Agents 页可见 |
 | 远端留存验收（7 天 + 每主机 50 个已完成） | ZXdev 启动任务触发的清理：61 个已完成 → 保留 50（移除 11 个最旧，其中 2 个超过 7 天）；应用启动扫描：62 → 50（移除 12 个）；MacminiM6 启动任务触发：60 → 50（移除 10 个）；过期 `running` 与无状态目录始终保留 |
-| 0.5.2 安装（Windows） | 2026-12-08：静默安装成功，安装后 exe 与 NSIS payload 哈希一致（`96f02a72…`），快捷方式与启动正常 |
-| 三平台安装与验收（0.5.1） | 2026-12-07：三台机器卸载旧版后安装 0.5.1，版本号与 SHA256 校验一致，启动及 sidecar 均报告 0.5.1；Windows 另验证重试 / 日志跟随 / Agents UI（M1b-7） |
 
 **历史证据（v0.5.0 发布期，保留备查，不代表当前分支）**
 
@@ -237,7 +235,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 中转站专项 | 主流程 60/60；降级 16/16；硬化回归 41/42（唯一失败为 harness 取错 job，专项 2/2） |
 | 构建 | release + NSIS；7z payload 校验通过；`tauri-v0.5.0` 三平台 CI 验证/打包成功 |
 
-> 证据目录位于 `tauri/evidence/`（gitignored，需按上述命令重新生成）。0.5.3 的三平台人工记录覆盖卸载/安装、启动与远端 detached/留存链路；macOS / Linux 仍未做 Windows 等价的 UI 自动化验收，不能据此声称跨平台对等。
+> 证据目录位于 `tauri/evidence/`（gitignored，需按上述命令重新生成）。0.6.0 的三平台预验收覆盖安装包内 sidecar 的本机委派 happy path、未列成员拒绝与取消级联；Windows 另做 UI 自动化验收，macOS / Linux 仍未做 Windows 等价的 UI 自动化验收，不能据此声称跨平台对等。
 
 ## 里程碑
 
