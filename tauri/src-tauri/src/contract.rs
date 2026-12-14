@@ -254,6 +254,9 @@ mod tests {
                 "agent_runtimes_probe_local",
                 "agent_runtime_save",
                 "agent_runtime_delete",
+                "agent_profiles_list",
+                "agent_profile_save",
+                "agent_profile_delete",
             ]
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));

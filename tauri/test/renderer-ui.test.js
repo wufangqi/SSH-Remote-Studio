@@ -5998,6 +5998,10 @@ test('titlebar option A, rail badge removal and Agent service settings stay wire
     assert.ok(html.includes(`id="${id}"`), `${id} is present`);
   }
   assert.match(html, /id="svc-auto" class="svc-switch" role="switch" aria-checked="true"/);
+  // P0.2: the local machine is an execution host only after this switch.
+  assert.match(html, /id="local-host" class="svc-switch" type="button" role="switch" aria-checked="false"/);
+  assert.match(html, /data-i18n="settings\.localHost\.title"/);
+  assert.match(html, /data-i18n-aria="settings\.localHost\.title"/);
   assert.match(html, /id="svc-mcp"[^>]*hidden/);
   assert.match(html, /id="svc-mcp-copy"[^>]*type="button"/);
   assert.match(html, /id="svc-action"[^>]*class="svc-action danger"/);
@@ -6010,12 +6014,18 @@ test('titlebar option A, rail badge removal and Agent service settings stay wire
   assert.match(settings, /mcpConfig/);
   assert.match(settings, /copyMcpConfig/);
   assert.match(settings, /navigator\.clipboard/);
+  // The local-host switch persists `localHost`, keeps App.state in sync and
+  // rolls the visual state back when the write fails.
+  assert.match(settings, /LOCAL_HOST_KEY = 'localHost'/);
+  assert.match(settings, /App\.state\.localHostEnabled = next/);
+  assert.match(settings, /renderLocalHost\(!next\)/);
   assert.match(css, /#svc-mcp\[hidden\]\s*\{\s*display:\s*none/);
   assert.match(css, /\.svc-mcp-copy\s*\{[^}]*display:\s*inline-flex/s);
   const i18n = read('i18n.js');
   for (const key of ['settings.agent.mcpTitle', 'settings.agent.mcpDesc',
     'settings.agent.mcpCopy', 'settings.agent.mcpCopied',
-    'settings.agent.mcpCopyFailed']) {
+    'settings.agent.mcpCopyFailed', 'settings.localHost.title',
+    'settings.localHost.desc']) {
     assert.equal(i18n.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))?.length, 2, key);
   }
 });

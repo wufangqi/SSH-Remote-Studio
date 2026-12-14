@@ -6,17 +6,17 @@
 
 跨平台桌面应用（**Windows 优先；macOS / Linux 为 beta**）。当前产品线基于 **Tauri 2（Rust 后端 + WebView2 / WKWebView / WebKitGTK 前端）**，前端为原生 HTML/CSS/JS（无打包器），终端使用本地打包的 `xterm.js`。本机终端依赖 Windows ConPTY，因此 **Windows 最低版本为 10 1809**（更早系统会在打开本机终端时返回明确错误）。
 
-> **当前发布（0.5.2）**：[`tauri-v0.5.2` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.2)（本地优先启动、终端粘贴与 Unicode 路径支持、预览性能优化；上一版为 [`tauri-v0.5.1`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.1)）。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
+> **当前发布（0.6.0）**：[`tauri-v0.6.0` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.0)（Agent Profile、本机执行主机与单主机串行委派；上一版为 [`tauri-v0.5.2`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.2)）。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
 
 ## 下载
 
 | 平台 | 产物 |
 |---|---|
-| Windows | `SSH.Remote.Studio_0.5.2_x64-setup.exe`（NSIS 安装包） |
-| macOS | `SSH.Remote.Studio_0.5.2_aarch64.dmg`、`.app.zip`（未签名 beta） |
-| Linux | `SSH.Remote.Studio_0.5.2_amd64.AppImage`、`.deb`、`.rpm`（未签名 beta） |
+| Windows | `SSH.Remote.Studio_0.6.0_x64-setup.exe`（NSIS 安装包） |
+| macOS | `SSH.Remote.Studio_0.6.0_aarch64.dmg`、`.app.zip`（未签名 beta） |
+| Linux | `SSH.Remote.Studio_0.6.0_amd64.AppImage`、`.deb`、`.rpm`（未签名 beta） |
 
-所有产物与 `SHA256SUMS` 见 [tauri-v0.5.2 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.5.2)。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
+所有产物与 `SHA256SUMS` 见 [tauri-v0.6.0 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.0)。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
 
 ## 产品定位
 
@@ -45,7 +45,7 @@
 - **Markdown 预览**：安全子集、表格、代码块、Mermaid，以及本机/远端图片预览。
 - **独立图片预览**：直接打开 png/jpg/gif/webp/svg/bmp/ico/avif，支持适应窗口与原始尺寸切换，只读展示，单张上限 20 MiB。
 - **PDF 预览**：内置 pdf.js（本地随包，无网络请求），画布只读渲染、翻页与 25%–400% 缩放/适应宽度，单文件上限 20 MiB；加密或损坏文件回退到下载。
-- **AI Agent 任务（可选）**：本地 agent bridge（`srs` CLI、`srs-mcp` stdio MCP、`srsd` 常驻）；可选远端适配器 `pi` / `codex` / `claude` / `cursor-agent` / `qoderclicn` / 自定义命令；`read-only` / `ask` 策略、审批队列与审计日志。状态栏右侧的任务中心汇总运行中/已完成任务并提醒失败与待审批；运行时页按主机探测已安装的 Agent CLI（结果缓存 30 分钟），内置 Codex/Pi 与检测到的 Claude/Cursor/Qoder 都可直接派发，Gemini 仅检测；自定义运行时保存在本机，也可从运行时行直接派发（可选择「目录跟随终端」）。基础 SSH 工作区**不需要任何远端组件**；可选适配器要求目标主机上已装对应 CLI 或提供自定义命令。
+- **AI Agent 任务（可选）**：本地 agent bridge（`srs` CLI、`srs-mcp` stdio MCP、`srsd` 常驻）；可选远端适配器 `pi` / `codex` / `claude` / `cursor-agent` / `qoderclicn` / 自定义命令；`read-only` / `ask` 策略、审批队列与审计日志。状态栏右侧的任务中心汇总运行中/已完成任务并提醒失败与待审批；运行时页按主机探测已安装的 Agent CLI（结果缓存 30 分钟），内置 Codex/Pi 与检测到的 Claude/Cursor/Qoder 都可直接派发，Gemini 仅检测；自定义运行时保存在本机，也可从运行时行直接派发（可选择「目录跟随终端」）。本机派发可勾选可委派成员做串行委派，任务中心把委派子任务缩进显示并展示父子关系。基础 SSH 工作区**不需要任何远端组件**；可选适配器要求目标主机上已装对应 CLI 或提供自定义命令。
 
 ## 功能
 
@@ -108,7 +108,7 @@
 ### AI Agent 任务（srs / srsd / srs-mcp）
 
 - **本地 bridge**：应用在本机回环地址上提供一个 token 保护的 IPC（`agent/endpoint.json` + token 文件，仅接受 `127.0.0.1`）；三个入口共用它：`srs` 命令行、`srs-mcp`（stdio MCP server）与 `srsd`（无界面常驻）。基础 SSH 工作区与本机文件功能不依赖这些组件。
-- **任务接口**：`task.run` / `task.list` / `task.status` / `task.logs` / `task.cancel` / `task.delete` / `task.retry`、`agent.run` 与只读的 `runtimes.list`；CLI 对应 `srs task ...`、`srs agent run ...`、`srs runtimes ...`，MCP 对应 `srs_task_run` / `srs_agent_run` / `srs_runtimes_list` 等工具集。`task.delete` 只删本地记录与日志，不触碰远端。
+- **任务接口**：`task.run` / `task.list` / `task.status` / `task.logs` / `task.cancel` / `task.delete` / `task.retry`、`agent.run` 与只读的 `runtimes.list`；CLI 对应 `srs task ...`、`srs agent run ...`、`srs runtimes ...`，`srs profiles` 在本地读取已存 Agent Profile；MCP 对应 `srs_task_run` / `srs_agent_run` / `srs_runtimes_list` 等工具集与只读的 `srs_profiles_list`，`srs_agent_run` 接受 `profileId`。`task.delete` 只删本地记录与日志，不触碰远端。
 - **远程适配器（可选）**：`agent.run` 在目标主机上调用 `pi`、`codex`、`claude`、`cursor-agent`、`qoderclicn`，或用 `--custom-command` 执行自定义命令；prompt 经 SFTP 上传，远端从 `SRS_AGENT_PROMPT_FILE` 读取。工作目录留空时在远端 `~/.srs/sessions`（首次派发自动创建，0700）中运行，记录保存实际绝对路径。这要求目标主机已有对应 CLI 或可用命令，不是本工具的本地模型；检测到 CLI 只说明可执行文件存在，登录状态与模型可用性仍以远端 CLI 为准。
 - **Prompt 不落盘**：prompt 只在请求与内存中传递，任务记录不保存 prompt 文本（agent 任务只保留命令模板/路径），因此 agent 任务只能通过 `srs agent run` 重新输入 prompt 再执行。
 - **策略、审批与审计**：`agent-policy.json` 支持 `read-only`（拒绝 `ssh exec` / 转发 / 任务类写操作）与 `ask`（按主机/命令/网络规则放行后进入审批队列，等人批准，默认 300 秒超时）；每次决定追加到 `logs/agent-audit.jsonl`。审批用于防误操作与留痕，不是安全沙箱。
@@ -117,7 +117,9 @@
 - **远端任务保留**：每个主机最多保留 **50 个已结束**的 detached 任务目录，且不保留超过 **7 天**的已结束目录（超过任一条件即清理）；bridge 启动对账和每次新建 detached 任务时执行，新建任务触发的清理在后台进行，单次最多删 100 个。正在运行、`state` 缺失或不可读的任务绝不删除。启动清理只覆盖启动对账实际触及的主机，其他主机等下次新建任务时清理。清理后对应旧任务的本机记录仍在，但远端日志不再可读。
 - **状态栏任务中心**：状态栏右侧提供任务列表与通知入口，1 秒轮询（页面可见时），可查看任务详情、日志、取消与删除。失败 / 超时 / 错误 / 中断的任务与待审批请求会进入通知；成功默认不提醒。未读状态只保存在本机；删除仅移除本地任务记录与日志（running 任务需先取消）。
 - **运行时页（Agents）**：按主机探测 `codex` / `pi` / `claude` / `cursor-agent` / `qoderclicn` / `gemini`（结果缓存 30 分钟，离线主机只显示缓存）；内置 Codex/Pi 与检测到的结构化 CLI（Claude/Cursor/Qoder）都可直接派发，Gemini 仅检测；检测到只证明可执行文件存在，登录状态与模型可用性仍以远端 CLI 为准。自定义运行时保存在 `<data>/agent-runtimes.json`，从运行时行或属性面板打开已预填的派发表单。
+- **可复用 Agent Profile**：Profile 保存在 `<data>/agent-profiles.json`，包含名称、Agent、模型、沙箱、Shell、工作目录、超时、可选自定义命令与 instructions。Profile 是配置而非主机绑定：派发仍选择一台已保存主机，页面可新建/编辑/删除，本次请求显式填写的字段优先于 Profile 默认值。instructions 以 `<profile instructions: 名称>` 块放在 prompt 前面；合并后的文本仍受 48 KiB 上限约束，prompt 本身仍不落盘。任务记录保留派发时的 Profile id、名称与 revision。文件不存在视为空列表；文件不可读时报告错误且绝不覆盖；未知 Profile 在任何 SSH 连接前拒绝。
 - **目录跟随终端**：派发表单内提供独立开关（默认开启，可记忆），提交时读取当前终端目录并阻止在等待/不支持时误派发；不会改变文件页的跟随开关。
+- **本机串行委派（Squad-lite）**：仅当目标主机为本机时，派发表单才显示「可委派成员」，列出除当前 leader 外的已保存 Profile 供勾选（远端主机不显示该字段，也不会发送委派列表）。leader 运行期间通过 `srs task delegate` 一次一个地串行调用成员 Profile；默认委派深度 1（成员不能再委派），`agent-policy.json` 的 `maxDelegationDepth` 可提高到 2。任务中心把委派子任务按深度缩进并标记「委派」，详情抽屉展示父任务/根任务、委派深度、可委派成员与子任务摘要（Profile、状态、退出码）。委派目前只通过 `srs` CLI 与应用界面提供，未暴露为 `srs-mcp` 工具。
 - **MCP 配置**：Agent 服务运行时，设置页可一键复制 `srs-mcp` 的 `mcpServers` 配置（含 `--allow-exec` 与 `SRS_DATA_DIR`）；粘贴到支持 MCP 的客户端即可，实际调用仍受 `agent-policy.json` 约束。**未创建该文件时默认 `allow`，没有额外主机/命令限制**；暴露给 MCP 客户端前建议先配置 `read-only` / `ask` 或 allowlist。Linux AppImage 的 sidecar 会先复制到应用数据目录下的 `bin/`，避免配置指向退出即消失的临时挂载路径。
 - **Agent Skills**：`skills/` 维护随代码发布的 Agent Skill（当前为 `srs`）；`node scripts/sync-skills.mjs` 把仓库中的规范副本同步到本地 `.qoder/skills/`，本地副本不入库。
 
@@ -158,8 +160,8 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 448 项（含任务中心/运行时/派发目录跟随/审批/中转站/图片与 PDF 预览/JSON-CSV-hex/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）
-npm --prefix tauri test                  # renderer 448 + Rust 502 项（1 ignored）；不含契约测试
+npm --prefix tauri run test:renderer     # renderer 469 项（含任务中心/运行时/Agent Profile/派发目录跟随/审批/中转站/图片与 PDF 预览/JSON-CSV-hex/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）
+npm --prefix tauri test                  # renderer 469 + Rust 587 项（lib 571、host 8、srsd 8；1 ignored；Linux 完整套件，Windows 因 cfg(unix) 略少）；不含契约测试
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（v0.5.0 期 76 项，当前分支以运行输出为准）
 npm --prefix tauri run smoke:transfer    # 中转站 fetch/send/冲突/取消/断线/清空（v0.5.0 期 12 项）
 # 本机 PTY 真实 smoke（ignored，默认不跑；Windows 发布前手动执行）：
@@ -210,16 +212,16 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 
 ## 验证状态（Windows x64）
 
-**当前证据（0.5.3 候选构建，2026-12-11；未发布）**
+**当前证据（0.6.0 发布，2026-12-14）**
 
 | 检查 | 结果 |
 |---|---|
 | 契约测试 | 4/4 |
-| renderer 单元测试 | 448/448（含任务中心、通知与删除、运行时探测/自定义/派发、目录跟随终端、Needs-you 收件箱） |
-| Rust 单元测试 | lib 505 passed + 1 ignored（单线程运行；ignored 为真实 PTY smoke）；bridge host 8、srsd 8 在上一轮同行为代码上通过，本轮未重跑 |
-| 0.5.3 构建（本地） | 2026-12-11 结构化多 CLI + stdin 修复最终重建：Windows NSIS `9b3af402…`（8,885,715 B），安装后 EXE `1cbc544a…`、`srs` `c14fe65e…`、`srs-mcp` `091bfe8d…`、`srsd` `b1242632…` 与 NSIS payload 一致；macOS dmg `365d7dfc…` / zip `d0c7c35c…`；Linux AppImage `d3a92019…` / deb `d4808964…` / rpm `85b59330…`；`SHA256SUMS` 六项校验全部通过 |
+| renderer 单元测试 | 469/469（含 Agent Profile、本机执行主机、任务中心委派子任务、通知与删除、运行时探测/自定义/派发、目录跟随终端、Needs-you 收件箱） |
+| Rust 单元测试 | lib 571 passed + 1 ignored（单线程运行；ignored 为真实 PTY smoke）；bridge host 8、srsd 8 同轮通过，合计 587 |
+| 0.6.0 发布产物 | 由 `tauri-v0.6.0` 标签 CI 在三平台原生构建并上传；六个产物与合并 `SHA256SUMS` 以 release 页为准，三平台安装验收结果补记于 release 说明 |
 | 结构化多 CLI（真机验收） | ZXdev 探测到 5 个 login-shell CLI（Codex 0.162.1 / Pi 1.9.0 / Claude 2.1.296 / Cursor 2026.12.10 / Qoder 1.1.97），Mac 仅 Pi 1.8.0；ZXdev Pi、Claude、Qoder 与 Mac Pi 真实结构化任务成功并写入事件；Cursor 因 workspace trust 预期失败，Codex 因远端未登录阻塞；UI 探测、预填、事件抽屉与 UI 派发 Pi 任务通过，零前端错误 |
-| 0.5.3 三平台升级 | Windows 卸载旧版后安装并校验四文件哈希；macOS dmg 安装到 `~/Applications`，Info.plist 与 sidecars 均 0.5.3；Linux AppImage 安装到 `~/Applications` 并软链，Xvfb 下 0.5.3 `srsd` 运行；均为用户级安装、无 sudo |
+| 0.6.0 三平台预验收 | Windows 通过 UI 创建 leader/member Profile 并派发真实委派任务（父/子任务、childSummary、子行缩进与抽屉字段、日志标记、控制台 0 错误）；Linux/macOS 安装包内 sidecar 以临时数据目录跑通 happy path、未列成员拒绝与取消级联；均为用户级安装、无 sudo。正式 CI 产物安装验收随后补记 |
 | 真实 detached 验收（ZXdev / MacminiM6） | 启动、`status`、日志快照、`--follow`（取消时退出 130）、取消、超时、整进程重启后的运行态核对均通过；策略 `read-only` 拒绝写操作、`ask` 12s 超时并写入审计、审批队列与 Needs-you 栏/Agents 页可见 |
 | 远端留存验收（7 天 + 每主机 50 个已完成） | ZXdev 启动任务触发的清理：61 个已完成 → 保留 50（移除 11 个最旧，其中 2 个超过 7 天）；应用启动扫描：62 → 50（移除 12 个）；MacminiM6 启动任务触发：60 → 50（移除 10 个）；过期 `running` 与无状态目录始终保留 |
 | 0.5.2 安装（Windows） | 2026-12-08：静默安装成功，安装后 exe 与 NSIS payload 哈希一致（`96f02a72…`），快捷方式与启动正常 |
@@ -251,6 +253,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | AI-native M0–M1b-7（`srs`/`srs-mcp`/`srsd`、策略/审批/审计、Agents 页、取消/重试、日志跟随） | 已完成，合并入 `main`（`48fe0f5`） |
 | AI-native 发布门 0.5.1 | 已发布：`tauri-v0.5.1` prerelease（2026-12-07） |
 | 文件预览与终端体验发布门 0.5.2 | 已发布：`tauri-v0.5.2` prerelease（2026-12-08；六项产物与合并 `SHA256SUMS` 校验通过） |
+| Agent Profile、本机执行主机与串行委派发布门 0.6.0 | 已发布：`tauri-v0.6.0` prerelease（2026-12-14；三平台构建与安装验收随后补记） |
 | B6 macOS / Linux 适配、签名与发布门 | beta / 部分完成（CI 原生构建并通过 dmg/deb 安装启动冒烟；未签名、未做 Windows 等价人工 UI 验收） |
 
 多标签终端（每主机 8 个、重连恢复、拒绝处理与 0 标签语义）已合并并以 `tauri-v0.4.0` prerelease 发布。多主机文件中转站已合并并以 `tauri-v0.5.0` prerelease 发布；AI-native M0–M1b-7 已合并但尚未单独发版，0.5.1 是它们的第一个 prerelease。

@@ -4443,7 +4443,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-remote-studio-tauri"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -4451,6 +4451,7 @@ dependencies = [
  "dbus-secret-service-keyring-store",
  "fs2",
  "keyring-core",
+ "libc",
  "portable-pty",
  "ring",
  "russh",

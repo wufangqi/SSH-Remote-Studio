@@ -111,15 +111,18 @@ pub mod client;
 pub mod daemon;
 mod detached;
 pub mod host;
+/// The synthetic local host (P0.2) and its process runner.
+pub mod local;
 pub mod mcp;
 pub mod policy;
+pub mod profiles;
 pub mod protocol;
 pub mod runtime_registry;
 pub mod runtimes;
 pub(crate) mod stream_events;
 pub mod tasks;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -192,6 +195,10 @@ pub struct AgentHandle {
     endpoint_path: PathBuf,
     token_path: PathBuf,
     accept: tauri::async_runtime::JoinHandle<()>,
+    /// The bridge's in-memory task caller-token registry, exposed to tests so a
+    /// fixture parent can present the token a running task would hold.
+    #[cfg(test)]
+    task_tokens: TaskTokenRegistry,
     /// Instance lock. Held for as long as this instance owns the descriptor
     /// files; `stop` releases it so a later instance may take over.
     lock: StdMutex<Option<fs::File>>,
@@ -219,6 +226,31 @@ impl AgentHandle {
 
     pub fn endpoint_path(&self) -> &Path {
         &self.endpoint_path
+    }
+
+    /// Test helper: register `task_id` as a running local task with a fresh
+    /// caller token and return the token a real task would find in its
+    /// `SRS_TASK_TOKEN`. Fixtures that build a `running` parent record by hand
+    /// use this instead of spawning a real leader process.
+    #[cfg(test)]
+    pub(crate) fn register_task_token_for_test(&self, task_id: &str) -> String {
+        let token = random_token().expect("random caller token");
+        self.task_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(task_id.to_string(), token.clone());
+        token
+    }
+
+    /// Test helper: the caller token currently registered for `task_id`, if
+    /// that task is still running in this bridge.
+    #[cfg(test)]
+    pub(crate) fn task_token_for_test(&self, task_id: &str) -> Option<String> {
+        self.task_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(task_id)
+            .cloned()
     }
 
     /// Stop accepting connections and remove the descriptor/token files so a
@@ -336,6 +368,13 @@ fn start_with(
     // leftover goes, however young; the audit says it was abandoned.
     let policy = PolicyContext::new(data_dir);
     cleanup_abandoned_approvals(&policy);
+    // A local `custom` prompt file lives for one task: the run removes it, and
+    // the request guard removes it when the dispatch fails. One that survives
+    // belongs to a bridge that died in between, and this instance holds the
+    // directory lock, so nothing else can be using it now. Only files older
+    // than a day go, so a file a previous instance wrote moments before it
+    // stopped is not mistaken for a leftover either.
+    local::sweep_stale_prompts(data_dir, local::PROMPT_MAX_AGE);
     let tasks_dir = data_dir.join(TASKS_DIR);
     let repository: Arc<dyn TaskRepository> = Arc::new(JsonTaskRepository::new(&tasks_dir)?);
     // One registry per bridge: the tasks this process is streaming, keyed by
@@ -343,6 +382,11 @@ fn start_with(
     // them. A second bridge cannot exist in the same data directory (the
     // instance lock above), so ids never collide across processes.
     let cancel: CancelRegistry = Arc::new(StdMutex::new(HashMap::new()));
+    // Per-task caller tokens for running local tasks and the in-flight
+    // `task.delegate` reservations per parent, both in memory for this bridge
+    // only (never persisted).
+    let task_tokens: TaskTokenRegistry = Arc::new(StdMutex::new(HashMap::new()));
+    let delegate_reservations: DelegateReservations = Arc::new(StdMutex::new(HashSet::new()));
 
     // Bind before writing the descriptor: the file must never point at a port
     // nothing listens on.
@@ -389,6 +433,8 @@ fn start_with(
         repository,
         policy,
         cancel,
+        task_tokens.clone(),
+        delegate_reservations,
         limits,
     ));
     tauri::async_runtime::spawn(async move {
@@ -406,6 +452,8 @@ fn start_with(
         endpoint_path,
         token_path,
         accept,
+        #[cfg(test)]
+        task_tokens,
         lock: StdMutex::new(Some(lock)),
     })
 }
@@ -494,6 +542,8 @@ async fn serve(
     repository: Arc<dyn TaskRepository>,
     policy: PolicyContext,
     cancel: CancelRegistry,
+    task_tokens: TaskTokenRegistry,
+    delegate_reservations: DelegateReservations,
     limits: Limits,
 ) {
     let listener = match tokio::net::TcpListener::from_std(listener) {
@@ -536,6 +586,8 @@ async fn serve(
                 let repository = Arc::clone(&repository);
                 let policy = policy.clone();
                 let cancel = Arc::clone(&cancel);
+                let task_tokens = Arc::clone(&task_tokens);
+                let delegate_reservations = Arc::clone(&delegate_reservations);
                 tokio::spawn(async move {
                     // Held for the whole connection; dropping it frees the slot.
                     let _permit = permit;
@@ -546,6 +598,8 @@ async fn serve(
                         repository,
                         policy,
                         cancel,
+                        task_tokens,
+                        delegate_reservations,
                         limits,
                         cancel_only,
                     )
@@ -634,6 +688,8 @@ async fn handle_connection(
     repository: Arc<dyn TaskRepository>,
     policy: PolicyContext,
     cancel: CancelRegistry,
+    task_tokens: TaskTokenRegistry,
+    delegate_reservations: DelegateReservations,
     limits: Limits,
     cancel_only: bool,
 ) {
@@ -769,6 +825,8 @@ async fn handle_connection(
             &repository,
             &policy,
             &cancel,
+            &task_tokens,
+            &delegate_reservations,
             &tx,
             &mut reader,
             limits,
@@ -789,6 +847,8 @@ async fn dispatch(
     repository: &Arc<dyn TaskRepository>,
     context: &PolicyContext,
     cancel: &CancelRegistry,
+    task_tokens: &TaskTokenRegistry,
+    delegate_reservations: &DelegateReservations,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     reader: &mut RequestReader,
     limits: Limits,
@@ -822,6 +882,7 @@ async fn dispatch(
             protocol::METHOD_TASK_CANCEL
                 | protocol::METHOD_TASK_RETRY
                 | protocol::METHOD_TASK_DELETE
+                | protocol::METHOD_TASK_DELEGATE
         ) {
             match requested_task(&request) {
                 Some(task) => entry.with_task(&task),
@@ -888,7 +949,17 @@ async fn dispatch(
                 None => return Flow::Continue,
             };
             run_task(
-                state, repository, context, &policy, cancel, tx, &id, reader, limits, params,
+                state,
+                repository,
+                context,
+                &policy,
+                cancel,
+                &task_tokens,
+                tx,
+                &id,
+                reader,
+                limits,
+                params,
             )
             .await;
             Flow::Continue
@@ -899,7 +970,40 @@ async fn dispatch(
                 None => return Flow::Continue,
             };
             run_agent(
-                state, repository, context, &policy, cancel, tx, &id, reader, limits, params,
+                state,
+                repository,
+                context,
+                &policy,
+                cancel,
+                &task_tokens,
+                tx,
+                &id,
+                DisconnectWait::Connection {
+                    reader,
+                    limit: limits.max_request_bytes,
+                },
+                None,
+                params,
+            )
+            .await;
+            Flow::Continue
+        }
+        protocol::METHOD_TASK_DELEGATE => {
+            let params: protocol::TaskDelegateParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            run_delegate(
+                state,
+                repository,
+                context,
+                &policy,
+                cancel,
+                &task_tokens,
+                &delegate_reservations,
+                tx,
+                &id,
+                params,
             )
             .await;
             Flow::Continue
@@ -983,7 +1087,17 @@ async fn dispatch(
                 None => return Flow::Continue,
             };
             retry_task(
-                state, repository, context, &policy, cancel, tx, &id, reader, limits, params,
+                state,
+                repository,
+                context,
+                &policy,
+                cancel,
+                &task_tokens,
+                tx,
+                &id,
+                reader,
+                limits,
+                params,
             )
             .await;
             Flow::Continue
@@ -1259,6 +1373,123 @@ fn cancel_active_task(registry: &CancelRegistry, id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Per-task caller tokens of the local tasks this `serve` is streaming, by
+/// task id. A `task.delegate` request must present the token of the task it
+/// claims to be, so a delegated member (which only knows its own token, and
+/// can read its parent's id from its record or environment) cannot delegate
+/// with its parent's identity and privileges. The registry is in memory only:
+/// a token is generated when a local task starts, handed to that task's own
+/// process environment (`SRS_TASK_TOKEN`) and removed when its stream ends.
+type TaskTokenRegistry = Arc<StdMutex<HashMap<String, String>>>;
+
+/// Removes a task's caller token when the stream ends, whichever path it takes
+/// (log open failure, spawn failure, normal end), mirroring
+/// [`CancelRegistration`].
+struct TaskTokenRegistration {
+    registry: TaskTokenRegistry,
+    task_id: String,
+}
+
+impl TaskTokenRegistration {
+    fn register(registry: &TaskTokenRegistry, task_id: &str, token: &str) -> Self {
+        registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(task_id.to_string(), token.to_string());
+        Self {
+            registry: Arc::clone(registry),
+            task_id: task_id.to_string(),
+        }
+    }
+}
+
+impl Drop for TaskTokenRegistration {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.task_id);
+    }
+}
+
+/// Resolve a presented caller token to the running task it was issued for.
+/// Every stored token is compared in constant time ([`token_matches`]), and
+/// only tasks still streaming in this bridge have an entry.
+fn resolve_task_token(registry: &TaskTokenRegistry, presented: &str) -> Option<String> {
+    if presented.is_empty() {
+        return None;
+    }
+    let tokens = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    tokens
+        .iter()
+        .find(|(_, token)| token_matches(presented, token))
+        .map(|(task_id, _)| task_id.clone())
+}
+
+/// Parent task ids with a `task.delegate` request currently in flight. The
+/// serial check, the child count check and the reservation insert happen in
+/// one critical section, so two concurrent requests for the same leader cannot
+/// both pass before any child record exists.
+type DelegateReservations = Arc<StdMutex<HashSet<String>>>;
+
+/// Releases a parent's in-flight delegation reservation on every exit path.
+struct DelegateReservation {
+    registry: DelegateReservations,
+    parent_id: String,
+}
+
+impl DelegateReservation {
+    /// Reserve `parent_id` for one in-flight `task.delegate`; `None` means
+    /// another request already holds the reservation.
+    fn reserve(registry: &DelegateReservations, parent_id: &str) -> Option<Self> {
+        let inserted = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(parent_id.to_string());
+        inserted.then(|| Self {
+            registry: Arc::clone(registry),
+            parent_id: parent_id.to_string(),
+        })
+    }
+}
+
+impl Drop for DelegateReservation {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.parent_id);
+    }
+}
+
+/// Clamp a delegated child's timeout against the parent's remaining wall-clock
+/// time. `Err(())` means the parent's deadline has already passed, so no child
+/// may start any more.
+fn delegated_timeout_against_parent(
+    parent: &protocol::TaskRecord,
+    requested: Option<u64>,
+    now: u64,
+) -> Result<Option<u64>, ()> {
+    match parent.timeout_sec {
+        Some(parent_timeout) if parent_timeout > 0 => {
+            let deadline = parent
+                .started_at
+                .saturating_add(parent_timeout.saturating_mul(1000));
+            if now >= deadline {
+                return Err(());
+            }
+            let remaining_sec = (deadline - now).div_ceil(1000).max(1);
+            Ok(match requested {
+                None | Some(0) => Some(remaining_sec),
+                Some(requested) => Some(requested.min(remaining_sec)),
+            })
+        }
+        _ => Ok(requested),
+    }
+}
+
 /// The task stream's stop signal. Only an explicit send resolves it: when the
 /// bridge drops the sender (process shutdown), the receiver fails with
 /// `RecvError`, and that must not read as "the user cancelled" — it must leave
@@ -1304,6 +1535,25 @@ async fn cancel_task(
                 cancel_detached_task(state, repository, context, policy, tx, id, &entry, &record)
                     .await;
                 return;
+            }
+            // Cancel cascade: stopping a leader also stops every running
+            // delegated descendant (by `parent_task_id` chain), even when the
+            // parent itself is no longer streaming here. Detached records are
+            // excluded: their work belongs to a remote runner.
+            let tasks_root = context.data_dir().join(TASKS_DIR);
+            let scan_root = record.id.clone();
+            let descendants = tokio::task::spawn_blocking(move || {
+                tasks::list_descendant_task_records(&tasks_root, &scan_root)
+            })
+            .await;
+            if let Ok(Ok(descendants)) = descendants {
+                for child in descendants {
+                    if child.status == "running" && !child.detached {
+                        // A detached descendant is not owned by this registry
+                        // and is left to its remote runner.
+                        let _ = cancel_active_task(cancel, &child.id);
+                    }
+                }
             }
             if !cancel_active_task(cancel, &record.id) {
                 // A record left `running` by a bridge that is gone, or one that
@@ -1524,6 +1774,43 @@ enum Approval {
     ClientGone,
 }
 
+/// The host an approval names, and which gate decides whether it is needed.
+///
+/// A saved host uses the global `mode`; the synthetic local host uses the
+/// stricter of `mode` and `localMode`, so a local run is parked for a person
+/// even when the global mode alone would not ask.
+struct ApprovalTarget<'a> {
+    id: &'a str,
+    name: &'a str,
+    local: bool,
+}
+
+impl<'a> ApprovalTarget<'a> {
+    fn remote(profile: &'a ConnectionProfile) -> Self {
+        Self {
+            id: &profile.id,
+            name: &profile.name,
+            local: false,
+        }
+    }
+
+    fn local(id: &'a str, name: &'a str) -> Self {
+        Self {
+            id,
+            name,
+            local: true,
+        }
+    }
+
+    fn needs_approval(&self, policy: &Policy, method: &str) -> bool {
+        if self.local {
+            policy.local_requires_approval(method)
+        } else {
+            policy.requires_approval(method)
+        }
+    }
+}
+
 /// `mode: "ask"`: park one request and wait for a human (M1b-4a).
 ///
 /// Returns [`Approval::Approved`] when the command may run. A denial or timeout
@@ -1545,7 +1832,7 @@ async fn request_approval<F>(
     policy: &Policy,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     entry: &AuditEntry,
-    profile: &ConnectionProfile,
+    target: ApprovalTarget<'_>,
     command: Option<&str>,
     cwd: Option<&str>,
     dest: Option<&str>,
@@ -1556,7 +1843,7 @@ async fn request_approval<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    if !policy.requires_approval(&entry.method) {
+    if !target.needs_approval(policy, &entry.method) {
         return Approval::Approved;
     }
     let timeout_sec = policy.approval_timeout_sec();
@@ -1564,8 +1851,8 @@ where
     let pending = match queue.create(approvals::PendingDraft {
         method: entry.method.clone(),
         request_id: entry.id.clone(),
-        host_id: profile.id.clone(),
-        host: profile.name.clone(),
+        host_id: target.id.to_string(),
+        host: target.name.to_string(),
         command: command.map(str::to_string),
         cwd: cwd.map(str::to_string),
         dest: dest.map(str::to_string),
@@ -1666,7 +1953,7 @@ where
             );
             let mut message = format!(
                 "Approval {} denied {} on {}; nothing was run",
-                pending.id, entry.method, profile.name
+                pending.id, entry.method, target.name
             );
             if let Some(by) = decision
                 .decided_by
@@ -1711,7 +1998,7 @@ where
                     // decision file itself is not the audience of "ask".
                     format!(
                         "Approval {} was not decided within {}s, so {} on {} was not run",
-                        pending.id, timeout_sec, entry.method, profile.name
+                        pending.id, timeout_sec, entry.method, target.name
                     ),
                 ),
             );
@@ -1760,13 +2047,19 @@ fn requested_host(request: &Request) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The raw `id` parameter of `task.cancel`/`task.retry`, for the pre-parse
-/// read-only denial. A denied stop or retry still names the task it was about,
-/// even though the request is refused before its payload is deserialized.
+/// The raw task id parameter of `task.cancel`/`task.retry`/`task.delete` (or
+/// the parent task id of `task.delegate`), for the pre-parse read-only denial.
+/// A denied stop or retry still names the task it was about, even though the
+/// request is refused before its payload is deserialized.
 fn requested_task(request: &Request) -> Option<String> {
+    let key = if request.method == protocol::METHOD_TASK_DELEGATE {
+        "parentTaskId"
+    } else {
+        "id"
+    };
     request
         .params
-        .get("id")
+        .get(key)
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|task| !task.is_empty())
@@ -1798,6 +2091,68 @@ fn check_host_and_command(
     true
 }
 
+/// Answer for any request that names `local` while `settings.localHost` is off.
+///
+/// The synthetic host has no saved profile and no credential, so the user's own
+/// switch is the only way to reach this machine: with it off the host does not
+/// exist for a bridged caller, exactly like an unknown saved host. The message
+/// names neither the saved hosts nor the switch's storage location.
+const LOCAL_HOST_UNAVAILABLE: &str =
+    "Host `local` is not available on this machine; enable the local host in Settings";
+
+/// Whether the synthetic local host may be used for this request.
+///
+/// Answers `not_found` while the switch is off and `internal` when the store
+/// cannot be read, so the caller only has to return.
+fn local_host_enabled(state: &AppState, tx: &mpsc::UnboundedSender<Vec<u8>>, id: &str) -> bool {
+    match local::enabled(state) {
+        Ok(true) => true,
+        Ok(false) => {
+            send_error(
+                tx,
+                id,
+                protocol::CODE_NOT_FOUND,
+                LOCAL_HOST_UNAVAILABLE.to_string(),
+            );
+            false
+        }
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_INTERNAL, message);
+            false
+        }
+    }
+}
+
+/// The static gates a local dispatch passes before a human is asked: the host
+/// rules, the command rules and then the `localMode` gate.
+///
+/// The order matters. A rule the user wrote is reported as that rule, and the
+/// mode is only consulted for a request the rules already accepted, so a denied
+/// command never looks like a mode decision. The same three checks run for a
+/// saved host ([`check_host_and_command`], [`Policy::check_local_method`]).
+/// Returns false when the refusal has been audited and answered.
+fn check_local_gates(
+    context: &PolicyContext,
+    policy: &Policy,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    entry: &AuditEntry,
+    name: &str,
+    command: &str,
+) -> bool {
+    let outcome = policy
+        .check_host(runtime_registry::LOCAL_HOST_ID, name)
+        .and_then(|()| policy.check_command(command))
+        .and_then(|()| policy.check_local_method(&entry.method));
+    match outcome {
+        Ok(()) => true,
+        Err(denial) => {
+            audit(context, policy, &entry.clone().denied(denial.reason()));
+            send_denial(tx, &entry.id, &denial);
+            false
+        }
+    }
+}
+
 fn parse_params<T: serde::de::DeserializeOwned>(
     request: &Request,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
@@ -1817,11 +2172,22 @@ fn parse_params<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// `srs hosts list`: saved hosts without any credential material.
+/// `srs hosts list`: saved hosts without any credential material, plus the
+/// synthetic local host once the user enabled it (`settings.localHost`).
+///
+/// The local host is appended, never inserted by name: a saved connection whose
+/// name reads "local" keeps its own id and stays a separate row, and the
+/// synthetic id is reserved for this machine. A policy with a host allow list
+/// filters it like any other host, so hiding it there keeps it out of the list.
 fn list_hosts(state: &AppState) -> Result<Vec<HostSummary>, String> {
     let store = commands::store(state)?;
     let profiles = store.list_connections()?;
-    Ok(profiles.iter().map(summarize).collect())
+    let mut hosts: Vec<HostSummary> = profiles.iter().map(summarize).collect();
+    if local::enabled(state)? {
+        let name = local::display_name(state);
+        hosts.push(local::host_summary(&name));
+    }
+    Ok(hosts)
 }
 
 fn summarize(profile: &ConnectionProfile) -> HostSummary {
@@ -1949,7 +2315,7 @@ async fn run_exec(
         policy,
         tx,
         &entry,
-        &profile,
+        ApprovalTarget::remote(&profile),
         Some(&params.command),
         None,
         None,
@@ -2140,7 +2506,7 @@ async fn run_net_open(
         policy,
         tx,
         &entry,
-        &profile,
+        ApprovalTarget::remote(&profile),
         None,
         None,
         Some(&params.dest),
@@ -2288,6 +2654,7 @@ async fn run_task(
     context: &PolicyContext,
     policy: &Policy,
     cancel: &CancelRegistry,
+    task_tokens: &TaskTokenRegistry,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
     reader: &mut RequestReader,
@@ -2301,6 +2668,26 @@ async fn run_task(
             protocol::CODE_VALIDATION,
             "Command must not be empty".into(),
         );
+        return;
+    }
+    // The synthetic local host opens no SSH session and has its own shell
+    // default (`cmd` on Windows), so it is dispatched before the remote command
+    // line is built. Nothing below this branch can reach it.
+    if local::is_local_host(&params.host) {
+        run_task_local(
+            state,
+            repository,
+            context,
+            policy,
+            cancel,
+            task_tokens,
+            tx,
+            id,
+            reader,
+            limits,
+            params,
+        )
+        .await;
         return;
     }
     let shell = match RemoteShell::parse(params.shell.as_deref()) {
@@ -2345,7 +2732,7 @@ async fn run_task(
         policy,
         tx,
         &entry,
-        &profile,
+        ApprovalTarget::remote(&profile),
         Some(&params.command),
         params.cwd.as_deref(),
         None,
@@ -2385,6 +2772,9 @@ async fn run_task(
         model: None,
         sandbox: None,
         custom_command: None,
+        profile_id: None,
+        profile_revision: None,
+        profile_name: None,
         retry_of: None,
         // `detached` picks the runtime: a remote runner the app starts and then
         // stops watching (M2-2b1), or the SSH streaming runtime this process
@@ -2414,15 +2804,152 @@ async fn run_task(
         context,
         policy,
         cancel,
+        task_tokens,
         tx,
         id,
         draft,
-        &remote_command,
+        TaskExec::Ssh(remote_command),
         timeout_of(params.timeout_sec),
         &entry,
         // A plain `task.run` command prints whatever it prints; no adapter knows
         // a JSONL dialect for it.
         stream_events::StreamFormat::Text,
+        None,
+    )
+    .await;
+}
+
+/// `task.run` when the host is the synthetic local host (P0.2).
+///
+/// The command text is one shell line, exactly as `--command` means on a saved
+/// host, so it still runs through a shell — the platform's own (`cmd` on
+/// Windows, `/bin/sh` elsewhere) unless the request names one. Only the
+/// transport differs: a child process on this machine instead of an SSH
+/// channel, with the working directory as the child's own cwd instead of a `cd`
+/// prefix, and no `ensure_connected`.
+///
+/// A detached run is refused: that runtime is a POSIX shell script started under
+/// a remote home, and this machine runs the task under the bridge instead.
+#[allow(clippy::too_many_arguments)]
+async fn run_task_local(
+    state: &Arc<AppState>,
+    repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    policy: &Policy,
+    cancel: &CancelRegistry,
+    task_tokens: &TaskTokenRegistry,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    reader: &mut RequestReader,
+    limits: Limits,
+    params: TaskRunParams,
+) {
+    if !local_host_enabled(state, tx, id) {
+        return;
+    }
+    if params.detached {
+        send_error(
+            tx,
+            id,
+            protocol::CODE_VALIDATION,
+            "task.run --detach is not available on the local host: a detached task is a script started through a remote POSIX shell, and this machine runs the task under the bridge instead".into(),
+        );
+        return;
+    }
+    // A request that names no shell gets this platform's own, not the remote
+    // default `posix`: a Windows machine may have no POSIX shell at all.
+    let shell = match params
+        .shell
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => local::default_shell(),
+        Some(raw) => match RemoteShell::parse(Some(raw)) {
+            Ok(shell) => shell,
+            Err(message) => {
+                send_error(tx, id, protocol::CODE_VALIDATION, message);
+                return;
+            }
+        },
+    };
+    // The default is `~/.srs/sessions`, created here; an explicit cwd must be an
+    // absolute existing directory, because the app's own working directory must
+    // not decide where a task runs.
+    let cwd = match local::resolve_cwd(params.cwd.as_deref()) {
+        Ok(cwd) => cwd,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    let invocation = match local::shell_invocation(shell, &params.command, Some(Path::new(&cwd))) {
+        Ok(invocation) => invocation,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    let name = local::display_name(state);
+    let entry = AuditEntry::request(protocol::METHOD_TASK_RUN, id)
+        .with_host(runtime_registry::LOCAL_HOST_ID)
+        .with_command(&params.command)
+        // The command digest alone cannot tell two runs of the same text in
+        // different directories apart; the record keeps the absolute path.
+        .with_cwd(Some(&cwd));
+    if !check_local_gates(context, policy, tx, &entry, &name, &params.command) {
+        return;
+    }
+    let approval = request_approval(
+        context,
+        policy,
+        tx,
+        &entry,
+        ApprovalTarget::local(runtime_registry::LOCAL_HOST_ID, &name),
+        Some(&params.command),
+        Some(&cwd),
+        None,
+        None,
+        None,
+        wait_for_disconnect(reader, limits.max_request_bytes),
+    )
+    .await;
+    if approval != Approval::Approved {
+        return;
+    }
+    audit(
+        context,
+        policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
+    let draft = TaskDraft {
+        host_id: runtime_registry::LOCAL_HOST_ID.to_string(),
+        host: params.host.trim().to_string(),
+        command: params.command,
+        // The resolved absolute directory is what the record keeps, so a retry
+        // does not resolve `~/.srs/sessions` a second time.
+        cwd: Some(cwd),
+        agent: None,
+        shell: Some(shell.as_str().to_string()),
+        timeout_sec: params.timeout_sec,
+        ..TaskDraft::default()
+    };
+    run_task_stream(
+        state,
+        repository,
+        context,
+        policy,
+        cancel,
+        task_tokens,
+        tx,
+        id,
+        draft,
+        TaskExec::Local(invocation),
+        timeout_of(params.timeout_sec),
+        &entry,
+        // A plain command line prints whatever it prints.
+        stream_events::StreamFormat::Text,
+        None,
     )
     .await;
 }
@@ -2574,6 +3101,7 @@ async fn retry_task(
     context: &PolicyContext,
     policy: &Policy,
     cancel: &CancelRegistry,
+    task_tokens: &TaskTokenRegistry,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
     reader: &mut RequestReader,
@@ -2662,6 +3190,28 @@ async fn retry_task(
         );
         return;
     }
+    // A record of the synthetic local host is replayed on this machine. It is
+    // never resolved as a saved profile (there is none) and never falls back to
+    // SSH: with the local host switched off the retry is `not_found`, like any
+    // other unavailable host.
+    if local::is_local_host(&record.host_id) {
+        retry_task_local(
+            state,
+            repository,
+            context,
+            policy,
+            cancel,
+            task_tokens,
+            tx,
+            id,
+            reader,
+            limits,
+            record,
+            shell,
+        )
+        .await;
+        return;
+    }
     let remote_command = match with_working_dir(record.cwd.as_deref(), &record.command, shell) {
         Ok(command) => command,
         Err(message) => {
@@ -2686,7 +3236,7 @@ async fn retry_task(
         policy,
         tx,
         &entry,
-        &profile,
+        ApprovalTarget::remote(&profile),
         Some(&record.command),
         record.cwd.as_deref(),
         None,
@@ -2725,6 +3275,12 @@ async fn retry_task(
         model: None,
         sandbox: None,
         custom_command: None,
+        // The profile metadata is *not* copied: a retry re-runs the stored
+        // command text, not a profile resolution, and the instructions that
+        // were merged into the prompt are gone with it.
+        profile_id: None,
+        profile_revision: None,
+        profile_name: None,
         retry_of: Some(record.id.clone()),
         // A retry re-runs through this bridge's SSH stream and never creates a
         // detached task, whatever the record it came from says.
@@ -2736,28 +3292,157 @@ async fn retry_task(
         context,
         policy,
         cancel,
+        task_tokens,
         tx,
         id,
         draft,
-        &remote_command,
+        TaskExec::Ssh(remote_command),
         timeout_of(record.timeout_sec),
         &entry,
         // The record names the adapter but `task.retry` has no prompt to hand it
         // (a prompt is never persisted), so the retried command is whatever the
         // stored command text says and its output is read as plain text.
         stream_events::StreamFormat::Text,
+        None,
     )
     .await;
 }
 
-/// The shared task body (M1b-5a): persist a `running` record, stream the remote
+/// `task.retry` for a record of the synthetic local host (P0.2).
+///
+/// The record already carries everything the run needs (command, cwd, shell,
+/// timeout), so the retry is the same three gates as a fresh local `task.run` —
+/// host rules, command rules, `localMode` — followed by a fresh approval: a
+/// retry never inherits the approval its original run got. No SSH profile is
+/// resolved and nothing falls back to a saved host.
+#[allow(clippy::too_many_arguments)]
+async fn retry_task_local(
+    state: &Arc<AppState>,
+    repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    policy: &Policy,
+    cancel: &CancelRegistry,
+    task_tokens: &TaskTokenRegistry,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    reader: &mut RequestReader,
+    limits: Limits,
+    record: protocol::TaskRecord,
+    shell: RemoteShell,
+) {
+    if !local_host_enabled(state, tx, id) {
+        return;
+    }
+    let cwd = match local::resolve_cwd(record.cwd.as_deref()) {
+        Ok(cwd) => cwd,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    let invocation = match local::shell_invocation(shell, &record.command, Some(Path::new(&cwd))) {
+        Ok(invocation) => invocation,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    let name = local::display_name(state);
+    let entry = AuditEntry::request(protocol::METHOD_TASK_RETRY, id)
+        .with_host(runtime_registry::LOCAL_HOST_ID)
+        .with_task(&record.id)
+        .with_command(&record.command)
+        .with_cwd(Some(&cwd));
+    if !check_local_gates(context, policy, tx, &entry, &name, &record.command) {
+        return;
+    }
+    let approval = request_approval(
+        context,
+        policy,
+        tx,
+        &entry,
+        ApprovalTarget::local(runtime_registry::LOCAL_HOST_ID, &name),
+        Some(&record.command),
+        Some(&cwd),
+        None,
+        None,
+        None,
+        wait_for_disconnect(reader, limits.max_request_bytes),
+    )
+    .await;
+    if approval != Approval::Approved {
+        return;
+    }
+    audit(
+        context,
+        policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
+    let draft = TaskDraft {
+        host_id: runtime_registry::LOCAL_HOST_ID.to_string(),
+        // The original display text is kept so the new record reads like the one
+        // it came from.
+        host: record.host.clone(),
+        command: record.command.clone(),
+        cwd: Some(cwd),
+        agent: None,
+        shell: Some(shell.as_str().to_string()),
+        timeout_sec: record.timeout_sec,
+        model: None,
+        sandbox: None,
+        custom_command: None,
+        profile_id: None,
+        profile_revision: None,
+        profile_name: None,
+        retry_of: Some(record.id.clone()),
+        // A retry re-runs through this bridge's local stream and never creates a
+        // detached or remote runtime, whatever the record it came from says.
+        ..TaskDraft::default()
+    };
+    run_task_stream(
+        state,
+        repository,
+        context,
+        policy,
+        cancel,
+        task_tokens,
+        tx,
+        id,
+        draft,
+        TaskExec::Local(invocation),
+        timeout_of(record.timeout_sec),
+        &entry,
+        stream_events::StreamFormat::Text,
+        None,
+    )
+    .await;
+}
+
+/// What a task actually runs.
+///
+/// A saved host runs command text through this bridge's SSH session; the
+/// synthetic local host ([`local`]) runs one process on this machine. Everything
+/// around the run — the record, the log files, the event stream, cancel, the
+/// output budget and the completion audit — is shared, so a local task is
+/// inspectable exactly like a remote one.
+enum TaskExec {
+    /// Command text for a saved host's shell.
+    Ssh(String),
+    /// One argv on this machine. Nothing is re-quoted and no shell is inserted
+    /// for a built-in agent; a `custom`/`task.run` command already names its
+    /// shell.
+    Local(local::LocalInvocation),
+}
+
+/// The shared task body (M1b-5a): persist a `running` record, stream the
 /// command into the task logs and the caller's events, close the record out and
 /// write the completion audit line. `task.run`, `agent.run` and `task.retry`
 /// all end here, so a bridged task is inspectable exactly like any other task.
 ///
 /// `draft` is the record to create: its command/cwd/parameters are what
-/// `task.retry` reads later, while `remote_command` is what actually runs (the
-/// command with its `cwd` prefix, or the agent command naming its prompt file).
+/// `task.retry` reads later, while `exec` is what actually runs (the command
+/// with its `cwd` prefix, the agent command naming its prompt file, or the local
+/// argv).
 ///
 /// `format` is the stdout dialect. `Text` is the old behaviour, byte for byte.
 /// A structured format (stage 2) also feeds stdout through [`stream_events`]:
@@ -2766,8 +3451,8 @@ async fn retry_task(
 /// `output.log` plus the wire carry the normalized text instead of JSON lines.
 ///
 /// The task registers in [`CancelRegistry`] between its record and its first
-/// `task` event (M1b-6), so an explicit `task.cancel` can stop the SSH channel
-/// while the viewer stays connected.
+/// `task` event (M1b-6), so an explicit `task.cancel` can stop the command (the
+/// SSH channel, or the local process tree) while the viewer stays connected.
 #[allow(clippy::too_many_arguments)]
 async fn run_task_stream(
     state: &Arc<AppState>,
@@ -2775,15 +3460,31 @@ async fn run_task_stream(
     context: &PolicyContext,
     policy: &Policy,
     cancel: &CancelRegistry,
+    task_tokens: &TaskTokenRegistry,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
     draft: TaskDraft,
-    remote_command: &str,
+    exec: TaskExec,
     timeout: Option<Duration>,
     entry: &AuditEntry,
     format: stream_events::StreamFormat,
+    origin: Option<DelegationOrigin>,
 ) {
     let profile_id = draft.host_id.clone();
+    let mut draft = draft;
+    if let Some(origin) = &origin {
+        let depth = origin.parent_depth.unwrap_or(0) + 1;
+        draft.parent_task_id = Some(origin.parent_task_id.clone());
+        draft.root_task_id = Some(
+            origin
+                .parent_root_task_id
+                .clone()
+                .unwrap_or_else(|| origin.parent_task_id.clone()),
+        );
+        draft.delegation_depth = Some(depth);
+        draft.delegates = inherited_delegates(origin, depth, policy.max_delegation_depth());
+    }
+    let created_task_id = origin.as_ref().map(|origin| Arc::clone(&origin.created_task_id));
     let mut record = match repository.create(draft) {
         Ok(record) => record,
         Err(message) => {
@@ -2791,6 +3492,35 @@ async fn run_task_stream(
             return;
         }
     };
+    if let Some(slot) = &created_task_id {
+        *slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(record.id.clone());
+    }
+    // A task the bridge runs on this machine carries its own caller token:
+    // `task.delegate` binds the caller to the task behind that token, so a
+    // delegated member cannot delegate with its parent's identity. The token is
+    // issued before the task event (the task can delegate as soon as it knows
+    // its id) and removed when the stream ends, on every path.
+    let local_task = record.host_id == runtime_registry::LOCAL_HOST_ID;
+    let task_token = if local_task {
+        match random_token() {
+            Ok(token) => Some(token),
+            Err(message) => {
+                record.status = "error".into();
+                record.finished_at = Some(tasks::now_millis());
+                record.error = Some(message.clone());
+                let _ = repository.save(&record);
+                send_error(tx, id, protocol::CODE_INTERNAL, message);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let token_registration = task_token
+        .as_deref()
+        .map(|token| TaskTokenRegistration::register(task_tokens, &record.id, token));
     // The id reaches the caller before the first byte of output so a long
     // command can be inspected while it runs, and a `task.cancel` can name it.
     let (registration, cancel_signal) = CancelRegistration::register(cancel, &record.id);
@@ -2832,23 +3562,27 @@ async fn run_task_stream(
     };
     // The parser holds only the unterminated tail of the current stdout line.
     let mut parser = (!format.is_text()).then(|| stream_events::StreamParser::new(format));
+    // The transcript state outlives one chunk: a delta stream writes its answer
+    // across many events and many batches (P02-OBS-01).
+    let mut display = TextDisplay::default();
 
     // A task is a persistent job; the CLI is only a viewer. Its disconnect must
     // never cancel the command, so only an explicit `task.cancel` resolves the
     // cancel future (a dropped registry sender does not; see
     // [`task_cancel_signal`]). The output budget still applies, so neither the
     // log files nor the event queue can grow without bound.
-    let result = commands::exec_streaming(
-        state,
-        &profile_id,
-        remote_command,
-        timeout,
-        Some(TASK_OUTPUT_BUDGET),
-        task_cancel_signal(cancel_signal),
-        |chunk, is_stderr| {
+    // One sink for both runtimes: a local task's output is logged, parsed and
+    // forwarded exactly like a remote one, so the record, the logs and the wire
+    // keep one shape.
+    let sink = |chunk: &[u8], is_stderr: bool| {
             if is_stderr {
                 // stderr is not structured output: it keeps its own log, the
-                // combined log and the old `Event::Stderr` bytes unchanged.
+                // combined log and the old `Event::Stderr` bytes unchanged. The
+                // transcript line is closed first, so a half-written answer does
+                // not fuse with the diagnostic that follows it.
+                let mut closed = String::new();
+                display.boundary(&mut closed);
+                write_display(&mut combined_log, tx, id, &closed);
                 stderr_log.write(chunk);
                 combined_log.write(chunk);
                 combined_log.flush();
@@ -2869,7 +3603,7 @@ async fn run_task_stream(
             match (parser.as_mut(), event_log.as_mut()) {
                 (Some(parser), Some(log)) => {
                     let events = parser.feed(chunk);
-                    publish_events(&events, log, &mut combined_log, tx, id);
+                    publish_events(&events, log, &mut display, &mut combined_log, tx, id);
                 }
                 _ => {
                     combined_log.write(chunk);
@@ -2888,19 +3622,74 @@ async fn run_task_stream(
                     );
                 }
             }
-        },
-    )
-    .await;
-    // The SSH channel is gone, so the task can no longer be stopped: a cancel
+    };
+    // A delegated child re-checks its parent right before it spawns: the parent
+    // may have finished or been stopped between admission and spawn. A terminal
+    // parent never leaves a running child; the child is recorded as cancelled
+    // below and no process starts.
+    let parent_terminal = origin.as_ref().is_some_and(|origin| {
+        !matches!(
+            repository.get(&origin.parent_task_id),
+            Ok(parent) if parent.status == "running"
+        )
+    });
+    let result = if parent_terminal {
+        Ok(commands::ExecStreamResult {
+            code: None,
+            signal: None,
+            timed_out: false,
+            cancelled: true,
+            limit_exceeded: false,
+            output_bytes: 0,
+        })
+    } else {
+        match exec {
+            TaskExec::Ssh(command) => {
+                commands::exec_streaming(
+                    state,
+                    &profile_id,
+                    &command,
+                    timeout,
+                    Some(TASK_OUTPUT_BUDGET),
+                    task_cancel_signal(cancel_signal),
+                    sink,
+                )
+                .await
+            }
+            // The local runtime mirrors the SSH stream: the same wall clock, the
+            // same output budget, the same cancel signal and the same sink, over a
+            // child process of this machine instead of an SSH channel.
+            TaskExec::Local(mut invocation) => {
+                inject_local_task_env(&mut invocation, context, &record, task_token.as_deref());
+                local::exec_local(
+                    invocation,
+                    timeout,
+                    Some(TASK_OUTPUT_BUDGET),
+                    task_cancel_signal(cancel_signal),
+                    sink,
+                )
+                .await
+            }
+        }
+    };
+    // The process is gone, so the task can no longer be stopped: a cancel
     // that arrives while the record is finalized answers `task_not_running`.
+    // The caller token is withdrawn here too: no new delegation is admitted
+    // while the task is being finalized.
     drop(registration);
+    drop(token_registration);
 
     // A CLI may end its stream without a trailing newline; that last line is
     // still an event and must not be lost.
     if let (Some(parser), Some(log)) = (parser.as_mut(), event_log.as_mut()) {
         let pending = parser.finish();
-        publish_events(&pending, log, &mut combined_log, tx, id);
+        publish_events(&pending, log, &mut display, &mut combined_log, tx, id);
     }
+    // The answer is complete: close the transcript line it was written on, so
+    // the last line reaches `output.log` and `task logs` with its newline.
+    let mut tail = String::new();
+    display.finish(&mut tail);
+    write_display(&mut combined_log, tx, id, &tail);
     if event_log.as_ref().is_some_and(|log| log.budget_reached()) {
         // The budget stop is not a task failure, but `task.logs` has to say why
         // later events are missing from the structured file.
@@ -2976,10 +3765,27 @@ async fn run_task_stream(
             record.error = Some(message.clone());
         }
     }
+    // The terminal record is durable before children are inspected: a child
+    // that re-checks its parent now sees a finished leader and stops itself,
+    // which closes the window where a new child could start under a dead
+    // parent while the parent is still being finalized.
     record.finished_at = Some(tasks::now_millis());
     if let Err(message) = repository.save(&record) {
         send_error(tx, id, protocol::CODE_INTERNAL, message);
         return;
+    }
+    // Only a local leader can have delegated children (`delegates` is set on
+    // the leader's own draft); every other task skips the task-store scan.
+    if record.delegates.is_some() {
+        if let Some(children) = finalize_delegated_children(context, cancel, &record.id).await {
+            // The status is already terminal; only the summary is rewritten,
+            // from the freshest child records.
+            record.child_summary = Some(children);
+            if let Err(message) = repository.save(&record) {
+                send_error(tx, id, protocol::CODE_INTERNAL, message);
+                return;
+            }
+        }
     }
     // The completion line lands once the record is durable, so the audit never
     // reports an exit status the task store does not have. It carries the task
@@ -3033,6 +3839,102 @@ async fn run_task_stream(
     }
 }
 
+/// Stop and summarize a finishing leader's delegated children.
+///
+/// The leader's terminal record is already durable when this runs. A child that
+/// is still running is asked to stop through the cancel registry; the summary
+/// is then rebuilt from fresh child records, waiting at most
+/// [`DELEGATED_CHILD_SETTLE_TIMEOUT`] for them to become terminal. A child that
+/// is still running at the deadline is summarized as `cancelled` without an
+/// exit code: it was asked to stop, and the finished leader must not claim a
+/// live subtask. The task-store scan and re-reads run on the blocking pool, so
+/// the worker is not held by file I/O. `None` means the children could not be
+/// read; the leader is still finalized without a summary.
+async fn finalize_delegated_children(
+    context: &PolicyContext,
+    cancel: &CancelRegistry,
+    parent_id: &str,
+) -> Option<Vec<protocol::DelegatedChild>> {
+    let tasks_root = context.data_dir().join(TASKS_DIR);
+    let scan_root = tasks_root.clone();
+    let scan_parent = parent_id.to_string();
+    let children = tokio::task::spawn_blocking(move || {
+        tasks::list_child_task_records(&scan_root, &scan_parent)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if children.is_empty() {
+        return None;
+    }
+    let mut summary: Vec<protocol::DelegatedChild> = children
+        .iter()
+        .map(|child| protocol::DelegatedChild {
+            id: child.id.clone(),
+            profile_id: child.profile_id.clone(),
+            profile_name: child.profile_name.clone(),
+            status: child.status.clone(),
+            exit_code: child.exit_code,
+        })
+        .collect();
+    let mut running: Vec<String> = children
+        .iter()
+        .filter(|child| child.status == "running" && !child.detached)
+        .map(|child| child.id.clone())
+        .collect();
+    if running.is_empty() {
+        return Some(summary);
+    }
+    for child_id in &running {
+        let _ = cancel_active_task(cancel, child_id);
+    }
+    let deadline = tokio::time::Instant::now() + DELEGATED_CHILD_SETTLE_TIMEOUT;
+    while !running.is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(DELEGATED_CHILD_SETTLE_POLL).await;
+        let ids = std::mem::take(&mut running);
+        let read_root = tasks_root.clone();
+        let read_ids = ids.clone();
+        let records = tokio::task::spawn_blocking(move || {
+            read_ids
+                .iter()
+                .map(|id| tasks::read_task_record(&read_root, id).ok())
+                .collect::<Vec<_>>()
+        })
+        .await
+        .ok()?;
+        for (id, record) in ids.into_iter().zip(records) {
+            match record {
+                Some(record) if record.status != "running" => {}
+                // Still streaming (or its record is not readable yet): poll
+                // again until the deadline.
+                _ => running.push(id),
+            }
+        }
+    }
+    // Rebuild from the freshest records; the ones still running at the
+    // deadline were asked to stop and are reported as cancelled.
+    let read_root = tasks_root.clone();
+    let ids: Vec<String> = summary.iter().map(|child| child.id.clone()).collect();
+    let records = tokio::task::spawn_blocking(move || {
+        ids.iter()
+            .map(|id| tasks::read_task_record(&read_root, id).ok())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .ok()?;
+    for (child, record) in summary.iter_mut().zip(records) {
+        let Some(record) = record else { continue };
+        if record.status == "running" {
+            child.status = "cancelled".into();
+            child.exit_code = None;
+        } else {
+            child.status = record.status;
+            child.exit_code = record.exit_code;
+        }
+    }
+    Some(summary)
+}
+
 /// Open the structured event log for a task. `Text` tasks keep the pre-stage-2
 /// file set exactly: no `events.jsonl` is touched.
 fn open_event_log(
@@ -3057,45 +3959,120 @@ fn open_event_log(
 /// `stdout.log`/`events.jsonl` hold the whole value.
 const DISPLAY_TEXT_CHARS: usize = 4000;
 
-/// Store parsed events and forward their display text.
+/// Reading state for the human-readable transcript (`output.log` and the
+/// `Event::Stdout` stream).
 ///
-/// `events.jsonl` gets the event itself; `output.log` and `Event::Stdout` get
-/// one short line per event. The old `Event` enum is unchanged and its `Stdout`
-/// payload is still base64 text, so a client built before stage 2 keeps reading
-/// a transcript instead of JSON lines.
-fn publish_events(
-    events: &[stream_events::StructuredEvent],
-    log: &mut stream_events::EventLog,
+/// `events.jsonl` keeps one event per line, and a delta stream (pi, claude,
+/// cursor) produces many `message` events for one answer. A reader of the
+/// transcript wants the answer the way the CLI wrote it, so consecutive message
+/// text is kept in `pending` and written out verbatim: only a different kind of
+/// event starts a new line (P02-OBS-01).
+#[derive(Default)]
+struct TextDisplay {
+    /// Message text received but not yet written to the transcript.
+    pending: String,
+    /// The transcript currently ends in the middle of a line.
+    open: bool,
+}
+
+impl TextDisplay {
+    /// Take one `message` event as written: no trim, no newline, no separator.
+    fn push(&mut self, text: &str) {
+        self.pending.push_str(text);
+    }
+
+    /// End the current transcript line before a different kind of event.
+    fn boundary(&mut self, out: &mut String) {
+        self.flush(out);
+        if self.open {
+            out.push('\n');
+            self.open = false;
+        }
+    }
+
+    /// Hand the pending text to this batch without closing its line, so the
+    /// next batch continues the same line.
+    fn flush(&mut self, out: &mut String) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.open = !self.pending.ends_with('\n');
+        out.push_str(&self.pending);
+        self.pending.clear();
+    }
+
+    /// Close the transcript once the task is over, so the last answer line ends
+    /// with a newline like every other task log.
+    fn finish(&mut self, out: &mut String) {
+        self.flush(out);
+        if self.open {
+            out.push('\n');
+            self.open = false;
+        }
+    }
+}
+
+/// Write one transcript batch to `output.log` and the caller's stdout stream.
+/// An empty batch writes nothing and sends nothing.
+fn write_display(
     combined: &mut LogFile,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
+    text: &str,
 ) {
-    let mut display = String::new();
-    for event in events {
-        log.write(event);
-        let line = event_display_line(event);
-        if line.is_empty() {
-            continue;
-        }
-        combined.write(line.as_bytes());
-        display.push_str(&line);
-    }
-    // A follower polls the event file while the task runs, so the buffered tail
-    // has to become visible per chunk, like the text log.
-    log.flush();
-    if display.is_empty() {
+    if text.is_empty() {
         return;
     }
+    combined.write(text.as_bytes());
     combined.flush();
     send_event(
         tx,
         Envelope {
             id: id.to_string(),
             event: Event::Stdout {
-                data: encode_chunk(display.as_bytes()),
+                data: encode_chunk(text.as_bytes()),
             },
         },
     );
+}
+
+/// Store parsed events and forward their display text.
+///
+/// `events.jsonl` gets the event itself; `output.log` and `Event::Stdout` get
+/// the transcript: `message` deltas of one answer stay on one line, while the
+/// other kinds get one short bracketed line each. The old `Event` enum is
+/// unchanged and its `Stdout` payload is still base64 text, so a client built
+/// before stage 2 keeps reading a transcript instead of JSON lines.
+fn publish_events(
+    events: &[stream_events::StructuredEvent],
+    log: &mut stream_events::EventLog,
+    display: &mut TextDisplay,
+    combined: &mut LogFile,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+) {
+    let mut out = String::new();
+    for event in events {
+        log.write(event);
+        if event.kind == stream_events::KIND_MESSAGE {
+            // Text of the answer itself: the transcript keeps it on the line
+            // the first delta opened (P02-OBS-01).
+            display.push(&event.text);
+            continue;
+        }
+        let line = event_display_line(event);
+        if line.is_empty() {
+            continue;
+        }
+        display.boundary(&mut out);
+        out.push_str(&line);
+    }
+    // A follower polls the event file while the task runs, so the buffered tail
+    // has to become visible per chunk, like the text log.
+    log.flush();
+    // A message line stays open across batches: the next delta continues it.
+    display.flush(&mut out);
+    write_display(combined, tx, id, &out);
 }
 
 /// One line of `output.log` for a structured event.
@@ -3105,6 +4082,10 @@ fn publish_events(
 /// the answer. `result` shows its subtype, not its text: the final answer was
 /// already streamed as `message` events, and repeating it would double the
 /// transcript.
+///
+/// [`publish_events`] never calls this for `message`: an answer is streamed as
+/// deltas, so it goes through [`TextDisplay`] instead of one line per delta. The
+/// branch stays so this function still answers for every kind.
 fn event_display_line(event: &stream_events::StructuredEvent) -> String {
     let text = |text: &str| -> String {
         let mut out = String::new();
@@ -3169,25 +4150,820 @@ const AGENT_PRECHECK_MAX_BYTES: usize = 64 * 1024;
 /// The remote prompt file is removed best-effort once the task finished, and
 /// eagerly after a failure between the upload and the task start, so a denied
 /// or failed request does not leave the prompt behind in the remote home.
+/// How an `agent.run` waits for its caller to disconnect while `mode: "ask"`
+/// parks the request. The top-level connection watches its reader EOF; an
+/// internal delegation (`task.delegate` → child `agent.run`) has no separate
+/// connection and waits forever, leaving the leader's cancel cascade to end it.
+enum DisconnectWait<'a> {
+    Connection {
+        reader: &'a mut RequestReader,
+        limit: usize,
+    },
+    Never,
+}
+
+impl DisconnectWait<'_> {
+    async fn wait(self) {
+        match self {
+            DisconnectWait::Connection { reader, limit } => {
+                wait_for_disconnect(reader, limit).await
+            }
+            DisconnectWait::Never => std::future::pending::<()>().await,
+        }
+    }
+}
+
+/// Server-internal provenance for a child task started by `task.delegate`.
+/// Never deserialized from the wire: only [`run_delegate`] constructs it after
+/// validating the parent record and its explicit member list.
+struct DelegationOrigin {
+    parent_task_id: String,
+    parent_root_task_id: Option<String>,
+    parent_depth: Option<u32>,
+    parent_delegates: Option<Vec<String>>,
+    member_id: String,
+    created_task_id: Arc<StdMutex<Option<String>>>,
+}
+
+/// Member Profile ids a delegated child may still delegate to: the parent's
+/// list minus the member itself, cleared once the child reaches the policy's
+/// maximum depth.
+fn inherited_delegates(
+    origin: &DelegationOrigin,
+    child_depth: u32,
+    max_depth: u32,
+) -> Option<Vec<String>> {
+    if child_depth >= max_depth {
+        return None;
+    }
+    let remaining: Vec<String> = origin
+        .parent_delegates
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|member| member.as_str() != origin.member_id.as_str())
+        .cloned()
+        .collect();
+    (!remaining.is_empty()).then_some(remaining)
+}
+
+/// Maximum delegated children per leader task (including terminal ones).
+const MAX_DELEGATED_CHILDREN: usize = 6;
+
+/// How long a finishing leader waits for its cancelled children to write their
+/// terminal records before it summarizes them as `cancelled` anyway. Bounded,
+/// so a stuck child cannot hold the leader's stream open.
+const DELEGATED_CHILD_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Poll interval while a finishing leader waits for its children to settle.
+const DELEGATED_CHILD_SETTLE_POLL: Duration = Duration::from_millis(50);
+
+/// Validate `delegates` on a leader dispatch and load every member Profile.
+/// All failures happen before any connection or task write; an invalid list
+/// never starts a run.
+fn normalize_delegates(
+    context: &PolicyContext,
+    params: &AgentRunParams,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+) -> Result<Vec<profiles::AgentProfile>, ()> {
+    let leader_id = params
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let mut seen: Vec<String> = Vec::new();
+    let mut members = Vec::with_capacity(params.delegates.len());
+    for raw in &params.delegates {
+        let member_id = raw.trim();
+        if member_id.is_empty() {
+            send_error(
+                tx,
+                id,
+                protocol::CODE_VALIDATION,
+                "delegates must not contain an empty profile id".into(),
+            );
+            return Err(());
+        }
+        if seen.iter().any(|existing| existing == member_id) {
+            send_error(
+                tx,
+                id,
+                protocol::CODE_VALIDATION,
+                format!("delegates lists profile `{member_id}` more than once"),
+            );
+            return Err(());
+        }
+        if leader_id == Some(member_id) {
+            send_error(
+                tx,
+                id,
+                protocol::CODE_VALIDATION,
+                format!(
+                    "profile `{member_id}` cannot be its own delegate; a leader cannot delegate to itself"
+                ),
+            );
+            return Err(());
+        }
+        match profiles::load_profile(context.data_dir(), member_id) {
+            Ok(profile) => {
+                seen.push(member_id.to_string());
+                members.push(profile);
+            }
+            Err(error) => {
+                send_error(tx, id, error.app_code(), error.message());
+                return Err(());
+            }
+        }
+    }
+    Ok(members)
+}
+
+/// One line, control characters removed and the length bounded, so a profile
+/// name or description cannot inject text or newlines into the delegation
+/// instructions. Angle brackets are replaced too: a profile description or id
+/// is file-editable, and `</delegation>` must not be injectable into the
+/// leader prompt.
+fn single_line(text: &str, max_chars: usize) -> String {
+    let normalized: String = text
+        .chars()
+        .map(|ch| match ch {
+            ch if ch.is_control() => ' ',
+            '<' => '‹',
+            '>' => '›',
+            ch => ch,
+        })
+        .collect();
+    let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let mut truncated: String = normalized.chars().take(max_chars).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+/// Append the delegation instructions to the leader prompt (after profile
+/// instructions were merged), naming only the members the leader may delegate
+/// to and the one `srs task delegate` command shape.
+fn append_delegation_block(prompt: &str, members: &[profiles::AgentProfile]) -> String {
+    let mut block = String::from("<delegation>\n");
+    block.push_str(
+        "You are a local leader task and may delegate subtasks to these member profiles, one at a time:\n",
+    );
+    for member in members {
+        let id = single_line(&member.id, 80);
+        let name = single_line(&member.name, 80);
+        let agent = single_line(&member.agent, 40);
+        let description = single_line(member.description.as_deref().unwrap_or(""), 160);
+        block.push_str(&format!(
+            "- id: {id} | name: {name} | agent: {agent} | description: {description}\n"
+        ));
+    }
+    block.push_str(
+        "To delegate one subtask, write its prompt to a file and run:\n  srs task delegate --profile <member-id> --prompt-file <file> [--timeout <seconds>]\n\
+The calling task is identified by the SRS_TASK_TOKEN environment variable in this task's environment; run the command from this task so it presents that token. Do not pass --parent-task-id unless you must assert it, and never use another task's id.\n\
+Each member runs on this machine as an independent task; the command waits for it to finish and returns its final output, status and exit code.\n\
+Delegate one subtask at a time and wait for it to finish before starting the next. Only the member ids listed above are accepted; any other id is refused.\n\
+</delegation>",
+    );
+    format!("{prompt}\n\n{block}")
+}
+
+/// Add the task identity environment to a local task invocation. Existing
+/// custom variables (`SRS_AGENT_PROMPT_FILE`) are never overridden; the
+/// executable's directory is prepended to `PATH` only when `srs` sits beside
+/// this bridge binary, so a delegated leader can call `srs task delegate` from
+/// a debug build or an installed layout alike.
+fn inject_local_task_env(
+    invocation: &mut local::LocalInvocation,
+    context: &PolicyContext,
+    record: &protocol::TaskRecord,
+    task_token: Option<&str>,
+) {
+    let has_key = |invocation: &local::LocalInvocation, key: &str| {
+        invocation
+            .env
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
+    };
+    for (key, value) in [
+        ("SRS_TASK_ID", record.id.clone()),
+        (
+            "SRS_TASK_DEPTH",
+            record.delegation_depth.unwrap_or(0).to_string(),
+        ),
+        (
+            "SRS_DATA_DIR",
+            context.data_dir().to_string_lossy().into_owned(),
+        ),
+    ] {
+        if !has_key(invocation, key) {
+            invocation.env.push((key.to_string(), value));
+        }
+    }
+    // The caller token belongs to the bridge: an `SRS_TASK_TOKEN` inherited
+    // from the bridge's own environment or configured by the user must never
+    // override the token of the task that actually runs, so the entry is
+    // replaced rather than added only when absent.
+    if let Some(token) = task_token {
+        invocation
+            .env
+            .retain(|(key, _)| !key.eq_ignore_ascii_case("SRS_TASK_TOKEN"));
+        invocation
+            .env
+            .push(("SRS_TASK_TOKEN".to_string(), token.to_string()));
+    }
+    if let Some(dir) = srs_sibling_dir() {
+        let mut paths = vec![dir];
+        if let Some(current) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&current));
+        }
+        if let Ok(joined) = std::env::join_paths(&paths) {
+            let joined = joined.to_string_lossy().into_owned();
+            if let Some(existing) = invocation
+                .env
+                .iter_mut()
+                .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            {
+                existing.1 = joined;
+            } else {
+                invocation.env.push(("PATH".into(), joined));
+            }
+        }
+    }
+}
+
+/// Directory beside the current executable when it holds `srs`, so a local
+/// task can invoke the sibling CLI by name.
+fn srs_sibling_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let name = if cfg!(windows) { "srs.exe" } else { "srs" };
+    dir.join(name).is_file().then(|| dir.to_path_buf())
+}
+
+/// Audit a `task.delegate` refusal and answer the client with its error code.
+#[allow(clippy::too_many_arguments)]
+fn refuse_delegate(
+    context: &PolicyContext,
+    policy: &Policy,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    entry: &AuditEntry,
+    code: &'static str,
+    reason: &'static str,
+    message: String,
+) {
+    audit(context, policy, &entry.clone().denied(reason));
+    send_error(tx, id, code, message);
+}
+
+/// `task.delegate`: one running local leader task delegates one subtask to an
+/// explicit member Profile (single-host serial delegation).
+///
+/// `task.delegate` itself is never parked in the approval queue, but it passes
+/// the same static local gates (host rule, command rule, `localMode`) as any
+/// local dispatch. The child then runs through the full `agent.run` flow; the
+/// child's events go to an independent channel and never reuse the delegate
+/// request's id/tx. The request waits for the child to finish and returns its
+/// status and exit code; a failed child does not fail the parent on its own.
+/// The request must present the caller token the bridge injected into the
+/// calling task's environment (`SRS_TASK_TOKEN`): the caller is bound to that
+/// task instead of naming itself with `parentTaskId`, so a delegated member
+/// cannot delegate with its parent's identity.
+#[allow(clippy::too_many_arguments)]
+async fn run_delegate(
+    state: &Arc<AppState>,
+    repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    policy: &Policy,
+    cancel: &CancelRegistry,
+    task_tokens: &TaskTokenRegistry,
+    delegate_reservations: &DelegateReservations,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    params: protocol::TaskDelegateParams,
+) {
+    // 1) Bind the request to the calling task through `callerToken`. The token
+    // is issued by the bridge for every local task it starts and removed when
+    // its stream ends; a missing or unknown token is audited as member_denied.
+    let caller_token = params
+        .caller_token
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    if caller_token.is_empty() {
+        send_error(
+            tx,
+            id,
+            protocol::CODE_VALIDATION,
+            "callerToken is required: run `srs task delegate` inside a running local task so it presents that task's SRS_TASK_TOKEN (the bridge sets it for every task it starts)".into(),
+        );
+        return;
+    }
+    let caller_id = match resolve_task_token(task_tokens, caller_token) {
+        Some(caller_id) => caller_id,
+        None => {
+            let entry = AuditEntry::request(protocol::METHOD_TASK_DELEGATE, id);
+            refuse_delegate(
+                context,
+                policy,
+                tx,
+                id,
+                &entry,
+                protocol::CODE_VALIDATION,
+                policy::REASON_DELEGATION_MEMBER_DENIED,
+                "callerToken does not match any running local task in this bridge; run `srs task delegate` inside the leader task so it presents that task's SRS_TASK_TOKEN".into(),
+            );
+            return;
+        }
+    };
+    // A supplied `parentTaskId` is only an assertion: it must name the same
+    // task the token was issued for.
+    if let Some(requested) = params
+        .parent_task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if requested != caller_id {
+            let entry = AuditEntry::request(protocol::METHOD_TASK_DELEGATE, id);
+            refuse_delegate(
+                context,
+                policy,
+                tx,
+                id,
+                &entry,
+                protocol::CODE_VALIDATION,
+                policy::REASON_DELEGATION_MEMBER_DENIED,
+                format!(
+                    "callerToken belongs to task {caller_id} but parentTaskId asks for {requested}; a task can only delegate for itself"
+                ),
+            );
+            return;
+        }
+    }
+    let profile_id = params.profile_id.trim().to_string();
+    if profile_id.is_empty() {
+        send_error(
+            tx,
+            id,
+            protocol::CODE_VALIDATION,
+            "profileId must not be empty".into(),
+        );
+        return;
+    }
+    if let Err(message) = adapters::validate_prompt(&params.prompt) {
+        send_error(tx, id, protocol::CODE_VALIDATION, message);
+        return;
+    }
+    // 2) Caller record; the token registry only holds streaming tasks, but the
+    // record may be finalizing, so its status is checked as well.
+    let parent = match repository.get(&caller_id) {
+        Ok(parent) => parent,
+        Err(message) => {
+            send_error(tx, id, classify(&message), message);
+            return;
+        }
+    };
+    let entry = AuditEntry::request(protocol::METHOD_TASK_DELEGATE, id)
+        .with_host(&parent.host_id)
+        .with_task(&parent.id);
+    // 3) The calling leader task must still be running.
+    if parent.status != "running" {
+        refuse_delegate(
+            context,
+            policy,
+            tx,
+            id,
+            &entry,
+            protocol::CODE_VALIDATION,
+            policy::REASON_DELEGATION_PARENT_NOT_RUNNING,
+            format!(
+                "Parent task {} is not running (status: {}); only a running leader task can delegate subtasks",
+                parent.id, parent.status
+            ),
+        );
+        return;
+    }
+    // 4) P1 delegation is local-host only.
+    if parent.host_id != runtime_registry::LOCAL_HOST_ID {
+        refuse_delegate(
+            context,
+            policy,
+            tx,
+            id,
+            &entry,
+            protocol::CODE_VALIDATION,
+            policy::REASON_DELEGATION_NOT_LOCAL,
+            format!(
+                "Delegation is only supported for tasks on the local host; parent task {} ran on host `{}`",
+                parent.id, parent.host_id
+            ),
+        );
+        return;
+    }
+    // 5) Local host switch and static gates.
+    match local::enabled(state) {
+        Ok(true) => {}
+        Ok(false) => {
+            refuse_delegate(
+                context,
+                policy,
+                tx,
+                id,
+                &entry,
+                protocol::CODE_NOT_FOUND,
+                policy::REASON_DELEGATION_NOT_LOCAL,
+                LOCAL_HOST_UNAVAILABLE.to_string(),
+            );
+            return;
+        }
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_INTERNAL, message);
+            return;
+        }
+    }
+    let name = local::display_name(state);
+    let delegate_command = format!("srs task delegate --profile {profile_id}");
+    let gates = policy
+        .check_host(runtime_registry::LOCAL_HOST_ID, &name)
+        .and_then(|()| policy.check_command(&delegate_command))
+        .and_then(|()| policy.check_local_method(protocol::METHOD_TASK_DELEGATE));
+    if let Err(denial) = gates {
+        audit(context, policy, &entry.clone().denied(denial.reason()));
+        send_denial(tx, id, &denial);
+        return;
+    }
+    // 6) Depth limit (policy maxDelegationDepth, default 1, hard cap 2).
+    let child_depth = parent.delegation_depth.unwrap_or(0) + 1;
+    let max_depth = policy.max_delegation_depth();
+    if child_depth > max_depth {
+        refuse_delegate(
+            context,
+            policy,
+            tx,
+            id,
+            &entry,
+            protocol::CODE_VALIDATION,
+            policy::REASON_DELEGATION_DEPTH,
+            format!(
+                "Delegation depth {child_depth} exceeds the allowed maximum of {max_depth} (agent-policy.json maxDelegationDepth; default 1)"
+            ),
+        );
+        return;
+    }
+    // 7) Member must be explicitly listed on the parent and not the leader itself.
+    let leader_id = parent.profile_id.as_deref().map(str::trim);
+    if leader_id == Some(profile_id.as_str()) {
+        refuse_delegate(
+            context,
+            policy,
+            tx,
+            id,
+            &entry,
+            protocol::CODE_VALIDATION,
+            policy::REASON_DELEGATION_MEMBER_DENIED,
+            format!(
+                "Profile `{profile_id}` cannot delegate to itself; self-delegation is not allowed"
+            ),
+        );
+        return;
+    }
+    let listed = parent
+        .delegates
+        .as_deref()
+        .is_some_and(|delegates| delegates.iter().any(|member| member.trim() == profile_id));
+    if !listed {
+        refuse_delegate(
+            context,
+            policy,
+            tx,
+            id,
+            &entry,
+            protocol::CODE_VALIDATION,
+            policy::REASON_DELEGATION_MEMBER_DENIED,
+            format!(
+                "Profile `{profile_id}` is not in the leader task's delegates list; dispatch the leader with --delegate {profile_id} to allow it"
+            ),
+        );
+        return;
+    }
+    let member = match profiles::load_profile(context.data_dir(), &profile_id) {
+        Ok(member) => member,
+        Err(error) => {
+            audit(
+                context,
+                policy,
+                &entry.clone().denied(policy::REASON_DELEGATION_MEMBER_DENIED),
+            );
+            send_error(tx, id, error.app_code(), error.message());
+            return;
+        }
+    };
+    // 8) Serial delegation: reserve the parent before the child record can
+    // exist. The reservation insert is one critical section, so a concurrent
+    // request for the same leader is refused BUSY instead of racing past the
+    // serial/count checks while no child record exists yet. The guard is held
+    // until this request returns, on every path.
+    let _reservation = match DelegateReservation::reserve(delegate_reservations, &parent.id) {
+        Some(reservation) => reservation,
+        None => {
+            refuse_delegate(
+                context,
+                policy,
+                tx,
+                id,
+                &entry,
+                protocol::CODE_VALIDATION,
+                policy::REASON_DELEGATION_BUSY,
+                format!(
+                    "Leader task {} already has a delegation in flight; delegation is serial, wait for it to finish before delegating the next subtask",
+                    parent.id
+                ),
+            );
+            return;
+        }
+    };
+    let scan_root = context.data_dir().join(TASKS_DIR);
+    let scan_parent = parent.id.clone();
+    let children = match tokio::task::spawn_blocking(move || {
+        tasks::list_child_task_records(&scan_root, &scan_parent)
+    })
+    .await
+    {
+        Ok(Ok(children)) => children,
+        Ok(Err(message)) => {
+            send_error(tx, id, protocol::CODE_INTERNAL, message);
+            return;
+        }
+        Err(error) => {
+            send_error(
+                tx,
+                id,
+                protocol::CODE_INTERNAL,
+                format!("Could not list delegated children: {error}"),
+            );
+            return;
+        }
+    };
+    if let Some(running) = children.iter().find(|child| child.status == "running") {
+        refuse_delegate(
+            context,
+            policy,
+            tx,
+            id,
+            &entry,
+            protocol::CODE_VALIDATION,
+            policy::REASON_DELEGATION_BUSY,
+            format!(
+                "Leader task {} already has a running delegated child ({}); delegation is serial, wait for it to finish before delegating the next subtask",
+                parent.id, running.id
+            ),
+        );
+        return;
+    }
+    if children.len() >= MAX_DELEGATED_CHILDREN {
+        refuse_delegate(
+            context,
+            policy,
+            tx,
+            id,
+            &entry,
+            protocol::CODE_VALIDATION,
+            policy::REASON_DELEGATION_LIMIT,
+            format!(
+                "Leader task {} already has {} delegated children; at most {} are allowed per leader task",
+                parent.id,
+                children.len(),
+                MAX_DELEGATED_CHILDREN
+            ),
+        );
+        return;
+    }
+    // 9) Timeout: the child may not outlive the leader's own remaining time.
+    let child_timeout =
+        match delegated_timeout_against_parent(&parent, params.timeout_sec, tasks::now_millis()) {
+            Ok(timeout) => timeout,
+            Err(()) => {
+                refuse_delegate(
+                    context,
+                    policy,
+                    tx,
+                    id,
+                    &entry,
+                    protocol::CODE_VALIDATION,
+                    policy::REASON_DELEGATION_EXPIRED,
+                    format!(
+                        "Parent task {} has no time left: its {}s timeout expired, so no subtask can be delegated",
+                        parent.id,
+                        parent.timeout_sec.unwrap_or_default()
+                    ),
+                );
+                return;
+            }
+        };
+    // 10) Working directory: explicit request, else the parent's directory.
+    let requested_cwd = params
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let cwd = requested_cwd.or_else(|| parent.cwd.clone());
+    let child_params = AgentRunParams {
+        host: runtime_registry::LOCAL_HOST_ID.to_string(),
+        agent: member.agent.clone(),
+        prompt: params.prompt,
+        cwd,
+        model: None,
+        sandbox: None,
+        custom_command: None,
+        shell: None,
+        timeout_sec: child_timeout,
+        profile_id: Some(member.id.clone()),
+        delegates: Vec::new(),
+    };
+    // The child's stream goes to an independent channel that is drained here:
+    // the delegate request id/tx are never reused for child events. The last
+    // error event (if the child never started) is kept to answer this request.
+    let (child_tx, mut child_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let child_failure: Arc<StdMutex<Option<(String, String)>>> = Arc::new(StdMutex::new(None));
+    let drain_failure = Arc::clone(&child_failure);
+    let drain = tokio::spawn(async move {
+        while let Some(line) = child_rx.recv().await {
+            if let Ok(envelope) = serde_json::from_slice::<Envelope>(&line) {
+                if let Event::Error { code, message } = envelope.event {
+                    let mut slot = drain_failure
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if slot.is_none() {
+                        *slot = Some((code, message));
+                    }
+                }
+            }
+        }
+    });
+    audit(context, policy, &entry.clone().allowed(policy::REASON_ALLOWED));
+    let created_task_id = Arc::new(StdMutex::new(None));
+    let origin = DelegationOrigin {
+        parent_task_id: parent.id.clone(),
+        parent_root_task_id: parent.root_task_id.clone(),
+        parent_depth: parent.delegation_depth,
+        parent_delegates: parent.delegates.clone(),
+        member_id: member.id.clone(),
+        created_task_id: Arc::clone(&created_task_id),
+    };
+    run_agent(
+        state,
+        repository,
+        context,
+        policy,
+        cancel,
+        task_tokens,
+        &child_tx,
+        id,
+        DisconnectWait::Never,
+        Some(origin),
+        child_params,
+    )
+    .await;
+    drop(child_tx);
+    let _ = drain.await;
+    let child_id = created_task_id
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(child_id) = child_id else {
+        let captured = child_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let (code, message) = captured.unwrap_or_else(|| {
+            (
+                protocol::CODE_INTERNAL.to_string(),
+                "task.delegate did not start a child task".to_string(),
+            )
+        });
+        audit(
+            context,
+            policy,
+            &AuditEntry::completion(&entry).with_reason(policy::REASON_DELEGATION_DENIED),
+        );
+        send_error(tx, id, &code, message);
+        return;
+    };
+    let child = match repository.get(&child_id) {
+        Ok(child) => child,
+        Err(message) => {
+            send_error(tx, id, classify(&message), message);
+            return;
+        }
+    };
+    let completion = AuditEntry::completion(&entry).with_task(&child.id);
+    let completion = if child.status == "cancelled" {
+        completion
+            .with_reason(policy::REASON_CANCELLED)
+            .with_exit(None, false)
+    } else {
+        completion.with_exit(child.exit_code, child.status == "timeout")
+    };
+    audit(context, policy, &completion);
+    send_result(
+        tx,
+        id,
+        serde_json::json!({
+            "childTaskId": child.id,
+            "status": child.status,
+            "exitCode": child.exit_code,
+            "profileId": member.id,
+            "profileName": member.name,
+        }),
+    );
+}
+
 async fn run_agent(
     state: &Arc<AppState>,
     repository: &Arc<dyn TaskRepository>,
     context: &PolicyContext,
     policy: &Policy,
     cancel: &CancelRegistry,
+    task_tokens: &TaskTokenRegistry,
     tx: &mpsc::UnboundedSender<Vec<u8>>,
     id: &str,
-    reader: &mut RequestReader,
-    limits: Limits,
+    disconnect: DisconnectWait<'_>,
+    origin: Option<DelegationOrigin>,
     params: AgentRunParams,
 ) {
-    let mut request = match adapters::AgentRequest::parse(&params) {
+    // A stored profile (P0 profiles) fills what this request left out and puts
+    // its instructions in front of the prompt. It is resolved *before* parsing
+    // and before any host work, so an unusable profile is reported as such and
+    // never opens a connection.
+    let mut params = params;
+    let agent_profile = match resolve_agent_profile(context, &mut params, tx, id) {
+        Ok(agent_profile) => agent_profile,
+        Err(()) => return,
+    };
+    // A local run starts an argv on this machine instead of a shell template, so
+    // the remote-only rule ("a built-in agent needs POSIX redirection or command
+    // substitution") must not refuse it. Nothing below this point sees a local
+    // host.
+    let local_run = local::is_local_host(&params.host);
+    // Explicit delegation (P1): only the local host supports it. Validation and
+    // member profile loading happen here, before any host connection or disk
+    // write, and before the prompt size check on the combined text.
+    if !params.delegates.is_empty() && !local_run {
+        send_error(
+            tx,
+            id,
+            protocol::CODE_VALIDATION,
+            format!(
+                "Delegation is only supported on the local host; host `{}` cannot dispatch delegates",
+                params.host.trim()
+            ),
+        );
+        return;
+    }
+    if local_run && !params.delegates.is_empty() {
+        let members = match normalize_delegates(context, &params, tx, id) {
+            Ok(members) => members,
+            Err(()) => return,
+        };
+        params.delegates = members.iter().map(|member| member.id.clone()).collect();
+        params.prompt = append_delegation_block(&params.prompt, &members);
+        if let Err(message) = adapters::validate_prompt(&params.prompt) {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    }
+    let parsed = params_for_validation(&params, local_run);
+    let mut request = match adapters::AgentRequest::parse(&parsed) {
         Ok(request) => request,
         Err(message) => {
             send_error(tx, id, protocol::CODE_VALIDATION, message);
             return;
         }
     };
+    if local_run {
+        run_agent_local(
+            state,
+            repository,
+            context,
+            policy,
+            cancel,
+            task_tokens,
+            tx,
+            id,
+            disconnect,
+            origin,
+            params,
+            request,
+            agent_profile,
+        )
+        .await;
+        return;
+    }
     // A blank cwd means the shared session directory below the remote home.
     // The policy and the human see that relative name; the upload resolves it
     // to an absolute path below, before the command is built.
@@ -3230,13 +5006,13 @@ async fn run_agent(
         policy,
         tx,
         &entry,
-        &profile,
+        ApprovalTarget::remote(&profile),
         Some(&body_template),
         request.cwd.as_deref(),
         None,
         None,
         Some(&display),
-        wait_for_disconnect(reader, limits.max_request_bytes),
+        disconnect.wait(),
     )
     .await;
     if approval != Approval::Approved {
@@ -3362,6 +5138,12 @@ async fn run_agent(
         model: request.model.clone(),
         sandbox: Some(request.sandbox.as_str().to_string()),
         custom_command: request.custom_command.clone(),
+        // Which stored profile (and which revision of it) produced this task.
+        // Metadata only: the instructions are part of the prompt, and a prompt
+        // is never persisted.
+        profile_id: agent_profile.as_ref().map(|profile| profile.id.clone()),
+        profile_revision: agent_profile.as_ref().map(|profile| profile.revision),
+        profile_name: agent_profile.as_ref().map(|profile| profile.name.clone()),
         retry_of: None,
         // `agent.run` also stays on the SSH streaming runtime in this slice.
         ..TaskDraft::default()
@@ -3372,18 +5154,420 @@ async fn run_agent(
         context,
         policy,
         cancel,
+        task_tokens,
         tx,
         id,
         draft,
-        &remote_command,
+        TaskExec::Ssh(remote_command),
         timeout_of(request.timeout_sec),
         &entry,
         // The adapter started its CLI in JSONL mode; the parser knows that
         // dialect. `custom` stays text.
         request.kind.stream_format(),
+        origin,
     )
     .await;
     adapters::spawn_prompt_cleanup(Arc::clone(state), profile.id.clone(), prompt_path);
+}
+
+/// A local custom prompt file that is removed unless it was handed to the task.
+///
+/// Every failure between [`local::create_prompt_file`] and the run has to leave
+/// no prompt behind, so the removal is tied to the scope instead of to each
+/// return path. Once the task stream owns the file the caller takes it out and
+/// schedules the cleanup after the run.
+#[derive(Default)]
+struct PromptFileGuard(Option<PathBuf>);
+
+impl PromptFileGuard {
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for PromptFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            local::remove_prompt_file(&path);
+        }
+    }
+}
+
+/// `agent.run` when the host is the synthetic local host (P0.2).
+///
+/// A built-in agent is started as an argv on this machine — the same program and
+/// flags the remote template uses, with no shell in between — and the prompt
+/// reaches the CLI the way that CLI reads it (stdin, or one positional
+/// argument). `custom` is the one kind that needs a shell, because its command
+/// text *is* caller shell syntax: it runs through the shell the request names
+/// with the prompt in a private file named by `SRS_AGENT_PROMPT_FILE`.
+///
+/// The gates are the ones a remote dispatch runs, in the same order — host
+/// rules, command rules, then the `localMode` gate, then `mode: "ask"` — and
+/// the audit line and record name the program and its flags with `<prompt>` in
+/// place of the prompt, so no prompt ever reaches a record or an audit line. No
+/// session is opened and no precheck is run: a missing CLI fails the spawn like
+/// any other local process.
+///
+/// A `custom` prompt file is written only after those gates and the approval
+/// allowed the request, so a refusal leaves nothing on disk; the invocation
+/// that policy and the approval see carries [`local::PROMPT_FILE_DISPLAY`] in
+/// place of the path.
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_local(
+    state: &Arc<AppState>,
+    repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    policy: &Policy,
+    cancel: &CancelRegistry,
+    task_tokens: &TaskTokenRegistry,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    disconnect: DisconnectWait<'_>,
+    origin: Option<DelegationOrigin>,
+    params: AgentRunParams,
+    mut request: adapters::AgentRequest,
+    agent_profile: Option<profiles::AgentProfile>,
+) {
+    if !local_host_enabled(state, tx, id) {
+        return;
+    }
+    let name = local::display_name(state);
+    // The default is `~/.srs/sessions`, created here; an explicit cwd must be an
+    // absolute existing directory, because the app's own working directory must
+    // not decide where an agent runs.
+    let cwd = match local::resolve_cwd(request.cwd.as_deref()) {
+        Ok(cwd) => cwd,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_VALIDATION, message);
+            return;
+        }
+    };
+    // Only `custom` runs through a shell, so only it reads the request's `shell`;
+    // a built-in agent keeps the canonical name it was parsed with (the prompt is
+    // an argv, and no shell exists to run it).
+    let shell = if request.kind == adapters::AgentKind::Custom {
+        match params
+            .shell
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            None => local::default_shell(),
+            Some(raw) => match RemoteShell::parse(Some(raw)) {
+                Ok(shell) => shell,
+                Err(message) => {
+                    send_error(tx, id, protocol::CODE_VALIDATION, message);
+                    return;
+                }
+            },
+        }
+    } else {
+        request.shell
+    };
+    // What policy, the approval and the record see. For `custom` this is a
+    // **preview** invocation: the prompt file is written only after the gates
+    // and the approval allowed the run, so the command built here names
+    // `<prompt file>` instead of a real path. A refused or unapproved request
+    // therefore leaves no prompt on disk.
+    let invocation = if request.kind == adapters::AgentKind::Custom {
+        let command = request.custom_command.as_deref().unwrap_or_default();
+        match local::custom_invocation(
+            shell,
+            command,
+            local::PROMPT_FILE_DISPLAY,
+            Some(Path::new(&cwd)),
+        ) {
+            Ok(invocation) => invocation,
+            Err(message) => {
+                send_error(tx, id, protocol::CODE_VALIDATION, message);
+                return;
+            }
+        }
+    } else {
+        match local::agent_invocation(
+            request.kind,
+            &request.prompt,
+            request.model.as_deref(),
+            request.sandbox,
+            Some(Path::new(&cwd)),
+        )
+        // Windows cannot start `pi`/`codex`/`cursor-agent` by name: an npm
+        // global install puts a `.cmd` shim there, which `CreateProcess` never
+        // finds. Resolving it to a program plus argv keeps the prompt an argv
+        // (no `cmd.exe /c` re-parsing). `custom` keeps its shell and does not
+        // come through here.
+        .and_then(local::resolve_agent_invocation)
+        {
+            Ok(invocation) => invocation,
+            Err(message) => {
+                send_error(tx, id, protocol::CODE_VALIDATION, message);
+                return;
+            }
+        }
+    };
+    // What policy, the approval and the record see: the program and its flags,
+    // with `<prompt>` where the prompt travels, never the prompt itself.
+    let display = invocation.display.clone();
+    let entry = AuditEntry::request(protocol::METHOD_AGENT_RUN, id)
+        .with_host(runtime_registry::LOCAL_HOST_ID)
+        .with_agent(request.kind.as_str())
+        .with_prompt(&request.prompt)
+        .with_command(&display)
+        .with_cwd(Some(&cwd));
+    if !check_local_gates(context, policy, tx, &entry, &name, &display) {
+        return;
+    }
+    let approval_display = request.local_approval_display(&name);
+    let approval = request_approval(
+        context,
+        policy,
+        tx,
+        &entry,
+        ApprovalTarget::local(runtime_registry::LOCAL_HOST_ID, &name),
+        Some(&display),
+        Some(&cwd),
+        None,
+        None,
+        Some(&approval_display),
+        disconnect.wait(),
+    )
+    .await;
+    if approval != Approval::Approved {
+        return;
+    }
+    // A delegated child can wait a long time in the approval queue while its
+    // parent finishes or is stopped. Re-bind it to the parent once the approval
+    // is in: a terminal parent must not start an orphan, and the child timeout
+    // is re-clamped to the parent's remaining time (it may only get shorter).
+    if let Some(origin) = origin.as_ref() {
+        let parent = match repository.get(&origin.parent_task_id) {
+            Ok(parent) if parent.status == "running" => parent,
+            Ok(parent) => {
+                send_error(
+                    tx,
+                    id,
+                    protocol::CODE_VALIDATION,
+                    format!(
+                        "Parent task {} is not running any more (status: {}); the delegated subtask was not started",
+                        parent.id, parent.status
+                    ),
+                );
+                return;
+            }
+            Err(_) => {
+                send_error(
+                    tx,
+                    id,
+                    protocol::CODE_VALIDATION,
+                    format!(
+                        "Parent task {} is not running any more; the delegated subtask was not started",
+                        origin.parent_task_id
+                    ),
+                );
+                return;
+            }
+        };
+        match delegated_timeout_against_parent(&parent, request.timeout_sec, tasks::now_millis()) {
+            Ok(timeout) => request.timeout_sec = timeout,
+            Err(()) => {
+                send_error(
+                    tx,
+                    id,
+                    protocol::CODE_VALIDATION,
+                    format!(
+                        "Parent task {} has no time left; the delegated subtask was not started",
+                        parent.id
+                    ),
+                );
+                return;
+            }
+        }
+    }
+    audit(
+        context,
+        policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
+    // Admitted, so `custom` gets its prompt file now and the invocation that
+    // runs names the real path. The guard removes the file on every early
+    // return below; once the task stream owns it, the caller schedules the
+    // cleanup after the run.
+    let mut prompt_file = PromptFileGuard::default();
+    let invocation = if request.kind == adapters::AgentKind::Custom {
+        let path = match local::create_prompt_file(context.data_dir(), &request.prompt) {
+            Ok(path) => path,
+            Err(message) => {
+                send_error(tx, id, protocol::CODE_INTERNAL, message);
+                return;
+            }
+        };
+        let real_path = path.to_string_lossy().into_owned();
+        prompt_file.0 = Some(path);
+        let command = request.custom_command.as_deref().unwrap_or_default();
+        match local::custom_invocation(shell, command, &real_path, Some(Path::new(&cwd))) {
+            Ok(invocation) => invocation,
+            Err(message) => {
+                send_error(tx, id, protocol::CODE_VALIDATION, message);
+                return;
+            }
+        }
+    } else {
+        invocation
+    };
+    let draft = TaskDraft {
+        host_id: runtime_registry::LOCAL_HOST_ID.to_string(),
+        host: params.host.trim().to_string(),
+        command: display.clone(),
+        cwd: Some(cwd),
+        agent: Some(request.kind.as_str().to_string()),
+        shell: Some(shell.as_str().to_string()),
+        timeout_sec: request.timeout_sec,
+        model: request.model.clone(),
+        sandbox: Some(request.sandbox.as_str().to_string()),
+        custom_command: request.custom_command.clone(),
+        // Metadata only, like the remote record: the instructions are part of the
+        // prompt, and a prompt is never persisted.
+        profile_id: agent_profile.as_ref().map(|profile| profile.id.clone()),
+        profile_revision: agent_profile.as_ref().map(|profile| profile.revision),
+        profile_name: agent_profile.as_ref().map(|profile| profile.name.clone()),
+        retry_of: None,
+        // The leader's explicit member list (P1); a child's list comes from
+        // `origin` instead, and ordinary runs leave this absent.
+        delegates: (!params.delegates.is_empty()).then(|| params.delegates.clone()),
+        ..TaskDraft::default()
+    };
+    run_task_stream(
+        state,
+        repository,
+        context,
+        policy,
+        cancel,
+        task_tokens,
+        tx,
+        id,
+        draft,
+        TaskExec::Local(invocation),
+        timeout_of(request.timeout_sec),
+        &entry,
+        // The same dialect the remote adapter starts its CLI in; `custom` is
+        // text.
+        request.kind.stream_format(),
+        origin,
+    )
+    .await;
+    // The task is over: the prompt file is removed off the request path.
+    if let Some(path) = prompt_file.take() {
+        local::spawn_prompt_cleanup(path);
+    }
+}
+
+/// The parameters [`adapters::AgentRequest::parse`] validates for a request to
+/// `host`.
+///
+/// A local run starts an argv on this machine instead of a shell template, so
+/// the remote-only rule ("a built-in agent needs POSIX redirection or command
+/// substitution, use `custom` for cmd/powershell") must not refuse it: the copy
+/// that is validated names no shell. The caller's value stays in the request
+/// itself, because a local `custom` run does go through the shell it named.
+fn params_for_validation(params: &AgentRunParams, local: bool) -> AgentRunParams {
+    let mut copy = params.clone();
+    if local {
+        copy.shell = None;
+    }
+    copy
+}
+
+/// Resolve the Agent Profile a request named and apply it to `params` in place.
+///
+/// `Ok(None)` means the request named no profile (absent or blank), which keeps
+/// every pre-profile caller exactly as it was. `Err(())` means the error has
+/// already been sent and the caller must return before touching a host: an
+/// unknown id is `not_found`, an unusable store file `ECONFLICT` and an
+/// unreadable one `internal`, so a profile problem never becomes an SSH dial.
+fn resolve_agent_profile(
+    context: &PolicyContext,
+    params: &mut AgentRunParams,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+) -> Result<Option<profiles::AgentProfile>, ()> {
+    let Some(profile_id) = params
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile_id| !profile_id.is_empty())
+    else {
+        return Ok(None);
+    };
+    // `context.data_dir()` is the root the App reads and writes
+    // `agent-profiles.json` in through the `agent_profile_*` commands.
+    let profile = match profiles::load_profile(context.data_dir(), profile_id) {
+        Ok(profile) => profile,
+        Err(error) => {
+            send_error(tx, id, error.app_code(), error.message());
+            return Err(());
+        }
+    };
+    apply_profile_defaults(params, &profile);
+    // A profile without instructions changes nothing about the prompt, so the
+    // adapter's own size check (and its message) stays exactly as it was.
+    if profile.instructions.trim().is_empty() {
+        return Ok(Some(profile));
+    }
+    let injected = profiles::compose_prompt(&profile, &params.prompt);
+    // Otherwise the caps apply to what the remote CLI actually reads, so they
+    // are checked against the combined text, with a message that names both
+    // halves instead of blaming a task prompt the caller may have written short.
+    if let Err(error) = profiles::check_injected_prompt(&injected) {
+        send_error(tx, id, error.app_code(), error.message());
+        return Err(());
+    }
+    params.prompt = injected;
+    Ok(Some(profile))
+}
+
+/// Fill the fields `params` left out from `profile`.
+///
+/// A field the request sent always wins, and a blank optional field is "not
+/// provided" — the same way `cwd` has always been read. The merged request is
+/// validated by [`adapters::AgentRequest::parse`] afterwards, so a combination
+/// the adapters refuse (a non-POSIX shell for a built-in agent, `custom` without
+/// a command, …) is refused there and never silently repaired.
+fn apply_profile_defaults(params: &mut AgentRunParams, profile: &profiles::AgentProfile) {
+    if params.agent.trim().is_empty() {
+        params.agent = profile.agent.clone();
+    }
+    if field_is_blank(params.model.as_deref()) {
+        params.model = profile.model.clone();
+    }
+    if field_is_blank(params.sandbox.as_deref()) {
+        params.sandbox = Some(profile.sandbox.clone());
+    }
+    if field_is_blank(params.shell.as_deref()) {
+        params.shell = Some(profile.shell.clone());
+    }
+    if field_is_blank(params.cwd.as_deref()) {
+        params.cwd = profile.cwd.clone();
+    }
+    if params.timeout_sec.is_none() {
+        params.timeout_sec = profile.timeout_sec;
+    }
+    // `customCommand` exists only for `agent=custom`, so it is inherited only
+    // when the run that results *is* `custom`. A request that names another
+    // agent explicitly keeps that agent and its own command instead of failing
+    // on a command the profile had paired with a different one.
+    let effective_custom = matches!(
+        adapters::AgentKind::parse(&params.agent),
+        Ok(adapters::AgentKind::Custom)
+    );
+    if effective_custom && field_is_blank(params.custom_command.as_deref()) {
+        params.custom_command = profile.custom_command.clone();
+    }
+}
+
+/// True when an optional request field carries no value.
+fn field_is_blank(value: Option<&str>) -> bool {
+    value.map(str::trim).unwrap_or_default().is_empty()
 }
 
 /// Check that the remote CLI exists and, for codex, is logged in. Returns the
@@ -3529,6 +5713,12 @@ async fn run_runtimes_list(
         );
         return;
     };
+    // This machine is probed locally, not through an SSH session: the same
+    // inventory, the same payload shape, `hostId: "local"`.
+    if local::is_local_host(host) {
+        run_runtimes_list_local(state, context, policy, tx, id, payload).await;
+        return;
+    }
     let profile = match resolve_host(state, host, tx, id) {
         Some(profile) => profile,
         None => return,
@@ -3582,6 +5772,70 @@ async fn run_runtimes_list(
 
 fn describe_exit_code(code: Option<u32>) -> String {
     code.map_or_else(|| "no status".to_string(), |code| format!("status {code}"))
+}
+
+/// `runtimes.list --probe` for the synthetic local host (P0.2).
+///
+/// The payload (`builtins`, `runtimes`, `custom`/`customError`) is already
+/// built; this only adds `probe` with the entries found on this machine, in the
+/// same shape a saved host answers. Detection reads no caller text — the scripts
+/// come from [`runtime_registry`] — so the gates are the host rules plus the
+/// `localMode` gate; probing is a read, which even a `read-only` local mode
+/// allows. Nothing connects.
+async fn run_runtimes_list_local(
+    state: &Arc<AppState>,
+    context: &PolicyContext,
+    policy: &Policy,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    mut payload: serde_json::Value,
+) {
+    if !local_host_enabled(state, tx, id) {
+        return;
+    }
+    let entry = AuditEntry::request(protocol::METHOD_RUNTIMES_LIST, id)
+        .with_host(runtime_registry::LOCAL_HOST_ID)
+        .with_command(&runtime_registry::probe_local_audit_command());
+    let name = local::display_name(state);
+    if let Err(denial) = policy.check_host(runtime_registry::LOCAL_HOST_ID, &name) {
+        audit(context, policy, &entry.clone().denied(denial.reason()));
+        send_denial(tx, id, &denial);
+        return;
+    }
+    // A probe is a read, so a read-only `localMode` lets it through; the check
+    // keeps the local gate in one place for every local method.
+    if let Err(denial) = policy.check_local_method(protocol::METHOD_RUNTIMES_LIST) {
+        audit(context, policy, &entry.clone().denied(denial.reason()));
+        send_denial(tx, id, &denial);
+        return;
+    }
+    audit(
+        context,
+        policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
+    match runtime_registry::probe_local_runtimes().await {
+        Ok(probe) => {
+            payload["probe"] = serde_json::json!({
+                "hostId": runtime_registry::LOCAL_HOST_ID,
+                "entries": probe.entries,
+            });
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry).with_reason("probed"),
+            );
+            send_result(tx, id, payload);
+        }
+        Err(message) => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry).with_reason(classify(&message)),
+            );
+            send_error(tx, id, classify(&message), message);
+        }
+    }
 }
 
 /// One task log file with a hard byte budget.
@@ -9901,6 +12155,284 @@ pub(crate) mod tests {
         cleanup_fixture(&fixture, &dir, handle);
     }
 
+    // ------------------------------------------ agent.run with a profile (P0)
+
+    /// A profile is resolved before the adapter parses the request, so an
+    /// unusable profile is answered without a dial and never becomes a
+    /// half-resolved dispatch.
+    #[tokio::test]
+    async fn agent_run_reports_an_unusable_profile_before_any_connection() {
+        let dir = test_dir("agent-profile-store");
+        let state = test_state(&dir);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // Nothing stored yet: the id is simply not configured.
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "missing",
+                    "agent": "pi",
+                    "prompt": "hi",
+                    "profileId": "ap-missing",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ap-missing"),
+            "{event}"
+        );
+
+        // A store file that cannot be parsed is a conflict, not "not found":
+        // the difference tells the user to fix the file.
+        fs::write(dir.join(profiles::PROFILES_FILE), "{ not json").expect("broken store");
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "missing",
+                    "agent": "pi",
+                    "prompt": "hi",
+                    "profileId": "ap-1",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], "ECONFLICT", "{event}");
+        fs::remove_file(dir.join(profiles::PROFILES_FILE)).expect("remove broken store");
+
+        // The instructions are prepended to the prompt, so the adapter cap
+        // applies to the combined text: a task prompt that fits on its own is
+        // still refused, with a message that names both halves.
+        let profile = profiles::save(
+            &dir,
+            profiles::ProfileInput {
+                name: "Reviewer".into(),
+                agent: "pi".into(),
+                instructions: "i".repeat(profiles::MAX_INSTRUCTIONS_BYTES),
+                ..profiles::ProfileInput::default()
+            },
+        )
+        .expect("the profile must save");
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "missing",
+                    "agent": "",
+                    "prompt": "x".repeat(40 * 1024),
+                    "profileId": profile.id,
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("profile instructions and the task prompt"),
+            "{event}"
+        );
+
+        // A blank `agent` is filled from the profile, so the request continues
+        // to the host lookup instead of failing on an empty agent.
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "missing-host",
+                    "agent": "  ",
+                    "prompt": "hi",
+                    "profileId": profile.id,
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("missing-host"),
+            "{event}"
+        );
+
+        // None of the refusals above reached a host or created a task.
+        assert!(
+            !dir.join(TASKS_DIR)
+                .read_dir()
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false),
+            "a refused request must not create a task"
+        );
+
+        drop(client);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// End to end: the profile supplies the fields the request omits, its
+    /// instructions reach the remote CLI as part of the prompt, and the record
+    /// says which profile (and which revision) produced the task.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_run_with_a_profile_injects_instructions_and_records_it() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("agent-profile").await
+        else {
+            eprintln!("skipping agent profile test: node fixture unavailable");
+            return;
+        };
+        let command = "sh -c 'cat \"$SRS_AGENT_PROMPT_FILE\"'";
+        let profile = profiles::save(
+            &dir,
+            profiles::ProfileInput {
+                name: "Reviewer".into(),
+                description: Some("Reviews changes".into()),
+                agent: "custom".into(),
+                custom_command: Some(command.into()),
+                instructions: "Cite files.".into(),
+                timeout_sec: Some(30),
+                ..profiles::ProfileInput::default()
+            },
+        )
+        .expect("the profile must save");
+        assert_eq!(profile.revision, 1);
+
+        let mut client = Client::connect(&handle).await;
+        // Only the prompt and the profile id: agent, sandbox, shell, timeout and
+        // the command all come from the profile.
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "agent": "",
+                    "prompt": "hi",
+                    "profileId": profile.id,
+                }),
+                &token,
+            )
+            .await;
+        let (stdout, stderr, task) = collect_task_stream(&mut client, &id).await;
+        let composed =
+            "<profile instructions: Reviewer>\nCite files.\n</profile instructions>\n\nhi";
+        assert_eq!(stdout, composed, "{stderr}");
+        assert_eq!(task["status"], "succeeded", "{task}");
+        assert_eq!(task["agent"], "custom", "{task}");
+        assert_eq!(task["customCommand"], command, "{task}");
+        assert_eq!(task["timeoutSec"], 30, "{task}");
+        // The record keeps metadata only: which profile, which revision, and
+        // the name it had then.
+        assert_eq!(task["profileId"], profile.id.as_str(), "{task}");
+        assert_eq!(task["profileRevision"], 1, "{task}");
+        assert_eq!(task["profileName"], "Reviewer", "{task}");
+        // The instructions are part of the prompt and the prompt is never
+        // persisted, so a record cannot leak them.
+        let stored = serde_json::to_string(&task).expect("task JSON");
+        assert!(!stored.contains("Cite files."), "{stored}");
+
+        // A stored sandbox fills an omitted request field: this profile is
+        // read-only, and the request below names no sandbox at all.
+        let read_only = profiles::save(
+            &dir,
+            profiles::ProfileInput {
+                name: "ReadOnly".into(),
+                agent: "custom".into(),
+                sandbox: Some("read-only".into()),
+                custom_command: Some(command.into()),
+                timeout_sec: Some(30),
+                ..profiles::ProfileInput::default()
+            },
+        )
+        .expect("the read-only profile must save");
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "agent": "",
+                    "prompt": "hi",
+                    "profileId": read_only.id,
+                }),
+                &token,
+            )
+            .await;
+        let (_, stderr, task) = collect_task_stream(&mut client, &id).await;
+        assert_eq!(task["status"], "succeeded", "{stderr}");
+        assert_eq!(task["sandbox"], "read-only", "{task}");
+        assert_eq!(task["profileId"], read_only.id.as_str(), "{task}");
+
+        // An explicit field wins over the profile: the same profile, but the
+        // request names the sandbox level and the timeout itself. The prompt
+        // still carries the profile's instructions, because those are never a
+        // request field.
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "agent": "",
+                    "prompt": "hi",
+                    "profileId": profile.id,
+                    "sandbox": "read-only",
+                    "timeoutSec": 5,
+                }),
+                &token,
+            )
+            .await;
+        let (stdout, stderr, task) = collect_task_stream(&mut client, &id).await;
+        assert_eq!(stdout, composed, "{stderr}");
+        assert_eq!(task["sandbox"], "read-only", "{task}");
+        assert_eq!(task["timeoutSec"], 5, "{task}");
+        assert_eq!(task["customCommand"], command, "{task}");
+
+        // Updating the profile bumps its revision; a new dispatch records the
+        // revision it actually ran with.
+        let updated = profiles::save(
+            &dir,
+            profiles::ProfileInput {
+                id: Some(profile.id.clone()),
+                name: "Reviewer".into(),
+                agent: "custom".into(),
+                custom_command: Some(command.into()),
+                instructions: "Cite files.".into(),
+                timeout_sec: Some(30),
+                ..profiles::ProfileInput::default()
+            },
+        )
+        .expect("the update must save");
+        assert_eq!(updated.revision, 2);
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "agent": "",
+                    "prompt": "hi",
+                    "profileId": profile.id,
+                }),
+                &token,
+            )
+            .await;
+        let (_, _, task) = collect_task_stream(&mut client, &id).await;
+        assert_eq!(task["profileRevision"], 2, "{task}");
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn agent_run_ask_mode_parks_the_prompt_for_a_human() {
         let Some((fixture, dir, _state, handle, token)) = start_fixture_bridge("agent-ask").await
@@ -11180,12 +13712,20 @@ pub(crate) mod tests {
             model: None,
             sandbox: None,
             custom_command: None,
+            profile_id: None,
+            profile_revision: None,
+            profile_name: None,
             retry_of: None,
             detached: true,
             runtime: Some(detached::RUNTIME.into()),
             remote_pid: Some(4321),
             remote_dir: Some("/home/deploy/.srs/tasks/task-det-1".into()),
             last_checked_at: Some(1),
+            parent_task_id: None,
+            root_task_id: None,
+            delegation_depth: None,
+            delegates: None,
+            child_summary: None,
             status: status.into(),
             exit_code,
             signal: None,
@@ -11365,5 +13905,1963 @@ pub(crate) mod tests {
             policy::command_digest(&draft.command),
             policy::command_digest(&admitted)
         );
+    }
+
+    // ------------------------------------------ synthetic local host (P0.2)
+    //
+    // `local` has no saved profile and no SSH session, so these tests run a real
+    // process on this machine and assert the record, the gates and the audit
+    // trail instead of a fixture server.
+
+    fn enable_local_host(state: &Arc<AppState>) {
+        commands::store(state)
+            .expect("store must exist")
+            .set_setting("localHost", Value::Bool(true))
+            .expect("the local host switch must save");
+    }
+
+    /// The files currently below `<data>/agent/prompts`, empty when the
+    /// directory does not exist (which is what "no prompt was written" means).
+    fn prompt_file_names(dir: &Path) -> Vec<String> {
+        fs::read_dir(local::prompts_dir(dir))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_type()
+                            .map(|kind| kind.is_file())
+                            .unwrap_or(false)
+                    })
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Read one task stream to its end: the stdout text, the `exit` event and the
+    /// last record snapshot.
+    async fn run_task_to_end(client: &mut Client, id: &str) -> (String, Value, Value) {
+        let mut stdout = String::new();
+        let mut exit = Value::Null;
+        let mut record = Value::Null;
+        loop {
+            let event = client.next_for(id).await;
+            match event["event"].as_str().unwrap_or_default() {
+                "stdout" => {
+                    let data = event["data"].as_str().expect("stdout chunk");
+                    stdout.push_str(&String::from_utf8_lossy(
+                        &base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .expect("base64 stdout"),
+                    ));
+                }
+                "task" => record = event["task"].clone(),
+                "exit" => exit = event,
+                "error" => panic!("the local task must run: {event}"),
+                _ => {}
+            }
+            if !exit.is_null() {
+                return (stdout, exit, record);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_task_runs_on_this_machine_without_a_saved_host() {
+        let dir = test_dir("local-task");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // The synthetic host is listed like any other, without a credential.
+        let id = client
+            .send(protocol::METHOD_HOSTS_LIST, serde_json::json!({}), &token)
+            .await;
+        let event = client.next_for(&id).await;
+        let hosts = event["data"]["hosts"].as_array().expect("hosts").clone();
+        let local = hosts
+            .iter()
+            .find(|host| host["id"] == "local")
+            .expect("the local host must be listed");
+        assert_eq!(local["authType"], "local");
+        assert_eq!(local["hasPassword"], false);
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "local", "command": "echo srs-local-ok"}),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "task", "{event}");
+        let running = event["task"].clone();
+        assert_eq!(running["hostId"], "local");
+        assert_eq!(running["host"], "local");
+        // No shell means this platform's own, not the remote `posix` default.
+        assert_eq!(
+            running["shell"],
+            if cfg!(windows) { "cmd" } else { "posix" },
+            "{event}"
+        );
+        let task_id = running["id"].as_str().expect("task id").to_string();
+        // The default cwd is the shared session directory, resolved to an
+        // absolute path in the record.
+        let cwd = running["cwd"]
+            .as_str()
+            .expect("the resolved cwd must be recorded")
+            .to_string();
+        assert!(Path::new(&cwd).is_absolute(), "{cwd}");
+        assert!(cwd.replace('\\', "/").ends_with(".srs/sessions"), "{cwd}");
+
+        let (stdout, exit, final_record) = run_task_to_end(&mut client, &id).await;
+        assert_eq!(exit["code"], 0, "{exit}");
+        assert!(!exit["timedOut"].as_bool().unwrap_or(true), "{exit}");
+        assert!(stdout.contains("srs-local-ok"), "{stdout}");
+        assert_eq!(final_record["status"], "succeeded", "{final_record}");
+
+        // The record and the trail agree with the run that happened.
+        let stored =
+            tasks::read_task_record(&dir.join(TASKS_DIR), &task_id).expect("task record");
+        assert_eq!(stored.status, "succeeded");
+        assert_eq!(stored.exit_code, Some(0));
+        assert_eq!(stored.host_id, "local");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RUN
+                && entry["phase"] == "request"
+                && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["host"], "local");
+        assert_eq!(entry["cwd"], cwd);
+        assert_eq!(
+            entry["commandSha256"],
+            policy::command_digest("echo srs-local-ok")
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_local_task_refuses_detach_and_a_disabled_switch() {
+        let dir = test_dir("local-task-gates");
+        let state = test_state(&dir);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // Switched off: the synthetic host does not exist for a caller, and the
+        // answer names neither the saved hosts nor the other ids.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "local", "command": "echo hi"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("local host"),
+            "{event}"
+        );
+
+        // The probe of the switched-off host answers the same way and never
+        // starts a detector.
+        let id = client
+            .send(
+                protocol::METHOD_RUNTIMES_LIST,
+                serde_json::json!({"host": "local", "probe": true}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+
+        enable_local_host(&state);
+        // A detached runner is a remote POSIX shell script.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "local", "command": "echo hi", "detached": true}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("detach"),
+            "{event}"
+        );
+
+        // A relative cwd is refused before a process starts: the app's own
+        // working directory is an installation detail.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "local", "command": "echo hi", "cwd": "relative/dir"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("absolute"),
+            "{event}"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_local_mode_gate_refuses_a_run_the_global_mode_allows() {
+        let dir = test_dir("local-mode");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        // The global mode allows writes; the local gate defaults to read-only,
+        // so this machine still accepts no run.
+        write_policy(&dir, r#"{"mode": "allow", "audit": true}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "local", "command": "echo denied"}),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("localMode"),
+            "{event}"
+        );
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RUN && entry["decision"] == "deny"
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_LOCAL_READ_ONLY);
+        assert_eq!(entry["host"], "local");
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_local_task_retry_replays_the_record_on_this_machine() {
+        let dir = test_dir("local-retry");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // A command that fails in both cmd.exe and a POSIX shell, so the record
+        // is retryable.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({"host": "local", "command": "exit 1"}),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        let task_id = event["task"]["id"].as_str().expect("task id").to_string();
+        let (_, exit, _) = run_task_to_end(&mut client, &id).await;
+        assert_eq!(exit["code"], 1, "{exit}");
+        let failed = tasks::read_task_record(&dir.join(TASKS_DIR), &task_id).expect("record");
+        assert_eq!(failed.status, "failed");
+
+        // The retry is a new run of the stored command on this machine, and it
+        // never falls back to a saved profile.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RETRY,
+                serde_json::json!({"id": task_id}),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "task", "{event}");
+        assert_eq!(event["task"]["hostId"], "local");
+        assert_eq!(event["task"]["retryOf"], task_id);
+        let (_, exit, _) = run_task_to_end(&mut client, &id).await;
+        assert_eq!(exit["code"], 1, "{exit}");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RETRY
+                && entry["phase"] == "request"
+                && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["host"], "local");
+        assert_eq!(entry["task"], task_id);
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_local_custom_agent_reads_the_prompt_through_the_environment() {
+        let dir = test_dir("local-custom");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        // The command names the variable, never the prompt file path: cmd.exe
+        // expands `%NAME%` from the environment it was started with.
+        let command = if cfg!(windows) {
+            "type \"%SRS_AGENT_PROMPT_FILE%\""
+        } else {
+            "cat \"$SRS_AGENT_PROMPT_FILE\""
+        };
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "local",
+                    "agent": "custom",
+                    "prompt": "local prompt text",
+                    "customCommand": command,
+                }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "task", "{event}");
+        assert_eq!(event["task"]["agent"], "custom");
+        // The record keeps the caller's command text and never the prompt, nor
+        // the real prompt file path.
+        assert_eq!(event["task"]["command"], command);
+        let (stdout, exit, _) = run_task_to_end(&mut client, &id).await;
+        assert_eq!(exit["code"], 0, "{exit}");
+        assert!(stdout.contains("local prompt text"), "{stdout}");
+
+        // The prompt file is removed once the task ended.
+        let prompts = local::prompts_dir(&dir);
+        let mut left = Vec::new();
+        for _ in 0..100 {
+            left = fs::read_dir(&prompts)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if left.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(left.is_empty(), "the prompt file must be removed: {left:?}");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_AGENT_RUN && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["host"], "local");
+        assert_eq!(entry["agent"], "custom");
+        assert_eq!(
+            entry["commandSha256"],
+            policy::command_digest(command),
+            "the audited command is the command text, not the prompt"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_unapproved_local_custom_agent_writes_no_prompt_file() {
+        let dir = test_dir("local-custom-denied");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        // The global mode allows writes, so only the local gate can refuse this.
+        write_policy(&dir, r#"{"mode": "allow", "audit": true}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let request = serde_json::json!({
+            "host": "local",
+            "agent": "custom",
+            "prompt": "a prompt that must never reach the disk",
+            "customCommand": "echo denied",
+        });
+        let id = client
+            .send(protocol::METHOD_AGENT_RUN, request.clone(), &token)
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("localMode"),
+            "{event}"
+        );
+        assert!(
+            prompt_file_names(&dir).is_empty(),
+            "the localMode gate must run before a prompt file is written: {:?}",
+            prompt_file_names(&dir)
+        );
+
+        // A command rule refuses the request just as early.
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "commands": {"denyContains": ["forbidden-marker"]}}"#,
+        );
+        let mut refused = request.clone();
+        refused["customCommand"] = Value::String("forbidden-marker --run".into());
+        let id = client
+            .send(protocol::METHOD_AGENT_RUN, refused, &token)
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], policy::CODE_POLICY_DENIED, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("commands.denyContains"),
+            "{event}"
+        );
+        assert!(
+            prompt_file_names(&dir).is_empty(),
+            "a command rule must run before a prompt file is written: {:?}",
+            prompt_file_names(&dir)
+        );
+
+        // A parked request nobody answered leaves no file either: the file is
+        // written after the approval, not before it.
+        write_policy(
+            &dir,
+            r#"{"mode": "ask", "localMode": "allow", "approvalTimeoutSec": 1, "audit": true}"#,
+        );
+        let id = client
+            .send(protocol::METHOD_AGENT_RUN, request, &token)
+            .await;
+        let notice = client.next_for(&id).await;
+        assert_eq!(notice["message"], APPROVAL_NOTICE, "{notice}");
+        let event = tokio::time::timeout(Duration::from_secs(15), next_error(&mut client, &id))
+            .await
+            .expect("the approval must time out instead of waiting forever");
+        assert_eq!(event["code"], policy::CODE_APPROVAL_TIMEOUT, "{event}");
+        assert!(
+            prompt_file_names(&dir).is_empty(),
+            "an unapproved dispatch writes no prompt file: {:?}",
+            prompt_file_names(&dir)
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_local_runtime_probe_answers_with_the_local_host_id() {
+        let dir = test_dir("local-probe");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        // Read-only is the default mode: probing is a read and must still work.
+        write_policy(&dir, r#"{"mode": "read-only", "audit": true}"#);
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let id = client
+            .send(
+                protocol::METHOD_RUNTIMES_LIST,
+                serde_json::json!({"host": "local", "probe": true}),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["probe"]["hostId"], "local", "{event}");
+        assert!(
+            event["data"]["probe"]["entries"].is_array(),
+            "the probe answers one entry list: {event}"
+        );
+        // The inventory a caller already knows is still in the same payload.
+        assert!(event["data"]["builtins"].is_array(), "{event}");
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_RUNTIMES_LIST && entry["phase"] == "completion"
+        })
+        .await;
+        assert_eq!(entry["reason"], "probed");
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_builtin_agent_is_not_refused_by_the_remote_shell_rule() {
+        let params = AgentRunParams {
+            host: "local".into(),
+            agent: "claude".into(),
+            prompt: "review the diff".into(),
+            cwd: None,
+            model: None,
+            sandbox: None,
+            custom_command: None,
+            shell: Some("cmd".into()),
+            timeout_sec: None,
+            profile_id: None,
+            delegates: Vec::new(),
+        };
+        // A saved host needs POSIX input redirection, so `cmd` is refused there.
+        assert!(adapters::AgentRequest::parse(&params).is_err());
+        // A local run starts an argv: no shell template, so no such rule.
+        let parsed = params_for_validation(&params, true);
+        let request = adapters::AgentRequest::parse(&parsed)
+            .expect("a local built-in agent does not need a POSIX shell");
+        assert_eq!(request.kind, adapters::AgentKind::Claude);
+        // The caller's own value stays in the request: a local `custom` run does
+        // go through the shell it named.
+        assert_eq!(params.shell.as_deref(), Some("cmd"));
+        // A saved host still sees its own shell.
+        assert_eq!(
+            params_for_validation(&params, false).shell.as_deref(),
+            Some("cmd")
+        );
+    }
+
+    #[test]
+    fn consecutive_message_deltas_stay_on_one_transcript_line() {
+        let mut display = TextDisplay::default();
+        let mut out = String::new();
+        // A pi/claude/cursor delta stream: the pieces are not lines.
+        for delta in ["S", "RS-LO", "CAL-UI-FIX-", "OK"] {
+            display.push(delta);
+            display.flush(&mut out);
+        }
+        // The first batches reached the transcript without a newline each, so a
+        // reader sees the answer the CLI wrote (P02-OBS-01).
+        assert_eq!(out, "SRS-LOCAL-UI-FIX-OK");
+        display.finish(&mut out);
+        assert_eq!(out, "SRS-LOCAL-UI-FIX-OK\n");
+    }
+
+    #[test]
+    fn a_tool_or_thinking_event_opens_its_own_line_after_a_message() {
+        let mut display = TextDisplay::default();
+        let mut out = String::new();
+        display.push("the answer");
+        display.flush(&mut out);
+        // A different kind of event closes the half-written line first, so a
+        // `[tool]`/`[thinking]` line never fuses with the text before it.
+        display.boundary(&mut out);
+        assert_eq!(out, "the answer\n");
+        out.push_str(&event_display_line(&stream_events::StructuredEvent {
+            seq: 2,
+            at: 1,
+            kind: stream_events::KIND_TOOL.to_string(),
+            text: "ran ls".into(),
+            data: None,
+        }));
+        // The next message keeps its inner spaces and starts on a fresh line.
+        display.push("it is ");
+        display.push("42");
+        display.boundary(&mut out);
+        out.push_str(&event_display_line(&stream_events::StructuredEvent {
+            seq: 4,
+            at: 1,
+            kind: stream_events::KIND_REASONING.to_string(),
+            text: "checking".into(),
+            data: None,
+        }));
+        display.finish(&mut out);
+        assert_eq!(
+            out,
+            "the answer\n[tool] ran ls\nit is 42\n[thinking] checking\n"
+        );
+    }
+
+    #[test]
+    fn a_finished_transcript_always_ends_with_a_newline() {
+        let mut display = TextDisplay::default();
+        let mut out = String::new();
+        // Nothing streamed: no phantom line.
+        display.finish(&mut out);
+        assert_eq!(out, "");
+        // A closed last line is not doubled.
+        display.push("done\n");
+        display.flush(&mut out);
+        display.finish(&mut out);
+        assert_eq!(out, "done\n");
+        // An open last line is closed exactly once, across repeated finishes.
+        display.push("more");
+        display.flush(&mut out);
+        display.finish(&mut out);
+        display.finish(&mut out);
+        assert_eq!(out, "done\nmore\n");
+    }
+
+    #[test]
+    fn a_structured_answer_reads_as_a_transcript_while_events_stay_per_delta() {
+        let dir = test_dir("display-publish");
+        fs::create_dir_all(&dir).expect("task directory");
+        let events_path = dir.join(stream_events::EVENTS_LOG);
+        fs::write(&events_path, b"").expect("events file");
+        let log_path = dir.join(tasks::OUTPUT_LOG);
+        fs::write(&log_path, b"").expect("output file");
+        let mut log = stream_events::EventLog::open(
+            events_path.to_str().unwrap(),
+            stream_events::EVENTS_LOG_BUDGET,
+        )
+        .expect("event log");
+        let mut combined =
+            LogFile::open(log_path.to_str().unwrap(), TASK_OUTPUT_BUDGET).expect("log file");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let structured = |seq: u64, kind: &str, text: &str| stream_events::StructuredEvent {
+            seq,
+            at: 1,
+            kind: kind.to_string(),
+            text: text.to_string(),
+            data: None,
+        };
+        let mut display = TextDisplay::default();
+        // Two batches of deltas, as a stream arrives chunk by chunk.
+        publish_events(
+            &[
+                structured(1, stream_events::KIND_MESSAGE, "SRS-"),
+                structured(2, stream_events::KIND_MESSAGE, "DELTA-"),
+            ],
+            &mut log,
+            &mut display,
+            &mut combined,
+            &tx,
+            "req-1",
+        );
+        publish_events(
+            &[
+                structured(3, stream_events::KIND_MESSAGE, "OK"),
+                structured(4, stream_events::KIND_TOOL, "ran ls"),
+            ],
+            &mut log,
+            &mut display,
+            &mut combined,
+            &tx,
+            "req-1",
+        );
+        let mut tail = String::new();
+        display.finish(&mut tail);
+        write_display(&mut combined, &tx, "req-1", &tail);
+
+        // The event file is untouched: one delta per line.
+        let events = fs::read_to_string(&events_path).expect("events file");
+        assert_eq!(events.lines().count(), 4, "{events}");
+        // The transcript keeps the answer on one line, then the tool line.
+        assert_eq!(
+            fs::read_to_string(&log_path).expect("output file"),
+            "SRS-DELTA-OK\n[tool] ran ls\n"
+        );
+        // The wire carried the merged text of the first batch, not one line per
+        // delta.
+        let event: Value =
+            serde_json::from_slice(&rx.try_recv().expect("stdout event")).expect("envelope");
+        assert_eq!(event["event"], "stdout");
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(event["data"].as_str().expect("stdout data"))
+            .expect("stdout must be base64");
+        assert_eq!(String::from_utf8_lossy(&data), "SRS-DELTA-");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------ single-host serial delegation (P1)
+
+    fn delegation_shell() -> &'static str {
+        if cfg!(windows) {
+            "cmd"
+        } else {
+            "posix"
+        }
+    }
+
+    fn delegation_read_prompt_command() -> &'static str {
+        if cfg!(windows) {
+            "type \"%SRS_AGENT_PROMPT_FILE%\""
+        } else {
+            "cat \"$SRS_AGENT_PROMPT_FILE\""
+        }
+    }
+
+    /// A shell command that keeps a local task alive for about `seconds`.
+    fn delegation_sleep_command(seconds: u64) -> String {
+        if cfg!(windows) {
+            format!("ping -n {} 127.0.0.1 >nul", seconds + 1)
+        } else {
+            format!("sleep {seconds}")
+        }
+    }
+
+    fn save_custom_profile(
+        dir: &Path,
+        name: &str,
+        description: &str,
+        command: &str,
+        instructions: &str,
+    ) -> profiles::AgentProfile {
+        profiles::save(
+            dir,
+            profiles::ProfileInput {
+                name: name.to_string(),
+                description: Some(description.to_string()),
+                agent: "custom".to_string(),
+                shell: Some(delegation_shell().to_string()),
+                custom_command: Some(command.to_string()),
+                instructions: instructions.to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("custom profile must save")
+    }
+
+    fn local_parent_draft(
+        repository: &JsonTaskRepository,
+        profile_id: Option<&str>,
+        delegates: Option<Vec<String>>,
+        depth: Option<u32>,
+    ) -> protocol::TaskRecord {
+        repository
+            .create(TaskDraft {
+                host_id: runtime_registry::LOCAL_HOST_ID.into(),
+                host: runtime_registry::LOCAL_HOST_ID.into(),
+                command: "leader".into(),
+                profile_id: profile_id.map(str::to_string),
+                delegates,
+                delegation_depth: depth,
+                ..TaskDraft::default()
+            })
+            .expect("leader record must be created")
+    }
+
+    #[tokio::test]
+    async fn task_delegate_refuses_invalid_parents_members_and_depth() {
+        let dir = test_dir("delegate-validation");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let member = save_custom_profile(&dir, "Member", "member", "echo member-ok", "");
+        let other = save_custom_profile(&dir, "Other", "other", "echo other-ok", "");
+        let leader = save_custom_profile(&dir, "Leader", "leader", "echo leader-ok", "");
+        let repository = JsonTaskRepository::new(dir.join(TASKS_DIR)).expect("repository");
+
+        // 0) No caller token: a request cannot name its own identity.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "parentTaskId": "task-does-not-exist",
+                    "profileId": member.id,
+                    "prompt": "do it",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SRS_TASK_TOKEN"),
+            "{event}"
+        );
+
+        // 1) Unknown parent (the token names a task with no record).
+        let unknown_token = handle.register_task_token_for_test("task-does-not-exist");
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": unknown_token,
+                    "parentTaskId": "task-does-not-exist",
+                    "profileId": member.id,
+                    "prompt": "do it",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+
+        // Missing profileId / prompt / callerToken are validation errors.
+        for params in [
+            serde_json::json!({"callerToken": handle.task_token_for_test("task-does-not-exist"), "parentTaskId": "task-x", "profileId": " ", "prompt": "do it"}),
+            serde_json::json!({"callerToken": handle.task_token_for_test("task-does-not-exist"), "parentTaskId": "task-x", "profileId": member.id, "prompt": "  "}),
+            serde_json::json!({"callerToken": "  ", "parentTaskId": "task-x", "profileId": member.id, "prompt": "do it"}),
+            serde_json::json!({"callerToken": "not-a-token-that-was-issued", "parentTaskId": "task-x", "profileId": member.id, "prompt": "do it"}),
+        ] {
+            let id = client
+                .send(protocol::METHOD_TASK_DELEGATE, params, &token)
+                .await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        }
+
+        // 2) Parent is not running any more.
+        let finished = local_parent_draft(&repository, Some(&leader.id), Some(vec![member.id.clone()]), None);
+        let mut finished_record = finished.clone();
+        finished_record.status = "succeeded".into();
+        finished_record.exit_code = Some(0);
+        finished_record.finished_at = Some(tasks::now_millis());
+        repository.save(&finished_record).expect("finish record");
+        let finished_token = handle.register_task_token_for_test(&finished.id);
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": finished_token,
+                    "parentTaskId": finished.id,
+                    "profileId": member.id,
+                    "prompt": "do it",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"].as_str().unwrap_or_default().contains("not running"),
+            "{event}"
+        );
+        let audit = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELEGATE
+                && entry["decision"] == "deny"
+                && entry["reason"] == policy::REASON_DELEGATION_PARENT_NOT_RUNNING
+        })
+        .await;
+        assert_eq!(audit["task"], finished.id.as_str());
+
+        // 3) Parent ran on a non-local host.
+        let remote_parent = repository
+            .create(TaskDraft {
+                host_id: "conn-web".into(),
+                host: "Web".into(),
+                command: "leader".into(),
+                profile_id: Some(leader.id.clone()),
+                delegates: Some(vec![member.id.clone()]),
+                ..TaskDraft::default()
+            })
+            .expect("remote leader record");
+        let remote_token = handle.register_task_token_for_test(&remote_parent.id);
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": remote_token,
+                    "parentTaskId": remote_parent.id,
+                    "profileId": member.id,
+                    "prompt": "do it",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"].as_str().unwrap_or_default().contains("local host"),
+            "{event}"
+        );
+        wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELEGATE
+                && entry["reason"] == policy::REASON_DELEGATION_NOT_LOCAL
+        })
+        .await;
+
+        // 4) Member not listed on the parent.
+        let parent = local_parent_draft(
+            &repository,
+            Some(&leader.id),
+            Some(vec![other.id.clone()]),
+            None,
+        );
+        let parent_token = handle.register_task_token_for_test(&parent.id);
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": parent_token,
+                    "parentTaskId": parent.id,
+                    "profileId": member.id,
+                    "prompt": "do it",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"].as_str().unwrap_or_default().contains("delegates list"),
+            "{event}"
+        );
+        wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELEGATE
+                && entry["reason"] == policy::REASON_DELEGATION_MEMBER_DENIED
+        })
+        .await;
+
+        // 5) Self-delegation is refused even when listed.
+        let self_parent = local_parent_draft(
+            &repository,
+            Some(&member.id),
+            Some(vec![member.id.clone()]),
+            None,
+        );
+        let self_token = handle.register_task_token_for_test(&self_parent.id);
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": self_token,
+                    "parentTaskId": self_parent.id,
+                    "profileId": member.id,
+                    "prompt": "do it",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"].as_str().unwrap_or_default().contains("itself"),
+            "{event}"
+        );
+
+        // 6) A listed member whose Profile is gone answers not_found.
+        let missing_parent = local_parent_draft(
+            &repository,
+            Some(&leader.id),
+            Some(vec!["ap-missing-member".into()]),
+            None,
+        );
+        let missing_token = handle.register_task_token_for_test(&missing_parent.id);
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": missing_token,
+                    "parentTaskId": missing_parent.id,
+                    "profileId": "ap-missing-member",
+                    "prompt": "do it",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_NOT_FOUND, "{event}");
+
+        // 7) Default depth 1: a depth-1 parent cannot delegate again.
+        let depth_one = local_parent_draft(
+            &repository,
+            Some(&member.id),
+            Some(vec![other.id.clone()]),
+            Some(1),
+        );
+        let depth_one_token = handle.register_task_token_for_test(&depth_one.id);
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": depth_one_token,
+                    "parentTaskId": depth_one.id,
+                    "profileId": other.id,
+                    "prompt": "second level",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"].as_str().unwrap_or_default().contains("Depth")
+                && event["message"].as_str().unwrap_or_default().contains("maximum of 1"),
+            "{event}"
+        );
+        wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELEGATE
+                && entry["reason"] == policy::REASON_DELEGATION_DEPTH
+        })
+        .await;
+
+        // maxDelegationDepth 2 allows that second level, and the child's
+        // inherited list drops the member itself (empty here -> omitted).
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "maxDelegationDepth": 2, "audit": true}"#,
+        );
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": depth_one_token,
+                    "parentTaskId": depth_one.id,
+                    "profileId": other.id,
+                    "prompt": "second level",
+                }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "succeeded", "{event}");
+        let second_level_id = event["data"]["childTaskId"]
+            .as_str()
+            .expect("child id")
+            .to_string();
+        let second_level =
+            tasks::read_task_record(&dir.join(TASKS_DIR), &second_level_id).expect("child record");
+        assert_eq!(second_level.delegation_depth, Some(2));
+        assert_eq!(second_level.root_task_id.as_deref(), Some(depth_one.id.as_str()));
+        assert_eq!(second_level.delegates, None);
+        assert_eq!(second_level.profile_id.as_deref(), Some(other.id.as_str()));
+
+        // A depth-2 parent is past the hard cap of 2.
+        let depth_two = local_parent_draft(
+            &repository,
+            Some(&other.id),
+            Some(vec![member.id.clone()]),
+            Some(2),
+        );
+        let depth_two_token = handle.register_task_token_for_test(&depth_two.id);
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": depth_two_token,
+                    "parentTaskId": depth_two.id,
+                    "profileId": member.id,
+                    "prompt": "third level",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"].as_str().unwrap_or_default().contains("maximum of 2"),
+            "{event}"
+        );
+
+        // 8) Serial delegation: a running child makes the next request busy.
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+        let busy_parent = local_parent_draft(
+            &repository,
+            Some(&leader.id),
+            Some(vec![member.id.clone()]),
+            None,
+        );
+        let busy_child = repository
+            .create(TaskDraft {
+                host_id: runtime_registry::LOCAL_HOST_ID.into(),
+                host: runtime_registry::LOCAL_HOST_ID.into(),
+                command: "running child".into(),
+                parent_task_id: Some(busy_parent.id.clone()),
+                root_task_id: Some(busy_parent.id.clone()),
+                delegation_depth: Some(1),
+                ..TaskDraft::default()
+            })
+            .expect("running child");
+        let busy_token = handle.register_task_token_for_test(&busy_parent.id);
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": busy_token,
+                    "parentTaskId": busy_parent.id,
+                    "profileId": member.id,
+                    "prompt": "next",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"].as_str().unwrap_or_default().contains("serial"),
+            "{event}"
+        );
+        wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELEGATE
+                && entry["reason"] == policy::REASON_DELEGATION_BUSY
+        })
+        .await;
+        // Let the child finish so only the count limit remains.
+        let mut stored = tasks::read_task_record(&dir.join(TASKS_DIR), &busy_child.id).expect("child");
+        stored.status = "succeeded".into();
+        stored.exit_code = Some(0);
+        stored.finished_at = Some(tasks::now_millis());
+        repository.save(&stored).expect("finish child");
+
+        // 9) Six children already exist (including terminal ones): the seventh
+        // is refused.
+        for index in 0..5 {
+            let mut extra = repository
+                .create(TaskDraft {
+                    host_id: runtime_registry::LOCAL_HOST_ID.into(),
+                    host: runtime_registry::LOCAL_HOST_ID.into(),
+                    command: format!("child {index}"),
+                    parent_task_id: Some(busy_parent.id.clone()),
+                    root_task_id: Some(busy_parent.id.clone()),
+                    delegation_depth: Some(1),
+                    ..TaskDraft::default()
+                })
+                .expect("extra child");
+            extra.status = "succeeded".into();
+            extra.exit_code = Some(0);
+            extra.finished_at = Some(tasks::now_millis());
+            repository.save(&extra).expect("finish extra child");
+        }
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": busy_token,
+                    "parentTaskId": busy_parent.id,
+                    "profileId": member.id,
+                    "prompt": "too many",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"].as_str().unwrap_or_default().contains("at most 6"),
+            "{event}"
+        );
+        wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELEGATE
+                && entry["reason"] == policy::REASON_DELEGATION_LIMIT
+        })
+        .await;
+
+        // 10) A leader dispatch with delegates is local-only and validates its
+        // list before anything runs.
+        let records_before =
+            tasks::list_task_records(&dir.join(TASKS_DIR), 200).expect("records").len();
+        let id = client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "conn-web",
+                    "agent": "custom",
+                    "prompt": "leader prompt",
+                    "customCommand": "echo leader",
+                    "delegates": [member.id],
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        assert!(
+            event["message"].as_str().unwrap_or_default().contains("local host"),
+            "{event}"
+        );
+        let bad_lists = [
+            serde_json::json!([""]),
+            serde_json::json!([member.id, member.id]),
+            serde_json::json!([leader.id]),
+            serde_json::json!(["ap-does-not-exist"]),
+        ];
+        let expected_codes = [
+            protocol::CODE_VALIDATION,
+            protocol::CODE_VALIDATION,
+            protocol::CODE_VALIDATION,
+            protocol::CODE_NOT_FOUND,
+        ];
+        for (delegates, code) in bad_lists.into_iter().zip(expected_codes) {
+            let id = client
+                .send(
+                    protocol::METHOD_AGENT_RUN,
+                    serde_json::json!({
+                        "host": "local",
+                        "agent": "",
+                        "profileId": leader.id,
+                        "prompt": "leader prompt",
+                        "delegates": delegates,
+                    }),
+                    &token,
+                )
+                .await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(event["code"], code, "{event}");
+        }
+        // None of those invalid dispatches wrote a task record.
+        assert_eq!(
+            tasks::list_task_records(&dir.join(TASKS_DIR), 200)
+                .expect("records")
+                .len(),
+            records_before
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two leaders run in the same bridge, so two caller tokens are live at
+    /// once. The token issued to one task must not be usable to delegate under
+    /// the other's id: otherwise a delegated member could borrow its parent's
+    /// identity and privileges just by naming it in `parentTaskId`.
+    #[tokio::test]
+    async fn a_caller_token_cannot_delegate_for_another_task() {
+        let dir = test_dir("delegate-token-binding");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+        let member = save_custom_profile(&dir, "Member", "member", "echo member-ok", "");
+        let leader = save_custom_profile(&dir, "Leader", "leader", "echo leader-ok", "");
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+        let tasks_root = dir.join(TASKS_DIR);
+        let repository = JsonTaskRepository::new(tasks_root.clone()).expect("repository");
+
+        // A and B are both running leaders that both list the same member.
+        let parent_a = local_parent_draft(
+            &repository,
+            Some(&leader.id),
+            Some(vec![member.id.clone()]),
+            None,
+        );
+        let parent_b = local_parent_draft(
+            &repository,
+            Some(&leader.id),
+            Some(vec![member.id.clone()]),
+            None,
+        );
+        let token_a = handle.register_task_token_for_test(&parent_a.id);
+        let token_b = handle.register_task_token_for_test(&parent_b.id);
+        assert_ne!(token_a, token_b, "each running task gets its own token");
+
+        // B's live token asserting A's id: refused before any child exists.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": token_b,
+                    "parentTaskId": parent_a.id,
+                    "profileId": member.id,
+                    "prompt": "borrowed identity",
+                }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("a task can only delegate for itself"),
+            "{event}"
+        );
+        // The message names both the token's task and the requested one, so a
+        // human can see which id the caller tried to borrow.
+        assert!(message.contains(&parent_b.id), "{event}");
+        assert!(message.contains(&parent_a.id), "{event}");
+        assert!(
+            tasks::list_child_task_records(&tasks_root, &parent_a.id)
+                .expect("child scan")
+                .is_empty(),
+            "a borrowed token must not create a child under the id it names"
+        );
+        wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELEGATE
+                && entry["decision"] == "deny"
+                && entry["reason"] == policy::REASON_DELEGATION_MEMBER_DENIED
+        })
+        .await;
+
+        // A's own token with A's own id still delegates, so the refusal above
+        // is the identity check and not a broken fixture.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": token_a,
+                    "parentTaskId": parent_a.id,
+                    "profileId": member.id,
+                    "prompt": "own identity",
+                }),
+                &token,
+            )
+            .await;
+        let event = tokio::time::timeout(Duration::from_secs(15), client.next_for(&id))
+            .await
+            .expect("the delegation must answer");
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "succeeded", "{event}");
+        let children =
+            tasks::list_child_task_records(&tasks_root, &parent_a.id).expect("child scan");
+        assert_eq!(children.len(), 1, "{children:?}");
+        assert_eq!(event["data"]["childTaskId"], children[0].id.as_str());
+        assert_eq!(
+            children[0].parent_task_id.as_deref(),
+            Some(parent_a.id.as_str())
+        );
+        // The task whose token was borrowed stayed childless.
+        assert!(
+            tasks::list_child_task_records(&tasks_root, &parent_b.id)
+                .expect("child scan")
+                .is_empty()
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two `task.delegate` requests for one leader are sent before either one
+    /// answers. The reservation is what keeps them serial: exactly one starts a
+    /// child, the other is refused as busy instead of racing past the serial
+    /// check while no child record exists yet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_delegate_requests_to_one_leader_are_serialized() {
+        let dir = test_dir("delegate-concurrent");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+        let member = save_custom_profile(
+            &dir,
+            "SlowMember",
+            "slow",
+            &delegation_sleep_command(30),
+            "",
+        );
+        let leader = save_custom_profile(
+            &dir,
+            "Leader",
+            "leader",
+            &delegation_sleep_command(30),
+            "",
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let tasks_root = dir.join(TASKS_DIR);
+
+        let mut parent_client = Client::connect(&handle).await;
+        let parent_request = parent_client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "local",
+                    "agent": "",
+                    "profileId": leader.id,
+                    "prompt": "delegate twice at once",
+                    "delegates": [member.id],
+                    "timeoutSec": 60,
+                }),
+                &token,
+            )
+            .await;
+        let first = parent_client.next_for(&parent_request).await;
+        assert_eq!(first["event"], "task", "{first}");
+        let parent_id = first["task"]["id"].as_str().expect("parent id").to_string();
+        let parent_token = handle
+            .task_token_for_test(&parent_id)
+            .expect("a local task gets a caller token");
+
+        let mut first_client = Client::connect(&handle).await;
+        let mut second_client = Client::connect(&handle).await;
+        let params = serde_json::json!({
+            "callerToken": parent_token,
+            "parentTaskId": parent_id,
+            "profileId": member.id,
+            "prompt": "which one wins",
+        });
+        // Both go out before either answer is read: the second request is
+        // already in flight when the first one holds the reservation.
+        let first_request = first_client
+            .send(protocol::METHOD_TASK_DELEGATE, params.clone(), &token)
+            .await;
+        let second_request = second_client
+            .send(protocol::METHOD_TASK_DELEGATE, params, &token)
+            .await;
+
+        // Only one child record may ever exist for this leader, and it starts
+        // running: the loser was refused, not queued behind the winner.
+        let mut child_id = None;
+        for _ in 0..300 {
+            let children =
+                tasks::list_child_task_records(&tasks_root, &parent_id).expect("child scan");
+            assert!(
+                children.len() <= 1,
+                "two delegate requests must not start two children: {children:?}"
+            );
+            if let Some(child) = children.iter().find(|child| child.status == "running") {
+                child_id = Some(child.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let child_id = child_id.expect("exactly one request must start a child");
+
+        // Stopping the leader stops its child and releases both requests.
+        let mut cancel_client = Client::connect(&handle).await;
+        let cancel_request = cancel_client
+            .send(
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({ "id": parent_id }),
+                &token,
+            )
+            .await;
+        let cancel_result = cancel_client.next_for(&cancel_request).await;
+        assert_eq!(cancel_result["event"], "result", "{cancel_result}");
+        assert_eq!(cancel_result["data"]["status"], "cancel_requested");
+        let (_, exit, _) = run_task_to_end(&mut parent_client, &parent_request).await;
+        assert_eq!(exit["cancelled"], true, "{exit}");
+
+        let first_event = tokio::time::timeout(
+            Duration::from_secs(20),
+            first_client.next_for(&first_request),
+        )
+        .await
+        .expect("the first delegate request must answer");
+        let second_event = tokio::time::timeout(
+            Duration::from_secs(20),
+            second_client.next_for(&second_request),
+        )
+        .await
+        .expect("the second delegate request must answer");
+
+        let mut winners = 0;
+        let mut refusals = 0;
+        for event in [&first_event, &second_event] {
+            match event["event"].as_str().unwrap_or_default() {
+                "result" => {
+                    winners += 1;
+                    assert_eq!(event["data"]["childTaskId"], child_id, "{event}");
+                    assert_eq!(event["data"]["status"], "cancelled", "{event}");
+                }
+                "error" => {
+                    refusals += 1;
+                    assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+                    assert!(
+                        event["message"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains("serial"),
+                        "{event}"
+                    );
+                }
+                other => panic!("unexpected delegate answer `{other}`: {event}"),
+            }
+        }
+        assert_eq!(
+            (winners, refusals),
+            (1, 1),
+            "one request must win and one must be refused: {first_event} / {second_event}"
+        );
+        wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELEGATE
+                && entry["reason"] == policy::REASON_DELEGATION_BUSY
+        })
+        .await;
+
+        let children =
+            tasks::list_child_task_records(&tasks_root, &parent_id).expect("child scan");
+        assert_eq!(children.len(), 1, "{children:?}");
+        assert_eq!(children[0].id, child_id);
+        assert_eq!(children[0].status, "cancelled");
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A delegated child may wait a long time in the approval queue. If its
+    /// leader ends meanwhile, approving the request must not start an orphan:
+    /// the post-approval re-check refuses it and no child record is written.
+    #[tokio::test]
+    async fn an_approved_child_of_a_finished_leader_is_not_started() {
+        let dir = test_dir("delegate-approval-parent-gone");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        write_policy(
+            &dir,
+            r#"{"mode": "ask", "localMode": "ask", "approvalTimeoutSec": 30, "audit": true}"#,
+        );
+        let member = save_custom_profile(
+            &dir,
+            "Member",
+            "member",
+            &delegation_sleep_command(5),
+            "",
+        );
+        let leader = save_custom_profile(&dir, "Leader", "leader", "echo leader-ok", "");
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+        let tasks_root = dir.join(TASKS_DIR);
+        let repository = JsonTaskRepository::new(tasks_root.clone()).expect("repository");
+
+        let parent = local_parent_draft(
+            &repository,
+            Some(&leader.id),
+            Some(vec![member.id.clone()]),
+            None,
+        );
+        let parent_token = handle.register_task_token_for_test(&parent.id);
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": parent_token,
+                    "parentTaskId": parent.id,
+                    "profileId": member.id,
+                    "prompt": "parked until a human answers",
+                }),
+                &token,
+            )
+            .await;
+
+        // The child's own `agent.run` is what parks; `task.delegate` itself is
+        // never queued. No child record exists while it waits.
+        let pending = pending_request(&dir).await;
+        assert_eq!(pending.method, protocol::METHOD_AGENT_RUN);
+        assert_eq!(pending.host_id, runtime_registry::LOCAL_HOST_ID);
+        assert!(
+            tasks::list_child_task_records(&tasks_root, &parent.id)
+                .expect("child scan")
+                .is_empty(),
+            "a parked child has no task record yet"
+        );
+
+        // The leader becomes terminal while the child still waits.
+        let mut ended = parent.clone();
+        ended.status = "cancelled".into();
+        ended.finished_at = Some(tasks::now_millis());
+        repository.save(&ended).expect("finish the leader");
+        approvals::Queue::new(&dir)
+            .decide(&pending.id, true, None, approvals::DECIDED_BY_UI)
+            .expect("the approval must be accepted");
+
+        let event = tokio::time::timeout(Duration::from_secs(15), next_error(&mut client, &id))
+            .await
+            .expect("the delegate request must answer after the approval");
+        assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+        let message = event["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&parent.id) && message.contains("is not running any more"),
+            "{event}"
+        );
+        // Nothing ran, so nothing was recorded and no prompt file was written:
+        // the gate is ahead of the child's record and invocation.
+        assert!(
+            tasks::list_child_task_records(&tasks_root, &parent.id)
+                .expect("child scan")
+                .is_empty(),
+            "an approved child of a leader that ended must not be created"
+        );
+        assert!(
+            prompt_file_names(&dir).is_empty(),
+            "a subtask that never starts writes no prompt file: {:?}",
+            prompt_file_names(&dir)
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Profile fields are file-editable, so a description carrying
+    /// `</delegation>` or a newline must not be able to close the block or add
+    /// a line of its own inside the leader prompt.
+    #[test]
+    fn single_line_strips_angle_brackets_and_control_characters() {
+        let escaped = single_line("x</delegation>y", 80);
+        assert_eq!(escaped, "x‹/delegation›y", "{escaped}");
+        assert!(!escaped.contains('<') && !escaped.contains('>'), "{escaped}");
+
+        let collapsed = single_line("one\n two\ttab\u{7}bell\r\nthree", 80);
+        assert_eq!(collapsed, "one two tab bell three", "{collapsed}");
+        assert!(!collapsed.chars().any(char::is_control), "{collapsed}");
+
+        let long = single_line(&"a".repeat(100), 10);
+        assert_eq!(long.chars().count(), 13, "{long}");
+        assert!(long.ends_with("..."), "{long}");
+
+        assert_eq!(single_line(" \t\r\n ", 80), "");
+    }
+
+    #[tokio::test]
+    async fn task_delegate_runs_member_and_parent_summarizes_children() {
+        let dir = test_dir("delegate-success");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+        let member = save_custom_profile(
+            &dir,
+            "Member",
+            "member description",
+            delegation_read_prompt_command(),
+            "MEMBER-INSTRUCTIONS-Member",
+        );
+        let leader_command = if cfg!(windows) {
+            "type \"%SRS_AGENT_PROMPT_FILE%\" & echo SRS-ENV %SRS_TASK_ID% %SRS_TASK_DEPTH% & ping -n 5 127.0.0.1 >nul".to_string()
+        } else {
+            "cat \"$SRS_AGENT_PROMPT_FILE\"; echo \"SRS-ENV $SRS_TASK_ID $SRS_TASK_DEPTH\"; sleep 3".to_string()
+        };
+        let leader = save_custom_profile(&dir, "Leader", "leader", &leader_command, "");
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut parent_client = Client::connect(&handle).await;
+
+        let parent_request = parent_client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "local",
+                    "agent": "",
+                    "profileId": leader.id,
+                    "prompt": "LEADER-PROMPT-TEXT",
+                    "delegates": [member.id],
+                    "timeoutSec": 30,
+                }),
+                &token,
+            )
+            .await;
+        let first = parent_client.next_for(&parent_request).await;
+        assert_eq!(first["event"], "task", "{first}");
+        assert_eq!(first["task"]["hostId"], "local");
+        assert_eq!(first["task"]["profileId"], leader.id);
+        assert_eq!(first["task"]["delegates"], serde_json::json!([member.id]));
+        let parent_id = first["task"]["id"].as_str().expect("parent id").to_string();
+        let parent_token = handle
+            .task_token_for_test(&parent_id)
+            .expect("a local task gets a caller token");
+
+        let mut delegate_client = Client::connect(&handle).await;
+        let delegate_request = delegate_client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": parent_token,
+                    "parentTaskId": parent_id,
+                    "profileId": member.id,
+                    "prompt": "CHILD-PROMPT-MARKER-123",
+                }),
+                &token,
+            )
+            .await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            delegate_client.next_for(&delegate_request),
+        )
+        .await
+        .expect("the delegation must answer");
+        assert_eq!(result["event"], "result", "{result}");
+        assert_eq!(result["data"]["status"], "succeeded", "{result}");
+        assert_eq!(result["data"]["exitCode"], 0, "{result}");
+        assert_eq!(result["data"]["profileId"], member.id);
+        assert_eq!(result["data"]["profileName"], "Member");
+        let child_id = result["data"]["childTaskId"]
+            .as_str()
+            .expect("child task id")
+            .to_string();
+        assert_ne!(child_id, parent_id);
+
+        let child = tasks::read_task_record(&dir.join(TASKS_DIR), &child_id).expect("child record");
+        assert_eq!(child.parent_task_id.as_deref(), Some(parent_id.as_str()));
+        assert_eq!(child.root_task_id.as_deref(), Some(parent_id.as_str()));
+        assert_eq!(child.delegation_depth, Some(1));
+        assert_eq!(child.delegates, None, "depth 1 has no delegation left");
+        assert_eq!(child.profile_id.as_deref(), Some(member.id.as_str()));
+        assert_eq!(child.profile_name.as_deref(), Some("Member"));
+        assert_eq!(child.status, "succeeded");
+        assert_eq!(child.exit_code, Some(0));
+        let child_log = fs::read_to_string(&child.log_path).expect("child log");
+        assert!(child_log.contains("CHILD-PROMPT-MARKER-123"), "{child_log}");
+        assert!(
+            child_log.contains("MEMBER-INSTRUCTIONS-Member"),
+            "the member profile instructions must be merged into the child prompt: {child_log}"
+        );
+
+        // The parent finishes after the child; its stdout carries the
+        // delegation block and its identity environment.
+        let (parent_stdout, exit, _) = run_task_to_end(&mut parent_client, &parent_request).await;
+        assert_eq!(exit["code"], 0, "{exit}");
+        assert!(parent_stdout.contains("LEADER-PROMPT-TEXT"), "{parent_stdout}");
+        assert!(parent_stdout.contains("<delegation>"), "{parent_stdout}");
+        assert!(parent_stdout.contains(&member.id), "{parent_stdout}");
+        assert!(parent_stdout.contains("task delegate --profile"), "{parent_stdout}");
+        assert!(parent_stdout.contains(&parent_id), "SRS_TASK_ID: {parent_stdout}");
+        assert!(parent_stdout.contains("SRS-ENV"), "{parent_stdout}");
+
+        let parent = tasks::read_task_record(&dir.join(TASKS_DIR), &parent_id).expect("parent record");
+        assert_eq!(parent.status, "succeeded");
+        let summary = parent.child_summary.expect("parent must summarize its child");
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].id, child_id);
+        assert_eq!(summary[0].profile_id.as_deref(), Some(member.id.as_str()));
+        assert_eq!(summary[0].profile_name.as_deref(), Some("Member"));
+        assert_eq!(summary[0].status, "succeeded");
+        assert_eq!(summary[0].exit_code, Some(0));
+
+        // A delegate success is audited as a completion naming the child.
+        let completion = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELEGATE
+                && entry["phase"] == "completion"
+                && entry["task"] == child_id.as_str()
+        })
+        .await;
+        assert_eq!(completion["decision"], "allow");
+        assert_eq!(completion["exitCode"], 0);
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_failed_member_does_not_fail_the_parent_and_reports_its_status() {
+        let dir = test_dir("delegate-failed-member");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+        let member = save_custom_profile(&dir, "Failer", "fails", "exit 3", "");
+        let leader = save_custom_profile(
+            &dir,
+            "Leader",
+            "leader",
+            &delegation_sleep_command(2),
+            "",
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut parent_client = Client::connect(&handle).await;
+
+        let parent_request = parent_client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "local",
+                    "agent": "",
+                    "profileId": leader.id,
+                    "prompt": "delegate then finish",
+                    "delegates": [member.id],
+                    "timeoutSec": 30,
+                }),
+                &token,
+            )
+            .await;
+        let first = parent_client.next_for(&parent_request).await;
+        assert_eq!(first["event"], "task", "{first}");
+        let parent_id = first["task"]["id"].as_str().expect("parent id").to_string();
+        let parent_token = handle
+            .task_token_for_test(&parent_id)
+            .expect("a local task gets a caller token");
+
+        let mut delegate_client = Client::connect(&handle).await;
+        let delegate_request = delegate_client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": parent_token,
+                    "parentTaskId": parent_id,
+                    "profileId": member.id,
+                    "prompt": "please fail",
+                }),
+                &token,
+            )
+            .await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            delegate_client.next_for(&delegate_request),
+        )
+        .await
+        .expect("the delegation must answer");
+        assert_eq!(result["event"], "result", "{result}");
+        assert_eq!(result["data"]["status"], "failed", "{result}");
+        assert_eq!(result["data"]["exitCode"], 3, "{result}");
+
+        let (_, exit, _) = run_task_to_end(&mut parent_client, &parent_request).await;
+        assert_eq!(exit["code"], 0, "the parent's own command succeeded: {exit}");
+        let parent = tasks::read_task_record(&dir.join(TASKS_DIR), &parent_id).expect("parent record");
+        assert_eq!(parent.status, "succeeded");
+        let summary = parent.child_summary.expect("child summary");
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].status, "failed");
+        assert_eq!(summary[0].exit_code, Some(3));
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_parent_cancels_its_running_delegated_child() {
+        let dir = test_dir("delegate-cancel");
+        let state = test_state(&dir);
+        enable_local_host(&state);
+        write_policy(
+            &dir,
+            r#"{"mode": "allow", "localMode": "allow", "audit": true}"#,
+        );
+        let member = save_custom_profile(
+            &dir,
+            "SlowMember",
+            "slow",
+            &delegation_sleep_command(30),
+            "",
+        );
+        let leader = save_custom_profile(
+            &dir,
+            "Leader",
+            "leader",
+            &delegation_sleep_command(30),
+            "",
+        );
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut parent_client = Client::connect(&handle).await;
+
+        let parent_request = parent_client
+            .send(
+                protocol::METHOD_AGENT_RUN,
+                serde_json::json!({
+                    "host": "local",
+                    "agent": "",
+                    "profileId": leader.id,
+                    "prompt": "stay alive while delegating",
+                    "delegates": [member.id],
+                    "timeoutSec": 60,
+                }),
+                &token,
+            )
+            .await;
+        let first = parent_client.next_for(&parent_request).await;
+        assert_eq!(first["event"], "task", "{first}");
+        let parent_id = first["task"]["id"].as_str().expect("parent id").to_string();
+        let parent_token = handle
+            .task_token_for_test(&parent_id)
+            .expect("a local task gets a caller token");
+
+        let mut delegate_client = Client::connect(&handle).await;
+        let delegate_request = delegate_client
+            .send(
+                protocol::METHOD_TASK_DELEGATE,
+                serde_json::json!({
+                    "callerToken": parent_token,
+                    "parentTaskId": parent_id,
+                    "profileId": member.id,
+                    "prompt": "sleep in the child",
+                }),
+                &token,
+            )
+            .await;
+        // Wait until the child has a running record (registered in the cancel
+        // registry). Poll the task store directly so the delegate stream stays
+        // untouched for its final Result.
+        let tasks_root = dir.join(TASKS_DIR);
+        let mut child_id = None;
+        for _ in 0..200 {
+            let children =
+                tasks::list_child_task_records(&tasks_root, &parent_id).expect("child scan");
+            if let Some(child) = children.iter().find(|child| child.status == "running") {
+                child_id = Some(child.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let child_id = child_id.expect("the delegated child must start");
+
+        let mut cancel_client = Client::connect(&handle).await;
+        let cancel_request = cancel_client
+            .send(
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({ "id": parent_id }),
+                &token,
+            )
+            .await;
+        let cancel_result = cancel_client.next_for(&cancel_request).await;
+        assert_eq!(cancel_result["event"], "result", "{cancel_result}");
+        assert_eq!(cancel_result["data"]["status"], "cancel_requested");
+
+        // Parent ends cancelled, the delegate call answers cancelled, and the
+        // child record is cancelled too (no orphan keeps running).
+        let (_, exit, _) = run_task_to_end(&mut parent_client, &parent_request).await;
+        assert_eq!(exit["cancelled"], true, "{exit}");
+        let delegate_result = tokio::time::timeout(
+            Duration::from_secs(20),
+            delegate_client.next_for(&delegate_request),
+        )
+        .await
+        .expect("the delegated child must end");
+        assert_eq!(delegate_result["event"], "result", "{delegate_result}");
+        assert_eq!(delegate_result["data"]["childTaskId"], child_id);
+        assert_eq!(delegate_result["data"]["status"], "cancelled", "{delegate_result}");
+        assert!(delegate_result["data"]["exitCode"].is_null(), "{delegate_result}");
+
+        let parent = tasks::read_task_record(&tasks_root, &parent_id).expect("parent record");
+        assert_eq!(parent.status, "cancelled");
+        let summary = parent.child_summary.expect("parent child summary");
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].id, child_id);
+        // A child the parent itself cancelled is summarized as cancelled, not
+        // as the stale `running` it had when the cancel was signalled.
+        assert_eq!(summary[0].status, "cancelled", "{summary:?}");
+        assert_eq!(summary[0].exit_code, None, "{summary:?}");
+        let child = tasks::read_task_record(&tasks_root, &child_id).expect("child record");
+        assert_eq!(child.status, "cancelled");
+        assert!(
+            tasks::list_child_task_records(&tasks_root, &parent_id)
+                .expect("children")
+                .iter()
+                .all(|child| child.status != "running"),
+            "no delegated child may outlive a cancelled parent"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

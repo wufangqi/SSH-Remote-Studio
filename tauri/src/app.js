@@ -744,6 +744,15 @@
       // run. This happens before any session restores so panes inherit it.
       await App.files.loadFollowTerminal();
 
+      // P0.2: the local machine is an execution host only when Settings says
+      // so. Read before the runtimes page or a dispatch form can look at it;
+      // a failed read keeps it off, which is also the default.
+      try {
+        App.state.localHostEnabled = (await api.settings.get('localHost', false)) === true;
+      } catch {
+        App.state.localHostEnabled = false;
+      }
+
       await App.files.ensureRecent();
       App.files.renderRecent();
       await App.connections.refresh();

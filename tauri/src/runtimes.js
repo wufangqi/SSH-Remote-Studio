@@ -33,6 +33,26 @@
   const KINDS = ['codex', 'pi', 'custom'];
   const PROMPT_MAX_BYTES = 49152;
   const PROMPT_MAX_ESCAPED_BYTES = 49152;
+  // Profile editor limits, mirroring the backend validation in
+  // `agent/profiles.rs` so a rejected save is explained before the IPC call.
+  const PROFILE_NAME_MAX_CHARS = 64;
+  const PROFILE_DESCRIPTION_MAX_CHARS = 500;
+  const PROFILE_MODEL_MAX_BYTES = 128;
+  const PROFILE_CWD_MAX_BYTES = 4096;
+  const PROFILE_TIMEOUT_MAX_SEC = 86400;
+  const PROFILE_INSTRUCTIONS_MAX_BYTES = 16384;
+  const SANDBOXES = ['workspace-write', 'read-only'];
+  const SHELLS = ['posix', 'cmd', 'powershell'];
+  // The adapter id -> i18n label key, shared by the profile card tag and the
+  // dispatch dialog's profile line.
+  const AGENT_KEYS = {
+    codex: 'agents.agent.codex',
+    pi: 'agents.agent.pi',
+    claude: 'agents.agent.claude',
+    'cursor-agent': 'agents.agent.cursor',
+    qoderclicn: 'agents.agent.qoder',
+    custom: 'agents.agent.custom',
+  };
   // Same backend restriction as the runtime config: one executable path plus
   // fixed args, never a shell line.
   const SHELL_META = /[;|&><$`\r\n]/;
@@ -40,6 +60,7 @@
 
   const agentsApi = () => (window.api && window.api.agents) || null;
   const runtimesApi = () => (window.api && window.api.runtimes) || null;
+  const profilesApi = () => (window.api && window.api.profiles) || null;
   const storage = () => {
     try {
       if (typeof localStorage !== 'undefined' && localStorage) return localStorage;
@@ -156,6 +177,33 @@
     };
   };
 
+  // One stored Agent Profile (`agent-profiles.json`). Every optional field may
+  // be absent; `revision` is the backend's counter and is display-only.
+  const normalizeProfile = (record) => {
+    if (!record || typeof record !== 'object') return null;
+    const id = typeof record.id === 'string' ? record.id.trim() : '';
+    const name = typeof record.name === 'string' ? record.name.trim() : '';
+    if (!id || !name) return null;
+    const agent = AGENTS.includes(record.agent) ? record.agent : 'custom';
+    const text = (value) => (typeof value === 'string' && value ? value : '');
+    return {
+      id,
+      name,
+      description: text(record.description),
+      agent,
+      model: text(record.model),
+      sandbox: SANDBOXES.includes(record.sandbox) ? record.sandbox : 'workspace-write',
+      shell: SHELLS.includes(record.shell) ? record.shell : 'posix',
+      cwd: text(record.cwd),
+      timeoutSec: Number.isInteger(record.timeoutSec) ? record.timeoutSec : null,
+      customCommand: text(record.customCommand),
+      instructions: text(record.instructions),
+      revision: Number.isInteger(record.revision) ? record.revision : 0,
+    };
+  };
+
+  const agentLabel = (agent) => (AGENT_KEYS[agent] ? t(AGENT_KEYS[agent]) : String(agent || ''));
+
   const loadCache = () => {
     const store = storage();
     if (!store) return {};
@@ -183,6 +231,24 @@
     hostId: null,
     custom: [],
     customError: null,
+    // Stored Agent Profiles (`agent-profiles.json`), in file order.
+    profiles: [],
+    profilesError: null,
+    // The profile the open dispatch dialog names (`null` when None). It is the
+    // request's `profileId` and the source of the instructions-size guard; the
+    // form fields hold the merged values the request sends explicitly.
+    _dispatchProfile: null,
+    // Explicit member Profile ids the local leader may delegate to (P1
+    // Squad-lite). Empty for remote hosts and for a plain dispatch; reset on
+    // open and close so a dialog never inherits a previous selection.
+    _dispatchDelegates: [],
+    _editingProfile: null,
+    _profileOpen: false,
+    _profilesLoading: null,
+    // Every list request takes a ticket. A reply that is no longer the newest
+    // ticket is ignored, so a slow pre-save read cannot overwrite the list a
+    // save just reloaded.
+    _profileGeneration: 0,
     // The backend descriptor table (`agent_runtimes_inventory`), in its order.
     _inventory: [],
     _cache: loadCache(),
@@ -221,6 +287,13 @@
       return hostId === LOCAL_ID;
     },
 
+    // P0.2: the local machine dispatches only when the user turned it on in
+    // Settings. Probing stays unconditional (the local chip always probes):
+    // this gate is about execution, not inventory.
+    localHostEnabled() {
+      return !!(App.state && App.state.localHostEnabled === true);
+    },
+
     // Whether this host can be probed at all: the local machine always can, a
     // remote host only while its session is up.
     canProbe(hostId) {
@@ -240,7 +313,7 @@
     },
 
     hostName(hostId) {
-      if (this.isLocal(hostId)) return t('local.name');
+      if (this.isLocal(hostId)) return t('local.hostName');
       const match = this.connections().find((connection) => connection && connection.id === hostId);
       return match ? (match.name || match.host || match.id) : hostId;
     },
@@ -332,7 +405,7 @@
           cwd: record.cwd,
           timeoutSec: record.timeoutSec,
           hostId,
-          dispatchable: true,
+          dispatchable: !this.isLocal(hostId) || this.localHostEnabled(),
           editable: true,
           record,
         }));
@@ -371,7 +444,7 @@
             timeoutSec: null,
             hostId,
             local,
-            dispatchable: !local,
+            dispatchable: !local || this.localHostEnabled(),
             editable: false,
             entry,
             health: healthOf(!!entry),
@@ -396,7 +469,7 @@
           timeoutSec: null,
           hostId,
           local,
-          dispatchable: descriptor.dispatchable === true && !local,
+          dispatchable: descriptor.dispatchable === true && (!local || this.localHostEnabled()),
           editable: false,
           entry,
           health: healthOf(true),
@@ -436,7 +509,7 @@
         }
       } catch { /* keep the connection list already in state */ }
       this.hostId = this.currentHostId();
-      await Promise.all([this.loadCustom(), this.loadInventory()]);
+      await Promise.all([this.loadCustom(), this.loadInventory(), this.loadProfiles()]);
       await this.refreshDaemon();
       this.render();
       const hostId = this.currentHostId();
@@ -451,6 +524,7 @@
     onHide() {
       this.closeDispatch();
       this.closeAdd();
+      this.closeProfile();
     },
 
     onSessionChange(hostId) {
@@ -464,6 +538,17 @@
     },
 
     onLocaleChanged() {
+      this._tableKey = '';
+      this.render();
+    },
+
+    // Settings flipped the local-host switch. Repaint the host list and the
+    // rows in place; an open dispatch form keeps what the user typed.
+    refresh() {
+      if (this._dispatchOpen) {
+        this.fillHosts();
+        this.bindDispatchCwd();
+      }
       this._tableKey = '';
       this.render();
     },
@@ -505,6 +590,69 @@
       } catch (error) {
         this.customError = errorText(error);
       }
+    },
+
+    // Profiles are local configuration (`agent-profiles.json`), not host state,
+    // so they load once per page entry regardless of the selected host. A file
+    // that cannot be used answers an empty list plus `error`; the strip shows
+    // that error instead of pretending nothing is configured.
+    async loadProfiles() {
+      // One list request at a time: init and onShow both ask at start-up.
+      if (this._profilesLoading) return this._profilesLoading;
+      const generation = ++this._profileGeneration;
+      const task = (async () => {
+        const api = profilesApi();
+        if (!api || typeof api.list !== 'function') {
+          if (generation !== this._profileGeneration) return;
+          this.profiles = [];
+          this.profilesError = t('profiles.err.unavailable');
+          this.renderProfiles();
+          return;
+        }
+        try {
+          const listed = await api.list();
+          // A save/delete started after this request asked for a newer list;
+          // this reply is older than the store and must not win.
+          if (generation !== this._profileGeneration) return;
+          const list = Array.isArray(listed) ? listed
+            : listed && Array.isArray(listed.profiles) ? listed.profiles : [];
+          this.profiles = list.map(normalizeProfile).filter(Boolean);
+          this.profilesError = listed && !Array.isArray(listed) && listed.error
+            ? String(listed.error)
+            : null;
+        } catch (error) {
+          if (generation !== this._profileGeneration) return;
+          this.profilesError = errorText(error);
+        }
+        // A profile that vanished (deleted in another window) cannot stay
+        // selected in an open dialog.
+        if (this._dispatchProfile
+          && !this.profiles.some((profile) => profile.id === this._dispatchProfile.id)) {
+          this._dispatchProfile = null;
+          if (this._dispatchOpen) {
+            this.fillProfileSelect(null);
+            this.applyProfileHint(null);
+            this.renderDispatchRuntimeLine();
+          }
+        }
+        // Candidates and pruned selections follow the refreshed profile list.
+        if (this._dispatchOpen) this.renderDelegates();
+        this.renderProfiles();
+      })().finally(() => {
+        // Only the request that still owns the slot clears it; an older one
+        // finishing late must not detach a newer in-flight request.
+        if (this._profilesLoading === task) this._profilesLoading = null;
+      });
+      this._profilesLoading = task;
+      return task;
+    },
+
+    // Read the store again even when a list request is already in flight.
+    // `save`/`delete` finish inside the store before this call, so the request
+    // it starts is truth; the older in-flight reply is dropped by generation.
+    async reloadProfiles() {
+      this._profilesLoading = null;
+      return this.loadProfiles();
     },
 
     // The descriptor table is the backend's, not a copy kept here. A failed
@@ -623,6 +771,7 @@
       this.renderSummary();
       this.renderStatus();
       this.renderError();
+      this.renderProfiles();
       this.renderTable();
       this.renderProps();
     },
@@ -642,7 +791,7 @@
         });
       }
       // The local machine can be probed like any host, so its dot is on.
-      chips.push({ id: LOCAL_ID, label: t('local.name'), on: true, local: true });
+      chips.push({ id: LOCAL_ID, label: t('local.hostName'), on: true, local: true });
       for (const chip of chips) {
         const node = el('button', {
           class: 'rt-host' + (chip.id === selected ? ' active' : ''),
@@ -757,6 +906,311 @@
       slot.hidden = !message;
     },
 
+    // ---------- profiles strip ----------
+    renderProfiles() {
+      const count = $('#rt-profiles-count');
+      if (count) count.textContent = t('profiles.count', { count: this.profiles.length });
+      const error = $('#rt-profiles-error');
+      if (error) {
+        error.textContent = this.profilesError || '';
+        error.hidden = !this.profilesError;
+      }
+      const empty = $('#rt-profiles-empty');
+      if (empty) empty.hidden = this.profiles.length > 0;
+      const list = $('#rt-profiles-list');
+      if (!list) return;
+      list.innerHTML = '';
+      for (const profile of this.profiles) list.append(this.renderProfileCard(profile));
+    },
+
+    renderProfileCard(profile) {
+      const meta = [];
+      if (profile.model) {
+        meta.push(el('span', { class: 'profile-meta-item', title: profile.model },
+          t('profiles.metaModel', { model: summarize(profile.model, 40) })));
+      }
+      if (profile.cwd) {
+        meta.push(el('span', { class: 'profile-meta-item', title: profile.cwd },
+          t('profiles.metaCwd', { cwd: summarize(profile.cwd, 40) })));
+      }
+      if (Number.isInteger(profile.timeoutSec)) {
+        meta.push(el('span', { class: 'profile-meta-item' },
+          t('profiles.metaTimeout', { sec: profile.timeoutSec })));
+      }
+      meta.push(el('span', { class: 'profile-meta-item' },
+        t('profiles.metaInstructions', { bytes: utf8Length(profile.instructions) })));
+
+      const action = (event) => {
+        if (event && event.stopPropagation) event.stopPropagation();
+      };
+      return el('div', { class: 'profile-card', 'data-id': profile.id, role: 'listitem' },
+        el('div', { class: 'profile-card-head' },
+          el('span', { class: 'profile-name', title: profile.name }, profile.name),
+          el('span', { class: 'profile-rev' }, t('profiles.revision', { revision: profile.revision })),
+          el('span', { class: 'profile-agent' }, agentLabel(profile.agent))),
+        profile.description
+          ? el('div', { class: 'profile-desc', title: profile.description }, summarize(profile.description, 96))
+          : null,
+        el('div', { class: 'profile-meta' }, ...meta),
+        el('div', { class: 'profile-actions' },
+          el('button', {
+            class: 'link-btn',
+            type: 'button',
+            onclick: (event) => { action(event); this.useProfile(profile); },
+          }, t('profiles.action.use')),
+          el('span', { class: 'spacer' }),
+          el('button', {
+            class: 'icon-btn tiny',
+            type: 'button',
+            title: t('profiles.action.edit'),
+            'aria-label': t('profiles.action.edit'),
+            onclick: (event) => { action(event); this.openProfile(profile); },
+          }, icon('edit')),
+          el('button', {
+            class: 'icon-btn tiny danger',
+            type: 'button',
+            title: t('profiles.action.delete'),
+            'aria-label': t('profiles.action.delete'),
+            onclick: (event) => { action(event); this.removeProfile(profile).catch(() => {}); },
+          }, icon('trash'))));
+    },
+
+    // A profile is dispatched to a saved remote host: the page's current host
+    // wins unless it is the local machine, then the first saved connection.
+    // With no saved connection the local machine is the only remaining target,
+    // and only while Settings allows it. A profile cwd that only makes sense
+    // remotely is left for the backend to reject; it is never rewritten here.
+    profileHost() {
+      const connections = this.connections().filter((connection) => connection && connection.id);
+      const current = this.currentHostId();
+      if (current && current !== LOCAL_ID && connections.some((connection) => connection.id === current)) {
+        return current;
+      }
+      if (connections.length) return connections[0].id;
+      return this.localHostEnabled() ? LOCAL_ID : null;
+    },
+
+    useProfile(profile) {
+      if (!profile || !profile.id) return false;
+      const hostId = this.profileHost();
+      if (!hostId) {
+        App.toast(t('runtimes.err.host'), { type: 'info', title: t('profiles.action.use') });
+        return false;
+      }
+      return this.openDispatch({
+        hostId,
+        kind: profile.agent,
+        name: profile.name,
+        command: '',
+        cwd: profile.cwd || null,
+        timeoutSec: Number.isInteger(profile.timeoutSec) ? profile.timeoutSec : null,
+        local: this.isLocal(hostId),
+      }, profile);
+    },
+
+    // ---------- profile editor ----------
+    openProfile(record) {
+      const profile = record && record.id ? normalizeProfile(record) : null;
+      this._editingProfile = profile ? profile.id : null;
+      const set = (id, value) => {
+        const node = $('#' + id);
+        if (node) node.value = value;
+      };
+      set('profile-name', profile ? profile.name : '');
+      set('profile-description', profile ? profile.description : '');
+      set('profile-agent', profile && AGENTS.includes(profile.agent) ? profile.agent : 'codex');
+      set('profile-model', profile ? profile.model : '');
+      set('profile-cwd', profile ? profile.cwd : '');
+      set('profile-timeout', String(profile && Number.isInteger(profile.timeoutSec) ? profile.timeoutSec : 300));
+      set('profile-sandbox', profile ? profile.sandbox : 'workspace-write');
+      set('profile-shell', profile ? profile.shell : 'posix');
+      set('profile-custom-command', profile ? profile.customCommand : '');
+      set('profile-instructions', profile ? profile.instructions : '');
+      const title = $('#profile-title');
+      if (title) title.textContent = t(profile ? 'profiles.edit.title' : 'profiles.add.title');
+      this.profileError('');
+      this.renderProfileAgentFields();
+      this.updateProfileInstructionsCount();
+      this._profileOpen = true;
+      this.syncScrim();
+      const dialog = $('#profile-dialog');
+      if (dialog) dialog.hidden = false;
+      const name = $('#profile-name');
+      if (name && typeof name.focus === 'function') name.focus();
+      return true;
+    },
+
+    closeProfile() {
+      if (!this._profileOpen) return;
+      this._profileOpen = false;
+      this._editingProfile = null;
+      const dialog = $('#profile-dialog');
+      if (dialog) dialog.hidden = true;
+      this.syncScrim();
+    },
+
+    renderProfileAgentFields() {
+      const select = $('#profile-agent');
+      const custom = !!select && select.value === 'custom';
+      const shellField = $('#profile-shell-field');
+      if (shellField) shellField.hidden = !custom;
+      const customField = $('#profile-custom-field');
+      if (customField) customField.hidden = !custom;
+    },
+
+    updateProfileInstructionsCount() {
+      const counter = $('#profile-instructions-count');
+      if (!counter) return;
+      const field = $('#profile-instructions');
+      const bytes = utf8Length(field ? field.value : '');
+      counter.textContent = t('profiles.instructionsBytes', {
+        bytes,
+        max: PROFILE_INSTRUCTIONS_MAX_BYTES,
+      });
+      counter.classList.toggle('warn', bytes > PROFILE_INSTRUCTIONS_MAX_BYTES);
+      if (field) {
+        field.setAttribute('aria-invalid', bytes > PROFILE_INSTRUCTIONS_MAX_BYTES ? 'true' : 'false');
+      }
+    },
+
+    profileError(message) {
+      const slot = $('#profile-error');
+      if (!slot) return;
+      slot.textContent = message || '';
+      slot.hidden = !message;
+    },
+
+    // The same limits the backend applies in `agent/profiles.rs`, checked here
+    // so a rejected save names the field instead of arriving as a raw message.
+    validateProfile() {
+      const value = (id) => String(($('#' + id) || {}).value == null ? '' : $('#' + id).value).trim();
+      const name = value('profile-name');
+      const nameChars = [...name].length;
+      // The name is also the `<profile instructions: …>` header, so a break,
+      // NUL or angle bracket in it could forge that boundary; the backend
+      // refuses the same text.
+      if (/[\r\n\0<>]/.test(name) || nameChars < 1 || nameChars > PROFILE_NAME_MAX_CHARS) {
+        return { error: t('profiles.err.name') };
+      }
+      const description = value('profile-description');
+      if ([...description].length > PROFILE_DESCRIPTION_MAX_CHARS) {
+        return { error: t('profiles.err.description') };
+      }
+      const agent = value('profile-agent');
+      if (!AGENTS.includes(agent)) return { error: t('profiles.err.agent') };
+      const model = value('profile-model');
+      if (model) {
+        if (model.startsWith('-') || utf8Length(model) > PROFILE_MODEL_MAX_BYTES) {
+          return { error: t('profiles.err.model') };
+        }
+      }
+      const cwd = value('profile-cwd');
+      if (cwd) {
+        if (/[\r\n\0]/.test(cwd) || utf8Length(cwd) > PROFILE_CWD_MAX_BYTES) {
+          return { error: t('profiles.err.cwd') };
+        }
+      }
+      const rawTimeout = value('profile-timeout');
+      let timeoutSec = null;
+      if (rawTimeout !== '') {
+        if (!/^\d+$/.test(rawTimeout)) return { error: t('profiles.err.timeout') };
+        timeoutSec = Number(rawTimeout);
+        if (!Number.isSafeInteger(timeoutSec) || timeoutSec > PROFILE_TIMEOUT_MAX_SEC) {
+          return { error: t('profiles.err.timeout') };
+        }
+      }
+      const sandbox = value('profile-sandbox') || 'workspace-write';
+      if (!SANDBOXES.includes(sandbox)) return { error: t('profiles.err.sandbox') };
+      // A non-custom profile always runs POSIX: the built-in command templates
+      // use POSIX redirection, so the backend refuses anything else.
+      const custom = agent === 'custom';
+      const shell = custom ? (value('profile-shell') || 'posix') : 'posix';
+      if (!SHELLS.includes(shell)) return { error: t('profiles.err.shell') };
+      const customCommand = custom ? value('profile-custom-command') : '';
+      if (custom && !customCommand) return { error: t('profiles.err.customCommand') };
+      const instructions = String(($('#profile-instructions') || {}).value == null
+        ? '' : $('#profile-instructions').value).trim();
+      const instructionBytes = utf8Length(instructions);
+      if (instructionBytes > PROFILE_INSTRUCTIONS_MAX_BYTES) {
+        return {
+          error: t('profiles.err.instructions', {
+            bytes: instructionBytes,
+            max: PROFILE_INSTRUCTIONS_MAX_BYTES,
+          }),
+        };
+      }
+      // camelCase fields only: the backend ignores `revision`, so the page never
+      // sends it back and cannot pin or roll the counter.
+      const profile = {
+        name,
+        description: description || null,
+        agent,
+        model: model || null,
+        sandbox,
+        shell,
+        cwd: cwd || null,
+        timeoutSec,
+        customCommand: custom ? customCommand : null,
+        instructions,
+      };
+      if (this._editingProfile) profile.id = this._editingProfile;
+      return { profile };
+    },
+
+    async saveProfile() {
+      const checked = this.validateProfile();
+      if (checked.error) {
+        this.profileError(checked.error);
+        return false;
+      }
+      const api = profilesApi();
+      if (!api || typeof api.save !== 'function') {
+        this.profileError(t('profiles.err.unavailable'));
+        return false;
+      }
+      const save = $('#profile-save');
+      if (save) save.disabled = true;
+      try {
+        await api.save(checked.profile);
+        await this.reloadProfiles();
+        this.closeProfile();
+        this.render();
+        App.toast(t('profiles.saved', { name: checked.profile.name }), { type: 'success' });
+        return true;
+      } catch (error) {
+        this.profileError(t('profiles.saveError', { message: errorText(error) }));
+        return false;
+      } finally {
+        if (save) save.disabled = false;
+      }
+    },
+
+    async removeProfile(profile) {
+      if (!profile || !profile.id) return false;
+      const ok = await App.confirm({
+        title: t('profiles.action.delete'),
+        message: t('profiles.deleteConfirm', { name: profile.name }) + '\n' + t('profiles.deleteBody'),
+        danger: true,
+        okLabel: t('tasks.confirmOk'),
+      });
+      if (!ok) return false;
+      const api = profilesApi();
+      if (!api || typeof api.remove !== 'function') {
+        App.toast(t('profiles.deleteError', { message: t('profiles.err.unavailable') }), { type: 'error' });
+        return false;
+      }
+      try {
+        await api.remove(profile.id);
+        await this.reloadProfiles();
+        this.render();
+        App.toast(t('profiles.deleted', { name: profile.name }), { type: 'success' });
+        return true;
+      } catch (error) {
+        App.toast(t('profiles.deleteError', { message: errorText(error) }), { type: 'error' });
+        return false;
+      }
+    },
+
     healthLabel(health) {
       return t('runtimes.health.' + health);
     },
@@ -806,6 +1260,13 @@
             this.openDispatch(row);
           },
         }, t('runtimes.action.dispatch')));
+      } else if (row.local) {
+        // Local execution is off in Settings: keep the reason on the row
+        // instead of offering a dispatch the form would only refuse.
+        actions.push(el('span', {
+          class: 'rt-readonly',
+          title: t('runtimes.local.offHint'),
+        }, t('runtimes.action.localOff')));
       } else {
         actions.push(el('span', { class: 'rt-readonly' }, t('runtimes.action.view')));
       }
@@ -903,6 +1364,9 @@
       body.append(
         el('div', { class: 'rt-prop-section' }, t('runtimes.props.policy')),
         el('p', { class: 'rt-prop-note' }, t('runtimes.props.policyText')));
+      if (row.local && !this.localHostEnabled()) {
+        body.append(el('p', { class: 'rt-prop-note' }, t('runtimes.local.offHint')));
+      }
       if (actions) {
         actions.innerHTML = '';
         actions.hidden = false;
@@ -1073,21 +1537,29 @@
     },
 
     // ---------- dispatch dialog (old compose form) ----------
+    // Saved SSH connections first, then the local machine when Settings allows
+    // it. The option is rebuilt with the list, so it can never appear twice.
     fillHosts() {
       const select = $('#agents-host');
       if (!select) return null;
       const connections = this.connections().filter((connection) => connection && connection.id);
+      const local = this.localHostEnabled();
       const previous = select.value || null;
       select.innerHTML = '';
       for (const connection of connections) {
         select.append(el('option', { value: connection.id }, optionLabel(connection)));
       }
+      if (local) select.append(el('option', { value: LOCAL_ID }, t('local.hostName')));
       const ids = connections.map((connection) => connection.id);
-      const wanted = [previous, App.state && App.state.activeId].find((id) => id && ids.includes(id));
-      select.value = wanted || ids[0] || '';
+      const usable = (id) => !!id && (ids.includes(id) || (local && id === LOCAL_ID));
+      // Prefer what the form already had, then the active session, then the
+      // first saved connection, and finally the local machine.
+      const wanted = [previous, App.state && App.state.activeId].find(usable);
+      select.value = wanted || ids[0] || (local ? LOCAL_ID : '');
+      const anyHost = ids.length > 0 || local;
       const noHost = $('#agents-no-host');
-      if (noHost) noHost.hidden = ids.length > 0;
-      select.disabled = ids.length === 0;
+      if (noHost) noHost.hidden = anyHost;
+      select.disabled = !anyHost;
       this.syncStartState();
       return select.value || null;
     },
@@ -1115,7 +1587,8 @@
     },
 
     hasHosts() {
-      return this.connections().some((connection) => connection && connection.id);
+      return this.localHostEnabled()
+        || this.connections().some((connection) => connection && connection.id);
     },
 
     syncStartState() {
@@ -1205,6 +1678,21 @@
         this._dispatchFollow = false;
         this._followBlocked = false;
         slot.textContent = t('agents.noHost');
+        slot.classList.remove('warn');
+        slot.title = slot.textContent;
+        if (input) input.readOnly = false;
+        this.syncStartState();
+        return;
+      }
+      if (this.isLocal(host)) {
+        // A local run never opens an SSH session, so there is no terminal to
+        // follow: the switch stays off and a blank directory is the backend's
+        // ~/.srs/sessions. A blocked follow must never disable dispatch here.
+        box.checked = false;
+        box.disabled = true;
+        this._dispatchFollow = false;
+        this._followBlocked = false;
+        slot.textContent = t('runtimes.dispatch.follow.local');
         slot.classList.remove('warn');
         slot.title = slot.textContent;
         if (input) input.readOnly = false;
@@ -1321,27 +1809,208 @@
       return true;
     },
 
-    openDispatch(row) {
+    // ---------- dispatch: Agent Profile ----------
+    // The select lists None plus every stored profile. Opening a dispatch
+    // without a profile still fills it, so switching profiles mid-dialog works.
+    fillProfileSelect(selectedId) {
+      const select = $('#agents-profile');
+      if (!select) return;
+      select.innerHTML = '';
+      select.append(el('option', { value: '' }, t('profiles.none')));
+      for (const profile of this.profiles) {
+        select.append(el('option', { value: profile.id },
+          profile.name + ' · ' + agentLabel(profile.agent)));
+      }
+      const ids = this.profiles.map((profile) => profile.id);
+      select.value = selectedId && ids.includes(selectedId) ? selectedId : '';
+    },
+
+    // A profile fills the fields the request would otherwise leave at the
+    // runtime's defaults. The form still sends them explicitly (the backend's
+    // "explicit field wins" rule), and the Prompt is never touched.
+    applyProfileToForm(profile) {
+      if (!profile) return;
+      const set = (id, value) => {
+        const node = $('#' + id);
+        if (node) node.value = value;
+      };
+      set('agents-agent', AGENTS.includes(profile.agent) ? profile.agent : 'custom');
+      set('agents-model', profile.model || '');
+      set('agents-cwd', profile.cwd || '');
+      // A profile without a timeout keeps the dialog's own default (300), the
+      // same value the form pre-fills without a profile.
+      set('agents-timeout', String(Number.isInteger(profile.timeoutSec) ? profile.timeoutSec : 300));
+      set('agents-sandbox', SANDBOXES.includes(profile.sandbox) ? profile.sandbox : 'workspace-write');
+      set('agents-shell', SHELLS.includes(profile.shell) ? profile.shell : 'posix');
+      set('agents-custom-command', profile.customCommand || '');
+      this.renderAgentFields();
+    },
+
+    applyProfileHint(profile) {
+      const slot = $('#agents-profile-hint');
+      if (!slot) return;
+      if (!profile) {
+        slot.textContent = '';
+        slot.title = '';
+        return;
+      }
+      const bytes = utf8Length(profile.instructions);
+      const parts = [];
+      if (profile.description) parts.push(summarize(profile.description, 80));
+      if (bytes > 0) parts.push(t('profiles.hint.instructions', { bytes }));
+      else parts.push(t('profiles.hint.noInstructions'));
+      const text = parts.join(' · ');
+      slot.textContent = text;
+      slot.title = text;
+    },
+
+    // Choosing a profile applies its defaults; choosing None only forgets the
+    // selection, because the fields already hold explicit values the user may
+    // have written and the backend would send them anyway.
+    selectDispatchProfile(id) {
+      const selected = id ? this.profiles.find((profile) => profile.id === id) || null : null;
+      this._dispatchProfile = selected;
+      if (selected) this.applyProfileToForm(selected);
+      this.applyProfileHint(selected);
+      this.renderDispatchRuntimeLine();
+      // The new leader cannot delegate to itself: prune before repainting.
+      this.renderDelegates();
+      return selected;
+    },
+
+    // ---------- dispatch: local serial delegation (Squad-lite) ----------
+    // Only the local host delegates; the field is hidden for remote hosts and
+    // the selection is pruned whenever it stops being valid (leader switched
+    // to a selected member, profile removed, host left local).
+    dispatchDelegates() {
+      return Array.isArray(this._dispatchDelegates) ? this._dispatchDelegates : [];
+    },
+
+    selectedProfileId() {
+      return this._dispatchProfile ? this._dispatchProfile.id : null;
+    },
+
+    // Every saved profile except the leader itself is a candidate member.
+    delegateCandidates() {
+      const leaderId = this.selectedProfileId();
+      return this.profiles.filter((profile) => profile && profile.id && profile.id !== leaderId);
+    },
+
+    pruneDelegates() {
+      const local = this.isLocal(this.dispatchHost());
+      const allowed = local ? this.delegateCandidates().map((profile) => profile.id) : [];
+      this._dispatchDelegates = this.dispatchDelegates()
+        .filter((id) => allowed.includes(id));
+    },
+
+    resetDelegates() {
+      this._dispatchDelegates = [];
+      const field = $('#agents-delegates-field');
+      if (field) field.hidden = true;
+      const list = $('#agents-delegates-list');
+      if (list) list.innerHTML = '';
+      const empty = $('#agents-delegates-empty');
+      if (empty) empty.hidden = true;
+    },
+
+    toggleDelegate(id, on) {
+      if (!id) return;
+      const current = this.dispatchDelegates();
+      if (!on || id === this.selectedProfileId()) {
+        this._dispatchDelegates = current.filter((entry) => entry !== id);
+      } else if (!current.includes(id)) {
+        this._dispatchDelegates = [...current, id];
+      }
+    },
+
+    renderDelegates() {
+      const field = $('#agents-delegates-field');
+      const list = $('#agents-delegates-list');
+      const empty = $('#agents-delegates-empty');
+      if (!field || !list) return;
+      const local = this.isLocal(this.dispatchHost());
+      field.hidden = !local;
+      if (!local) {
+        this._dispatchDelegates = [];
+        list.innerHTML = '';
+        if (empty) empty.hidden = true;
+        return;
+      }
+      this.pruneDelegates();
+      const selected = this.dispatchDelegates();
+      const candidates = this.delegateCandidates();
+      list.innerHTML = '';
+      for (const profile of candidates) {
+        const box = el('input', { type: 'checkbox', value: profile.id });
+        box.checked = selected.includes(profile.id);
+        box.addEventListener('change', () => this.toggleDelegate(profile.id, box.checked));
+        list.append(el('label', { class: 'check-row' },
+          box,
+          el('span', { class: 'delegate-name', title: profile.name },
+            profile.name + ' · ' + agentLabel(profile.agent))));
+      }
+      if (empty) empty.hidden = candidates.length > 0;
+    },
+
+    dispatchRuntimeLabel(profile) {
+      return t('profiles.dispatchLine', {
+        name: profile.name,
+        agent: agentLabel(profile.agent),
+      });
+    },
+
+    renderDispatchRuntimeLine() {
+      const runtime = $('#dispatch-runtime');
+      if (!runtime) return;
+      const profile = this._dispatchProfile;
+      if (profile) {
+        runtime.hidden = false;
+        runtime.textContent = this.dispatchRuntimeLabel(profile);
+        return;
+      }
+      const row = this._dispatch;
+      if (!row) {
+        runtime.hidden = true;
+        runtime.textContent = '';
+        return;
+      }
+      // With no profile the form is what runs, not the row that opened it: the
+      // user may have cleared a profile whose agent differs from this row, and
+      // the line must not claim the row's runtime in that case. The row's
+      // command is only appended while the form still names the row's agent.
+      const agent = $('#agents-agent') ? $('#agents-agent').value : '';
+      const effective = AGENTS.includes(agent) ? agent : row.kind;
+      const label = effective === row.kind ? row.name : agentLabel(effective);
+      runtime.hidden = false;
+      runtime.textContent = t('runtimes.runtime') + ': ' + label
+        + (effective === row.kind && row.command ? ' · ' + row.command : '');
+    },
+
+    openDispatch(row, profile) {
       if (!row) return false;
-      if (row.local) {
-        // Dispatching needs an SSH host; the local row only describes this
-        // machine's runtimes. The action is not rendered for these rows.
-        App.toast(t('runtimes.err.host'), { type: 'info', title: t('runtimes.dispatch.title') });
+      // A local row (or a profile that fell back to this machine) needs the
+      // Settings opt-in. Without it the form would offer a host the backend
+      // refuses to run on, so say where to turn it on instead.
+      const local = row.local === true || this.isLocal(row.hostId);
+      if (local && !this.localHostEnabled()) {
+        App.toast(t('runtimes.local.offHint'), { type: 'info', title: t('runtimes.dispatch.title') });
         return false;
       }
       this._dispatch = row;
       this._followPref = this.loadFollowPreference();
       this._dispatchFollow = false;
       this._followBlocked = false;
+      this._dispatchDelegates = [];
       const set = (id, value) => {
         const node = $('#' + id);
         if (node) node.value = value;
       };
       this.fillHosts();
       const hostSelect = $('#agents-host');
-      if (hostSelect && row.hostId) {
+      const targetHost = local ? LOCAL_ID : row.hostId;
+      if (hostSelect && targetHost) {
         const values = Array.from(hostSelect.children || [], (option) => option && option.value).filter(Boolean);
-        if (values.includes(row.hostId)) hostSelect.value = row.hostId;
+        if (values.includes(targetHost)) hostSelect.value = targetHost;
       }
       set('agents-agent', row.kind && AGENTS.includes(row.kind) ? row.kind : 'custom');
       this.renderAgentFields();
@@ -1358,11 +2027,14 @@
       set('agents-custom-command', row.kind === 'custom'
         ? [row.command, ...(row.args || []), '"${SRS_AGENT_PROMPT_FILE}"'].filter(Boolean).join(' ')
         : '');
-      const runtime = $('#dispatch-runtime');
-      if (runtime) {
-        runtime.hidden = false;
-        runtime.textContent = t('runtimes.runtime') + ': ' + row.name + ' · ' + row.command;
-      }
+      // The profile (when the row came from one) overrides the row defaults;
+      // the Prompt stays empty for the user.
+      this._dispatchProfile = profile && profile.id ? profile : null;
+      this.fillProfileSelect(this._dispatchProfile ? this._dispatchProfile.id : null);
+      if (this._dispatchProfile) this.applyProfileToForm(this._dispatchProfile);
+      this.applyProfileHint(this._dispatchProfile);
+      this.renderDelegates();
+      this.renderDispatchRuntimeLine();
       this.formError('');
       const status = $('#agents-form-status');
       if (status) status.textContent = '';
@@ -1381,18 +2053,32 @@
       if (!this._dispatchOpen) return;
       this._dispatchOpen = false;
       this._dispatch = null;
+      this._dispatchProfile = null;
+      this.resetDelegates();
       this.unbindDispatchCwd();
       this._dispatchFollow = false;
       this._followBlocked = false;
       this._cwdHost = null;
       const dialog = $('#dispatch-dialog');
       if (dialog) dialog.hidden = true;
+      this.applyProfileHint(null);
       this.syncScrim();
     },
 
     syncScrim() {
       const scrim = $('#rt-scrim');
-      if (scrim) scrim.hidden = !(this._addOpen || this._dispatchOpen);
+      if (scrim) scrim.hidden = !(this._addOpen || this._dispatchOpen || this._profileOpen);
+    },
+
+    // The prompt the backend actually runs for this request: the profile
+    // instructions, then the user's prompt. Same header the backend composes
+    // (`agent/profiles.rs::compose_prompt`), so the size check below measures
+    // exactly what the adapter will receive.
+    composedPrompt(prompt) {
+      const profile = this._dispatchProfile;
+      const instructions = profile ? String(profile.instructions || '').trim() : '';
+      if (!profile || !instructions) return String(prompt);
+      return `<profile instructions: ${profile.name}>\n${instructions}\n</profile instructions>\n\n${prompt}`;
     },
 
     validate() {
@@ -1401,13 +2087,26 @@
       if (!host) return { error: t('agents.err.host') };
       const prompt = $('#agents-prompt') ? $('#agents-prompt').value : '';
       if (!String(prompt).trim()) return { error: t('agents.err.prompt') };
-      const bytes = utf8Length(prompt);
+      const profile = this._dispatchProfile;
+      const combined = this.composedPrompt(prompt);
+      // With a profile the caps apply to what the CLI reads, not just to the
+      // textarea: the instructions-plus-prompt total is what the adapter
+      // refuses, and saying "prompt" would blame the wrong half.
+      const bytes = utf8Length(combined);
       if (bytes > PROMPT_MAX_BYTES) {
-        return { error: t('agents.err.promptBytes', { bytes, max: PROMPT_MAX_BYTES }) };
+        return {
+          error: profile
+            ? t('profiles.err.combined', { bytes, max: PROMPT_MAX_BYTES })
+            : t('agents.err.promptBytes', { bytes, max: PROMPT_MAX_BYTES }),
+        };
       }
-      const escaped = JSON.stringify(String(prompt)).length - 2;
+      const escaped = JSON.stringify(combined).length - 2;
       if (escaped > PROMPT_MAX_ESCAPED_BYTES) {
-        return { error: t('agents.err.promptEscaped', { bytes: escaped, max: PROMPT_MAX_ESCAPED_BYTES }) };
+        return {
+          error: profile
+            ? t('profiles.err.combinedEscaped', { bytes: escaped, max: PROMPT_MAX_ESCAPED_BYTES })
+            : t('agents.err.promptEscaped', { bytes: escaped, max: PROMPT_MAX_ESCAPED_BYTES }),
+        };
       }
       const agent = $('#agents-agent') ? $('#agents-agent').value : '';
       if (!AGENTS.includes(agent)) return { error: t('agents.err.agent') };
@@ -1437,6 +2136,19 @@
         request.customCommand = customCommand;
       }
       if (timeoutSec !== null) request.timeoutSec = timeoutSec;
+      // The profile still travels with the request: it is how a task record
+      // names the id, name and revision it ran with, and how the backend knows
+      // the instructions were already merged rather than typed by the user.
+      if (this._dispatchProfile) request.profileId = this._dispatchProfile.id;
+      // Delegation is local-only and serial: only a non-empty selection on the
+      // local host adds the key, so a remote or plain dispatch never carries it.
+      if (this.isLocal(host)) {
+        const selected = this.dispatchDelegates();
+        const delegates = this.delegateCandidates()
+          .filter((profile) => selected.includes(profile.id))
+          .map((profile) => profile.id);
+        if (delegates.length > 0) request.delegates = delegates;
+      }
       return { request };
     },
 
@@ -1489,6 +2201,20 @@
       if (refresh) refresh.addEventListener('click', () => { this.probe(this.currentHostId(), { force: true }).catch(() => {}); });
       const add = $('#rt-add');
       if (add) add.addEventListener('click', () => this.openAdd(null));
+      const profileAdd = $('#rt-profile-add');
+      if (profileAdd) profileAdd.addEventListener('click', () => this.openProfile(null));
+      const profileClose = $('#profile-close');
+      if (profileClose) profileClose.addEventListener('click', () => this.closeProfile());
+      const profileCancel = $('#profile-cancel');
+      if (profileCancel) profileCancel.addEventListener('click', () => this.closeProfile());
+      const profileSave = $('#profile-save');
+      if (profileSave) profileSave.addEventListener('click', () => { this.saveProfile().catch(() => {}); });
+      const profileAgent = $('#profile-agent');
+      if (profileAgent) profileAgent.addEventListener('change', () => this.renderProfileAgentFields());
+      const profileInstructions = $('#profile-instructions');
+      if (profileInstructions) {
+        profileInstructions.addEventListener('input', () => this.updateProfileInstructionsCount());
+      }
       const closeProps = $('#rt-props-close');
       if (closeProps) {
         closeProps.addEventListener('click', () => {
@@ -1508,6 +2234,10 @@
       if (dispatchClose) dispatchClose.addEventListener('click', () => this.closeDispatch());
       const agentSelect = $('#agents-agent');
       if (agentSelect) agentSelect.addEventListener('change', () => this.renderAgentFields());
+      const profileSelect = $('#agents-profile');
+      if (profileSelect) {
+        profileSelect.addEventListener('change', () => this.selectDispatchProfile(profileSelect.value));
+      }
       const prompt = $('#agents-prompt');
       if (prompt) prompt.addEventListener('input', () => this.updatePromptCount());
       const start = $('#agents-start');
@@ -1520,9 +2250,15 @@
             if (node) node.value = value;
           };
           set('agents-prompt', '');
-          set('agents-cwd', this._dispatchFollow ? '' : (this._dispatch && this._dispatch.cwd ? this._dispatch.cwd : ''));
-          set('agents-model', '');
-          set('agents-timeout', '300');
+          if (this._dispatchProfile) {
+            // Clearing the prompt keeps the profile: its defaults are re-applied
+            // so the form looks like a fresh dispatch from the same profile.
+            this.applyProfileToForm(this._dispatchProfile);
+          } else {
+            set('agents-cwd', this._dispatchFollow ? '' : (this._dispatch && this._dispatch.cwd ? this._dispatch.cwd : ''));
+            set('agents-model', '');
+            set('agents-timeout', '300');
+          }
           this.formError('');
           this.updatePromptCount();
           this.renderFollowState();
@@ -1534,7 +2270,13 @@
       const followBox = $('#chk-dispatch-follow');
       if (followBox) followBox.addEventListener('change', () => this.toggleDispatchFollow(followBox.checked));
       const hostSelect = $('#agents-host');
-      if (hostSelect) hostSelect.addEventListener('change', () => this.bindDispatchCwd());
+      if (hostSelect) {
+        hostSelect.addEventListener('change', () => {
+          this.bindDispatchCwd();
+          // A remote host never delegates; leaving local prunes the selection.
+          this.renderDelegates();
+        });
+      }
       const newConn = $('#agents-new-conn');
       if (newConn) {
         newConn.addEventListener('click', () => {
@@ -1543,16 +2285,25 @@
         });
       }
       const scrim = $('#rt-scrim');
-      if (scrim) scrim.addEventListener('click', () => { this.closeAdd(); this.closeDispatch(); });
+      if (scrim) scrim.addEventListener('click', () => {
+        this.closeProfile();
+        this.closeAdd();
+        this.closeDispatch();
+      });
 
       if (typeof document !== 'undefined' && document.addEventListener) {
         document.addEventListener('keydown', (event) => {
           if (!event || event.key !== 'Escape') return;
+          if (this._profileOpen) { this.closeProfile(); return; }
           if (this._addOpen) { this.closeAdd(); return; }
           if (this._dispatchOpen) this.closeDispatch();
         });
       }
       this.updatePromptCount();
+      this.updateProfileInstructionsCount();
+      // Profiles are page-level configuration: load them once at boot so the
+      // strip is populated, and again on every page entry (onShow).
+      this.loadProfiles().catch(() => {});
     },
   };
 

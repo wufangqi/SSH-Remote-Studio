@@ -101,7 +101,10 @@
     { "name": "agent_runtimes_probe", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
     { "name": "agent_runtimes_probe_local", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
     { "name": "agent_runtime_save", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
-    { "name": "agent_runtime_delete", "domain": "agent", "status": "implemented", "sensitiveInputs": [] }
+    { "name": "agent_runtime_delete", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_profiles_list", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_profile_save", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_profile_delete", "domain": "agent", "status": "implemented", "sensitiveInputs": [] }
   ],
   "events": [
     { "name": "session:state", "status": "reserved" },

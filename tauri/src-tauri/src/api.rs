@@ -6,6 +6,7 @@ use crate::agent::cli;
 use crate::agent::client::AgentClient;
 use crate::agent::protocol::{self, Event, TaskRecord};
 use crate::agent::runtime_registry;
+use crate::agent::profiles;
 use crate::agent::runtimes;
 use crate::agent::tasks;
 use crate::approvals::{ApprovalDecision, PendingApproval};
@@ -1135,6 +1136,17 @@ pub struct AgentStartInput {
     pub custom_command: Option<String>,
     #[serde(default)]
     pub timeout_sec: Option<u64>,
+    /// Stored Agent Profile the dispatch names. The bridge resolves it into
+    /// the fields this input left out, prepends its instructions and records
+    /// the id/revision/name on the task; forwarding it is mandatory, because
+    /// the page never merges the instructions itself.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// Explicit member Profile ids the local leader may delegate subtasks to
+    /// (P1 Squad-lite). Empty for ordinary dispatches; never emitted for a
+    /// remote host, which the bridge would reject with `validation`.
+    #[serde(default)]
+    pub delegates: Vec<String>,
 }
 
 /// The tail of a task log plus whether anything was cut off.
@@ -1434,21 +1446,38 @@ pub async fn agent_start(
     // the line). The message carries sizes only, never prompt text.
     validate_agent_prompt(&request.prompt)?;
     let endpoint_path = agent_endpoint_path(&app)?;
-    let params = serde_json::json!({
-        "host": request.host,
-        "agent": request.agent,
-        "prompt": request.prompt,
-        "cwd": request.cwd,
-        "model": request.model,
-        "sandbox": request.sandbox,
-        "shell": request.shell,
-        "customCommand": request.custom_command,
-        "timeoutSec": request.timeout_sec,
-    });
+    let params = agent_run_params(&request);
     tauri::async_runtime::spawn_blocking(move || start_bridged_agent(&endpoint_path, params))
         .await
         .map_err(|error| agent_error(format!("The agent run stopped unexpectedly: {error}")))?
         .map_err(agent_error)
+}
+
+/// `agent.run` parameters for one start request. Every optional field travels
+/// through unchanged, including `profileId`: the bridge is the only place that
+/// resolves the profile and merges its instructions, so dropping the id here
+/// would silently run the bare form values. `delegates` is added only when the
+/// request names at least one member, so a plain dispatch stays byte-for-byte
+/// the request it always was (the bridge defaults the list to empty).
+fn agent_run_params(request: &AgentStartInput) -> serde_json::Value {
+    let mut params = serde_json::json!({
+        "host": &request.host,
+        "agent": &request.agent,
+        "prompt": &request.prompt,
+        "cwd": &request.cwd,
+        "model": &request.model,
+        "sandbox": &request.sandbox,
+        "shell": &request.shell,
+        "customCommand": &request.custom_command,
+        "timeoutSec": request.timeout_sec,
+        "profileId": &request.profile_id,
+    });
+    if !request.delegates.is_empty() {
+        if let Some(object) = params.as_object_mut() {
+            object.insert("delegates".into(), serde_json::json!(&request.delegates));
+        }
+    }
+    params
 }
 
 /// Refuse a prompt the bridge would reject after encoding. Mirrors the bridge's
@@ -1714,6 +1743,45 @@ pub fn agent_runtime_save(
 #[tauri::command]
 pub fn agent_runtime_delete(app: AppHandle, runtime_id: String) -> Result<bool, AppError> {
     runtimes::delete(&agent_data_dir(&app)?, &runtime_id).map_err(runtime_error)
+}
+
+// ---------------------------------------------------------------------------
+// Agent Profiles (P0 profiles page)
+//
+// `agent-profiles.json` is configuration, not task state, so it is read and
+// written by the App directly (no bridge round trip), exactly like
+// `agent-runtimes.json`: the bridge reads it when a dispatch names a profile,
+// and the file must stay editable while `srsd` runs.
+// ---------------------------------------------------------------------------
+
+fn profile_error(error: profiles::ProfileError) -> AppError {
+    AppError::new(error.app_code(), error.message())
+}
+
+/// Every stored profile, in file order. A file that cannot be used is answered
+/// as an empty list plus `error`, so the page still renders and can offer to fix
+/// it; this command never fails on a broken file.
+#[tauri::command]
+pub fn agent_profiles_list(app: AppHandle) -> Result<profiles::ProfileList, AppError> {
+    Ok(profiles::list(&agent_data_dir(&app)?))
+}
+
+/// Create (`profile.id` absent) or replace (`profile.id` present) one profile.
+/// The stored profile comes back with its generated id and its new revision;
+/// any revision in the input is ignored.
+#[tauri::command]
+pub fn agent_profile_save(
+    app: AppHandle,
+    profile: profiles::ProfileInput,
+) -> Result<profiles::AgentProfile, AppError> {
+    profiles::save(&agent_data_dir(&app)?, profile).map_err(profile_error)
+}
+
+/// Remove one profile by id; `false` means it was not stored any more, which is
+/// not an error. Tasks that ran with it keep its id, name and revision.
+#[tauri::command]
+pub fn agent_profile_delete(app: AppHandle, profile_id: String) -> Result<bool, AppError> {
+    profiles::delete(&agent_data_dir(&app)?, &profile_id).map_err(profile_error)
 }
 
 /// Detect the agent CLIs installed on this machine (`codex`, `pi`, …).
@@ -2015,6 +2083,57 @@ fn task_log_error(message: String) -> AppError {
 mod tests {
     use super::*;
 
+    fn start_input(profile_id: Option<&str>) -> AgentStartInput {
+        AgentStartInput {
+            host: "conn-1".into(),
+            agent: "pi".into(),
+            prompt: "do the thing".into(),
+            cwd: None,
+            model: None,
+            sandbox: None,
+            shell: None,
+            custom_command: None,
+            timeout_sec: Some(180),
+            profile_id: profile_id.map(str::to_string),
+            delegates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn agent_run_params_forward_the_profile_id() {
+        let params = agent_run_params(&start_input(Some("ap-0123456789ab")));
+        assert_eq!(params["profileId"], "ap-0123456789ab");
+        assert_eq!(params["timeoutSec"], 180);
+        assert_eq!(params["agent"], "pi");
+    }
+
+    #[test]
+    fn agent_run_params_leave_the_profile_absent_without_one() {
+        let params = agent_run_params(&start_input(None));
+        assert!(params["profileId"].is_null());
+        assert_eq!(params["prompt"], "do the thing");
+    }
+
+    #[test]
+    fn agent_run_params_forward_delegates_only_when_non_empty() {
+        // No members: the key is absent, so a plain dispatch stays the request
+        // it always was and the bridge defaults the list to empty.
+        let plain = agent_run_params(&start_input(None));
+        assert!(plain.get("delegates").is_none(), "{plain}");
+
+        // A local leader dispatch names every selected member in order.
+        let mut request = start_input(Some("ap-leader"));
+        request.host = "local".into();
+        request.delegates = vec!["ap-member-a".into(), "ap-member-b".into()];
+        let params = agent_run_params(&request);
+        assert_eq!(
+            params["delegates"],
+            serde_json::json!(["ap-member-a", "ap-member-b"])
+        );
+        assert_eq!(params["profileId"], "ap-leader");
+        assert_eq!(params["host"], "local");
+    }
+
     #[test]
     fn stable_mcp_copy_keeps_the_sidecar_bytes() {
         // Restricted Windows sandboxes can point the system temp directory at an
@@ -2146,12 +2265,20 @@ mod tests {
             model: None,
             sandbox: None,
             custom_command: None,
+            profile_id: None,
+            profile_revision: None,
+            profile_name: None,
             retry_of: None,
             detached,
             runtime: detached.then(|| "remote-detached".to_string()),
             remote_pid: detached.then_some(4321),
             remote_dir: detached.then(|| format!("~/.srs/tasks/{id}")),
             last_checked_at: None,
+            parent_task_id: None,
+            root_task_id: None,
+            delegation_depth: None,
+            delegates: None,
+            child_summary: None,
             status: "running".into(),
             exit_code: None,
             signal: None,

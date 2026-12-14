@@ -415,6 +415,19 @@
                   <div class="rt-stat"><div id="rt-stat-running" class="n">0</div><div class="l" data-i18n="runtimes.stat.running">进行中任务</div></div>
                 </div>
               </div>
+              <div id="rt-profiles" class="rt-profiles">
+                <div class="rt-profiles-head">
+                  <span class="rt-profiles-title" data-i18n="profiles.title">Agent Profiles</span>
+                  <span id="rt-profiles-count" class="rt-profiles-count"></span>
+                  <span class="spacer"></span>
+                  <button id="rt-profile-add" class="ghost small" type="button" data-i18n-title="profiles.addTitle">
+                    <svg class="ic"><use href="#i-plus"/></svg><span data-i18n="profiles.add">新建 Profile</span>
+                  </button>
+                </div>
+                <div id="rt-profiles-list" class="rt-profiles-list" role="list" data-i18n-aria="profiles.list"></div>
+                <div id="rt-profiles-empty" class="rt-profiles-empty" hidden data-i18n="profiles.empty">还没有 Agent Profile。新建一个可复用的身份与默认配置，派发时直接选用。</div>
+                <p id="rt-profiles-error" class="rt-error" role="alert" hidden></p>
+              </div>
               <p id="rt-notice" class="rt-notice">
                 <svg class="ic" aria-hidden="true"><use href="#i-info"/></svg>
                 <span data-i18n="runtimes.detectedNote">已检测只证明可执行文件存在；Codex / Pi / Claude / Cursor / Qoder 可直接派发，Gemini 仅检测；登录状态与模型可用性仍以远端 CLI 为准。</span>
@@ -688,6 +701,88 @@
     </footer>
   </section>
 
+  <!-- Agent Profile editor. It shares #rt-scrim with the two dialogs above;
+       runtimes.js owns the behaviour and the profile list. -->
+  <section id="profile-dialog" class="app-dialog wide" role="dialog" aria-modal="true" aria-labelledby="profile-title" hidden>
+    <header class="app-dialog-head">
+      <h2 id="profile-title" data-i18n="profiles.add.title">新建 Agent Profile</h2>
+      <button id="profile-close" class="icon-btn" type="button" data-i18n-title="profiles.add.close"><svg class="ic"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="app-dialog-body">
+      <div class="field-row">
+        <div class="field">
+          <label for="profile-name" data-i18n="profiles.field.name">名称</label>
+          <input id="profile-name" type="text" maxlength="64" spellcheck="false" data-i18n-placeholder="profiles.field.namePlaceholder" placeholder="reviewer" />
+        </div>
+        <div class="field">
+          <label for="profile-agent" data-i18n="profiles.field.agent">Agent</label>
+          <select id="profile-agent">
+            <option value="codex" data-i18n="agents.agent.codex">Codex</option>
+            <option value="pi" data-i18n="agents.agent.pi">Pi</option>
+            <option value="claude" data-i18n="agents.agent.claude">Claude</option>
+            <option value="cursor-agent" data-i18n="agents.agent.cursor">Cursor Agent</option>
+            <option value="qoderclicn" data-i18n="agents.agent.qoder">Qoder CLI</option>
+            <option value="custom" data-i18n="agents.agent.custom">自定义</option>
+          </select>
+          <div class="field-hint" data-i18n="profiles.field.agentHint">派发时按此 Agent 的运行模板执行；Shell 与自定义命令只对 custom 生效。</div>
+        </div>
+      </div>
+      <div class="field">
+        <label for="profile-description" data-i18n="profiles.field.description">描述（可选）</label>
+        <input id="profile-description" type="text" maxlength="500" spellcheck="false" data-i18n-placeholder="profiles.field.descriptionPlaceholder" placeholder="只读审查代码并给出修改建议" />
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="profile-model" data-i18n="profiles.field.model">模型（可选）</label>
+          <input id="profile-model" type="text" spellcheck="false" data-i18n-placeholder="profiles.field.modelPlaceholder" placeholder="gpt-5" />
+        </div>
+        <div class="field">
+          <label for="profile-timeout" data-i18n="profiles.field.timeout">超时（秒）</label>
+          <input id="profile-timeout" type="number" min="0" max="86400" step="1" value="300" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="profile-cwd" data-i18n="profiles.field.cwd">工作目录（可选）</label>
+        <input id="profile-cwd" type="text" spellcheck="false" data-i18n-placeholder="profiles.field.cwdPlaceholder" placeholder="~/work" />
+        <div class="field-hint" data-i18n="profiles.field.cwdHint">单行，最多 4096 字节；留空使用远端默认目录。</div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="profile-sandbox" data-i18n="profiles.field.sandbox">沙箱</label>
+          <select id="profile-sandbox">
+            <option value="workspace-write" data-i18n="agents.sandbox.workspace">workspace-write</option>
+            <option value="read-only" data-i18n="agents.sandbox.readonly">read-only</option>
+          </select>
+          <div class="field-hint" data-i18n="profiles.field.sandboxHint">始终随 Profile 保存；只有 Codex 模板会使用它。</div>
+        </div>
+        <div id="profile-shell-field" class="field" hidden>
+          <label for="profile-shell" data-i18n="profiles.field.shell">Shell</label>
+          <select id="profile-shell">
+            <option value="posix">posix</option>
+            <option value="cmd">cmd</option>
+            <option value="powershell">powershell</option>
+          </select>
+        </div>
+      </div>
+      <div id="profile-custom-field" class="field" hidden>
+        <label for="profile-custom-command" data-i18n="profiles.field.customCommand">自定义命令</label>
+        <input id="profile-custom-command" type="text" spellcheck="false" data-i18n-placeholder="profiles.field.customCommandPlaceholder" placeholder="my-agent --prompt $SRS_AGENT_PROMPT_FILE" />
+        <div class="field-hint" data-i18n="profiles.field.customCommandHint">仅 custom 使用：远端实际执行的命令行。</div>
+      </div>
+      <div class="field">
+        <label for="profile-instructions" data-i18n="profiles.field.instructions">Instructions</label>
+        <textarea id="profile-instructions" rows="6" spellcheck="false" data-i18n-placeholder="profiles.field.instructionsPlaceholder" placeholder="每次派发都会拼接在 Prompt 之前"></textarea>
+        <div id="profile-instructions-count" class="field-hint"></div>
+        <div class="field-hint" data-i18n="profiles.field.instructionsHint">派发时以 &lt;profile instructions: 名称&gt; 包裹后放在 Prompt 之前；与 Prompt 合计仍受 48 KiB 上限约束。</div>
+      </div>
+      <p id="profile-error" class="agents-error" role="alert" hidden></p>
+    </div>
+    <footer class="app-dialog-foot">
+      <button id="profile-cancel" class="ghost" type="button" data-i18n="cancel">取消</button>
+      <button id="profile-save" class="primary" type="button" data-i18n="profiles.add.save">保存</button>
+    </footer>
+  </section>
+
   <section id="dispatch-dialog" class="app-dialog wide" role="dialog" aria-modal="true" aria-labelledby="dispatch-title" hidden>
     <header class="app-dialog-head">
       <h2 id="dispatch-title" data-i18n="runtimes.dispatch.title">派发任务</h2>
@@ -697,6 +792,11 @@
       <div id="dispatch-runtime" class="dispatch-runtime"></div>
       <form id="agents-form" class="dispatch-form" novalidate>
         <div class="field">
+          <label for="agents-profile" data-i18n="profiles.field">Profile</label>
+          <select id="agents-profile"></select>
+          <div id="agents-profile-hint" class="field-hint"></div>
+        </div>
+        <div class="field">
           <label for="agents-host" data-i18n="agents.host">目标主机</label>
           <select id="agents-host"></select>
           <div id="agents-no-host" class="field-hint warn" hidden>
@@ -705,6 +805,12 @@
               <svg class="ic"><use href="#i-plus"/></svg><span data-i18n="agents.newConnection">新建连接</span>
             </button>
           </div>
+        </div>
+        <div id="agents-delegates-field" class="field dispatch-delegates" hidden>
+          <label id="agents-delegates-label" data-i18n="runtimes.dispatch.delegates.label">可委派成员</label>
+          <div id="agents-delegates-list" class="delegate-list" role="group" aria-labelledby="agents-delegates-label"></div>
+          <div id="agents-delegates-empty" class="field-hint" data-i18n="runtimes.dispatch.delegates.empty" hidden>没有其他已保存的 Profile 可委派。</div>
+          <div id="agents-delegates-hint" class="field-hint" data-i18n="runtimes.dispatch.delegates.hint">仅本机任务支持委派：leader 会串行调用所选成员的 Profile；默认 1 级（成员不能再委派），除非 agent-policy.json 允许 2 级。</div>
         </div>
         <div class="field">
           <label for="agents-agent" data-i18n="agents.agent">Agent</label>
@@ -725,7 +831,7 @@
         <div class="field-row">
           <div class="field">
             <label for="agents-cwd" data-i18n="agents.cwd">工作目录（可选）</label>
-            <input id="agents-cwd" type="text" spellcheck="false" data-i18n-placeholder="agents.cwd.placeholder" placeholder="/srv/app（留空则使用远端 ~/.srs/sessions/）" />
+            <input id="agents-cwd" type="text" spellcheck="false" data-i18n-placeholder="agents.cwd.placeholder" placeholder="/srv/app（留空则使用 ~/.srs/sessions/）" />
           </div>
           <div class="field">
             <label for="agents-model" data-i18n="agents.model">模型（可选）</label>
@@ -872,6 +978,16 @@
         <button id="svc-confirm-stop" class="danger small" data-i18n="settings.agent.stopNow">停止</button>
       </div>
       <p id="svc-error" class="svc-error" role="alert" hidden></p>
+
+      <!-- P0.2: the local machine is an execution host only when the user turns
+           it on here; dispatch still obeys agent-policy.json's localMode. -->
+      <div class="settings-row">
+        <div>
+          <b data-i18n="settings.localHost.title">允许本机作为执行主机</b>
+          <span data-i18n="settings.localHost.desc">开启后，主机列表会出现不可删除的「本机」，内置 Agent CLI 直接在本机运行，不经过 SSH。执行受 agent-policy.json 的 localMode 控制，默认只读（拒绝执行），需要改为 ask 或 allow 才能派发。</span>
+        </div>
+        <button id="local-host" class="svc-switch" type="button" role="switch" aria-checked="false" aria-label="允许本机作为执行主机" data-i18n-aria="settings.localHost.title"><span class="knob"></span></button>
+      </div>
     </div>
   </section>
 

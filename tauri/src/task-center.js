@@ -69,6 +69,26 @@
     return characters.slice(0, max).join('') + '…';
   };
 
+  // events.jsonl keeps one line per delta (structured consumers read it), but a
+  // reader wants the answer as the CLI wrote it: adjacent `message` events are
+  // shown as one row, their text joined verbatim. Any other kind of event ends
+  // the group, so a `[tool]` row never swallows the text around it.
+  const mergeMessageEvents = (events) => {
+    const rows = [];
+    for (const event of events) {
+      if (!event || typeof event !== 'object') continue;
+      const kind = typeof event.kind === 'string' && event.kind ? event.kind : 'event';
+      const text = typeof event.text === 'string' ? event.text : '';
+      const last = rows[rows.length - 1];
+      if (kind === 'message' && last && last.kind === 'message') {
+        last.text += text;
+        continue;
+      }
+      rows.push({ kind, text, at: event.at });
+    }
+    return rows;
+  };
+
   const contains = (node, target) => {
     if (!node || !target) return false;
     if (typeof node.contains === 'function') return node.contains(target);
@@ -95,6 +115,47 @@
       : typeof task.remote_dir === 'string' && task.remote_dir ? task.remote_dir : null;
     const lastCheckedAt = Number.isFinite(task.lastCheckedAt) ? task.lastCheckedAt
       : Number.isFinite(task.last_checked_at) ? task.last_checked_at : null;
+    // The Agent Profile a task ran with (P0): the id, the display name and the
+    // revision it used. All three are optional, so a pre-profile record (or a
+    // dispatch without a profile) simply has none.
+    const profileId = typeof task.profileId === 'string' && task.profileId ? task.profileId
+      : typeof task.profile_id === 'string' && task.profile_id ? task.profile_id : null;
+    const profileRevision = Number.isInteger(task.profileRevision) ? task.profileRevision
+      : Number.isInteger(task.profile_revision) ? task.profile_revision : null;
+    const profileName = typeof task.profileName === 'string' && task.profileName ? task.profileName
+      : typeof task.profile_name === 'string' && task.profile_name ? task.profile_name : null;
+    // Delegation (P1 Squad-lite): a delegated child records its parent, the
+    // root leader and its depth; a leader records the member ids it may
+    // delegate to and, once finished, a summary of its children. All optional,
+    // so a record written before delegation simply has none.
+    const parentTaskId = typeof task.parentTaskId === 'string' && task.parentTaskId ? task.parentTaskId
+      : typeof task.parent_task_id === 'string' && task.parent_task_id ? task.parent_task_id : null;
+    const rootTaskId = typeof task.rootTaskId === 'string' && task.rootTaskId ? task.rootTaskId
+      : typeof task.root_task_id === 'string' && task.root_task_id ? task.root_task_id : null;
+    const delegationDepth = Number.isInteger(task.delegationDepth) ? task.delegationDepth
+      : Number.isInteger(task.delegation_depth) ? task.delegation_depth : null;
+    const delegates = Array.isArray(task.delegates)
+      ? task.delegates
+        .map((id) => (typeof id === 'string' ? id.trim() : ''))
+        .filter(Boolean)
+      : null;
+    const rawChildren = Array.isArray(task.childSummary) ? task.childSummary
+      : Array.isArray(task.child_summary) ? task.child_summary : null;
+    const childSummary = rawChildren
+      ? rawChildren
+        .filter((child) => child && typeof child === 'object'
+          && typeof child.id === 'string' && child.id)
+        .map((child) => ({
+          id: child.id,
+          profileId: typeof child.profileId === 'string' && child.profileId ? child.profileId
+            : typeof child.profile_id === 'string' && child.profile_id ? child.profile_id : null,
+          profileName: typeof child.profileName === 'string' && child.profileName ? child.profileName
+            : typeof child.profile_name === 'string' && child.profile_name ? child.profile_name : null,
+          status: typeof child.status === 'string' && child.status ? child.status : 'error',
+          exitCode: Number.isInteger(child.exitCode) ? child.exitCode
+            : Number.isInteger(child.exit_code) ? child.exit_code : null,
+        }))
+      : null;
     return {
       id: task.id,
       hostId: typeof task.hostId === 'string' ? task.hostId : '',
@@ -113,6 +174,14 @@
       remotePid,
       remoteDir,
       lastCheckedAt,
+      profileId,
+      profileRevision,
+      profileName,
+      parentTaskId,
+      rootTaskId,
+      delegationDepth,
+      delegates,
+      childSummary,
     };
   };
 
@@ -285,6 +354,10 @@
         const label = match.name || endpoint;
         if (label) return label;
       }
+      // P0.2: a task dispatched to this machine records hostId "local" and no
+      // connection matches it; show the host name the runtimes page and
+      // `hosts.list` use ("本机" / "This machine"), not the terminal label.
+      if (task.hostId === 'local') return t('local.hostName');
       return task.host || task.hostId || '—';
     },
 
@@ -443,16 +516,38 @@
       return '';
     },
 
+    // A delegated child is a task with a parent or a depth of at least 1; a
+    // directly dispatched leader (depth 0/None, no parent) is an ordinary row.
+    taskDepth(task) {
+      if (Number.isInteger(task.delegationDepth) && task.delegationDepth > 0) {
+        return task.delegationDepth;
+      }
+      return task.parentTaskId ? 1 : 0;
+    },
+
     taskRow(task) {
       const pending = this._cancelPending.has(task.id);
       const terminal = TERMINAL.has(task.status);
       const tone = this.stateTone(task.status);
       const unread = this.isUnreadTask(task);
       const when = this.relativeTime(task.finishedAt || task.startedAt);
+      const depth = this.taskDepth(task);
       const meta = [];
       const push = (value) => { if (value) meta.push(el('span', {}, value)); };
       push(this.hostLabel(task));
       push(task.agent || t('agents.agentUnknown'));
+      // A task that ran with a profile says so beside its agent; the drawer
+      // carries the revision and the id.
+      if (task.profileName) {
+        meta.push(el('span', { class: 'task-profile-badge', title: task.profileId || task.profileName },
+          task.profileName));
+      }
+      if (depth > 0) {
+        meta.push(el('span', {
+          class: 'task-delegated-badge',
+          title: task.parentTaskId ? t('tasks.parentRef', { id: task.parentTaskId }) : t('tasks.delegated'),
+        }, t('tasks.delegated')));
+      }
       if (when) push(when);
       if (task.exitCode !== null) push(t('agents.exit', { code: task.exitCode }));
 
@@ -489,7 +584,8 @@
       }
 
       return el('div', {
-        class: 'task-row',
+        class: 'task-row'
+          + (depth > 0 ? ' task-child task-depth-' + Math.min(depth, 2) : ''),
         role: 'listitem',
         'data-id': task.id,
         onclick: () => this.openTask(task.id),
@@ -656,6 +752,9 @@
         pending,
         deleting: this._deleting,
         notice: this._detailNotice || null,
+        profile: [task.profileId, task.profileRevision, task.profileName],
+        delegation: [task.parentTaskId, task.rootTaskId, task.delegationDepth,
+          task.delegates, task.childSummary],
       });
       if (key === this._detailKey) return;
       this._detailKey = key;
@@ -672,8 +771,22 @@
         }
         rows.push(
           this.metaRow(t('agents.host'), this.hostLabel(task)),
-          this.metaRow(t('agents.agent'), task.agent || t('agents.agentUnknown')),
-          this.metaRow(t('agents.command'), task.command || '—'));
+          this.metaRow(t('agents.agent'), task.agent || t('agents.agentUnknown')));
+        if (task.profileId || task.profileName) {
+          rows.push(this.metaRow(t('agents.profile'), this.profileText(task)));
+        }
+        if (task.parentTaskId) rows.push(this.metaRow(t('agents.parentTask'), task.parentTaskId));
+        if (task.rootTaskId) rows.push(this.metaRow(t('agents.rootTask'), task.rootTaskId));
+        if (task.delegationDepth !== null) {
+          rows.push(this.metaRow(t('agents.delegationDepth'), String(task.delegationDepth)));
+        }
+        if (task.delegates && task.delegates.length > 0) {
+          rows.push(this.metaRow(t('agents.delegates'), this.delegatesText(task)));
+        }
+        if (task.childSummary && task.childSummary.length > 0) {
+          rows.push(this.metaRow(t('agents.children'), this.childList(task.childSummary)));
+        }
+        rows.push(this.metaRow(t('agents.command'), task.command || '—'));
         if (task.cwd) rows.push(this.metaRow(t('agents.cwd'), task.cwd));
         if (task.remotePid !== null) rows.push(this.metaRow(t('agents.remotePid'), String(task.remotePid)));
         if (task.remoteDir) rows.push(this.metaRow(t('agents.remoteDir'), task.remoteDir));
@@ -691,6 +804,41 @@
       return el('div', { class: 'task-drawer-meta-row' },
         el('span', { class: 'task-drawer-meta-label' }, label),
         el('span', { class: 'task-drawer-meta-value' }, value));
+    },
+
+    // `名称 · r{revision}` when the record kept them, the bare id otherwise: a
+    // task never invents a name for a profile it cannot see any more.
+    profileText(task) {
+      const name = task.profileName || task.profileId;
+      if (!name) return '—';
+      return Number.isInteger(task.profileRevision) ? `${name} · r${task.profileRevision}` : name;
+    },
+
+    // A task record stores member ids only; a child summary that kept the
+    // profile name for the same id is the one place a name survives a rename.
+    delegatesText(task) {
+      const names = new Map();
+      for (const child of task.childSummary || []) {
+        if (child && child.profileId && child.profileName) names.set(child.profileId, child.profileName);
+      }
+      return (task.delegates || []).map((id) => names.get(id) || id).join(', ');
+    },
+
+    // One line per delegated child: profile name (or id), status and exit code.
+    childList(children) {
+      const rows = children.map((child) => {
+        const parts = [
+          child.profileName || child.profileId || child.id,
+          this.statusText(child.status),
+        ];
+        if (child.exitCode !== null) parts.push(t('agents.exit', { code: child.exitCode }));
+        return el('div', {
+          class: 'task-drawer-child',
+          'data-id': child.id,
+          title: child.id,
+        }, parts.join(' · '));
+      });
+      return el('div', { class: 'task-drawer-children' }, ...rows);
     },
 
     // The drawer's feedback is kept as a key + params so a locale switch
@@ -881,13 +1029,11 @@
       const list = $('#task-drawer-event-list');
       if (list) {
         list.innerHTML = '';
-        for (const event of this._events) {
-          const kind = typeof event.kind === 'string' && event.kind ? event.kind : 'event';
-          const text = typeof event.text === 'string' ? event.text : '';
-          list.append(el('li', { class: 'task-event', 'data-kind': kind },
-            el('span', { class: 'task-event-kind' }, kind),
-            el('span', { class: 'task-event-text' }, text),
-            Number.isFinite(event.at) ? el('span', { class: 'task-event-time' }, fmtTime(event.at)) : null));
+        for (const row of mergeMessageEvents(this._events)) {
+          list.append(el('li', { class: 'task-event', 'data-kind': row.kind },
+            el('span', { class: 'task-event-kind' }, row.kind),
+            el('span', { class: 'task-event-text' }, row.text),
+            Number.isFinite(row.at) ? el('span', { class: 'task-event-time' }, fmtTime(row.at)) : null));
         }
       }
       const count = $('#task-drawer-events-count');

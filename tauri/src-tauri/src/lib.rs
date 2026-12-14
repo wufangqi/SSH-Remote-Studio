@@ -245,6 +245,9 @@ pub fn run() {
             api::agent_runtimes_probe_local,
             api::agent_runtime_save,
             api::agent_runtime_delete,
+            api::agent_profiles_list,
+            api::agent_profile_save,
+            api::agent_profile_delete,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build SSH Remote Studio")
