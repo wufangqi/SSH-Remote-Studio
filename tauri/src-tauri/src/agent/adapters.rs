@@ -1,9 +1,9 @@
 //! Remote agent adapters (M1b-5a).
 //!
 //! `agent.run` lets a local Pi/Codex (through `srs`/`srs-mcp`) hand one prompt to
-//! a `codex` or `pi` CLI that runs *on a saved remote host*, and stream the
-//! result back through the same task machinery `task.run` uses. This module
-//! owns everything that is specific to that flow:
+//! a `codex`, `pi`, `claude`, `cursor-agent` or `qoderclicn` CLI that runs *on a
+//! saved remote host*, and stream the result back through the same task machinery
+//! `task.run` uses. This module owns everything that is specific to that flow:
 //!
 //! * parameter validation (`agent`, `prompt`, `sandbox`, `customCommand`,
 //!   `shell`), so a malformed payload is refused before any SSH dial,
@@ -24,17 +24,37 @@
 //!
 //! The templates, as the CLIs actually parse them:
 //!
-//! * `codex exec --sandbox <level> --skip-git-repo-check [-m <model>] < <prompt>`:
+//! * `codex exec --json --sandbox <level> --skip-git-repo-check [-m <model>] < <prompt>`:
 //!   with no `PROMPT` argument codex reads the instructions from stdin. There is
 //!   no `--stdin` flag (`codex-cli 0.162.1` rejects it as an unexpected
 //!   argument). `--skip-git-repo-check` is what lets codex run from a directory
 //!   that is not a trusted git checkout (`codex-cli 0.162.1` otherwise refuses a
 //!   plain `$HOME` with "Not inside a trusted directory and
 //!   --skip-git-repo-check was not specified"); it only skips that trust check,
-//!   the `--sandbox` level still governs the run.
-//! * `pi -p [--model <model>] -- "$(cat <prompt>)"`: `-p` is the non-interactive
-//!   flag and the `--` end-of-options marker keeps a prompt whose first line
-//!   starts with `-` (or `---`) from being parsed as an option.
+//!   the `--sandbox` level still governs the run. `--json` selects the JSONL
+//!   stream `stream_events.rs` parses.
+//! * `pi -p --mode json [--model <model>] -- "$(cat <prompt>)" < /dev/null`:
+//!   `-p` is the non-interactive flag, `--mode json` selects pi's JSONL stream,
+//!   and the `--` end-of-options marker keeps a prompt whose first line starts
+//!   with `-` (or `---`) from being parsed as an option. The trailing
+//!   `< /dev/null` is not optional: the SSH task channel keeps stdin open, and
+//!   Pi 1.9.0 blocks on stdin even when it is given a prompt argument (on Linux
+//!   ZXdev the same command with stdin open hung at 0 bytes, with
+//!   `< /dev/null` exited 0 and emitted its JSONL stream), so the template
+//!   closes stdin explicitly.
+//! * `claude -p --output-format stream-json --verbose --include-partial-messages
+//!   [--model <model>] < <prompt>`: claude 2.1.296 refuses `stream-json` in
+//!   print mode without `--verbose`; `--include-partial-messages` is what makes
+//!   the per-token `stream_event` frames appear.
+//! * `cursor-agent -p --output-format stream-json --stream-partial-output
+//!   [--model <model>] -- "$(cat <prompt>)" < /dev/null`: cursor-agent takes the
+//!   prompt as a positional argument, not stdin. `--` before it was verified on
+//!   cursor-agent 2026.12.10. Like pi it gets a positional prompt that the
+//!   adapter redirects into the command line, so it keeps that positional form
+//!   and closes the channel's open stdin with `< /dev/null` instead of feeding
+//!   the prompt file into stdin.
+//! * `qoderclicn -p --output-format stream-json [--model <model>] < <prompt>`:
+//!   a claude-code fork; it reads stdin in print mode and needs no `--verbose`.
 //! * `agent=custom` gets an `SRS_AGENT_PROMPT_FILE` environment value and the
 //!   user's own command. POSIX uses `export ...; <command>` so the variable
 //!   survives a multi-command body such as `cd x && ./agent.sh`; PowerShell
@@ -51,7 +71,10 @@
 //!   followed by `|| exit /b 1`, so a failed `cd` ends the cmd script before the
 //!   `set` or the user command can run. There is no `( ... )` group: cmd ends a
 //!   group at the first unquoted `)`, so `echo draft) & echo LEAK` escaped it
-//!   while `echo (draft)` was a syntax error. Both are plain text now.
+//!   while `echo (draft)` was a syntax error. Both are plain text now. The task
+//!   channel's stdin stays open, so the custom command must not wait on stdin:
+//!   the prompt is delivered through `SRS_AGENT_PROMPT_FILE`, and a command that
+//!   would read stdin has to add `</dev/null` itself.
 //!
 //! POSIX is the only template family implemented for `codex`/`pi`: both
 //! documented forms use POSIX input redirection / command substitution, which
@@ -84,6 +107,12 @@ use super::{cmd_quote, shell_quote, with_working_dir, RemoteShell};
 
 /// Remote directory, relative to the SFTP home, that holds prompt files.
 pub(crate) const PROMPT_DIR: &str = ".srs-agent";
+/// Private directory below the SFTP home that holds the shared session folder.
+const SESSION_ROOT: &str = ".srs";
+/// Remote directory a dispatch with no `cwd` runs in. It is deliberately one
+/// shared directory below the SFTP home: the agent's own files survive the
+/// task, and the path is stable across app restarts.
+pub(crate) const SESSION_DIR: &str = ".srs/sessions";
 /// Largest accepted prompt, in UTF-8 bytes.
 pub(crate) const MAX_PROMPT_BYTES: usize = 48 * 1024;
 /// Largest accepted prompt *after JSON escaping*, in bytes. This is the form the
@@ -140,10 +169,16 @@ static NEXT_PROMPT: AtomicU64 = AtomicU64::new(1);
 
 /// The agent the prompt is handed to. `custom` runs a caller-supplied command
 /// and is the only kind that may use a non-POSIX `shell`.
+///
+/// The variants mirror the runtimes the app ships descriptors for
+/// (`runtime_registry.rs`); [`Self::as_str`] must keep returning the same ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AgentKind {
     Pi,
     Codex,
+    Claude,
+    Cursor,
+    Qoder,
     Custom,
 }
 
@@ -152,9 +187,14 @@ impl AgentKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "pi" => Ok(Self::Pi),
             "codex" => Ok(Self::Codex),
+            "claude" => Ok(Self::Claude),
+            // `cursor` is the binary stem; `cursor-agent` is what the CLI answers
+            // to and what the runtime table lists.
+            "cursor-agent" | "cursor" => Ok(Self::Cursor),
+            "qoderclicn" | "qoder" => Ok(Self::Qoder),
             "custom" => Ok(Self::Custom),
             other => Err(format!(
-                "agent must be `pi`, `codex` or `custom`, got `{other}`"
+                "agent must be `codex`, `pi`, `claude`, `cursor-agent`, `qoderclicn` or `custom`, got `{other}`"
             )),
         }
     }
@@ -163,6 +203,9 @@ impl AgentKind {
         match self {
             Self::Pi => "pi",
             Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Cursor => "cursor-agent",
+            Self::Qoder => "qoderclicn",
             Self::Custom => "custom",
         }
     }
@@ -173,7 +216,25 @@ impl AgentKind {
         match self {
             Self::Pi => Some("pi"),
             Self::Codex => Some("codex"),
+            Self::Claude => Some("claude"),
+            Self::Cursor => Some("cursor-agent"),
+            Self::Qoder => Some("qoderclicn"),
             Self::Custom => None,
+        }
+    }
+
+    /// Structured-output dialect of this agent's stdout. The CLIs are started in
+    /// their JSONL mode by [`AgentRequest::command_body`]; the task stream uses
+    /// this to parse one line at a time (`stream_events.rs`).
+    pub(crate) fn stream_format(&self) -> super::stream_events::StreamFormat {
+        use super::stream_events::StreamFormat;
+        match self {
+            Self::Codex => StreamFormat::CodexJson,
+            Self::Pi => StreamFormat::PiJson,
+            Self::Claude => StreamFormat::ClaudeStreamJson,
+            Self::Cursor => StreamFormat::CursorStreamJson,
+            Self::Qoder => StreamFormat::QoderStreamJson,
+            Self::Custom => StreamFormat::Text,
         }
     }
 }
@@ -292,10 +353,11 @@ impl AgentRequest {
                 }
                 Some(command.to_string())
             }
-            // `customCommand` belongs to `custom` alone: pi/codex run their own
-            // command, so a caller that still sends one is told instead of
-            // having it silently dropped (and the front ends reject it too).
-            AgentKind::Pi | AgentKind::Codex => {
+            // `customCommand` belongs to `custom` alone: the built-in agents run
+            // their own command, so a caller that still sends one is told instead
+            // of having it silently dropped (and the front ends reject it too).
+            AgentKind::Pi | AgentKind::Codex | AgentKind::Claude | AgentKind::Cursor
+            | AgentKind::Qoder => {
                 if raw
                     .custom_command
                     .as_deref()
@@ -339,10 +401,11 @@ impl AgentRequest {
         let quoted_path = shell_quote(prompt_path);
         match self.kind {
             AgentKind::Codex => {
-                // `--skip-git-repo-check` only skips codex's trust/git-repo
-                // check; `--sandbox` still applies to the run.
+                // `--json` makes stdout JSONL (`stream_events.rs`, `codex exec`
+                // schema). `--skip-git-repo-check` only skips codex's trust/git
+                // repo check; `--sandbox` still applies to the run.
                 let mut command = format!(
-                    "codex exec --sandbox {} --skip-git-repo-check",
+                    "codex exec --json --sandbox {} --skip-git-repo-check",
                     self.sandbox.as_str()
                 );
                 if let Some(model) = self.model.as_deref() {
@@ -354,14 +417,72 @@ impl AgentRequest {
                 Ok(command)
             }
             AgentKind::Pi => {
-                // `-p` is non-interactive. The options must sit before `--`, and
-                // `--` keeps a prompt that starts with `-` from being read as
-                // one.
-                let mut command = String::from("pi -p");
+                // `-p` is non-interactive, `--mode json` is pi's JSONL stream.
+                // The options must sit before `--`, and `--` keeps a prompt that
+                // starts with `-` from being read as one.
+                //
+                // `--` and the prompt are followed by an explicit stdin close.
+                // The SSH task channel keeps the remote stdin open, and Pi
+                // 1.9.0 blocks waiting on it even though the prompt arrives as
+                // an argument: on Linux ZXdev the same command hung with an
+                // empty stdout, while `sleep 20 | pi ...` with `< /dev/null`
+                // exited 0 and streamed its JSONL. The prompt is still read from
+                // the file through `$(cat ...)`, so nothing is lost.
+                let mut command = String::from("pi -p --mode json");
                 if let Some(model) = self.model.as_deref() {
                     command.push_str(&format!(" --model {}", shell_quote(model)));
                 }
-                command.push_str(&format!(" -- \"$(cat {quoted_path})\""));
+                command.push_str(&format!(" -- \"$(cat {quoted_path})\" < /dev/null"));
+                Ok(command)
+            }
+            AgentKind::Claude => {
+                // `stream-json` needs `--verbose` in print mode (claude 2.1.296
+                // refuses the combination without it). `--include-partial-messages`
+                // turns on the `stream_event` frames the parser streams; without
+                // it only whole `assistant` messages arrive. Claude reads the
+                // prompt from stdin in `-p` mode.
+                let mut command = String::from(
+                    "claude -p --output-format stream-json --verbose --include-partial-messages",
+                );
+                if let Some(model) = self.model.as_deref() {
+                    command.push_str(&format!(" --model {}", shell_quote(model)));
+                }
+                command.push_str(&format!(" < {quoted_path}"));
+                Ok(command)
+            }
+            AgentKind::Cursor => {
+                // `--stream-partial-output` emits per-token `assistant` frames;
+                // `--` ends option parsing so a prompt that starts with `-` is a
+                // message (verified on cursor-agent 2026.12.10). cursor-agent
+                // takes the prompt as a positional argument, not stdin, so the
+                // prompt stays in the command line and the channel's open stdin
+                // is closed with `< /dev/null` (same Pi 1.9.0 finding: a CLI
+                // given a prompt argument can still block on an open stdin).
+                //
+                // Deliberately no `-f`/force: Cursor's workspace trust is a
+                // product and safety decision of the CLI, so the adapter must
+                // not pre-approve a directory on the user's behalf. The default
+                // cwd `~/.srs/sessions` is a fresh directory, so the first run
+                // there can stop at a trust prompt or fail on it; acceptance has
+                // to record that outcome instead of silently bypassing trust.
+                let mut command = String::from(
+                    "cursor-agent -p --output-format stream-json --stream-partial-output",
+                );
+                if let Some(model) = self.model.as_deref() {
+                    command.push_str(&format!(" --model {}", shell_quote(model)));
+                }
+                command.push_str(&format!(" -- \"$(cat {quoted_path})\" < /dev/null"));
+                Ok(command)
+            }
+            AgentKind::Qoder => {
+                // qoderclicn is a claude-code fork: same flags, and it reads the
+                // prompt from stdin when stdin is not a TTY. `--verbose` is only
+                // required by claude, so it is not added here.
+                let mut command = String::from("qoderclicn -p --output-format stream-json");
+                if let Some(model) = self.model.as_deref() {
+                    command.push_str(&format!(" --model {}", shell_quote(model)));
+                }
+                command.push_str(&format!(" < {quoted_path}"));
                 Ok(command)
             }
             AgentKind::Custom => self.custom_body(prompt_path, false),
@@ -662,6 +783,66 @@ pub(crate) fn prompt_path(home: &str, file_name: &str) -> Result<String, String>
     join_remote(&directory, file_name)
 }
 
+/// The shared directory a task without `cwd` runs in: `<home>/.srs/sessions`.
+pub(crate) fn session_directory(home: &str) -> Result<String, String> {
+    join_remote(home, SESSION_DIR)
+}
+
+/// The parent of the session directory, created and tightened alongside it.
+fn session_root(home: &str) -> Result<String, String> {
+    join_remote(home, SESSION_ROOT)
+}
+
+/// Create `<home>/.srs/sessions` (and `.srs`) on the remote host and return the
+/// directory as the command should spell it. A Windows SFTP home reported as
+/// `/C:/Users/...` is rewritten to `C:/...` for cmd/PowerShell; only the command
+/// path is rewritten, the SFTP calls keep the server's spelling.
+///
+/// The directories are created 0700 where the server honors it. A server that
+/// refuses the mode is logged, not fatal: the task is still useful, and the
+/// files the agent writes remain governed by the remote account's umask.
+pub(crate) async fn ensure_session_directory(
+    state: &AppState,
+    connection_id: &str,
+) -> Result<String, String> {
+    let home = commands::sftp_realpath(state, connection_id.to_string(), ".".to_string())
+        .await
+        .map_err(|error| {
+            format!("Could not resolve the remote home directory for the default session directory: {error}")
+        })?;
+    let directory = session_directory(&home)?;
+    commands::sftp_mkdir(
+        state,
+        connection_id.to_string(),
+        directory.clone(),
+        true,
+    )
+    .await
+    .map_err(|error| {
+        format!("Could not create the default session directory {directory}: {error}")
+    })?;
+    let root = session_root(&home)?;
+    if let Ok((_, sftp)) = commands::connection(state, connection_id).await {
+        for path in [root, directory.clone()] {
+            if let Err(error) = sftp
+                .set_metadata(
+                    &path,
+                    FileAttributes {
+                        permissions: Some(0o700),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                eprintln!(
+                    "srs agent: could not set 0700 on the remote session directory {path}: {error}"
+                );
+            }
+        }
+    }
+    Ok(windows_agent_path(&directory))
+}
+
 /// Upload `prompt` and return its absolute remote path (the path reported by
 /// the server, which the SFTP cleanup also uses).
 ///
@@ -811,6 +992,22 @@ pub(crate) fn command_v_command(binary: &str) -> String {
     format!("command -v {}", shell_quote(binary))
 }
 
+/// Prefix a POSIX command with the login shell's `PATH`.
+///
+/// A CLI installed by nvm or below a profile-only directory (ZXdev `codex`/`pi`,
+/// mac `~/.pi/agent/bin`) is found by the runtime probe's login-shell pass but
+/// not by the non-interactive shell that runs a task. When the precheck needed
+/// that fallback, the command runs with the same `PATH` the probe saw. `PATH` is
+/// already exported, so the assignment carries into the `cd` and the agent
+/// command. The value is one quoted shell word; without a fallback the command
+/// is unchanged.
+pub(crate) fn with_login_path(command: &str, path: Option<&str>) -> String {
+    let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) else {
+        return command.to_string();
+    };
+    format!("PATH={}:\"$PATH\"; {command}", shell_quote(path))
+}
+
 /// The second codex precheck. A non-zero status means "not logged in"; the
 /// bridge turns that into `agent_not_logged_in` with the diagnostic tail.
 pub(crate) const CODEX_LOGIN_STATUS_COMMAND: &str = "codex login status";
@@ -866,14 +1063,59 @@ mod tests {
     }
 
     #[test]
-    fn only_the_three_documented_agents_are_accepted() {
+    fn the_documented_agents_and_their_aliases_are_accepted() {
         assert_eq!(AgentKind::parse("pi").unwrap(), AgentKind::Pi);
         assert_eq!(AgentKind::parse(" codex ").unwrap(), AgentKind::Codex);
         assert_eq!(AgentKind::parse("CUSTOM").unwrap(), AgentKind::Custom);
-        for raw in ["", "gpt", "pii", "custom agent"] {
+        assert_eq!(AgentKind::parse("claude").unwrap(), AgentKind::Claude);
+        assert_eq!(AgentKind::parse("cursor-agent").unwrap(), AgentKind::Cursor);
+        assert_eq!(AgentKind::parse(" cursor ").unwrap(), AgentKind::Cursor);
+        assert_eq!(AgentKind::parse("qoderclicn").unwrap(), AgentKind::Qoder);
+        assert_eq!(AgentKind::parse("QODER").unwrap(), AgentKind::Qoder);
+        for raw in ["", "gpt", "pii", "custom agent", "gemini"] {
             let error = AgentKind::parse(raw).expect_err("must be refused");
             assert!(error.contains("agent must be"), "{raw}: {error}");
         }
+    }
+
+    /// The ids the parser accepts and the ids it prints are the same ones the
+    /// runtime table lists (`runtime_registry.rs`), so a persisted task record
+    /// can always be parsed back.
+    #[test]
+    fn the_agent_ids_round_trip_through_the_parser() {
+        for kind in [
+            AgentKind::Pi,
+            AgentKind::Codex,
+            AgentKind::Claude,
+            AgentKind::Cursor,
+            AgentKind::Qoder,
+            AgentKind::Custom,
+        ] {
+            assert_eq!(AgentKind::parse(kind.as_str()).unwrap(), kind);
+        }
+        assert_eq!(AgentKind::Cursor.as_str(), "cursor-agent");
+        assert_eq!(AgentKind::Qoder.as_str(), "qoderclicn");
+    }
+
+    #[test]
+    fn each_agent_selects_its_own_structured_stream() {
+        use super::super::stream_events::StreamFormat;
+        assert_eq!(AgentKind::Codex.stream_format(), StreamFormat::CodexJson);
+        assert_eq!(AgentKind::Pi.stream_format(), StreamFormat::PiJson);
+        assert_eq!(
+            AgentKind::Claude.stream_format(),
+            StreamFormat::ClaudeStreamJson
+        );
+        assert_eq!(
+            AgentKind::Cursor.stream_format(),
+            StreamFormat::CursorStreamJson
+        );
+        assert_eq!(
+            AgentKind::Qoder.stream_format(),
+            StreamFormat::QoderStreamJson
+        );
+        // A custom command's stdout is not a known dialect; it stays text.
+        assert_eq!(AgentKind::Custom.stream_format(), StreamFormat::Text);
     }
 
     #[test]
@@ -917,19 +1159,19 @@ mod tests {
             Some("sh -c 'cat \"$SRS_AGENT_PROMPT_FILE\"'")
         );
 
-        // pi/codex run their own command, so a customCommand is refused here
-        // exactly as `srs agent run` and `srs_agent_run` refuse it: one shared
-        // contract instead of a field the bridge silently drops.
-        for agent in ["pi", "codex"] {
+        // The built-in agents run their own command, so a customCommand is
+        // refused here exactly as `srs agent run` and `srs_agent_run` refuse it:
+        // one shared contract instead of a field the bridge silently drops.
+        for agent in ["pi", "codex", "claude", "cursor-agent", "qoderclicn"] {
             let mut raw = params(agent, "hi");
             raw.custom_command = Some("ignored".into());
-            let error =
-                AgentRequest::parse(&raw).expect_err("customCommand must be refused for pi/codex");
+            let error = AgentRequest::parse(&raw)
+                .expect_err("customCommand must be refused for a built-in agent");
             assert!(error.contains("customCommand"), "{agent}: {error}");
             assert!(error.contains("agent=custom"), "{agent}: {error}");
         }
         // An empty/blank field is "not set", not a refusal.
-        for agent in ["pi", "codex"] {
+        for agent in ["pi", "codex", "claude", "cursor-agent", "qoderclicn"] {
             let mut raw = params(agent, "hi");
             raw.custom_command = Some("   ".into());
             assert!(AgentRequest::parse(&raw).is_ok(), "{agent}");
@@ -985,12 +1227,13 @@ mod tests {
         // `codex exec` reads stdin when it gets no PROMPT argument; `--stdin`
         // does not exist and is rejected as an unexpected argument.
         // `--skip-git-repo-check` keeps codex from refusing a directory outside
-        // a trusted git checkout; it does not replace `--sandbox`.
+        // a trusted git checkout; it does not replace `--sandbox`. `--json` is
+        // the JSONL stream `stream_events.rs` parses.
         assert_eq!(
             request
                 .command_body("/home/u/.srs-agent/prompt-1.md")
                 .unwrap(),
-            "codex exec --sandbox workspace-write --skip-git-repo-check < '/home/u/.srs-agent/prompt-1.md'"
+            "codex exec --json --sandbox workspace-write --skip-git-repo-check < '/home/u/.srs-agent/prompt-1.md'"
         );
         assert!(!request
             .command_body("/home/u/.srs-agent/prompt-1.md")
@@ -1010,7 +1253,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             body,
-            "codex exec --sandbox read-only --skip-git-repo-check -m 'gpt-5-codex' < '/home/u/.srs-agent/prompt-2.md'"
+            "codex exec --json --sandbox read-only --skip-git-repo-check -m 'gpt-5-codex' < '/home/u/.srs-agent/prompt-2.md'"
         );
         assert_eq!(
             request
@@ -1025,11 +1268,14 @@ mod tests {
         let mut raw = params("pi", "prompt");
         raw.model = Some("gpt-5".into());
         let request = AgentRequest::parse(&raw).unwrap();
+        // The trailing `< /dev/null` is what keeps Pi from blocking on the SSH
+        // channel's open stdin (Pi 1.9.0 waits on stdin even with a prompt
+        // argument).
         assert_eq!(
             request
                 .command_body("/home/u/.srs-agent/prompt-3.md")
                 .unwrap(),
-            "pi -p --model 'gpt-5' -- \"$(cat '/home/u/.srs-agent/prompt-3.md')\""
+            "pi -p --mode json --model 'gpt-5' -- \"$(cat '/home/u/.srs-agent/prompt-3.md')\" < /dev/null"
         );
     }
 
@@ -1043,10 +1289,10 @@ mod tests {
             let command = request
                 .command_body("/home/u/.srs-agent/prompt-dash.md")
                 .unwrap();
-            assert!(command.starts_with("pi -p -- \""), "{prompt}: {command}");
+            assert!(command.starts_with("pi -p --mode json -- \""), "{prompt}: {command}");
             assert_eq!(
                 command,
-                "pi -p -- \"$(cat '/home/u/.srs-agent/prompt-dash.md')\""
+                "pi -p --mode json -- \"$(cat '/home/u/.srs-agent/prompt-dash.md')\" < /dev/null"
             );
         }
         // Options stay before the marker even when a model is given.
@@ -1058,8 +1304,240 @@ mod tests {
             .unwrap();
         assert_eq!(
             command,
-            "pi -p --model 'gpt-5' -- \"$(cat '/home/u/p.md')\""
+            "pi -p --mode json --model 'gpt-5' -- \"$(cat '/home/u/p.md')\" < /dev/null"
         );
+    }
+
+    #[test]
+    fn the_claude_template_matches_the_shared_contract() {
+        let request = request("claude", "prompt");
+        // `stream-json` in print mode requires `--verbose` (claude 2.1.296
+        // refuses the combination without it). `--include-partial-messages` is
+        // what makes the `stream_event`/`content_block_delta` frames appear; the
+        // parser streams those and uses the whole `assistant` message as a
+        // backstop. Claude reads the prompt from stdin.
+        assert_eq!(
+            request
+                .command_body("/home/u/.srs-agent/prompt-5.md")
+                .unwrap(),
+            "claude -p --output-format stream-json --verbose --include-partial-messages < '/home/u/.srs-agent/prompt-5.md'"
+        );
+        assert!(!request
+            .command_body("/home/u/.srs-agent/prompt-5.md")
+            .unwrap()
+            .contains("--sandbox"));
+
+        let mut raw = params("claude", "prompt");
+        raw.model = Some("claude-sonnet-4-5".into());
+        raw.cwd = Some("/srv/app".into());
+        let request = AgentRequest::parse(&raw).unwrap();
+        let body = request
+            .command_body("/home/u/.srs-agent/prompt-6.md")
+            .unwrap();
+        assert_eq!(
+            body,
+            "claude -p --output-format stream-json --verbose --include-partial-messages --model 'claude-sonnet-4-5' < '/home/u/.srs-agent/prompt-6.md'"
+        );
+        assert_eq!(
+            request
+                .remote_command("/home/u/.srs-agent/prompt-6.md")
+                .unwrap(),
+            format!("cd '/srv/app' && {body}")
+        );
+    }
+
+    #[test]
+    fn the_cursor_template_matches_the_shared_contract() {
+        let request = request("cursor-agent", "prompt");
+        // cursor-agent takes the prompt positionally; `--` ends option parsing so
+        // a prompt starting with `-` is not read as a flag (verified against
+        // cursor-agent 2026.12.10). `--stream-partial-output` adds the per-token
+        // `assistant` frames. `< /dev/null` closes the SSH channel's open stdin,
+        // as for pi.
+        assert_eq!(
+            request
+                .command_body("/home/u/.srs-agent/prompt-8.md")
+                .unwrap(),
+            "cursor-agent -p --output-format stream-json --stream-partial-output -- \"$(cat '/home/u/.srs-agent/prompt-8.md')\" < /dev/null"
+        );
+
+        let mut raw = params("cursor-agent", "prompt");
+        raw.model = Some("gpt-5".into());
+        let request = AgentRequest::parse(&raw).unwrap();
+        assert_eq!(
+            request
+                .command_body("/home/u/.srs-agent/prompt-9.md")
+                .unwrap(),
+            "cursor-agent -p --output-format stream-json --stream-partial-output --model 'gpt-5' -- \"$(cat '/home/u/.srs-agent/prompt-9.md')\" < /dev/null"
+        );
+    }
+
+    #[test]
+    fn a_prompt_that_starts_with_a_dash_stays_a_cursor_message() {
+        // Same guard as pi: the prompt text only exists remotely, inside
+        // `$(cat ...)`, so `--` must sit in the template. cursor-agent takes the
+        // prompt positionally and still needs the trailing stdin close.
+        for prompt in ["-", "---help", "-p --dangerously"] {
+            let request = request("cursor-agent", prompt);
+            let command = request
+                .command_body("/home/u/.srs-agent/prompt-dash.md")
+                .unwrap();
+            assert!(
+                command.starts_with(
+                    "cursor-agent -p --output-format stream-json --stream-partial-output -- \""
+                ),
+                "{prompt}: {command}"
+            );
+            assert_eq!(
+                command,
+                "cursor-agent -p --output-format stream-json --stream-partial-output -- \"$(cat '/home/u/.srs-agent/prompt-dash.md')\" < /dev/null"
+            );
+        }
+        // Options stay before the marker even when a model is given.
+        let mut raw = params("cursor-agent", "---");
+        raw.model = Some("gpt-5".into());
+        let command = AgentRequest::parse(&raw)
+            .unwrap()
+            .command_body("/home/u/p.md")
+            .unwrap();
+        assert_eq!(
+            command,
+            "cursor-agent -p --output-format stream-json --stream-partial-output --model 'gpt-5' -- \"$(cat '/home/u/p.md')\" < /dev/null"
+        );
+    }
+
+    /// The SSH task channel keeps stdin open. The agents that read the prompt
+    /// file into stdin only work because of that redirection; pi and
+    /// cursor-agent take a positional prompt instead and must close stdin
+    /// explicitly, or they block on it (Pi 1.9.0 hung at 0 bytes on Linux ZXdev
+    /// until `< /dev/null` was added).
+    #[test]
+    fn the_positional_prompt_templates_close_stdin() {
+        for agent in ["pi", "cursor-agent"] {
+            let body = request(agent, "prompt")
+                .command_body("/home/u/.srs-agent/prompt-stdin.md")
+                .unwrap();
+            assert!(
+                body.ends_with(" < /dev/null"),
+                "{agent} must close stdin: {body}"
+            );
+            assert!(body.contains("$(cat "), "{agent}: {body}");
+        }
+        for agent in ["claude", "codex", "qoderclicn"] {
+            let body = request(agent, "prompt")
+                .command_body("/home/u/.srs-agent/prompt-stdin.md")
+                .unwrap();
+            assert!(
+                body.ends_with(" < '/home/u/.srs-agent/prompt-stdin.md'"),
+                "{agent} must redirect its prompt file into stdin: {body}"
+            );
+        }
+    }
+
+    /// With a `cwd` the positional-prompt templates keep the shared
+    /// `cd '<cwd>' && <body>` prefix, and the stdin close stays last so the
+    /// redirect belongs to the agent command, not to the `cd` guard.
+    #[test]
+    fn the_positional_prompt_templates_keep_the_cwd_prefix_and_the_redirect_last() {
+        for agent in ["pi", "cursor-agent"] {
+            let mut raw = params(agent, "prompt");
+            raw.cwd = Some("/srv/app".into());
+            let request = AgentRequest::parse(&raw).unwrap();
+            let body = request
+                .command_body("/home/u/.srs-agent/prompt-cwd.md")
+                .unwrap();
+            let remote = request
+                .remote_command("/home/u/.srs-agent/prompt-cwd.md")
+                .unwrap();
+            assert_eq!(
+                remote,
+                format!("cd '/srv/app' && {body}"),
+                "{agent}: {remote}"
+            );
+            assert!(remote.ends_with(" < /dev/null"), "{agent}: {remote}");
+        }
+    }
+
+    #[test]
+    fn the_qoder_template_matches_the_shared_contract() {
+        let request = request("qoderclicn", "prompt");
+        // qoderclicn is a claude-code fork; it reads stdin when stdin is not a
+        // TTY and needs no `--verbose` for `stream-json`.
+        assert_eq!(
+            request
+                .command_body("/home/u/.srs-agent/prompt-10.md")
+                .unwrap(),
+            "qoderclicn -p --output-format stream-json < '/home/u/.srs-agent/prompt-10.md'"
+        );
+
+        let mut raw = params("qoderclicn", "prompt");
+        raw.model = Some("qwen3-coder".into());
+        let request = AgentRequest::parse(&raw).unwrap();
+        assert_eq!(
+            request
+                .command_body("/home/u/.srs-agent/prompt-11.md")
+                .unwrap(),
+            "qoderclicn -p --output-format stream-json --model 'qwen3-coder' < '/home/u/.srs-agent/prompt-11.md'"
+        );
+    }
+
+    /// Only codex has a sandbox level. The field is accepted for every agent
+    /// (the desktop sends its sandbox selector with the whole form), but it must
+    /// only reach the codex command line.
+    #[test]
+    fn only_the_codex_template_carries_the_sandbox_flag() {
+        for agent in ["pi", "claude", "cursor-agent", "qoderclicn"] {
+            let mut raw = params(agent, "prompt");
+            raw.sandbox = Some("read-only".into());
+            let request =
+                AgentRequest::parse(&raw).expect("the field is accepted for every agent");
+            let body = request.command_body("/home/u/p.md").unwrap();
+            assert!(!body.contains("--sandbox"), "{agent}: {body}");
+        }
+        let mut raw = params("codex", "prompt");
+        raw.sandbox = Some("read-only".into());
+        let request = AgentRequest::parse(&raw).unwrap();
+        assert!(request
+            .command_body("/home/u/p.md")
+            .unwrap()
+            .contains("--sandbox read-only"));
+    }
+
+    /// The three new templates use POSIX input redirection or command
+    /// substitution, so a cmd/powershell remote must be refused as for pi/codex.
+    #[test]
+    fn the_new_agents_refuse_non_posix_shells() {
+        for agent in ["claude", "cursor-agent", "qoderclicn"] {
+            for shell in ["cmd", "powershell"] {
+                let mut raw = params(agent, "prompt");
+                raw.shell = Some(shell.into());
+                let error = AgentRequest::parse(&raw)
+                    .expect_err("a non-POSIX shell must be refused");
+                assert!(error.contains("posix"), "{agent}/{shell}: {error}");
+            }
+        }
+    }
+
+    /// Model and prompt path are caller/remote text: both must survive a shell
+    /// quoting round trip in every template.
+    #[test]
+    fn models_and_prompt_paths_are_shell_quoted_in_every_template() {
+        let prompt = "/home/u/it's a dir/p.md";
+        let model = "vendor/it's-model";
+        for agent in ["codex", "pi", "claude", "cursor-agent", "qoderclicn"] {
+            let mut raw = params(agent, "prompt");
+            raw.model = Some(model.into());
+            let request = AgentRequest::parse(&raw).unwrap();
+            let body = request.command_body(prompt).unwrap();
+            assert!(
+                body.contains("'vendor/it'\\''s-model'"),
+                "{agent}: {body}"
+            );
+            assert!(
+                body.contains("'/home/u/it'\\''s a dir/p.md'"),
+                "{agent}: {body}"
+            );
+        }
     }
 
     #[test]
@@ -1289,7 +1767,7 @@ mod tests {
         let request = AgentRequest::parse(&raw).unwrap();
         assert_eq!(
             request.command_body("/home/u/my prompts/p.md").unwrap(),
-            "codex exec --sandbox workspace-write --skip-git-repo-check -m 'my model'\\''s' < '/home/u/my prompts/p.md'"
+            "codex exec --json --sandbox workspace-write --skip-git-repo-check -m 'my model'\\''s' < '/home/u/my prompts/p.md'"
         );
         assert!(request
             .command_body("/home/u/it's here/p.md")
@@ -1314,6 +1792,28 @@ mod tests {
         assert_eq!(prompt_directory("/home/u\\").unwrap(), "/home/u/.srs-agent");
         assert!(prompt_path("", "p.md").is_err());
         assert!(prompt_path("/home/u", "a\0b").is_err());
+    }
+
+    #[test]
+    fn the_default_session_directory_lives_below_the_remote_home() {
+        assert_eq!(session_directory("/home/u").unwrap(), "/home/u/.srs/sessions");
+        assert_eq!(session_directory("/home/u/").unwrap(), "/home/u/.srs/sessions");
+        assert_eq!(session_directory("/").unwrap(), "/.srs/sessions");
+        // The SFTP home keeps its leading slash; the shell path drops it.
+        assert_eq!(
+            windows_agent_path(&session_directory("/C:/Users/u").unwrap()),
+            "C:/Users/u/.srs/sessions"
+        );
+        assert!(session_directory("").is_err());
+        // The chmod target is the hidden `.srs`, never a user's plain `~/srs`.
+        assert_eq!(session_root("/home/u").unwrap(), "/home/u/.srs");
+        assert_eq!(session_root("/").unwrap(), "/.srs");
+        assert_eq!(
+            format!("{SESSION_ROOT}/sessions"),
+            SESSION_DIR,
+            "the session directory must stay inside the private root"
+        );
+        assert!(session_root("").is_err());
     }
 
     #[test]
@@ -1422,7 +1922,22 @@ mod tests {
         assert_eq!(CODEX_LOGIN_STATUS_COMMAND, "codex login status");
         assert_eq!(AgentKind::Pi.precheck_binary(), Some("pi"));
         assert_eq!(AgentKind::Codex.precheck_binary(), Some("codex"));
+        assert_eq!(AgentKind::Claude.precheck_binary(), Some("claude"));
+        assert_eq!(AgentKind::Cursor.precheck_binary(), Some("cursor-agent"));
+        assert_eq!(AgentKind::Qoder.precheck_binary(), Some("qoderclicn"));
         assert_eq!(AgentKind::Custom.precheck_binary(), None);
+        // No fallback leaves the command alone; a fallback prefixes one quoted
+        // PATH word and keeps the inherited remainder.
+        assert_eq!(with_login_path("codex exec", None), "codex exec");
+        assert_eq!(with_login_path("codex exec", Some("  ")), "codex exec");
+        assert_eq!(
+            with_login_path("codex exec", Some("/home/u/.nvm/bin:/usr/bin")),
+            "PATH='/home/u/.nvm/bin:/usr/bin':\"$PATH\"; codex exec"
+        );
+        assert_eq!(
+            with_login_path("codex exec", Some("/tmp/it's")),
+            "PATH='/tmp/it'\\''s':\"$PATH\"; codex exec"
+        );
     }
 
     #[test]

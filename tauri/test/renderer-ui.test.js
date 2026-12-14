@@ -2527,7 +2527,7 @@ test('forward errors localize their codes and fall back to the raw message', asy
   assert.match(c.t('err.forwardTimeout'), /stays connected/);
 });
 
-test('the sidebar shows the whole jump chain and welcome states chain support', async () => {
+test('the sidebar shows the whole jump chain and the welcome copy describes the runtime page', async () => {
   const r = createRenderer();
   const { App } = r;
   App.state.connections = [{
@@ -2546,14 +2546,17 @@ test('the sidebar shows the whole jump chain and welcome states chain support', 
     'every hop, not only the last one, is listed',
   );
 
-  // ProxyJump is no longer deferred: the copy states chain support instead.
+  // The welcome copy describes the current product: AI runtimes are dispatched
+  // from the terminal directory and progress lives in the status bar.
   assert.doesNotMatch(r.text('welcome.sub'), /ProxyJump|延期|deferred/i);
-  assert.match(r.text('welcome.sub'), /跳板机链（最多4跳）/);
+  assert.match(r.text('welcome.sub'), /AI 运行时/);
+  assert.match(r.text('welcome.sub'), /终端目录/);
   assert.match(r.text('sshconfig.hint', { path: '~/.ssh/config' }), /凭据/);
 
   await App.setLang('en');
   assert.doesNotMatch(r.text('welcome.sub'), /deferred|ProxyJump/i);
-  assert.match(r.text('welcome.sub'), /jump-host chains/i);
+  assert.match(r.text('welcome.sub'), /AI runtimes/);
+  assert.match(r.text('welcome.sub'), /terminal directory/);
   assert.match(r.text('conn.jump.route', { route: 'a → b' }), /a → b$/);
   assert.equal(r.text('conn.via', { host: 'bastion1 → bastion2' }), 'via bastion1 → bastion2');
 });
@@ -4837,11 +4840,12 @@ test('terminal is the first and default tab, and activation lands there', async 
   assert.match(html, /class="tab active" data-tab="terminal"/);
   assert.match(html, /<section id="view-terminal" class="view">/);
   assert.match(html, /<section id="view-files" class="view" hidden>/);
-  // M1b-5b: the Agents page loads after approvals (it never decides) and
-  // before the bootstrap that wires tab switching.
+  // The Runtimes page (formerly Agents) loads after approvals (it never
+  // decides) and before the bootstrap that wires tab switching.
   assert.match(html, /<section id="view-agents" class="view" hidden>/);
-  assert.ok(html.indexOf('src="agents.js"') > html.indexOf('src="approvals.js"'));
-  assert.ok(html.indexOf('src="agents.js"') < html.indexOf('src="app.js"'));
+  assert.equal(html.includes('src="agents.js"'), false, 'the old Agents module is gone');
+  assert.ok(html.indexOf('src="runtimes.js"') > html.indexOf('src="approvals.js"'));
+  assert.ok(html.indexOf('src="runtimes.js"') < html.indexOf('src="app.js"'));
 
   const r = createRenderer();
   const terminalView = r.node('view-terminal');

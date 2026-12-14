@@ -1,0 +1,1011 @@
+'use strict';
+// P0 renderer checks for the statusbar task center: the real task-center.js
+// runs in a vm context against a minimal DOM shim, with the real i18n
+// dictionaries. No jsdom, no backend, no network; timers are captured instead
+// of started.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const SRC = path.join(__dirname, '..', 'src');
+const read = (name) => fs.readFileSync(path.join(SRC, name), 'utf8');
+
+const hasClass = (node, className) => {
+  if (!node) return false;
+  if (node.classes && node.classes.has(className)) return true;
+  return String(node.className || '').split(/\s+/).includes(className);
+};
+const within = (root, className) => {
+  const found = [];
+  const walk = (node) => {
+    for (const child of node.children || []) {
+      if (!child || typeof child !== 'object') continue;
+      if (hasClass(child, className)) found.push(child);
+      walk(child);
+    }
+  };
+  walk(root);
+  return found;
+};
+
+function createNode(id = '') {
+  const classes = new Set();
+  let html = '';
+  const node = {
+    id,
+    nodeType: 1,
+    title: '',
+    textContent: '',
+    className: '',
+    tagName: '',
+    hidden: false,
+    disabled: false,
+    value: '',
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+    dataset: {},
+    children: [],
+    listeners: {},
+    attrs: {},
+    classes,
+    classList: {
+      toggle(name, force) {
+        const on = force === undefined ? !classes.has(name) : !!force;
+        if (on) classes.add(name); else classes.delete(name);
+        return on;
+      },
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+    },
+    addEventListener(type, handler) { (this.listeners[type] = this.listeners[type] || []).push(handler); },
+    setAttribute(key, value) { this.attrs[key] = String(value); },
+    focus() { this.focused = true; },
+    append(...nodes) {
+      for (const child of nodes) {
+        if (child === null || child === undefined) continue;
+        if (typeof child === 'object' && child.parent) {
+          child.parent.children = child.parent.children.filter((other) => other !== child);
+        }
+        this.children.push(child);
+        if (typeof child === 'object') child.parent = this;
+        if (typeof child === 'string') this.textContent += child;
+        else if (child.textContent) this.textContent += child.textContent;
+      }
+    },
+    remove() {
+      if (!this.parent) return;
+      this.parent.children = this.parent.children.filter((child) => child !== this);
+      this.parent = null;
+    },
+  };
+  Object.defineProperty(node, 'innerHTML', {
+    get() { return html; },
+    set(value) {
+      html = String(value);
+      if (html === '') node.children = [];
+    },
+  });
+  return node;
+}
+
+function createRenderer(options = {}) {
+  const nodes = new Map();
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, createNode(id));
+    return nodes.get(id);
+  };
+
+  const created = [];  const makeEl = (tag, attrs = {}, ...children) => {
+    const element = createNode();
+    element.tagName = String(tag || '').toUpperCase();
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (value === undefined || value === null) continue;
+      if (key === 'class') element.className = value;
+      else if (key.startsWith('on') && typeof value === 'function') element.listeners[key.slice(2)] = [value];
+      else element[key] = value;
+    }
+    element.append(...children.flat());
+    created.push(element);
+    return element;
+  };
+
+  // index.html ships the filter chips; mirror them so the module's init() can
+  // wire one listener per chip.
+  const addChip = (parentId, filter) => {
+    const chip = createNode();
+    chip.tagName = 'BUTTON';
+    chip.dataset = { filter };
+    chip.classList.add('pop-chip');
+    node(parentId).append(chip);
+    return chip;
+  };
+  for (const filter of ['all', 'running', 'finished']) addChip('task-filters', filter);
+  for (const filter of ['all', 'unread', 'approvals']) addChip('notify-filters', filter);
+
+  // index.html ships these hidden; the shim has to agree or an overlay looks
+  // open before the module ever touches it.
+  for (const id of [
+    'task-popover', 'notify-popover', 'task-confirm', 'task-badge', 'notify-dot',
+    'task-empty', 'task-list-error', 'task-drawer', 'task-drawer-scrim',
+    'task-drawer-cancel', 'task-drawer-delete', 'task-drawer-notice',
+    'task-drawer-log-truncated', 'task-drawer-log-error',
+    'task-drawer-events', 'task-drawer-events-note', 'task-drawer-events-error',
+  ]) {
+    node(id).hidden = true;
+  }
+
+  const bodyClasses = new Set();
+  const documentListeners = {};
+  const documentStub = {
+    hidden: false,
+    documentElement: { dataset: {}, lang: '' },
+    body: {
+      classList: {
+        contains: (name) => bodyClasses.has(name),
+        add: (name) => bodyClasses.add(name),
+        remove: (name) => bodyClasses.delete(name),
+        toggle: (name, force) => {
+          const on = force === undefined ? !bodyClasses.has(name) : !!force;
+          if (on) bodyClasses.add(name); else bodyClasses.delete(name);
+          return on;
+        },
+      },
+    },
+    getElementById: (id) => node(id),
+    querySelector: (selector) => (selector.startsWith('#') ? node(selector.slice(1)) : null),
+    querySelectorAll: () => [],
+    addEventListener(type, handler) {
+      (documentListeners[type] = documentListeners[type] || []).push(handler);
+    },
+    createElement: (tag) => makeEl(tag),
+    createElementNS: (tag) => makeEl(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+  };
+
+  const listed = (options.tasks || []).map((task) => ({ ...task }));
+  const taskCalls = [];
+  const logCalls = [];
+  const eventCalls = [];
+  const cancelCalls = [];
+  const deleteCalls = [];
+  const toasts = [];
+  const confirmCalls = [];
+  const approvalRenders = [];
+  let failTasks = null;
+  let failLog = null;
+  let failEvents = null;
+  let failCancel = null;
+  let failDelete = null;
+  let failDeleteCode = null;
+  let confirmAnswer = true;
+  let logImpl = async (id) => ({ text: 'line for ' + id, truncated: false });
+  let eventsImpl = async (id, since) => ({
+    events: [], next: since == null ? 0 : Number(since), truncated: false, available: true,
+  });
+
+  const api = {
+    agents: {
+      cancel: async (id) => {
+        cancelCalls.push(id);
+        if (failCancel) throw new Error(failCancel);
+        return { id, status: 'cancel_requested' };
+      },
+      tasks: async (limit) => {
+        taskCalls.push(limit);
+        if (failTasks) throw new Error(failTasks);
+        return listed.map((task) => ({ ...task }));
+      },
+      log: async (id, maxBytes) => {
+        logCalls.push([id, maxBytes]);
+        if (failLog) throw new Error(failLog);
+        return logImpl(id, maxBytes);
+      },
+      events: async (id, since) => {
+        eventCalls.push([id, since]);
+        if (failEvents) throw new Error(failEvents);
+        return eventsImpl(id, since);
+      },
+      deleteTask: async (id) => {
+        deleteCalls.push(id);
+        if (failDelete) {
+          const error = new Error(failDelete);
+          if (failDeleteCode) error.code = failDeleteCode;
+          throw error;
+        }
+        return { id };
+      },
+    },
+  };
+
+  const approvals = {
+    open: false,
+    items: (options.approvals || []).map((item) => ({ ...item })),
+    render() { approvalRenders.push(true); },
+  };
+
+  const App = {
+    state: {
+      connections: (options.connections || []).map((connection) => ({ ...connection })),
+      activeId: options.activeId || null,
+      sessions: options.sessions || {},
+      localActive: false,
+    },
+    errFrom: (error) => ({
+      code: (error && error.code) || null,
+      message: String((error && error.message) || error || ''),
+    }),
+    toast: (message, extra = {}) => { toasts.push({ message, ...extra }); },
+    confirm: async (opts) => { confirmCalls.push(opts); return confirmAnswer; },
+    approvals,
+  };
+
+  const storage = new Map(Object.entries(options.storage || {}));
+  const localStorageStub = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => { storage.set(key, String(value)); },
+    removeItem: (key) => { storage.delete(key); },
+  };
+
+  const intervals = [];
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: (fn, ms) => {
+      const id = intervals.length + 1;
+      intervals.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearInterval: (id) => {
+      const entry = intervals.find((item) => item.id === id);
+      if (entry) entry.cleared = true;
+    },
+    document: documentStub,
+    localStorage: localStorageStub,
+    App,
+    api,
+    fmtTime: (ms) => 'T' + ms,
+    $: (selector) => documentStub.querySelector(selector),
+    el: makeEl,
+    icon: () => createNode(),
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(read('i18n.js'), sandbox, { filename: 'i18n.js' });
+  vm.runInContext("setLang('en')", sandbox);
+  vm.runInContext(read('task-center.js'), sandbox, { filename: 'task-center.js' });
+
+  return {
+    tasks: sandbox.App.tasks,
+    App,
+    api,
+    approvals,
+    node,
+    created,
+    documentStub,
+    documentListeners,
+    bodyClasses,
+    intervals,
+    storage,
+    taskCalls,
+    logCalls,
+    eventCalls,
+    cancelCalls,
+    deleteCalls,
+    toasts,
+    confirmCalls,
+    approvalRenders,
+    setTasks(next) { listed.splice(0, listed.length, ...next.map((task) => ({ ...task }))); },
+    setFailTasks(message) { failTasks = message; },
+    setFailLog(message) { failLog = message; },
+    setFailEvents(message) { failEvents = message; },
+    setFailCancel(message) { failCancel = message; },
+    setFailDelete(message, code) { failDelete = message; failDeleteCode = code || null; },
+    setLog(fn) { logImpl = fn; },
+    setEvents(fn) { eventsImpl = fn; },
+    setConfirm(answer) { confirmAnswer = answer; },
+    setApprovals(items) { approvals.items = items.map((item) => ({ ...item })); },
+    tick: () => sandbox.App.tasks.tick(),
+  };
+}
+
+const task = (id, overrides = {}) => ({
+  id,
+  hostId: 'conn-1',
+  host: 'Prod',
+  command: 'codex exec /tmp/prompt.md',
+  cwd: '/srv/app',
+  agent: 'codex',
+  status: 'succeeded',
+  exitCode: 0,
+  startedAt: 1000,
+  finishedAt: 4000,
+  logPath: '/tmp/tasks/x/output.log',
+  ...overrides,
+});
+
+const hosts = [
+  { id: 'conn-1', name: 'Prod', username: 'deploy', host: 'prod.example', port: 22 },
+  { id: 'conn-2', username: 'ops', host: 'ops.example', port: 22 },
+];
+
+test('the statusbar keeps #status-right and wires the task and notification entries', () => {
+  const html = read('index.html');
+  for (const id of [
+    'status-tasks', 'task-center-btn', 'task-badge', 'notify-btn', 'notify-dot',
+    'status-right', 'task-popover', 'task-filters', 'task-list', 'task-empty',
+    'task-list-error', 'task-confirm', 'task-confirm-q', 'task-confirm-cancel',
+    'task-confirm-ok', 'task-clear-finished', 'task-mark-read', 'notify-popover',
+    'notify-list', 'notify-empty', 'notify-mark-read', 'notify-open-tasks',
+    'task-drawer', 'task-drawer-scrim', 'task-drawer-title', 'task-drawer-status',
+    'task-drawer-cancel', 'task-drawer-delete', 'task-drawer-meta',
+    'task-drawer-notice', 'task-drawer-log', 'task-drawer-log-empty',
+    'task-drawer-log-truncated', 'task-drawer-log-error', 'task-drawer-close',
+    'task-drawer-events', 'task-drawer-event-list', 'task-drawer-events-empty',
+    'task-drawer-events-note', 'task-drawer-events-error',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), id);
+  }
+  // Files still appends its counter into the shared right slot, and the task
+  // entries sit before it so the slot stays last.
+  const statusbar = html.slice(html.indexOf('id="statusbar"'), html.indexOf('id="task-popover"'));
+  assert.ok(statusbar.indexOf('id="status-tasks"') > statusbar.indexOf('id="status-text"'));
+  assert.ok(statusbar.indexOf('id="status-tasks"') < statusbar.indexOf('id="status-right"'));
+  assert.ok(statusbar.indexOf('id="task-center-btn"') < statusbar.indexOf('id="notify-btn"'));
+  assert.ok(statusbar.indexOf('id="notify-btn"') < statusbar.indexOf('id="status-right"'));
+  // Popovers and the drawer live at body level, outside the statusbar.
+  assert.ok(html.indexOf('id="task-popover"') > html.indexOf('</footer>'));
+  assert.ok(html.indexOf('id="notify-popover"') > html.indexOf('</footer>'));
+  assert.ok(html.indexOf('id="task-drawer"') > html.indexOf('</footer>'));
+  assert.match(html, /id="task-list"[^>]*role="list"/);
+  assert.match(html, /id="task-drawer-log"[^>]*role="log"/);
+  assert.match(html, /id="task-drawer"[^>]*role="dialog"/);
+  // One global poller: task-center loads after approvals (the decision owner)
+  // and before the runtimes page and app.js.
+  assert.ok(html.indexOf('src="task-center.js"') > html.indexOf('src="approvals.js"'));
+  assert.ok(html.indexOf('src="task-center.js"') < html.indexOf('src="runtimes.js"'));
+  assert.ok(html.indexOf('src="runtimes.js"') < html.indexOf('src="app.js"'));
+  assert.equal(html.includes('src="agents.js"'), false, 'the old agents page is gone');
+  assert.doesNotMatch(html, /style="/);
+  assert.doesNotMatch(html, /<script(?![^>]*src=)/);
+});
+
+test('styles place the popovers above toasts, the drawer above them and hide the centre in mini mode', () => {
+  const css = read('styles.css');
+  for (const needle of [
+    '.status-tasks', '.status-item', '.status-badge', '.status-ping',
+    '.status-popover', '.pop-head', '.pop-chip', '.pop-confirm',
+    '.task-list', '.task-row', '.task-state', '.task-unread',
+    '.notify-list', '.notify-row', '.notify-ico',
+    '.drawer-scrim', '.task-drawer', '.task-drawer-log',
+    '.task-drawer-events', '.task-event', '.task-event-kind', '.task-event-text',
+    'body.mini #task-popover', 'body.mini #task-drawer',
+  ]) {
+    assert.ok(css.includes(needle), needle);
+  }
+  const z = (selector) => {
+    const match = new RegExp(selector.replace(/[.#]/g, '\\$&') + '[^{]*\\{[^}]*z-index:\\s*(\\d+)', 's').exec(css);
+    return match ? Number(match[1]) : null;
+  };
+  assert.ok(z('.status-popover') >= 96, 'popovers sit above toasts');
+  assert.ok(z('.drawer-scrim') > z('.status-popover'));
+  assert.ok(z('.task-drawer') > z('.drawer-scrim'));
+  // Mini mode has no statusbar: the centre is hidden with the rest of it.
+  assert.match(css, /body\.mini[^{]*#task-popover/);
+  assert.match(css, /body\.mini[^{]*#notify-popover/);
+  assert.match(css, /body\.mini[^{]*#task-drawer/);
+});
+
+test('both locales carry every tasks/notify key and stay symmetric', () => {
+  const source = read('i18n.js');
+  const zhStart = source.indexOf('zh: {');
+  const enStart = source.indexOf('en: {');
+  const end = source.indexOf('\n  };', enStart);
+  const keys = (block) => [...block.matchAll(/^\s*'([^']+)':/gm)].map((match) => match[1]);
+  const zh = keys(source.slice(zhStart, enStart));
+  const en = keys(source.slice(enStart, end));
+  assert.deepEqual([...new Set(zh)].sort(), [...new Set(en)].sort());
+
+  const sandbox = {
+    console,
+    localStorage: { getItem: () => null, setItem() {} },
+    document: { documentElement: { dataset: {}, lang: '' } },
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(read('i18n.js'), sandbox, { filename: 'i18n.js' });
+  const keysUsed = [
+    'tasks.label', 'tasks.open', 'tasks.title', 'tasks.list', 'tasks.filters',
+    'tasks.summary', 'tasks.filter.all', 'tasks.filter.running', 'tasks.filter.finished',
+    'tasks.clearFinished', 'tasks.markAllRead', 'tasks.empty', 'tasks.emptyFiltered',
+    'tasks.log', 'tasks.cancel', 'tasks.cancelling', 'tasks.delete', 'tasks.deleteTitle',
+    'tasks.deleteRunning', 'tasks.deleteConfirm', 'tasks.deleteBody', 'tasks.clearConfirm',
+    'tasks.clearBody', 'tasks.confirmOk', 'tasks.deleted', 'tasks.deleteError',
+    'tasks.clearDone', 'tasks.clearPartial', 'tasks.unavailable', 'tasks.cancelled',
+    'tasks.cancelError', 'tasks.details', 'tasks.close', 'tasks.ago.now',
+    'tasks.events', 'tasks.eventsCount', 'tasks.eventsEmpty', 'tasks.eventsTruncated',
+    'tasks.eventsError',
+    'tasks.ago.minutes', 'tasks.ago.hours', 'tasks.ago.days',
+    'notify.title', 'notify.open', 'notify.list', 'notify.filters', 'notify.unread',
+    'notify.allRead', 'notify.filter.all', 'notify.filter.unread', 'notify.filter.approvals',
+    'notify.markAllRead', 'notify.task.failed', 'notify.task.timeout', 'notify.task.error',
+    'notify.task.interrupted', 'notify.taskBody', 'notify.taskBodyNoExit',
+    'notify.approvalTitle', 'notify.approvalBody', 'notify.empty', 'notify.hint',
+    'notify.openTasks', 'agents.status.running', 'agents.exit', 'agents.started',
+    'agents.finished', 'tab.agents',
+  ];
+  for (const key of keysUsed) {
+    assert.equal(sandbox.hasText(key), true, key);
+    assert.notEqual(vm.runInContext(`setLang('en'); t(${JSON.stringify(key)})`, sandbox), key, key);
+    assert.notEqual(vm.runInContext(`setLang('zh'); t(${JSON.stringify(key)})`, sandbox), key, key);
+  }
+  assert.equal(vm.runInContext("setLang('zh'); t('tab.agents')", sandbox), '运行时');
+  assert.equal(vm.runInContext("setLang('en'); t('tab.agents')", sandbox), 'Runtimes');
+  assert.equal(vm.runInContext("setLang('zh'); t('tasks.label')", sandbox), '任务');
+  assert.equal(vm.runInContext("setLang('en'); t('tasks.label')", sandbox), 'Tasks');
+  // Placeholders the module passes are interpolated, not left as {name}.
+  assert.equal(vm.runInContext("setLang('en'); t('tasks.summary', { running: 2, finished: 1 })", sandbox),
+    '2 running · 1 finished');
+});
+
+test('the badge counts running tasks and the dot counts attention tasks plus approvals', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('run-1', { status: 'running', finishedAt: undefined }),
+      task('run-2', { status: 'cancel_requested', finishedAt: undefined }),
+      task('done-1'),
+      task('fail-1', { status: 'failed', exitCode: 1 }),
+    ],
+    approvals: [{ id: 'ap-1', method: 'fs.write', host: 'Prod', createdAt: 9000 }],
+  });
+  await r.tasks.refresh();
+  const badge = r.node('task-badge');
+  const dot = r.node('notify-dot');
+  assert.equal(badge.textContent, '2', 'only running/cancel_requested count as running');
+  assert.equal(badge.hidden, false);
+  assert.equal(dot.hidden, false, 'a failed task plus a pending approval is unread');
+  assert.match(r.node('notify-btn').attrs['aria-label'], /2/);
+  assert.equal(r.tasks.unreadCount(), 2);
+
+  // Reading the failure leaves the approval, which is still unread.
+  r.tasks.markAllRead();
+  assert.equal(r.tasks.unreadTasks().length, 0);
+  assert.equal(dot.hidden, false, 'the pending approval still needs a look');
+  assert.equal(r.tasks.unreadCount(), 1);
+  await r.tasks.refresh();
+  assert.equal(r.node('task-badge').textContent, '2', 'reading never changes the running count');
+  r.setApprovals([]);
+  await r.tasks.refresh();
+  assert.equal(r.tasks.unreadCount(), 0, 'a read failure is never unread again');
+  assert.equal(dot.hidden, true);
+});
+
+test('rows show the resolved host, agent, time and exit code, and only terminal rows offer delete', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('task-1'),
+      task('task-run', { status: 'running', finishedAt: undefined, exitCode: undefined, agent: undefined }),
+      task('task-gone', { hostId: 'conn-gone', host: 'legacy.example' }),
+      task('task-id-only', { hostId: 'conn-gone', host: '' }),
+    ],
+  });
+  await r.tasks.refresh();
+  const rows = within(r.node('task-list'), 'task-row');
+  assert.equal(rows.length, 4);
+  assert.equal(r.node('task-empty').hidden, true);
+
+  const meta = within(rows[0], 'task-meta')[0];
+  const metaText = meta.children.map((child) => child.textContent).join(' · ');
+  assert.match(metaText, /Prod/);
+  assert.match(metaText, /codex/);
+  assert.match(metaText, /exit 0/);
+  assert.equal(within(rows[1], 'agent-status')[0].textContent, 'Running');
+  assert.equal(within(rows[1], 'agent-status')[0]['data-status'], 'running');
+  assert.equal(within(rows[1], 'task-meta')[0].textContent.includes('undefined'), false);
+  assert.equal(within(rows[2], 'task-meta')[0].textContent.includes('legacy.example'), true,
+    'an unknown id keeps the stored host text');
+  assert.equal(within(rows[3], 'task-meta')[0].textContent.includes('conn-gone'), true);
+
+  const buttons = (row) => within(row, 'task-actions')[0].children
+    .filter((child) => child.tagName === 'BUTTON');
+  assert.deepEqual(buttons(rows[0]).map((button) => button.title), ['Log', 'Delete']);
+  assert.deepEqual(buttons(rows[1]).map((button) => button.title), ['Log', 'Cancel']);
+  // Clicking a row opens the drawer with details and the log as text.
+  await rows[0].listeners.click[0]();
+  assert.equal(r.tasks._drawerId, 'task-1');
+  assert.equal(r.node('task-drawer').hidden, false);
+  const metaRows = within(r.node('task-drawer-meta'), 'task-drawer-meta-row')
+    .map((row) => row.textContent);
+  assert.ok(metaRows.some((text) => /Task IDtask-1/.test(text)));
+  assert.ok(metaRows.some((text) => /Target hostProd/.test(text)));
+  assert.ok(metaRows.some((text) => /StartedT1000/.test(text)));
+  assert.ok(metaRows.some((text) => /FinishedT4000/.test(text)));
+  assert.deepEqual(r.logCalls, [['task-1', 65536]]);
+  assert.equal(r.node('task-drawer-log').textContent, 'line for task-1');
+});
+
+test('the structured-event timeline polls by seq, appends, and stays text-only', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-e', { status: 'running', finishedAt: null })] });
+  let page = 0;
+  r.setEvents(async (id, since) => {
+    page += 1;
+    if (page === 1) {
+      return {
+        events: [
+          { seq: 1, at: 10, kind: 'session', text: 'thread t1' },
+          { seq: 2, at: 20, kind: 'message', text: '<img src=x onerror="globalThis.__pwned = 1">' },
+        ],
+        next: 2,
+        truncated: false,
+        available: true,
+      };
+    }
+    return {
+      events: [{ seq: 3, at: 30, kind: 'tool', text: 'ran ls' }],
+      next: 3,
+      truncated: true,
+      available: true,
+    };
+  });
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-e');
+  assert.deepEqual(r.eventCalls, [['task-e', null]]);
+  const section = r.node('task-drawer-events');
+  assert.equal(section.hidden, false);
+  const items = within(r.node('task-drawer-event-list'), 'task-event');
+  assert.equal(items.length, 2);
+  assert.equal(items[1].children.find((child) => hasClass(child, 'task-event-text')).textContent,
+    '<img src=x onerror="globalThis.__pwned = 1">');
+  assert.equal(r.node('task-drawer-event-list').innerHTML, '', 'events never go through innerHTML');
+  assert.equal(r.node('task-drawer-events-empty').hidden, true);
+
+  await r.tasks.loadEvents();
+  assert.deepEqual(r.eventCalls[1], ['task-e', 2], 'the next poll resumes after the last seq');
+  assert.equal(within(r.node('task-drawer-event-list'), 'task-event').length, 3);
+  assert.equal(r.node('task-drawer-events-note').hidden, false, 'a truncated page is announced');
+
+  // A task that predates events.jsonl hides the section instead of showing an
+  // empty panel.
+  const old = createRenderer({ connections: hosts, tasks: [task('task-old')] });
+  old.setEvents(async () => ({ events: [], next: 0, truncated: false, available: false }));
+  await old.tasks.refresh();
+  await old.tasks.openTask('task-old');
+  assert.equal(old.node('task-drawer-events').hidden, true);
+});
+
+test('a finished task drains all event pages before it settles', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-many')] });
+  const pages = [
+    { events: [{ seq: 1, at: 10, kind: 'message', text: 'one' }], next: 1, truncated: true, available: true },
+    { events: [{ seq: 2, at: 20, kind: 'tool', text: 'two' }], next: 2, truncated: true, available: true },
+    { events: [{ seq: 3, at: 30, kind: 'result', text: 'three' }], next: 3, truncated: false, available: true },
+  ];
+  r.setEvents(async (id, since) => pages[Number(since) || 0]);
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-many');
+  assert.deepEqual(r.eventCalls, [['task-many', null], ['task-many', 1], ['task-many', 2]]);
+  assert.equal(within(r.node('task-drawer-event-list'), 'task-event').length, 3);
+  // Settled only when the backend said nothing was cut off; a `tick()` no
+  // longer asks, so the final result stays visible without one page per second.
+  assert.equal(r.tasks._eventsSettled, true);
+  // The last page had `truncated: false`, and nothing was dropped by the local
+  // 400-event window, so the note must not stick from the earlier pages.
+  assert.equal(r.node('task-drawer-events-note').hidden, true);
+  await r.tasks.loadEvents();
+  assert.equal(r.eventCalls.length, 3);
+});
+
+test('a backend without the events command hides the timeline; a real read error is inline', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-a')] });
+  r.api.agents.events = undefined;
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-a');
+  assert.equal(r.node('task-drawer-events').hidden, true);
+
+  const broken = createRenderer({ connections: hosts, tasks: [task('task-b')] });
+  broken.setFailEvents('events.jsonl is unreadable');
+  await broken.tasks.refresh();
+  await broken.tasks.openTask('task-b');
+  assert.equal(broken.node('task-drawer-events').hidden, false);
+  assert.equal(broken.node('task-drawer-events-error').hidden, false);
+  assert.equal(broken.node('task-drawer-events-error').textContent, 'events.jsonl is unreadable');
+});
+
+test('the log is text only, announces truncation, follows the tail and reports failures inline', async () => {
+  const hostile = 'prompt\n<img src=x onerror="globalThis.__pwned = 1">\n<script>alert(1)</script>';
+  const r = createRenderer({ connections: hosts, tasks: [task('task-x')] });
+  r.setLog(async () => ({ text: hostile, truncated: true }));
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-x');
+  const log = r.node('task-drawer-log');
+  assert.equal(log.textContent, hostile);
+  assert.equal(log.innerHTML, '', 'the log never goes through innerHTML');
+  assert.equal(log.children.every((child) => typeof child === 'string'), true);
+  assert.equal(r.node('task-drawer-log-truncated').hidden, false);
+  assert.equal(r.node('task-drawer-log-empty').hidden, true);
+
+  // A failed read is inline and leaves the drawer usable.
+  r.setFailLog('log file unavailable');
+  await r.tasks.loadLog();
+  assert.equal(r.node('task-drawer-log-error').hidden, false);
+  assert.equal(r.node('task-drawer-log-error').textContent, 'log file unavailable');
+
+  // Scroll policy: a paused reader keeps their offset; at the bottom the view
+  // follows the new tail.
+  r.setFailLog(null);
+  r.setLog(async () => ({ text: 'line one', truncated: false }));
+  log.scrollHeight = 100;
+  log.clientHeight = 20;
+  log.scrollTop = 50;
+  r.tasks._logAtBottom = false;
+  await r.tasks.loadLog();
+  assert.equal(log.textContent, 'line one');
+  assert.equal(log.scrollTop, 50, 'a paused reader is not moved');
+
+  r.setLog(async () => ({ text: 'line one\nline two', truncated: false }));
+  log.scrollHeight = 100;
+  log.scrollTop = 80; // 100 - 80 - 20 = 0: at the bottom
+  await r.tasks.loadLog();
+  assert.equal(log.scrollTop, log.scrollHeight, 'a reader at the bottom follows the tail');
+});
+
+test('delete asks twice and only then calls the local delete command', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-1'), task('task-2')] });
+  await r.tasks.refresh();
+  r.tasks.openPopover('tasks');
+  assert.equal(r.node('task-popover').hidden, false);
+
+  // First click: an inline confirmation, no IPC yet.
+  const rows = within(r.node('task-list'), 'task-row');
+  const del = within(rows[0], 'task-actions')[0].children
+    .find((child) => child.title === 'Delete');
+  await del.listeners.click[0]();
+  assert.deepEqual(r.deleteCalls, []);
+  assert.equal(r.node('task-confirm').hidden, false);
+  assert.match(r.node('task-confirm-q').textContent, /task-1/);
+  assert.match(r.node('task-confirm-body').textContent, /Only the local record/);
+
+  // Cancelling the inline block keeps the task.
+  r.node('task-confirm-cancel').listeners.click[0]();
+  assert.equal(r.node('task-confirm').hidden, true);
+  assert.deepEqual(r.deleteCalls, []);
+
+  // Confirm deletes only that task and drops its row.
+  del.listeners.click[0]();
+  await r.tasks.confirm();
+  assert.deepEqual(r.deleteCalls, ['task-1']);
+  assert.equal(r.tasks.taskById('task-1'), null);
+  assert.equal(within(r.node('task-list'), 'task-row').length, 1);
+  assert.match(r.toasts[r.toasts.length - 1].message, /task-1/);
+  assert.equal(r.toasts[r.toasts.length - 1].type, 'success');
+  // A deleted task forgets its read marker, so a new task reusing the id is new.
+  assert.equal(Object.prototype.hasOwnProperty.call(r.tasks.read(), 'task-1'), false);
+});
+
+test('a running task cannot be deleted and never reaches the backend', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('task-run', { status: 'running', finishedAt: undefined })],
+  });
+  await r.tasks.refresh();
+  r.tasks.openPopover('tasks');
+  const ok = await r.tasks.deleteTask('task-run');
+  assert.equal(ok, false);
+  assert.deepEqual(r.deleteCalls, []);
+  assert.equal(r.node('task-confirm').hidden, true, 'no confirmation for a refusal');
+  assert.equal(r.toasts.length, 1);
+  assert.equal(r.toasts[0].type, 'warn');
+  assert.match(r.toasts[0].message, /cannot be deleted/i);
+});
+
+test('deleting from the drawer uses the shared confirmation instead of the hidden popover', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-1')] });
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-1');
+  assert.equal(r.node('task-popover').hidden, true);
+
+  r.setConfirm(false);
+  assert.equal(await r.tasks.deleteTask('task-1'), false);
+  assert.equal(r.confirmCalls.length, 1);
+  assert.match(r.confirmCalls[0].message, /task-1/);
+  assert.deepEqual(r.deleteCalls, []);
+
+  r.setConfirm(true);
+  assert.equal(await r.tasks.deleteTask('task-1'), true);
+  assert.deepEqual(r.deleteCalls, ['task-1']);
+  assert.equal(r.node('task-drawer').hidden, true, 'the drawer closes with its task');
+});
+
+test('a backend without the delete command reports it instead of a generic error', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-1')] });
+  await r.tasks.refresh();
+  r.setFailDelete('agent_task_delete not found in this backend');
+  assert.equal(await r.tasks.deleteConfirmed('task-1'), false);
+  assert.equal(r.tasks.taskById('task-1') !== null, true, 'the row stays after a failure');
+  assert.equal(r.toasts.length, 1);
+  assert.match(r.toasts[0].message, /cannot delete tasks/i);
+  assert.equal(r.tasks._deleting, null, 'the in-flight marker is cleared');
+});
+
+test('batch clear deletes finished tasks and leaves running ones alone', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('run-1', { status: 'running', finishedAt: undefined }),
+      task('done-1'),
+      task('fail-1', { status: 'failed', exitCode: 1 }),
+      task('cancel-1', { status: 'cancelled', exitCode: null, finishedAt: 5000 }),
+    ],
+  });
+  await r.tasks.refresh();
+  r.tasks.openPopover('tasks');
+  assert.equal(r.tasks.beginClearFinished(), true);
+  assert.match(r.node('task-confirm-q').textContent, /3/);
+
+  await r.tasks.confirm();
+  assert.deepEqual(r.deleteCalls.sort(), ['cancel-1', 'done-1', 'fail-1']);
+  assert.deepEqual(r.tasks.tasks.map((entry) => entry.id), ['run-1']);
+  assert.match(r.toasts[r.toasts.length - 1].message, /3/);
+
+  // Nothing finished left: the button refuses a second clear.
+  assert.equal(r.tasks.beginClearFinished(), false);
+  assert.equal(r.node('task-clear-finished').disabled, true);
+});
+
+test('cancel is offered for a running task, reports the answer in the drawer and refreshes', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('task-run', { status: 'running', finishedAt: undefined, exitCode: undefined })],
+  });
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-run');
+  assert.equal(r.node('task-drawer-cancel').hidden, false);
+  assert.equal(r.node('task-drawer-delete').hidden, true, 'a running task offers no delete');
+
+  await r.tasks.cancelTask('task-run');
+  assert.deepEqual(r.cancelCalls, ['task-run']);
+  assert.equal(r.node('task-drawer-notice').hidden, false);
+  assert.match(r.node('task-drawer-notice').textContent, /task-run/);
+  // The record still says running until the next poll: a second cancel is
+  // refused instead of queueing another request.
+  assert.equal(r.tasks._cancelPending.has('task-run'), true);
+  await r.tasks.cancelTask('task-run');
+  assert.deepEqual(r.cancelCalls, ['task-run']);
+
+  // A task the backend is already stopping offers no second cancel.
+  r.setTasks([task('task-run', { status: 'cancel_requested', finishedAt: undefined, exitCode: undefined })]);
+  await r.tasks.refresh();
+  assert.equal(r.node('task-drawer-cancel').hidden, true);
+  const stoppingRow = within(r.node('task-list'), 'task-row')[0];
+  const stoppingButtons = within(stoppingRow, 'task-actions')[0].children
+    .filter((child) => child.tagName === 'BUTTON').map((button) => button.title);
+  assert.deepEqual(stoppingButtons, ['Log'],
+    'a restart drops the pending marker, so a cancel_requested row must not offer a dead cancel button');
+
+  // A finished task offers neither action.
+  r.setTasks([task('task-run', { status: 'succeeded' })]);
+  await r.tasks.refresh();
+  assert.equal(r.tasks._cancelPending.has('task-run'), false);
+  assert.equal(r.node('task-drawer-cancel').hidden, true);
+  assert.equal(r.node('task-drawer-delete').hidden, false);
+});
+
+test('a failed cancel is shown inline and the panel keeps the approvals decision', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('task-run', { status: 'running', finishedAt: undefined })],
+  });
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-run');
+  r.setFailCancel('read-only policy refuses cancellation');
+  await r.tasks.cancelTask('task-run');
+  assert.equal(r.node('task-drawer-notice').hidden, false);
+  assert.match(r.node('task-drawer-notice').textContent, /read-only policy refuses cancellation/);
+  assert.equal(r.tasks._cancelPending.has('task-run'), false, 'the guard is released');
+  // Cancel never decides an approval.
+  assert.deepEqual(r.approvalRenders, []);
+  assert.equal(r.approvals.open, false);
+});
+
+test('notifications list failures and pending approvals, and open the right surface', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('fail-1', { status: 'failed', exitCode: 1 }),
+      task('timeout-1', { status: 'timeout', exitCode: null }),
+      task('error-1', { status: 'error', exitCode: null }),
+      task('interrupt-1', { status: 'interrupted', exitCode: null }),
+      task('done-1'),
+      task('cancel-1', { status: 'cancelled', exitCode: null }),
+    ],
+    approvals: [{ id: 'ap-1', method: 'fs.write', host: 'Prod', createdAt: 9000 }],
+  });
+  await r.tasks.refresh();
+  r.tasks.openPopover('notify');
+  assert.equal(r.node('notify-popover').hidden, false);
+
+  const rows = within(r.node('notify-list'), 'notify-row');
+  assert.equal(rows.length, 5, 'four attention tasks plus one approval');
+  assert.equal(rows[0].textContent.includes('fs.write'), true, 'the approval is newest');
+  const titles = rows.map((row) => within(row, 'notify-title')[0].textContent);
+  assert.equal(titles.some((text) => /failed/.test(text)), true);
+  assert.equal(titles.some((text) => /timed out/.test(text)), true);
+  assert.equal(titles.some((text) => /errored/.test(text)), true);
+  assert.equal(titles.some((text) => /interrupted/.test(text)), true);
+  assert.equal(titles.some((text) => /succeeded|Cancelled/.test(text)), false,
+    'success and cancellation are history, not notifications');
+  assert.equal(rows[0].textContent.includes('undefined'), false);
+
+  // The approval row opens the approvals panel; it never decides anything.
+  await rows[0].listeners.click[0]();
+  assert.equal(r.node('notify-popover').hidden, true);
+  assert.equal(r.approvals.open, true);
+  assert.deepEqual(r.approvalRenders, [true]);
+  assert.equal(r.tasks._drawerId, null, 'an approval is not a task');
+
+  // A task row opens the task drawer and marks it read.
+  const taskRow = rows.find((row) => row.textContent.includes('fail-1'));
+  await taskRow.listeners.click[0]();
+  assert.equal(r.tasks._drawerId, 'fail-1');
+  assert.equal(r.tasks.isRead({ id: 'fail-1', finishedAt: 4000 }), true);
+  assert.equal(r.node('notify-dot').hidden, false, 'the pending approval still needs a look');
+});
+
+test('notification filters split unread from approvals and mark-all-read clears the dot', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('fail-1', { status: 'failed', exitCode: 1 })],
+    approvals: [{ id: 'ap-1', method: 'fs.write', host: 'Prod', createdAt: 9000 }],
+  });
+  await r.tasks.refresh();
+  r.tasks.openPopover('notify');
+  const chips = r.node('notify-filters').children;
+  assert.equal(chips[0].textContent, 'All 2');
+  assert.equal(chips[1].textContent, 'Unread 2');
+  assert.equal(chips[2].textContent, 'Approvals 1');
+
+  chips[2].listeners.click[0]();
+  assert.equal(within(r.node('notify-list'), 'notify-row').length, 1);
+  assert.match(r.node('notify-list').children[0].textContent, /fs\.write/);
+
+  chips[1].listeners.click[0]();
+  assert.equal(within(r.node('notify-list'), 'notify-row').length, 2);
+  chips[0].listeners.click[0]();
+
+  // Mark all read only clears tasks; the approval stays until it is decided.
+  r.node('notify-mark-read').listeners.click[0]();
+  assert.equal(r.tasks.unreadTasks().length, 0);
+  assert.equal(r.node('notify-dot').hidden, false, 'the approval is still pending');
+  assert.equal(r.node('notify-mark-read').disabled, true);
+  assert.equal(within(r.node('notify-list'), 'notify-row').length, 2);
+});
+
+test('read state is keyed by id and finish time, so a retried task shows up again', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('task-1', { status: 'failed', exitCode: 1, finishedAt: 4000 })],
+  });
+  await r.tasks.refresh();
+  assert.equal(r.tasks.unreadTasks().length, 1);
+  r.tasks.markAllRead();
+  const stored = JSON.parse(r.storage.get('srs.taskCenter.read.v1'));
+  assert.deepEqual(stored, { 'task-1': 4000 });
+  assert.equal(r.tasks.unreadTasks().length, 0);
+
+  // The same task failing again later is a new notification.
+  r.setTasks([task('task-1', { status: 'failed', exitCode: 2, finishedAt: 9000 })]);
+  await r.tasks.refresh();
+  assert.equal(r.tasks.unreadTasks().length, 1);
+  assert.equal(r.tasks.isRead({ id: 'task-1', finishedAt: 8000 }), false);
+
+  // A reload keeps the markers.
+  const second = createRenderer({
+    connections: hosts,
+    tasks: [task('task-1', { status: 'failed', exitCode: 1, finishedAt: 4000 })],
+    storage: { 'srs.taskCenter.read.v1': JSON.stringify({ 'task-1': 4000 }) },
+  });
+  await second.tasks.refresh();
+  assert.equal(second.tasks.unreadTasks().length, 0);
+  assert.equal(second.node('notify-dot').hidden, true);
+});
+
+test('the read store keeps the 200 newest markers and drops malformed entries', async () => {
+  const tasks = [];
+  for (let i = 0; i < 250; i += 1) {
+    tasks.push(task('t' + i, { status: 'failed', exitCode: 1, finishedAt: 1000 + i }));
+  }
+  const r = createRenderer({ connections: hosts, tasks });
+  await r.tasks.refresh();
+  r.tasks.markAllRead();
+  const stored = JSON.parse(r.storage.get('srs.taskCenter.read.v1'));
+  assert.equal(Object.keys(stored).length, 200);
+  assert.equal(stored.t249, 1249, 'the newest marker is kept');
+  assert.equal(stored.t0, undefined, 'the oldest marker is dropped');
+
+  const malformed = createRenderer({
+    connections: hosts,
+    tasks: [],
+    storage: { 'srs.taskCenter.read.v1': '{"a":"nope","b":5}' },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(malformed.tasks.read())), { b: 5 });
+});
+
+test('an empty or failing list stays usable and never fakes a snapshot', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [] });
+  await r.tasks.refresh();
+  assert.equal(r.node('task-empty').hidden, false);
+  assert.equal(r.node('task-list').children.length, 0);
+  assert.equal(r.node('task-badge').hidden, true);
+  assert.equal(r.tasks.taskSnapshot().length, 0);
+
+  r.setFailTasks('bridge offline');
+  await r.tasks.refresh();
+  assert.equal(r.node('task-list-error').hidden, false);
+  assert.equal(r.node('task-list-error').textContent, 'bridge offline');
+  assert.equal(r.node('task-empty').hidden, true);
+  assert.equal(r.tasks.taskSnapshot(), null, 'a failed list is never handed over as fresh');
+});
+
+test('one 1s poll runs only while the document is visible and the window is not mini', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-1')] });
+  r.tasks.start();
+  assert.equal(r.intervals.length, 1);
+  assert.equal(r.intervals[0].ms, 1000);
+
+  r.documentStub.hidden = true;
+  const before = r.taskCalls.length;
+  await r.tasks.tick();
+  assert.equal(r.taskCalls.length, before, 'a hidden document performs no IPC');
+  r.documentStub.hidden = false;
+
+  r.bodyClasses.add('mini');
+  await r.tasks.tick();
+  assert.equal(r.taskCalls.length, before, 'mini mode has no statusbar, so no polling');
+  r.bodyClasses.delete('mini');
+
+  await r.tasks.tick();
+  assert.equal(r.taskCalls.length, before + 1);
+  assert.equal(r.taskCalls[r.taskCalls.length - 1], 50);
+
+  // The tick follows an open drawer log without a second timer.
+  await r.tasks.openTask('task-1');
+  const logs = r.logCalls.length;
+  await r.tasks.tick();
+  assert.equal(r.logCalls.length, logs + 1);
+
+  r.tasks.stop();
+  assert.equal(r.intervals[0].cleared, true);
+});
+
+test('a task deleted elsewhere closes its drawer and the entry points share one state', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-1'), task('task-2')] });
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-1');
+  r.setTasks([task('task-2')]);
+  await r.tasks.refresh();
+  assert.equal(r.node('task-drawer').hidden, true, 'a vanished task cannot stay open');
+  assert.equal(r.tasks.taskSnapshot().length, 1);
+});
+
+test('the task centre never decides an approval and writes only its own read key', () => {
+  const source = read('task-center.js');
+  assert.doesNotMatch(source, /approvals_decide|approvals\.decide|decide\(/);
+  const writes = [...source.matchAll(/innerHTML\s*=\s*([^;]+)/g)].map((match) => match[1].trim());
+  assert.ok(writes.length > 0);
+  assert.deepEqual([...new Set(writes)], ["''"], 'innerHTML is only used to clear a container');
+  assert.doesNotMatch(source, /console\./);
+  assert.doesNotMatch(source, /sessionStorage/);
+  assert.match(source, /'srs\.taskCenter\.read\.v1'/);
+  assert.doesNotMatch(source, /setItem\([^)]*prompt/i);
+  assert.match(source, /POLL_MS = 1000/);
+  // The popover state and the drawer are the only navigation the module owns.
+  assert.match(source, /openTask\(/);
+  assert.match(source, /openApprovals\(/);
+});

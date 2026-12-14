@@ -13,11 +13,11 @@
 
   // ---------- tabs ----------
   function switchTab(name) {
-    // Local has a terminal, a file page and the Agents page; port forwards
+    // Local has a terminal, a file page and the runtimes page; port forwards
     // need an SSH host.
     if (App.state.localActive && name !== 'terminal' && name !== 'files' && name !== 'agents') return;
-    const agentsView = $('#view-agents');
-    const wasAgents = !!(agentsView && !agentsView.hidden);
+    const runtimesView = $('#view-agents');
+    const wasRuntimes = !!(runtimesView && !runtimesView.hidden);
     const filesView = $('#view-files');
     const wasFiles = !!(filesView && filesView.hidden === false);
     $all('.tab').forEach((tb) => tb.classList.toggle('active', tb.dataset.tab === name));
@@ -25,9 +25,9 @@
     if (wasFiles && name !== 'files') hideFilesOverlays();
     $('#view-ports').hidden = name !== 'ports';
     $('#view-terminal').hidden = name !== 'terminal';
-    // The Agents page is optional markup: an older harness may not load it.
-    if (agentsView) agentsView.hidden = name !== 'agents';
-    if (wasAgents && name !== 'agents') callAgents('onHide');
+    // The runtimes page is optional markup: an older harness may not load it.
+    if (runtimesView) runtimesView.hidden = name !== 'agents';
+    if (wasRuntimes && name !== 'agents') callRuntimes('onHide');
     if (name === 'ports') App.ports.refresh();
     if (name === 'files') showFilesView();
     if (name === 'files' && App.files) {
@@ -41,18 +41,18 @@
       }
     }
     if (name === 'terminal' && App.terminal) App.terminal.onShow();
-    // Polling belongs to the visible page only: onShow starts it and onHide
-    // clears the interval again.
-    if (name === 'agents') callAgents('onShow');
+    // Probing belongs to the visible page: onShow may probe, onHide closes the
+    // runtime dialogs. Task polling is global and lives in the statusbar.
+    if (name === 'agents') callRuntimes('onShow');
   }
-  // agents.js loads before this file, but a browser test harness may not load
+  // runtimes.js loads before this file, but a browser test harness may not load
   // it at all: every call is optional and must never break tab switching.
-  function callAgents(method) {
-    if (!App.agents || typeof App.agents[method] !== 'function') return;
+  function callRuntimes(method) {
+    if (!App.runtimes || typeof App.runtimes[method] !== 'function') return;
     try {
-      const result = App.agents[method]();
+      const result = App.runtimes[method]();
       if (result && typeof result.catch === 'function') result.catch(() => {});
-    } catch { /* the page must not break on an agents error */ }
+    } catch { /* the page must not break on a runtime error */ }
   }
   // The Files page owns layers that outlive a hidden view (diagram/picture
   // lightboxes, find bar, outline). Tab switches and mini mode ask it to drop
@@ -532,7 +532,8 @@
     applyI18n();
     if (App.transfer && App.transfer.onLocaleChanged) App.transfer.onLocaleChanged();
     if (App.approvals && App.approvals.onLocaleChanged) App.approvals.onLocaleChanged();
-    if (App.agents && App.agents.onLocaleChanged) App.agents.onLocaleChanged();
+    if (App.tasks && App.tasks.onLocaleChanged) App.tasks.onLocaleChanged();
+    if (App.runtimes && App.runtimes.onLocaleChanged) App.runtimes.onLocaleChanged();
     if (App.files && App.files.onLocaleChanged) App.files.onLocaleChanged();
     if (App.files && App.files.syncTargetChrome) App.files.syncTargetChrome();
     renderLangSeg();
@@ -566,6 +567,12 @@
     closeAppMenu();
     closeThemeMenu();
     if (App.ui.mini) {
+      // Mini mode has no statusbar: close the task center and the runtime
+      // dialogs instead of leaving them over the compact panel.
+      if (App.tasks && typeof App.tasks.closePopover === 'function') App.tasks.closePopover();
+      if (App.tasks && typeof App.tasks.closeDrawer === 'function') App.tasks.closeDrawer();
+      if (App.runtimes && typeof App.runtimes.closeAdd === 'function') App.runtimes.closeAdd();
+      if (App.runtimes && typeof App.runtimes.closeDispatch === 'function') App.runtimes.closeDispatch();
       hideFilesOverlays();
       // Seed fresh counters before the first render so a just-added forward
       // never shows an empty panel while waiting for the next monitor tick.
@@ -630,10 +637,14 @@
   });
 
   // ---------- main-process events ----------
-  api.on('state', ({ id, state }) => App.connections.setState(id, state));
+  api.on('state', ({ id, state }) => {
+    App.connections.setState(id, state);
+    if (App.runtimes && typeof App.runtimes.onSessionChange === 'function') App.runtimes.onSessionChange(id);
+  });
   api.on('ready', async ({ id }) => {
     App.connections.setState(id, 'connected');
     if (App.terminal) App.terminal.onSessionReady(id);
+    if (App.runtimes && typeof App.runtimes.onSessionChange === 'function') App.runtimes.onSessionChange(id);
     if (App.state.activeId === id) {
       // Keep unsaved editor content; only refresh the remote tree and tunnels.
       try { await App.files.loadRoot(); } catch { /* reconnect banner carries session diagnostics */ }
@@ -643,6 +654,7 @@
   api.on('close', ({ id }) => {
     App.connections.setState(id, 'disconnected');
     if (App.terminal) App.terminal.drop(id);
+    if (App.runtimes && typeof App.runtimes.onSessionChange === 'function') App.runtimes.onSessionChange(id);
     if (App.state.activeId === id) {
       // The reconnect event follows close; defer so an expected automatic retry
       // is reported as recovery rather than a terminal disconnection.
@@ -762,6 +774,10 @@
       // M1b-4b: poll the bridge's pending approvals once a second. No-op when
       // the bridge exposes no approvals API (older backend / browser harness).
       if (App.approvals) App.approvals.start();
+
+      // Single global task poller feeding the statusbar task center, the
+      // notification list and the approvals panel (no per-view polling).
+      if (App.tasks) App.tasks.start();
 
       // Launch lands on the local shell by default. Saved SSH sessions still
       // reconnect in the background, but they no longer take the workspace at

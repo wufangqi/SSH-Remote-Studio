@@ -109,11 +109,27 @@ pub const REASON_OUTPUT_LIMIT: &str = "output_limit";
 pub const REASON_CANCEL_REQUESTED: &str = "cancel_requested";
 pub const REASON_CANCELLED: &str = "cancelled";
 pub const REASON_TASK_NOT_RUNNING: &str = "task_not_running";
+/// A detached task's runner vanished without writing a final state (M2-2c1).
+/// The record closes `interrupted`; the completion line says the runner, not the
+/// command, ended.
+pub const REASON_RUNNER_GONE: &str = "runner_gone";
 /// `task.retry` (M1b-7). A plain task is only retryable once it finished in a
 /// non-success state, so a `running` or `succeeded` record is refused. An agent
 /// task is never retryable from its record because the prompt is not persisted.
 pub const REASON_TASK_NOT_RETRYABLE: &str = "task_not_retryable";
 pub const REASON_AGENT_TASK_NOT_RETRYABLE: &str = "agent_task_not_retryable";
+/// `task.delete` (task center). `task_deleted` is the admission line of a local
+/// delete: the record and its logs are gone, the remote host was not touched.
+/// The refusals are `task_not_deletable` (still `running`), `invalid_task_id`
+/// (not a task id) and `delete_failed` (the directory could not be read or
+/// removed).
+pub const REASON_TASK_DELETED: &str = "task_deleted";
+pub const REASON_TASK_NOT_DELETABLE: &str = "task_not_deletable";
+/// `task.delete`: nothing was stored under that id (already deleted, or never
+/// there). The answer is `deleted: false`, not an error.
+pub const REASON_TASK_NOT_FOUND: &str = "task_not_found";
+pub const REASON_INVALID_TASK_ID: &str = "invalid_task_id";
+pub const REASON_DELETE_FAILED: &str = "delete_failed";
 /// `mode: "ask"` lifecycle. These are audit `reason` values; the denial the
 /// client sees is `approval_denied` (policy_denied) or `approval_timeout`.
 pub const REASON_APPROVAL_REQUESTED: &str = "approval_requested";
@@ -312,13 +328,25 @@ impl Policy {
     /// `task.retry` is a write method that *does* ask: it starts a new remote
     /// run, so it goes through the same gate as `task.run` instead of reusing
     /// the approval its original run already got.
+    ///
+    /// `task.delete` is a write method (read-only mode refuses it) but never
+    /// asks: it removes only the local record and its logs, its `running` guard
+    /// already keeps live work out of reach, and a cleanup waiting on a person
+    /// would leave the list stuck on a row the user just deleted.
     pub fn requires_approval(&self, method: &str) -> bool {
         self.mode == Mode::Ask
             && Self::is_write_method(method)
-            && method != protocol::METHOD_TASK_CANCEL
+            && !matches!(
+                method,
+                protocol::METHOD_TASK_CANCEL | protocol::METHOD_TASK_DELETE
+            )
     }
 
     /// Methods that change a remote host; refused wholesale in read-only mode.
+    ///
+    /// `task.delete` is included even though it only removes local files: it is
+    /// a destructive mutation, and read-only is the mode an agent is given when
+    /// it must not change anything.
     pub fn is_write_method(method: &str) -> bool {
         matches!(
             method,
@@ -327,6 +355,7 @@ impl Policy {
                 | protocol::METHOD_TASK_RUN
                 | protocol::METHOD_AGENT_RUN
                 | protocol::METHOD_TASK_CANCEL
+                | protocol::METHOD_TASK_DELETE
                 | protocol::METHOD_TASK_RETRY
         )
     }
@@ -338,7 +367,7 @@ impl Policy {
             return Err(Denial::denied(
                 REASON_READ_ONLY,
                 format!(
-                    "{method} is refused: {POLICY_FILE} sets mode to \"read-only\", so only hosts.list, task.status, task.logs and ping are available. Edit the policy file to allow write operations"
+                    "{method} is refused: {POLICY_FILE} sets mode to \"read-only\", so only hosts.list, task.list, task.status, task.logs and ping are available. Edit the policy file to allow write operations"
                 ),
             ));
         }
@@ -1036,6 +1065,7 @@ mod tests {
         assert_eq!(policy.mode(), Mode::ReadOnly);
         for method in [
             protocol::METHOD_HOSTS_LIST,
+            protocol::METHOD_TASK_LIST,
             protocol::METHOD_TASK_STATUS,
             protocol::METHOD_TASK_LOGS,
             protocol::METHOD_PING,
@@ -1053,6 +1083,9 @@ mod tests {
             protocol::METHOD_TASK_CANCEL,
             // A retry starts a remote run, so read-only refuses it too.
             protocol::METHOD_TASK_RETRY,
+            // Deleting a record is a destructive local mutation: refused while
+            // the policy says nothing may change.
+            protocol::METHOD_TASK_DELETE,
         ] {
             let denial = policy
                 .check_method(method)
@@ -1225,6 +1258,7 @@ mod tests {
         }
         for method in [
             protocol::METHOD_HOSTS_LIST,
+            protocol::METHOD_TASK_LIST,
             protocol::METHOD_TASK_STATUS,
             protocol::METHOD_TASK_LOGS,
             protocol::METHOD_PING,
@@ -1244,6 +1278,19 @@ mod tests {
         assert!(
             policy.check_method(protocol::METHOD_TASK_CANCEL).is_ok(),
             "ask mode admits the stop; the host rules run at dispatch"
+        );
+
+        // `task.delete` removes only local files, but it still never parks: the
+        // `running` guard is what protects live work, and a delete waiting for a
+        // person would leave the list stuck on a row the user already dismissed.
+        assert!(Policy::is_write_method(protocol::METHOD_TASK_DELETE));
+        assert!(
+            !policy.requires_approval(protocol::METHOD_TASK_DELETE),
+            "a local cleanup must not wait for an approval"
+        );
+        assert!(
+            policy.check_method(protocol::METHOD_TASK_DELETE).is_ok(),
+            "ask mode admits the delete"
         );
 
         // A named timeout is honoured; the read-only and allow modes never ask.

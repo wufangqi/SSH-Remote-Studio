@@ -236,7 +236,15 @@ pub fn run() {
             api::agent_service_stop,
             api::agent_tasks_list,
             api::agent_task_log,
+            api::agent_task_events,
             api::agent_task_cancel,
+            api::agent_task_delete,
+            api::agent_runtimes_list,
+            api::agent_runtimes_inventory,
+            api::agent_runtimes_probe,
+            api::agent_runtimes_probe_local,
+            api::agent_runtime_save,
+            api::agent_runtime_delete,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build SSH Remote Studio")

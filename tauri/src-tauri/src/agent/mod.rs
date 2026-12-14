@@ -46,6 +46,55 @@
 //! (or that a dead bridge left `running`) answers `task_not_running`. A task
 //! still runs independently of its viewer: only this explicit request stops it.
 //!
+//! Detached tasks (M2-2b1): `task.run` with `detached: true` starts the command
+//! in a runner on the remote host instead of streaming it here ([`detached`]).
+//! The app resolves the home, writes `<home>/.srs/tasks/<task-id>/{command.sh,
+//! run.sh}` (`0700` directory, `0600` command, `0700` runner), starts `run.sh`
+//! with `nohup`, records `runtime: "remote-detached"` plus the runner pid and
+//! directory, sends one `task` event and closes the stream with
+//! `reason: "detached"`; no cancel handle is registered, because this process
+//! does not own the runner. Only a POSIX shell on a Linux/macOS remote is
+//! accepted (`cmd`/`powershell` are a `validation` error).
+//!
+//! Observing a detached task (M2-2b2): the runner writes
+//! `state`/`exit_code`/`finished_at`/`pid`/`output.log`, and the bridge reads
+//! them only on request. `task.status` of a `running` detached record connects
+//! (or reuses the session) and reconciles it: a terminal state closes the record
+//! with its exit code and finish time (a `timeout`/`cancelled` run has none), a
+//! still-running or missing `state` keeps it `running` and refreshes
+//! `lastCheckedAt` while the runner's `pid` answers `kill -0`, and a runner whose
+//! pid is gone becomes `interrupted` instead of a ghost that never ends. An
+//! unreachable host, a failed read or a check that cannot be made is an error
+//! that leaves the record untouched rather than inventing an end. A record that
+//! is already terminal is answered without SSH. `task.logs` returns one bounded
+//! tail of the remote log, and `--follow` keeps reading that log from the tail's
+//! offset on (M2-2c) until the record ends, `task.cancel` reconciles first and
+//! then writes the runner's
+//! `cancel` file: a run that already ended answers `task_not_running`, anything
+//! still open answers `cancel_requested`, and the record ends from the runner's
+//! own state, not from the cancel request. Only a POSIX remote can host any of
+//! this.
+//!
+//! Recovering detached tasks (M2-2c1): a start of the bridge also reconciles the
+//! detached records an earlier process left `running`. The sweep runs beside
+//! `serve` (it never delays the first request), reads the policy first (a policy
+//! that cannot be used refuses every request, so a sweep does not dial anything
+//! either), and then connects to one record's host at a time, up to
+//! [`tasks::STARTUP_RECONCILE_LIMIT`] records, oldest first. A record the sweep
+//! closes gets the same completion audit line `run_task_stream` writes; a host
+//! that cannot be reached, a failed read or a refused host only goes to stderr
+//! and leaves the record exactly as it was, so the next start tries again. The
+//! App reads a detached task's log through `task.logs` instead of the empty local
+//! `output.log` (`api::agent_task_log`).
+//!
+//! Remote task retention (M2-2d): a detached start and the startup sweep also
+//! clean finished directories below `<home>/.srs/tasks`. A host keeps at most 50
+//! finished task directories and none older than 7 days; a running task, a
+//! directory whose state is missing or unreadable, and an unknown state are
+//! never removed, and a failed cleanup only goes to stderr so it cannot fail a
+//! task that is otherwise fine. The start-time pass runs in the background; the
+//! startup sweep runs it once per host it touches.
+//!
 //! Resource posture: one request line is capped at [`MAX_REQUEST_BYTES`], at
 //! most [`MAX_CONNECTIONS`] peers are served at once, plus one reserved
 //! connection that may only send `task.cancel` while every normal slot is busy
@@ -60,10 +109,14 @@ pub mod approvals;
 pub mod cli;
 pub mod client;
 pub mod daemon;
+mod detached;
 pub mod host;
 pub mod mcp;
 pub mod policy;
 pub mod protocol;
+pub mod runtime_registry;
+pub mod runtimes;
+pub(crate) mod stream_events;
 pub mod tasks;
 
 use std::collections::HashMap;
@@ -85,7 +138,7 @@ use crate::store::Store;
 use policy::{AuditEntry, Policy, PolicyContext};
 use protocol::{
     AgentRunParams, Envelope, Event, ExecParams, HostSummary, NetOpenParams, Request, TaskIdParams,
-    TaskLogsParams, TaskRunParams,
+    TaskListParams, TaskLogsParams, TaskRunParams,
 };
 use tasks::{JsonTaskRepository, TaskDraft, TaskRepository};
 
@@ -321,6 +374,14 @@ fn start_with(
     // document.
     write_private_file_atomic(&endpoint_path, &encoded)?;
 
+    // The startup check of detached tasks (M2-2c1) runs beside `serve`: a bridge
+    // that dialled every unreachable host before accepting its first request
+    // would look broken whenever a remote is offline. It gets its own clones so
+    // it can outlive this call without touching the accept loop.
+    let sweep_state = Arc::clone(&state);
+    let sweep_repository = Arc::clone(&repository);
+    let sweep_context = policy.clone();
+    let sweep_tasks = tasks_dir;
     let accept = tauri::async_runtime::spawn(serve(
         listener,
         state,
@@ -330,6 +391,15 @@ fn start_with(
         cancel,
         limits,
     ));
+    tauri::async_runtime::spawn(async move {
+        reconcile_detached_at_startup(
+            &sweep_state,
+            &sweep_repository,
+            &sweep_context,
+            &sweep_tasks,
+        )
+        .await;
+    });
     Ok(AgentHandle {
         address,
         token,
@@ -749,7 +819,9 @@ async fn dispatch(
         };
         let entry = if matches!(
             request.method.as_str(),
-            protocol::METHOD_TASK_CANCEL | protocol::METHOD_TASK_RETRY
+            protocol::METHOD_TASK_CANCEL
+                | protocol::METHOD_TASK_RETRY
+                | protocol::METHOD_TASK_DELETE
         ) {
             match requested_task(&request) {
                 Some(task) => entry.with_task(&task),
@@ -786,6 +858,14 @@ async fn dispatch(
                 }
                 Err(message) => send_error(tx, &id, classify(&message), message),
             }
+            Flow::Continue
+        }
+        protocol::METHOD_RUNTIMES_LIST => {
+            let params: protocol::RuntimesListParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            run_runtimes_list(state, context, &policy, tx, &id, params).await;
             Flow::Continue
         }
         protocol::METHOD_SSH_EXEC => {
@@ -832,8 +912,69 @@ async fn dispatch(
             // Never parked for approval (`Policy::requires_approval`): the stop
             // runs here, after the same host rules `task.status`/`task.logs`
             // enforce. A record nothing is running is `task_not_running`, and an
-            // unknown id keeps the repository's not_found path.
-            cancel_task(repository, context, &policy, cancel, tx, &id, params);
+            // unknown id keeps the repository's not_found path. A detached task
+            // is stopped through its remote runner instead (M2-2b2).
+            cancel_task(state, repository, context, &policy, cancel, tx, &id, params).await;
+            Flow::Continue
+        }
+        protocol::METHOD_TASK_DELETE => {
+            let params: TaskIdParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            // Local only: `tasks/<id>/` is removed, nothing is dialled, and a
+            // detached task's remote directory keeps its own retention policy.
+            // The read is one `meta.json`, so it runs on a blocking thread
+            // instead of the IPC thread (and a Windows log handle that still
+            // cannot be released is reported as a failure, not a silent
+            // half-delete).
+            let root = context.data_dir().join(TASKS_DIR);
+            let task_id = params.id.trim().to_string();
+            let scan_id = task_id.clone();
+            let deletion =
+                tokio::task::spawn_blocking(move || tasks::delete_task_record(&root, &scan_id))
+                    .await;
+            match deletion {
+                Ok(Ok(report)) => {
+                    // The audit line names the task and its host and never the
+                    // command text (`DeleteReport` carries no command).
+                    let entry = AuditEntry::request(&request.method, &id).with_task(&task_id);
+                    let entry = match report.host_id.as_deref() {
+                        Some(host) => entry.with_host(host),
+                        None => entry,
+                    };
+                    let entry = if report.deleted() {
+                        entry.allowed(policy::REASON_TASK_DELETED)
+                    } else {
+                        // Nothing was stored under that id: the answer is still
+                        // `deleted: false`, and the trail says why.
+                        entry.denied(policy::REASON_TASK_NOT_FOUND)
+                    };
+                    audit(context, &policy, &entry);
+                    send_result(
+                        tx,
+                        &id,
+                        serde_json::json!({ "id": task_id, "deleted": report.deleted() }),
+                    )
+                }
+                Ok(Err(error)) => {
+                    let entry = AuditEntry::request(&request.method, &id)
+                        .with_task(&task_id)
+                        .denied(delete_reason(&error));
+                    audit(context, &policy, &entry);
+                    send_error(tx, &id, error.code(), error.message());
+                }
+                Err(error) => {
+                    // A panicking or cancelled blocking task: the delete did not
+                    // happen, so it is reported instead of answered as `false`.
+                    send_error(
+                        tx,
+                        &id,
+                        protocol::CODE_INTERNAL,
+                        format!("Could not delete the task record: {error}"),
+                    );
+                }
+            }
             Flow::Continue
         }
         protocol::METHOD_TASK_RETRY => {
@@ -845,6 +986,85 @@ async fn dispatch(
                 state, repository, context, &policy, cancel, tx, &id, reader, limits, params,
             )
             .await;
+            Flow::Continue
+        }
+        protocol::METHOD_TASK_LIST => {
+            let params: TaskListParams = match parse_params(&request, tx, &id) {
+                Some(params) => params,
+                None => return Flow::Continue,
+            };
+            // Validated before the scan, so a bad limit or a misspelled status
+            // is a `validation` error instead of a plausible-looking empty list.
+            let validated = (|| {
+                let limit = match params.limit {
+                    Some(limit) => tasks::validate_list_limit(limit)?,
+                    None => tasks::TASK_LIST_DEFAULT_LIMIT,
+                };
+                let host = params
+                    .host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|host| !host.is_empty())
+                    .map(str::to_string);
+                let status = params
+                    .status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|status| !status.is_empty())
+                    .map(str::to_string);
+                if let Some(status) = status.as_deref() {
+                    tasks::validate_list_status(status)?;
+                }
+                Ok::<_, String>((limit, host, status))
+            })();
+            match validated {
+                Ok((limit, host, status)) => {
+                    // Read-only: the records are scanned directly, so nothing is
+                    // rewritten (a running task stays running) and no profile is
+                    // resolved. The host filter is literal text matching, and
+                    // the policy's host rules drop a refused record before the
+                    // cap, so a denied host cannot push an allowed record out of
+                    // the window. The scan reads up to
+                    // `tasks::MAX_LIST_LIMIT` `meta.json` files, so it runs on a
+                    // blocking thread instead of the IPC thread.
+                    let root = context.data_dir().join(TASKS_DIR);
+                    let list_policy = policy.clone();
+                    let scan_host = host.clone();
+                    let scan = tokio::task::spawn_blocking(move || {
+                        tasks::list_task_records_filtered(
+                            &root,
+                            limit,
+                            scan_host.as_deref(),
+                            status.as_deref(),
+                            |record| {
+                                list_policy
+                                    .check_task_host(&record.host_id, &record.host)
+                                    .is_ok()
+                            },
+                        )
+                    })
+                    .await;
+                    match scan {
+                        Ok(Ok(records)) => {
+                            let entry = AuditEntry::request(&request.method, &id);
+                            let entry = match host.as_deref() {
+                                Some(host) => entry.with_host(host),
+                                None => entry,
+                            };
+                            audit(context, &policy, &entry.allowed(policy::REASON_LISTED));
+                            send_result(tx, &id, serde_json::json!({ "tasks": records }))
+                        }
+                        Ok(Err(message)) => send_error(tx, &id, classify(&message), message),
+                        Err(error) => send_error(
+                            tx,
+                            &id,
+                            protocol::CODE_INTERNAL,
+                            format!("Could not list tasks: the scan task failed: {error}"),
+                        ),
+                    }
+                }
+                Err(message) => send_error(tx, &id, protocol::CODE_VALIDATION, message),
+            }
             Flow::Continue
         }
         protocol::METHOD_TASK_STATUS => {
@@ -864,6 +1084,20 @@ async fn dispatch(
                         send_denial(tx, &id, &denial);
                     } else {
                         audit(context, &policy, &entry.allowed(policy::REASON_ALLOWED));
+                        // A running detached task is reconciled with its remote
+                        // runner before the record is reported (M2-2b2); every
+                        // other record is answered as stored, without SSH.
+                        let record = if record.detached && record.status == "running" {
+                            match reconcile_detached(state, repository, &record).await {
+                                Ok(record) => record,
+                                Err(message) => {
+                                    send_error(tx, &id, classify(&message), message);
+                                    return Flow::Continue;
+                                }
+                            }
+                        } else {
+                            record
+                        };
                         send_result(tx, &id, serde_json::json!(record));
                     }
                 }
@@ -887,7 +1121,25 @@ async fn dispatch(
                         send_denial(tx, &id, &denial);
                     } else {
                         audit(context, &policy, &entry.allowed(policy::REASON_ALLOWED));
-                        if params.follow {
+                        if record.detached {
+                            // A detached runner is not owned by this process, so
+                            // its log is followed by polling the remote file
+                            // instead of reading a channel (M2-2c).
+                            if params.follow {
+                                stream_task_logs_detached_follow(
+                                    state,
+                                    repository,
+                                    tx,
+                                    &id,
+                                    &record,
+                                    reader,
+                                    limits.max_request_bytes,
+                                )
+                                .await;
+                            } else {
+                                stream_task_logs_detached(state, repository, tx, &id, &record).await;
+                            }
+                        } else if params.follow {
                             // The one-shot snapshot is what every existing
                             // caller gets; `follow` keeps the stream open.
                             stream_task_logs_follow(
@@ -917,6 +1169,17 @@ async fn dispatch(
             );
             Flow::Continue
         }
+    }
+}
+
+/// The audit `reason` of a refused `task.delete`. The code already tells the
+/// caller what happened; the trail keeps the same vocabulary, so a delete that
+/// was refused and one that found nothing are distinguishable after the fact.
+fn delete_reason(error: &tasks::DeleteError) -> &'static str {
+    match error {
+        tasks::DeleteError::InvalidId(_) => policy::REASON_INVALID_TASK_ID,
+        tasks::DeleteError::Running(_) => policy::REASON_TASK_NOT_DELETABLE,
+        tasks::DeleteError::Failed(_) => policy::REASON_DELETE_FAILED,
     }
 }
 
@@ -1009,7 +1272,13 @@ async fn task_cancel_signal(receiver: oneshot::Receiver<()>) {
 
 /// `task.cancel`. Answers as soon as the stop is handed to the running stream;
 /// the stream itself closes the SSH channel and closes its record later.
-fn cancel_task(
+///
+/// A detached task (M2-2b2) has no stream in this process: the stop is the
+/// `cancel` file its runner polls, and the record stays `running` until a later
+/// reconcile reads the runner's own `cancelled` state. It is never registered
+/// in [`CancelRegistry`], so the local path below never owns it.
+async fn cancel_task(
+    state: &AppState,
     repository: &Arc<dyn TaskRepository>,
     context: &PolicyContext,
     policy: &Policy,
@@ -1031,24 +1300,16 @@ fn cancel_task(
                 send_denial(tx, id, &denial);
                 return;
             }
+            if record.detached {
+                cancel_detached_task(state, repository, context, policy, tx, id, &entry, &record)
+                    .await;
+                return;
+            }
             if !cancel_active_task(cancel, &record.id) {
                 // A record left `running` by a bridge that is gone, or one that
                 // already finished, is not running here: there is no channel to
                 // close.
-                audit(
-                    context,
-                    policy,
-                    &entry.denied(policy::REASON_TASK_NOT_RUNNING),
-                );
-                send_error(
-                    tx,
-                    id,
-                    protocol::CODE_TASK_NOT_RUNNING,
-                    format!(
-                        "Task {} is not running in this agent bridge; only an actively running task can be cancelled",
-                        record.id
-                    ),
-                );
+                refuse_not_running(context, policy, tx, id, &entry, &record.id);
                 return;
             }
             audit(
@@ -1064,6 +1325,110 @@ fn cancel_task(
         }
         Err(message) => send_error(tx, id, classify(&message), message),
     }
+}
+
+/// `task.cancel` for a detached task: read the runner's own verdict first, and
+/// only write the runner's `cancel` file while the run is still open.
+///
+/// The reconcile before the request is what keeps a cancel from being written
+/// into a run that already ended: a record that is `succeeded`/`failed`/
+/// `timeout`/`cancelled` remotely answers `task_not_running` exactly like a
+/// local record this process does not own, and a runner that is gone without a
+/// verdict is closed as `interrupted` instead of being cancelled after the fact.
+/// A reconcile that cannot be made is an error — answering `cancel_requested`
+/// without reaching the runner would claim a stop that never happened.
+///
+/// The answer is the same `cancel_requested` the local path sends, but the
+/// record is *not* rewritten from the request: the runner decides the end, and a
+/// later reconcile reads its `cancelled` state.
+#[allow(clippy::too_many_arguments)]
+async fn cancel_detached_task(
+    state: &AppState,
+    repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    policy: &Policy,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    entry: &AuditEntry,
+    record: &protocol::TaskRecord,
+) {
+    if record.status != "running" || record.remote_dir.is_none() {
+        refuse_not_running(context, policy, tx, id, entry, &record.id);
+        return;
+    }
+    if let Err(message) = ensure_connected(state, &record.host_id).await {
+        audit(
+            context,
+            policy,
+            &AuditEntry::completion(entry).with_reason(classify(&message)),
+        );
+        send_error(tx, id, classify(&message), message);
+        return;
+    }
+    let record = match reconcile_detached(state, repository, record).await {
+        Ok(record) => record,
+        Err(message) => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(entry).with_reason(classify(&message)),
+            );
+            send_error(tx, id, classify(&message), message);
+            return;
+        }
+    };
+    if record.status != "running" {
+        // The runner already ended (or its pid is gone): there is nothing left
+        // to stop, and the answer is the one a finished task always gets.
+        refuse_not_running(context, policy, tx, id, entry, &record.id);
+        return;
+    }
+    match detached::request_cancel(state, &record.host_id, &record).await {
+        Ok(_) => {
+            audit(
+                context,
+                policy,
+                &entry.clone().allowed(policy::REASON_CANCEL_REQUESTED),
+            );
+            send_result(
+                tx,
+                id,
+                serde_json::json!({ "id": record.id, "status": "cancel_requested" }),
+            );
+        }
+        Err(message) => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(entry).with_reason(classify(&message)),
+            );
+            send_error(tx, id, classify(&message), message);
+        }
+    }
+}
+
+/// The shared "nothing here can be stopped" answer of `task.cancel`.
+fn refuse_not_running(
+    context: &PolicyContext,
+    policy: &Policy,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    entry: &AuditEntry,
+    task_id: &str,
+) {
+    audit(
+        context,
+        policy,
+        &entry.clone().denied(policy::REASON_TASK_NOT_RUNNING),
+    );
+    send_error(
+        tx,
+        id,
+        protocol::CODE_TASK_NOT_RUNNING,
+        format!(
+            "Task {task_id} is not running in this agent bridge; only an actively running task can be cancelled"
+        ),
+    );
 }
 
 /// Remove every approval file a previous host left behind (M1b-4a).
@@ -1945,6 +2310,13 @@ async fn run_task(
             return;
         }
     };
+    // A detached task is started as a POSIX shell script under the remote home
+    // (M2-2b1), so the `cd` prefix must be POSIX too. A Windows remote is
+    // refused here, before any SSH side effect, instead of failing remotely.
+    if let Err(message) = check_detached_shell(params.detached, shell) {
+        send_error(tx, id, protocol::CODE_VALIDATION, message);
+        return;
+    }
     let remote_command = match with_working_dir(params.cwd.as_deref(), &params.command, shell) {
         Ok(command) => command,
         Err(message) => {
@@ -2014,7 +2386,28 @@ async fn run_task(
         sandbox: None,
         custom_command: None,
         retry_of: None,
+        // `detached` picks the runtime: a remote runner the app starts and then
+        // stops watching (M2-2b1), or the SSH streaming runtime this process
+        // owns. The remote pid/dir are filled in once the runner was started.
+        detached: params.detached,
+        runtime: params
+            .detached
+            .then(|| detached::RUNTIME.to_string()),
+        ..TaskDraft::default()
     };
+    if params.detached {
+        run_task_detached(
+            state,
+            repository,
+            tx,
+            id,
+            draft,
+            &remote_command,
+            params.timeout_sec,
+        )
+        .await;
+        return;
+    }
     run_task_stream(
         state,
         repository,
@@ -2027,8 +2420,124 @@ async fn run_task(
         &remote_command,
         timeout_of(params.timeout_sec),
         &entry,
+        // A plain `task.run` command prints whatever it prints; no adapter knows
+        // a JSONL dialect for it.
+        stream_events::StreamFormat::Text,
     )
     .await;
+}
+
+/// `task.run` with `detached: true` (M2-2b1): start the command in a remote
+/// runner that outlives this bridge process.
+///
+/// Only the *start* happens here. The record is created `running` and
+/// `detached`, the runner gets its directory, `command.sh` and `run.sh`, and one
+/// `task` event carrying the remote pid and directory is sent before the stream
+/// closes with `reason: "detached"`. No cancel handle is registered (this
+/// process does not own the runner) and no completion is audited or recorded:
+/// the remote side owns the end of the run, so an explicit `task.status`
+/// reconcile (M2-2b2) is what closes the record out.
+///
+/// A failure at any step closes the record as `error` with the message and sends
+/// an `error` event; `detached::start` removes the remote directory again when
+/// nothing can be running in it yet.
+async fn run_task_detached(
+    state: &Arc<AppState>,
+    repository: &Arc<dyn TaskRepository>,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    draft: TaskDraft,
+    remote_command: &str,
+    timeout_sec: Option<u64>,
+) {
+    let mut record = match repository.create(draft) {
+        Ok(record) => record,
+        Err(message) => {
+            send_error(tx, id, protocol::CODE_INTERNAL, message);
+            return;
+        }
+    };
+    // No `task` event yet: the caller must only learn the id once the runner is
+    // actually alive, so an `srs task run --detach` that saw no id did not start
+    // anything.
+    let started = detached::start(
+        state,
+        &record.host_id,
+        &record.id,
+        remote_command,
+        detached_timeout_sec(timeout_sec),
+    )
+    .await;
+    let started = match started {
+        Ok(started) => started,
+        Err(message) => {
+            record.status = "error".into();
+            record.exit_code = None;
+            record.finished_at = Some(tasks::now_millis());
+            record.error = Some(message.clone());
+            // Best effort: a record that cannot be rewritten is still reported
+            // through the error event below.
+            let _ = repository.save(&record);
+            send_error(tx, id, classify(&message), message);
+            return;
+        }
+    };
+    record.detached = true;
+    record.runtime = Some(detached::RUNTIME.to_string());
+    record.remote_pid = Some(started.remote_pid);
+    record.remote_dir = Some(started.remote_dir);
+    record.last_checked_at = Some(tasks::now_millis());
+    if let Err(message) = repository.save(&record) {
+        send_error(tx, id, protocol::CODE_INTERNAL, message);
+        return;
+    }
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Task {
+                task: record.clone(),
+            },
+        },
+    );
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Closed {
+                reason: "detached".into(),
+            },
+        },
+    );
+    // Retention (M2-2d): bound the remote task tree after the task id has been
+    // delivered. A failure only goes to stderr; the next start tries again.
+    if let Some(remote_tasks_dir) = record
+        .remote_dir
+        .as_deref()
+        .and_then(detached::tasks_dir_of)
+    {
+        let cleanup_state = Arc::clone(state);
+        let cleanup_connection = record.host_id.clone();
+        let cleanup_keep_id = record.id.clone();
+        tokio::spawn(async move {
+            match detached::cleanup_old_tasks(
+                &cleanup_state,
+                &cleanup_connection,
+                &remote_tasks_dir,
+                &cleanup_keep_id,
+            )
+            .await
+            {
+                Ok(0) => {}
+                Ok(removed) => eprintln!(
+                    "srs agent: removed {removed} old detached task directories in {remote_tasks_dir}"
+                ),
+                Err(message) => eprintln!(
+                    "srs agent: could not clean old detached task directories in {remote_tasks_dir}: {message}"
+                ),
+            }
+        });
+    }
 }
 
 /// Statuses an ordinary task may be retried from (M1b-7). `running` is not
@@ -2217,6 +2726,9 @@ async fn retry_task(
         sandbox: None,
         custom_command: None,
         retry_of: Some(record.id.clone()),
+        // A retry re-runs through this bridge's SSH stream and never creates a
+        // detached task, whatever the record it came from says.
+        ..TaskDraft::default()
     };
     run_task_stream(
         state,
@@ -2230,6 +2742,10 @@ async fn retry_task(
         &remote_command,
         timeout_of(record.timeout_sec),
         &entry,
+        // The record names the adapter but `task.retry` has no prompt to hand it
+        // (a prompt is never persisted), so the retried command is whatever the
+        // stored command text says and its output is read as plain text.
+        stream_events::StreamFormat::Text,
     )
     .await;
 }
@@ -2242,6 +2758,12 @@ async fn retry_task(
 /// `draft` is the record to create: its command/cwd/parameters are what
 /// `task.retry` reads later, while `remote_command` is what actually runs (the
 /// command with its `cwd` prefix, or the agent command naming its prompt file).
+///
+/// `format` is the stdout dialect. `Text` is the old behaviour, byte for byte.
+/// A structured format (stage 2) also feeds stdout through [`stream_events`]:
+/// the raw bytes still land in `stdout.log` and the caller still receives
+/// `Event::Stdout`, but the parsed events go to `events.jsonl` and the combined
+/// `output.log` plus the wire carry the normalized text instead of JSON lines.
 ///
 /// The task registers in [`CancelRegistry`] between its record and its first
 /// `task` event (M1b-6), so an explicit `task.cancel` can stop the SSH channel
@@ -2259,6 +2781,7 @@ async fn run_task_stream(
     remote_command: &str,
     timeout: Option<Duration>,
     entry: &AuditEntry,
+    format: stream_events::StreamFormat,
 ) {
     let profile_id = draft.host_id.clone();
     let mut record = match repository.create(draft) {
@@ -2281,18 +2804,24 @@ async fn run_task_stream(
         },
     );
 
-    let (mut stdout_log, mut stderr_log, mut combined_log) = match (
+    let (mut stdout_log, mut stderr_log, mut combined_log, mut event_log) = match (
         LogFile::open(&record.stdout_path, TASK_OUTPUT_BUDGET),
         LogFile::open(&record.stderr_path, TASK_OUTPUT_BUDGET),
         LogFile::open(&record.log_path, TASK_OUTPUT_BUDGET),
+        open_event_log(&record, format),
     ) {
-        (Ok(stdout), Ok(stderr), Ok(combined)) => (stdout, stderr, combined),
-        (stdout, stderr, combined) => {
-            let error = [stdout.err(), stderr.err(), combined.err()]
-                .into_iter()
-                .flatten()
-                .next()
-                .unwrap_or_else(|| "Could not open the task log files".to_string());
+        (Ok(stdout), Ok(stderr), Ok(combined), Ok(events)) => (stdout, stderr, combined, events),
+        (stdout, stderr, combined, events) => {
+            let error = [
+                stdout.err(),
+                stderr.err(),
+                combined.err(),
+                events.err(),
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap_or_else(|| "Could not open the task log files".to_string());
             record.status = "error".into();
             record.finished_at = Some(tasks::now_millis());
             record.error = Some(error.clone());
@@ -2301,6 +2830,8 @@ async fn run_task_stream(
             return;
         }
     };
+    // The parser holds only the unterminated tail of the current stdout line.
+    let mut parser = (!format.is_text()).then(|| stream_events::StreamParser::new(format));
 
     // A task is a persistent job; the CLI is only a viewer. Its disconnect must
     // never cancel the command, so only an explicit `task.cancel` resolves the
@@ -2316,30 +2847,47 @@ async fn run_task_stream(
         task_cancel_signal(cancel_signal),
         |chunk, is_stderr| {
             if is_stderr {
+                // stderr is not structured output: it keeps its own log, the
+                // combined log and the old `Event::Stderr` bytes unchanged.
                 stderr_log.write(chunk);
-            } else {
-                stdout_log.write(chunk);
-            }
-            combined_log.write(chunk);
-            // `task.logs --follow` reads this file through a second handle, so
-            // the buffered tail must become visible while the task runs, not
-            // only at `finish` (M1b-7).
-            combined_log.flush();
-            send_event(
-                tx,
-                Envelope {
-                    id: id.to_string(),
-                    event: if is_stderr {
-                        Event::Stderr {
+                combined_log.write(chunk);
+                combined_log.flush();
+                send_event(
+                    tx,
+                    Envelope {
+                        id: id.to_string(),
+                        event: Event::Stderr {
                             data: encode_chunk(chunk),
-                        }
-                    } else {
-                        Event::Stdout {
-                            data: encode_chunk(chunk),
-                        }
+                        },
                     },
-                },
-            );
+                );
+                return;
+            }
+            // stdout.log always holds exactly what the CLI printed, so a parser
+            // bug or a CLI schema change can be diagnosed from the task files.
+            stdout_log.write(chunk);
+            match (parser.as_mut(), event_log.as_mut()) {
+                (Some(parser), Some(log)) => {
+                    let events = parser.feed(chunk);
+                    publish_events(&events, log, &mut combined_log, tx, id);
+                }
+                _ => {
+                    combined_log.write(chunk);
+                    // `task.logs --follow` reads this file through a second
+                    // handle, so the buffered tail must become visible while the
+                    // task runs, not only at `finish` (M1b-7).
+                    combined_log.flush();
+                    send_event(
+                        tx,
+                        Envelope {
+                            id: id.to_string(),
+                            event: Event::Stdout {
+                                data: encode_chunk(chunk),
+                            },
+                        },
+                    );
+                }
+            }
         },
     )
     .await;
@@ -2347,12 +2895,39 @@ async fn run_task_stream(
     // that arrives while the record is finalized answers `task_not_running`.
     drop(registration);
 
+    // A CLI may end its stream without a trailing newline; that last line is
+    // still an event and must not be lost.
+    if let (Some(parser), Some(log)) = (parser.as_mut(), event_log.as_mut()) {
+        let pending = parser.finish();
+        publish_events(&pending, log, &mut combined_log, tx, id);
+    }
+    if event_log.as_ref().is_some_and(|log| log.budget_reached()) {
+        // The budget stop is not a task failure, but `task.logs` has to say why
+        // later events are missing from the structured file.
+        let line = format!(
+            "[notice] event log reached its {} MiB limit; later events were not stored\n",
+            stream_events::EVENTS_LOG_BUDGET / (1024 * 1024)
+        );
+        combined_log.write(line.as_bytes());
+        combined_log.flush();
+        send_event(
+            tx,
+            Envelope {
+                id: id.to_string(),
+                event: Event::Stdout {
+                    data: encode_chunk(line.as_bytes()),
+                },
+            },
+        );
+    }
+
     // A buffered tail only reports a full disk here, so the flush result is part
     // of the record: a task must never be "succeeded" with incomplete logs.
     let io_error = [
         stdout_log.finish(),
         stderr_log.finish(),
         combined_log.finish(),
+        event_log.as_mut().and_then(|log| log.finish()),
     ]
     .into_iter()
     .flatten()
@@ -2458,6 +3033,118 @@ async fn run_task_stream(
     }
 }
 
+/// Open the structured event log for a task. `Text` tasks keep the pre-stage-2
+/// file set exactly: no `events.jsonl` is touched.
+fn open_event_log(
+    record: &protocol::TaskRecord,
+    format: stream_events::StreamFormat,
+) -> Result<Option<stream_events::EventLog>, String> {
+    if format.is_text() {
+        return Ok(None);
+    }
+    // The event file sits next to the text logs of the same task; `log_path`
+    // already names that directory.
+    let path = Path::new(&record.log_path).with_file_name(stream_events::EVENTS_LOG);
+    stream_events::EventLog::open(
+        &path.to_string_lossy(),
+        stream_events::EVENTS_LOG_BUDGET,
+    )
+    .map(Some)
+}
+
+/// Characters one structured event may add to `output.log`. A message can be
+/// as long as a stdout line; the text log keeps a readable summary while
+/// `stdout.log`/`events.jsonl` hold the whole value.
+const DISPLAY_TEXT_CHARS: usize = 4000;
+
+/// Store parsed events and forward their display text.
+///
+/// `events.jsonl` gets the event itself; `output.log` and `Event::Stdout` get
+/// one short line per event. The old `Event` enum is unchanged and its `Stdout`
+/// payload is still base64 text, so a client built before stage 2 keeps reading
+/// a transcript instead of JSON lines.
+fn publish_events(
+    events: &[stream_events::StructuredEvent],
+    log: &mut stream_events::EventLog,
+    combined: &mut LogFile,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+) {
+    let mut display = String::new();
+    for event in events {
+        log.write(event);
+        let line = event_display_line(event);
+        if line.is_empty() {
+            continue;
+        }
+        combined.write(line.as_bytes());
+        display.push_str(&line);
+    }
+    // A follower polls the event file while the task runs, so the buffered tail
+    // has to become visible per chunk, like the text log.
+    log.flush();
+    if display.is_empty() {
+        return;
+    }
+    combined.flush();
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Stdout {
+                data: encode_chunk(display.as_bytes()),
+            },
+        },
+    );
+}
+
+/// One line of `output.log` for a structured event.
+///
+/// `message` and `raw` keep their text (a codex diagnostic is already a line);
+/// the other kinds get a bracketed prefix so a reader can tell a tool call from
+/// the answer. `result` shows its subtype, not its text: the final answer was
+/// already streamed as `message` events, and repeating it would double the
+/// transcript.
+fn event_display_line(event: &stream_events::StructuredEvent) -> String {
+    let text = |text: &str| -> String {
+        let mut out = String::new();
+        for (index, character) in text.trim_end().chars().enumerate() {
+            if index >= DISPLAY_TEXT_CHARS {
+                out.push('…');
+                break;
+            }
+            out.push(character);
+        }
+        out
+    };
+    let line = match event.kind.as_str() {
+        stream_events::KIND_MESSAGE | stream_events::KIND_RAW => text(&event.text),
+        stream_events::KIND_REASONING => format!("[thinking] {}", text(&event.text)),
+        stream_events::KIND_TOOL => format!("[tool] {}", text(&event.text)),
+        stream_events::KIND_USAGE => format!("[usage] {}", text(&event.text)),
+        stream_events::KIND_ERROR => format!("[error] {}", text(&event.text)),
+        stream_events::KIND_NOTICE => format!("[notice] {}", text(&event.text)),
+        stream_events::KIND_SESSION => format!("[session] {}", text(&event.text)),
+        stream_events::KIND_RESULT => {
+            let subtype = event
+                .data
+                .as_ref()
+                .and_then(|data| data.get("subtype"))
+                .and_then(|subtype| subtype.as_str())
+                .filter(|subtype| !subtype.is_empty());
+            match subtype {
+                Some(subtype) => format!("[result] {subtype}"),
+                None => "[result] done".to_string(),
+            }
+        }
+        other => format!("[{other}] {}", text(&event.text)),
+    };
+    if line.trim().is_empty() {
+        return String::new();
+    }
+    format!("{line}\n")
+}
+
 /// Wall-clock limit for one agent precheck. `command -v` and
 /// `codex login status` are local checks on the remote host; a silent or hung
 /// one must not hold the request (and a connection slot) forever.
@@ -2494,13 +3181,19 @@ async fn run_agent(
     limits: Limits,
     params: AgentRunParams,
 ) {
-    let request = match adapters::AgentRequest::parse(&params) {
+    let mut request = match adapters::AgentRequest::parse(&params) {
         Ok(request) => request,
         Err(message) => {
             send_error(tx, id, protocol::CODE_VALIDATION, message);
             return;
         }
     };
+    // A blank cwd means the shared session directory below the remote home.
+    // The policy and the human see that relative name; the upload resolves it
+    // to an absolute path below, before the command is built.
+    if request.cwd.is_none() {
+        request.cwd = Some(adapters::SESSION_DIR.to_string());
+    }
     let profile = match resolve_host(state, &params.host, tx, id) {
         Some(profile) => profile,
         None => return,
@@ -2562,14 +3255,35 @@ async fn run_agent(
         send_error(tx, id, classify(&message), message);
         return;
     }
-    if let Err((code, message)) = precheck_remote_agent(state, &profile.id, request.kind).await {
-        audit(
-            context,
-            policy,
-            &AuditEntry::completion(&entry).with_reason(code),
-        );
-        send_error(tx, id, code, message);
-        return;
+    let login_path = match precheck_remote_agent(state, &profile.id, request.kind).await {
+        Ok(path) => path,
+        Err((code, message)) => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry).with_reason(code),
+            );
+            send_error(tx, id, code, message);
+            return;
+        }
+    };
+    // The default is a relative name anchored at the remote home. Resolve and
+    // create it only after the policy and the human agreed on the request, so
+    // the command runs in a real absolute path instead of whatever directory
+    // the bridge happened to start in.
+    if request.cwd.as_deref() == Some(adapters::SESSION_DIR) {
+        match adapters::ensure_session_directory(state, &profile.id).await {
+            Ok(directory) => request.cwd = Some(directory),
+            Err(message) => {
+                audit(
+                    context,
+                    policy,
+                    &AuditEntry::completion(&entry).with_reason("session_dir_failed"),
+                );
+                send_error(tx, id, protocol::CODE_INTERNAL, message);
+                return;
+            }
+        }
     }
     let prompt_path = match adapters::upload_prompt(state, &profile.id, &request.prompt).await {
         Ok(path) => path,
@@ -2610,10 +3324,19 @@ async fn run_agent(
             return;
         }
     };
+    // The precheck may have found the CLI through the login shell's `PATH`
+    // (nvm, `~/.pi/agent/bin`). The task shell is non-interactive, so run with
+    // that same `PATH`; the probe and the dispatch then see one environment.
+    let remote_command = adapters::with_login_path(&remote_command, login_path.as_deref());
     // The admission line names the command that *actually* runs, now that the
-    // real prompt path is known. The approval lines above name the template,
-    // which is what the human decided on.
-    let entry = entry.with_command(&body);
+    // real prompt path and the login `PATH` are known. The record keeps this same
+    // line (`PATH=...` included), so its digest and `record.command` — what
+    // `task status` shows — cannot drift apart; only the `cd` stays a separate
+    // field, because it is a separate shell prefix.
+    let admitted = adapters::with_login_path(&body, login_path.as_deref());
+    let entry = entry
+        .with_command(&admitted)
+        .with_cwd(request.cwd.as_deref());
     audit(
         context,
         policy,
@@ -2621,14 +3344,15 @@ async fn run_agent(
     );
     // The prompt path is part of the recorded command, so `task status`/`task
     // logs` show which file the CLI read; the prompt text stays out of the
-    // record and the log. The adapter's own parameters are persisted beside it
-    // so the Agents page's "run again" can put them back into the compose form;
-    // they are not enough for a retry, because the prompt itself is deliberately
-    // never written to a record.
+    // record and the log. The stored line is the admitted one, `PATH=...`
+    // included, so it is byte-for-byte what the audit line hashes. The adapter's
+    // own parameters are persisted beside it so the Agents page's "run again"
+    // can put them back into the compose form; they are not enough for a retry,
+    // because the prompt itself is deliberately never written to a record.
     let draft = TaskDraft {
         host_id: profile.id.clone(),
         host: params.host.trim().to_string(),
-        command: body,
+        command: admitted.clone(),
         cwd: request.cwd,
         // The record names the adapter so the Agents page can tell its own
         // tasks from the ordinary ones.
@@ -2639,6 +3363,8 @@ async fn run_agent(
         sandbox: Some(request.sandbox.as_str().to_string()),
         custom_command: request.custom_command.clone(),
         retry_of: None,
+        // `agent.run` also stays on the SSH streaming runtime in this slice.
+        ..TaskDraft::default()
     };
     run_task_stream(
         state,
@@ -2652,23 +3378,26 @@ async fn run_agent(
         &remote_command,
         timeout_of(request.timeout_sec),
         &entry,
+        // The adapter started its CLI in JSONL mode; the parser knows that
+        // dialect. `custom` stays text.
+        request.kind.stream_format(),
     )
     .await;
     adapters::spawn_prompt_cleanup(Arc::clone(state), profile.id.clone(), prompt_path);
 }
 
 /// Check that the remote CLI exists and, for codex, is logged in. Returns the
-/// protocol error code and the message to send, so the caller only has to audit
-/// and answer.
+/// login shell's `PATH` when the plain precheck missed a profile-only install,
+/// so the caller can run the task with the environment the probe used.
 async fn precheck_remote_agent(
     state: &AppState,
     connection_id: &str,
     kind: adapters::AgentKind,
-) -> Result<(), (&'static str, String)> {
+) -> Result<Option<String>, (&'static str, String)> {
     let Some(binary) = kind.precheck_binary() else {
         // `custom` is not prechecked: the caller owns that command and the
         // remote shell reports its own failure.
-        return Ok(());
+        return Ok(None);
     };
     let result = commands::exec(
         state,
@@ -2684,20 +3413,49 @@ async fn precheck_remote_agent(
             format!("The remote agent precheck (`command -v {binary}`) could not run: {message}"),
         )
     })?;
-    if result.code != Some(0) {
-        return Err((
-            protocol::CODE_AGENT_NOT_INSTALLED,
-            format!(
-                "agent_not_installed: the `{binary}` CLI is not available on the remote host (precheck `command -v {binary}` exited with {}). Install it there or use agent=custom",
-                describe_exit_code(result.code)
-            ),
-        ));
-    }
+    // The runtime probe can find a CLI through `$SHELL -ilc` that the task's
+    // non-interactive shell does not see (nvm, `~/.pi/agent/bin`). Try the same
+    // fallback here, and remember the `PATH` so the dispatch can use it.
+    let login_path = if result.code == Some(0) {
+        None
+    } else {
+        let lookup = commands::exec(
+            state,
+            connection_id.to_string(),
+            runtime_registry::login_shell_lookup_command(binary),
+            Some(AGENT_PRECHECK_TIMEOUT_MS),
+            Some(AGENT_PRECHECK_MAX_BYTES),
+        )
+        .await
+        .map_err(|message| {
+            (
+                classify(&message),
+                format!(
+                    "The remote agent precheck (`command -v {binary}` and its login-shell fallback) could not run: {message}"
+                ),
+            )
+        })?;
+        match runtime_registry::parse_login_shell_lookup(&lookup.stdout) {
+            Some(found) if found.binary.is_some() => Some(found.path),
+            _ => {
+                return Err((
+                    protocol::CODE_AGENT_NOT_INSTALLED,
+                    format!(
+                        "agent_not_installed: the `{binary}` CLI is not available on the remote host through the task PATH or the login shell (precheck `command -v {binary}` exited with {}). Install it there or use agent=custom",
+                        describe_exit_code(result.code)
+                    ),
+                ));
+            }
+        }
+    };
     if kind == adapters::AgentKind::Codex {
         let status = commands::exec(
             state,
             connection_id.to_string(),
-            adapters::CODEX_LOGIN_STATUS_COMMAND.to_string(),
+            adapters::with_login_path(
+                adapters::CODEX_LOGIN_STATUS_COMMAND,
+                login_path.as_deref(),
+            ),
             Some(AGENT_PRECHECK_TIMEOUT_MS),
             Some(AGENT_PRECHECK_MAX_BYTES),
         )
@@ -2719,7 +3477,107 @@ async fn precheck_remote_agent(
             ));
         }
     }
-    Ok(())
+    Ok(login_path)
+}
+
+/// `runtimes.list`: the built-ins, the stored custom definitions and, with
+/// `probe`, the CLIs the named host has. Listing alone is read-only and never
+/// connects; probing runs the fixed detection scripts of
+/// [`runtime_registry`] through the host rules.
+///
+/// `builtins`, `custom` and `customError` keep their old shape for the CLI, the
+/// MCP tool and an older renderer; `runtimes` is the descriptor-generated
+/// inventory stage 1 adds. `probe.entries` keeps `cmd`/`path`/`version` and
+/// adds the `source` that found the CLI (`path` or `loginShell`).
+async fn run_runtimes_list(
+    state: &Arc<AppState>,
+    context: &PolicyContext,
+    policy: &Policy,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    params: protocol::RuntimesListParams,
+) {
+    let stored = runtimes::list(context.data_dir());
+    let mut payload = serde_json::json!({
+        "builtins": runtime_registry::builtin_runtimes(),
+        "runtimes": runtime_registry::runtimes_json(),
+        "custom": stored.runtimes,
+    });
+    if let Some(error) = stored.error {
+        payload["customError"] = serde_json::Value::String(error);
+    }
+    if !params.probe {
+        audit(
+            context,
+            policy,
+            &AuditEntry::request(protocol::METHOD_RUNTIMES_LIST, id).allowed(policy::REASON_LISTED),
+        );
+        send_result(tx, id, payload);
+        return;
+    }
+    let Some(host) = params
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+    else {
+        send_error(
+            tx,
+            id,
+            protocol::CODE_VALIDATION,
+            "runtimes.list with probe needs a host".into(),
+        );
+        return;
+    };
+    let profile = match resolve_host(state, host, tx, id) {
+        Some(profile) => profile,
+        None => return,
+    };
+    let entry = AuditEntry::request(protocol::METHOD_RUNTIMES_LIST, id)
+        .with_host(&profile.id)
+        .with_command(&runtime_registry::probe_audit_command());
+    if let Err(denial) = policy.check_host(&profile.id, &profile.name) {
+        audit(context, policy, &entry.clone().denied(denial.reason()));
+        send_denial(tx, id, &denial);
+        return;
+    }
+    audit(
+        context,
+        policy,
+        &entry.clone().allowed(policy::REASON_ALLOWED),
+    );
+    if let Err(message) = ensure_connected(state, &profile.id).await {
+        audit(
+            context,
+            policy,
+            &AuditEntry::completion(&entry).with_reason(classify(&message)),
+        );
+        send_error(tx, id, classify(&message), message);
+        return;
+    }
+    let result = runtime_registry::probe_remote_runtimes(state, &profile.id).await;
+    match result {
+        Ok(entries) => {
+            payload["probe"] = serde_json::json!({
+                "hostId": profile.id,
+                "entries": entries,
+            });
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry).with_reason("probed"),
+            );
+            send_result(tx, id, payload);
+        }
+        Err(message) => {
+            audit(
+                context,
+                policy,
+                &AuditEntry::completion(&entry).with_reason(classify(&message)),
+            );
+            send_error(tx, id, classify(&message), message);
+        }
+    }
 }
 
 fn describe_exit_code(code: Option<u32>) -> String {
@@ -2849,6 +3707,34 @@ impl RemoteShell {
     }
 }
 
+/// Wall-clock limit handed to a detached remote runner (M2-2b1).
+///
+/// The same rules the attached runtime applies: an omitted `timeoutSec` is the
+/// bridge default ([`DEFAULT_TIMEOUT_SEC`]), `0` means no limit, and anything
+/// longer is clamped to [`MAX_TIMEOUT_SEC`]. The runner applies the number
+/// itself (a `sleep`+`kill` watchdog), because the bridge is no longer
+/// connected to it.
+fn detached_timeout_sec(seconds: Option<u64>) -> u64 {
+    match seconds {
+        None => DEFAULT_TIMEOUT_SEC,
+        Some(0) => 0,
+        Some(value) => value.min(MAX_TIMEOUT_SEC),
+    }
+}
+
+/// Validate the shell of a detached `task.run` (M2-2b1). A detached runner is a
+/// POSIX shell script under the remote home, so `cmd`/`powershell` (a Windows
+/// remote) cannot start one; an attached run is unaffected.
+fn check_detached_shell(detached: bool, shell: RemoteShell) -> Result<(), String> {
+    if !detached || shell == RemoteShell::Posix {
+        return Ok(());
+    }
+    Err(format!(
+        "detached task.run only supports a POSIX shell on a Linux or macOS remote; --shell {} runs on a Windows remote, which cannot start a detached runner",
+        shell.as_str()
+    ))
+}
+
 /// Prefix a command with a `cd` into `cwd` for the target shell. POSIX is the
 /// default because remote hosts are usually Unix; a Windows remote needs
 /// `--shell cmd` or `--shell powershell`, whose `cd` syntax differs.
@@ -2949,10 +3835,569 @@ async fn stream_task_logs_record(
     );
 }
 
+/// Reconcile one running detached task with its remote runner (M2-2b2).
+///
+/// The host rules were already applied by the caller (the record names its
+/// host). This connects — reusing a live session — reads the runner's verdict
+/// files through [`detached::reconcile`] and stores the updated record. A
+/// failure to reach the host or to read a file is returned as an error and
+/// leaves the stored record exactly as it was: a detached record stays
+/// `running` instead of being turned into a guess, and its `error` field is
+/// never filled from a transient transport problem.
+async fn reconcile_detached(
+    state: &AppState,
+    repository: &Arc<dyn TaskRepository>,
+    record: &protocol::TaskRecord,
+) -> Result<protocol::TaskRecord, String> {
+    ensure_connected(state, &record.host_id)
+        .await
+        .map_err(|error| {
+            format!(
+                "Could not reach host {} to read the state of detached task {}: {error}",
+                record.host, record.id
+            )
+        })?;
+    let reconciled = detached::reconcile(state, &record.host_id, record).await?;
+    repository.save(&reconciled.record)?;
+    Ok(reconciled.record)
+}
+
+/// Reconcile the detached tasks that were still `running` when the last bridge
+/// stopped (M2-2c1).
+///
+/// A detached runner outlives the bridge, so a restarted bridge is the only
+/// thing that can notice a job ended while no front end was looking. The sweep is
+/// deliberately narrow:
+///
+/// * Only [`tasks::is_detached_running`] records are taken, oldest first, at most
+///   [`tasks::STARTUP_RECONCILE_LIMIT`] per start. An ordinary `running` record
+///   was already closed as `interrupted` by the repository, and a terminal
+///   detached record has its verdict.
+/// * The policy is read once, before anything is dialled. A policy that cannot
+///   be used refuses every request, so the sweep connects to nothing either; a
+///   host the host rules refuse is skipped for the same reason (a background
+///   sweep is not a policy bypass).
+/// * Hosts are dialled one at a time, so a sweep cannot open a batch of SSH
+///   sessions behind the user's back. A record whose host cannot be reached, or
+///   whose runner files cannot be read, is reported on stderr and left exactly
+///   as it was: the next start tries again, and a transient network problem
+///   never becomes a recorded end.
+/// * A record the sweep closes out gets the completion audit line
+///   [`run_task_stream`] writes (task id, status, exit code or timeout), so a
+///   detached task and a streamed one leave the same trail.
+async fn reconcile_detached_at_startup(
+    state: &AppState,
+    repository: &Arc<dyn TaskRepository>,
+    context: &PolicyContext,
+    tasks_dir: &Path,
+) {
+    // Read the policy before the records: a broken policy is a fail-closed
+    // state, and dialling hosts under it would be exactly the wrong answer.
+    let policy = match context.load() {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!(
+                "srs agent: skipping the startup check of detached tasks: {}",
+                error.message()
+            );
+            return;
+        }
+    };
+    let records =
+        match tasks::list_reconcilable_detached_records(tasks_dir, tasks::STARTUP_RECONCILE_LIMIT) {
+            Ok(records) => records,
+            Err(message) => {
+                eprintln!("srs agent: could not list the detached tasks to check at startup: {message}");
+                return;
+            }
+        };
+    // Retention (M2-2d) runs once per host touched by the sweep, after the
+    // record was reconciled: a task that just ended keeps its directory (its
+    // mtime is fresh), while an old finished one can go. The sweep already has
+    // the session open, so this adds no extra connection.
+    let mut cleaned_hosts: Vec<String> = Vec::new();
+    for record in records {
+        if let Err(denial) = policy.check_task_host(&record.host_id, &record.host) {
+            eprintln!(
+                "srs agent: not checking detached task {} at startup: {}",
+                record.id,
+                denial.reason()
+            );
+            continue;
+        }
+        // A startup sweep is not a user session: if the host was not already
+        // connected, the transient session `ensure_connected` opens must not be
+        // left behind for the rest of the app's life (and for the session
+        // status indicator).
+        let was_connected = state.connections.lock().await.contains_key(&record.host_id);
+        match reconcile_detached(state, repository, &record).await {
+            Ok(reconciled) if reconciled.status != "running" => {
+                audit(context, &policy, &detached_completion_entry(&reconciled));
+            }
+            // Still running (or only `last_checked_at` was refreshed): the
+            // record keeps its own end, and no audit line is written yet.
+            Ok(_) => {}
+            Err(message) => eprintln!(
+                "srs agent: could not check detached task {} at startup: {message}",
+                record.id
+            ),
+        }
+        if !cleaned_hosts.iter().any(|id| id == &record.host_id) {
+            if let Some(remote_tasks_dir) = record
+                .remote_dir
+                .as_deref()
+                .and_then(detached::tasks_dir_of)
+            {
+                // Only a host with a usable task root counts as cleaned: a
+                // record without `remote_dir` must not suppress the pass for
+                // every later record on the same host.
+                cleaned_hosts.push(record.host_id.clone());
+                match detached::cleanup_old_tasks(
+                    state,
+                    &record.host_id,
+                    &remote_tasks_dir,
+                    "",
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(removed) => {
+                        eprintln!("srs agent: removed {removed} old detached task directories in {remote_tasks_dir}")
+                    }
+                    Err(message) => eprintln!(
+                        "srs agent: could not clean old detached task directories in {remote_tasks_dir}: {message}"
+                    ),
+                }
+            }
+        }
+        if !was_connected {
+            if let Err(message) =
+                commands::ssh_disconnect(state, record.host_id.clone()).await
+            {
+                eprintln!(
+                    "srs agent: could not close the startup session for detached task {}: {message}",
+                    record.id
+                );
+            }
+        }
+    }
+}
+
+/// The completion audit line for a detached task a reconcile closed out.
+///
+/// [`run_task_stream`] builds its completion line from the admission it answered
+/// in this process. A sweep has no such admission: the record was created by an
+/// earlier bridge, whose request id is not part of the record. The line is
+/// therefore rebuilt from the record — method `task.run` (the only request that
+/// starts a detached task), host and cwd, with an empty `id` (no request in this
+/// process answered for the task) and the task id, which is what pairs a record
+/// with its completion line. Like the streamed line it carries no command text
+/// and no command digest: the digest belongs to the admission line of the run.
+///
+/// The reason follows the streamed task: `cancelled` keeps its own reason and no
+/// exit status, a runner that vanished closes as `interrupted` with
+/// `runner_gone`, and every other end reports the exit code and the timeout flag.
+fn detached_completion_entry(record: &protocol::TaskRecord) -> AuditEntry {
+    let admission = AuditEntry::request(protocol::METHOD_TASK_RUN, "")
+        .with_host(&record.host_id)
+        .with_cwd(record.cwd.as_deref());
+    let completion = AuditEntry::completion(&admission).with_task(&record.id);
+    match record.status.as_str() {
+        "cancelled" => completion
+            .with_reason(policy::REASON_CANCELLED)
+            .with_exit(None, false),
+        "interrupted" => completion
+            .with_reason(policy::REASON_RUNNER_GONE)
+            .with_exit(None, false),
+        _ => completion.with_exit(record.exit_code, record.status == "timeout"),
+    }
+}
+
+/// `task.logs` for a detached task (M2-2b2): one bounded tail of the runner's
+/// `output.log`, read over the SSH exec channel because the file lives on the
+/// remote host.
+///
+/// The record is reconciled first, best effort: a reconcile failure must not
+/// hide a log that can still be read, so it is only logged. A missing log is an
+/// empty answer and a truncated tail is announced with a `notice` (the local
+/// snapshot has no `truncated` field on the wire either), and the stream ends
+/// with `exit 0` like the local snapshot: the record itself is `task.status`'s
+/// answer.
+async fn stream_task_logs_detached(
+    state: &AppState,
+    repository: &Arc<dyn TaskRepository>,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    record: &protocol::TaskRecord,
+) {
+    if record.remote_dir.is_none() {
+        // No directory was ever recorded for the runner, so there is nothing
+        // to connect for: report the record's own gap instead.
+        send_error(
+            tx,
+            id,
+            protocol::CODE_INTERNAL,
+            format!(
+                "Task {} has no recorded remote directory, so its detached log cannot be read",
+                record.id
+            ),
+        );
+        return;
+    }
+    if let Err(message) = ensure_connected(state, &record.host_id).await {
+        send_error(
+            tx,
+            id,
+            classify(&message),
+            format!(
+                "Could not reach host {} to read the log of detached task {}: {message}",
+                record.host, record.id
+            ),
+        );
+        return;
+    }
+    let record = if record.status == "running" {
+        match detached::reconcile(state, &record.host_id, record).await {
+            Ok(reconciled) => {
+                // Best effort: the log is still worth showing when the record
+                // cannot be rewritten.
+                if let Err(message) = repository.save(&reconciled.record) {
+                    eprintln!(
+                        "srs agent: could not store the reconciled detached task {}: {message}",
+                        record.id
+                    );
+                }
+                reconciled.record
+            }
+            Err(message) => {
+                eprintln!(
+                    "srs agent: could not reconcile detached task {} before reading its log: {message}",
+                    record.id
+                );
+                record.clone()
+            }
+        }
+    } else {
+        record.clone()
+    };
+    let snapshot = match detached::log_snapshot(
+        state,
+        &record.host_id,
+        &record,
+        detached::LOG_SNAPSHOT_BYTES,
+    )
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(message) => {
+            send_error(tx, id, classify(&message), message);
+            return;
+        }
+    };
+    if snapshot.missing {
+        send_event(
+            tx,
+            Envelope {
+                id: id.to_string(),
+                event: Event::Notice {
+                    message: format!(
+                        "the detached runner has not written {} yet; the task has produced no output",
+                        detached::OUTPUT_LOG_FILE
+                    ),
+                },
+            },
+        );
+    } else if snapshot.truncated {
+        send_event(
+            tx,
+            Envelope {
+                id: id.to_string(),
+                event: Event::Notice {
+                    message: format!(
+                        "showing the last {} bytes of the {} byte remote task log",
+                        detached::LOG_SNAPSHOT_BYTES, snapshot.total_bytes
+                    ),
+                },
+            },
+        );
+    }
+    if !snapshot.text.is_empty() {
+        send_event(
+            tx,
+            Envelope {
+                id: id.to_string(),
+                event: Event::Stdout {
+                    data: encode_chunk(snapshot.text.as_bytes()),
+                },
+            },
+        );
+    }
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Exit {
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+                cancelled: false,
+            },
+        },
+    );
+}
+
 /// How often `task logs --follow` looks for more bytes. The log is a local file
 /// the bridge appends to, so polling is enough; the interval only bounds how
 /// late a follower sees the end.
 const TASK_FOLLOW_POLL: Duration = Duration::from_millis(120);
+/// A detached follow reads every appended byte over a fresh SSH exec and
+/// reconciles the runner's state files. Both are remote round trips, so polling
+/// at the local file cadence would hammer the host; once a second still feels
+/// live for a task that outlives the app.
+const DETACHED_FOLLOW_POLL: Duration = Duration::from_millis(1000);
+
+/// Send one `notice` event (a line on stderr for every front end).
+fn send_notice(tx: &mpsc::UnboundedSender<Vec<u8>>, id: &str, message: String) {
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Notice { message },
+        },
+    );
+}
+
+/// `task.logs` with `follow: true` for a detached task (M2-2c).
+///
+/// The runner is not owned by this process, so there is no channel to read:
+/// following is a poll. Every [`TASK_FOLLOW_POLL`] the record is reconciled
+/// with the runner's state files and the remote log is read from the last
+/// offset on, so a detached log streams like a local one while the runner keeps
+/// its own end.
+///
+/// The first read is the same bounded tail a snapshot answers (the offset
+/// starts there), so a follower does not receive the whole log and then the
+/// same bytes again. A log that is shorter than the followed offset was
+/// truncated or replaced; it is re-read from the start with a notice instead of
+/// looking silent. Reads are batched, so a log that grew by megabytes is
+/// forwarded in pieces rather than one allocation.
+///
+/// The end mirrors the local follow: once the record has a final status and the
+/// log holds nothing new, one `Exit` carries that record's outcome (cancelled
+/// with no code, timeout flagged, otherwise the runner's exit code). A failed
+/// remote read is an error and sends no `Exit`: a follower must never mistake a
+/// transport problem for the task's end. A viewer that disconnects stops the
+/// follow only; the detached runner keeps running on its host.
+async fn stream_task_logs_detached_follow(
+    state: &AppState,
+    repository: &Arc<dyn TaskRepository>,
+    tx: &mpsc::UnboundedSender<Vec<u8>>,
+    id: &str,
+    record: &protocol::TaskRecord,
+    reader: &mut RequestReader,
+    max_request_bytes: usize,
+) {
+    if record.remote_dir.is_none() {
+        // No directory was ever recorded for the runner, so there is nothing
+        // to connect for: report the record's own gap instead.
+        send_error(
+            tx,
+            id,
+            protocol::CODE_INTERNAL,
+            format!(
+                "Task {} has no recorded remote directory, so its detached log cannot be read",
+                record.id
+            ),
+        );
+        return;
+    }
+    if let Err(message) = ensure_connected(state, &record.host_id).await {
+        send_error(
+            tx,
+            id,
+            classify(&message),
+            format!(
+                "Could not reach host {} to follow the log of detached task {}: {message}",
+                record.host, record.id
+            ),
+        );
+        return;
+    }
+    let mut record = if record.status == "running" {
+        match detached::reconcile(state, &record.host_id, record).await {
+            Ok(reconciled) => {
+                // Best effort: the log is still worth following when the
+                // record cannot be rewritten.
+                if let Err(message) = repository.save(&reconciled.record) {
+                    eprintln!(
+                        "srs agent: could not store the reconciled detached task {}: {message}",
+                        record.id
+                    );
+                }
+                reconciled.record
+            }
+            Err(message) => {
+                eprintln!(
+                    "srs agent: could not reconcile detached task {} before following its log: {message}",
+                    record.id
+                );
+                record.clone()
+            }
+        }
+    } else {
+        record.clone()
+    };
+    let mut offset = match detached::log_size(state, &record.host_id, &record).await {
+        Ok(Some(total)) => {
+            let start = total.saturating_sub(detached::LOG_SNAPSHOT_BYTES as u64);
+            if start > 0 {
+                send_notice(
+                    tx,
+                    id,
+                    format!(
+                        "following the last {} bytes of the {} byte remote task log",
+                        total - start,
+                        total
+                    ),
+                );
+            }
+            start
+        }
+        // A missing log is not an error: the runner may not have written its
+        // first byte yet, and the read below reports that as a notice.
+        Ok(None) => 0,
+        Err(message) => {
+            send_error(tx, id, classify(&message), message);
+            return;
+        }
+    };
+    let mut first_read = true;
+    loop {
+        let mut sent = 0u64;
+        loop {
+            let chunk = match detached::log_from(
+                state,
+                &record.host_id,
+                &record,
+                offset,
+                detached::LOG_FOLLOW_CHUNK_BYTES,
+            )
+            .await
+            {
+                Ok(chunk) => chunk,
+                Err(message) => {
+                    send_error(tx, id, classify(&message), message);
+                    return;
+                }
+            };
+            if chunk.reset {
+                send_notice(
+                    tx,
+                    id,
+                    format!(
+                        "the remote task log is shorter than byte offset {offset} (it was truncated or rotated); reading it from the start again"
+                    ),
+                );
+                // The read restarted at 0 even when it returned no bytes (an
+                // empty log after rotation); keeping the old offset would make
+                // every poll announce the same reset and skip the new log until
+                // it grew past the stale offset.
+                offset = chunk.start;
+            }
+            if chunk.missing && first_read {
+                send_notice(
+                    tx,
+                    id,
+                    format!(
+                        "the detached runner has not written {} yet; the task has produced no output",
+                        detached::OUTPUT_LOG_FILE
+                    ),
+                );
+            }
+            first_read = false;
+            if chunk.data.is_empty() {
+                break;
+            }
+            offset = chunk.next_offset;
+            sent += chunk.data.len() as u64;
+            send_event(
+                tx,
+                Envelope {
+                    id: id.to_string(),
+                    event: Event::Stdout {
+                        data: encode_chunk(&chunk.data),
+                    },
+                },
+            );
+            if !chunk.has_more() {
+                break;
+            }
+            // While the runner is still working, one poll forwards at most a
+            // snapshot's worth of bytes, so a flooding log cannot starve the
+            // poll interval (and the disconnect check). After the record ended
+            // the rest is forwarded without that cap: the bytes are final, and
+            // dropping them would truncate the end of the task.
+            if record.status == "running" && sent >= detached::LOG_SNAPSHOT_BYTES as u64 {
+                break;
+            }
+        }
+        if record.status != "running" {
+            // A final status plus no new bytes is the end of the stream. The
+            // reconcile above only runs while the record was running, so the
+            // bytes the runner flushed before its state file were read by the
+            // pass that saw the final status.
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(DETACHED_FOLLOW_POLL) => {}
+            _ = wait_for_disconnect(reader, max_request_bytes) => {
+                // The viewer is gone; the detached runner keeps running.
+                return;
+            }
+        }
+        match detached::reconcile(state, &record.host_id, &record).await {
+            Ok(reconciled) => {
+                // Best effort again: a record that cannot be rewritten must not
+                // stop a log the follower can still read.
+                if let Err(message) = repository.save(&reconciled.record) {
+                    eprintln!(
+                        "srs agent: could not store the reconciled detached task {}: {message}",
+                        record.id
+                    );
+                }
+                record = reconciled.record;
+            }
+            Err(message) => {
+                send_error(tx, id, classify(&message), message);
+                return;
+            }
+        }
+    }
+    // The same ending `task run` reports (and the local follow): a cancelled
+    // run has no code, a timed-out one is flagged, everything else carries the
+    // runner's own exit status.
+    let (code, signal, timed_out) = if record.status == "cancelled" {
+        (None, None, false)
+    } else {
+        (
+            record.exit_code,
+            record.signal.clone(),
+            record.status == "timeout",
+        )
+    };
+    send_event(
+        tx,
+        Envelope {
+            id: id.to_string(),
+            event: Event::Exit {
+                code,
+                signal,
+                timed_out,
+                cancelled: record.status == "cancelled",
+            },
+        },
+    );
+}
 
 /// Copy everything the log holds right now to the client. Returns the I/O
 /// message on failure so the caller can report it in the request's own words.
@@ -3214,7 +4659,7 @@ fn token_matches(presented: &str, expected: &str) -> bool {
     difference == 0
 }
 
-fn random_token() -> Result<String, String> {
+pub(crate) fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     fill_random(&mut bytes)?;
     let mut token = String::with_capacity(bytes.len() * 2);
@@ -3305,7 +4750,7 @@ fn write_private_file(path: &Path, contents: &str) -> Result<(), String> {
 /// reader never observes a truncated or half-written file. `rename` replaces
 /// the destination atomically on Windows and Unix; the destination is never
 /// removed first, because that opens a window with no file at all.
-fn write_private_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
+pub(crate) fn write_private_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
     let temp = path.with_extension("tmp");
     let result = (|| -> Result<(), String> {
         write_private_file(&temp, contents)?;
@@ -4098,6 +5543,35 @@ pub(crate) mod tests {
         event
     }
 
+    /// Start one detached `task.run` through the bridge and return its id and
+    /// remote directory, after the stream closed with `reason: detached`
+    /// (M2-2b2 tests read and write the runner files of exactly that task).
+    async fn start_detached_task(client: &mut Client, token: &str, command: &str) -> (String, String) {
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "command": command,
+                    "shell": "posix",
+                    "detached": true,
+                }),
+                token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "task", "{event}");
+        let task_id = event["task"]["id"].as_str().expect("task id").to_string();
+        let remote_dir = event["task"]["remoteDir"]
+            .as_str()
+            .expect("remote dir")
+            .to_string();
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "closed", "{event}");
+        assert_eq!(event["reason"], "detached", "{event}");
+        (task_id, remote_dir)
+    }
+
     #[tokio::test]
     async fn read_only_policy_keeps_reads_and_refuses_writes() {
         let dir = test_dir("policy-read-only");
@@ -4146,6 +5620,17 @@ pub(crate) mod tests {
         assert_eq!(event["event"], "result", "{event}");
         assert_eq!(event["data"]["status"], "succeeded");
 
+        // M2-2a: listing is read-only too, so read-only mode keeps it beside
+        // task.status/task.logs.
+        let id = client
+            .send(protocol::METHOD_TASK_LIST, serde_json::json!({}), &token)
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        let listed = event["data"]["tasks"].as_array().expect("task list");
+        assert_eq!(listed.len(), 1, "{event}");
+        assert_eq!(listed[0]["id"], record.id.as_str());
+
         let id = client
             .send(
                 protocol::METHOD_TASK_LOGS,
@@ -4190,6 +5675,12 @@ pub(crate) mod tests {
                 protocol::METHOD_TASK_CANCEL,
                 serde_json::json!({"id": task_id.clone()}),
             ),
+            // Deleting a record is a local-only write: read-only still refuses
+            // it, and the record is left in place.
+            (
+                protocol::METHOD_TASK_DELETE,
+                serde_json::json!({"id": task_id.clone()}),
+            ),
         ] {
             let id = client.send(method, params, &token).await;
             let event = next_error(&mut client, &id).await;
@@ -4219,6 +5710,355 @@ pub(crate) mod tests {
         .await;
         assert_eq!(cancel_denial["reason"], policy::REASON_READ_ONLY);
         assert_eq!(cancel_denial["task"].as_str(), Some(task_id.as_str()));
+
+        // The refused delete left the record exactly where it was.
+        assert!(dir
+            .join(TASKS_DIR)
+            .join(&task_id)
+            .join("meta.json")
+            .is_file());
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// M2-2a: `task.list` reports persisted records newest first, filters by the
+    /// saved host id, the recorded host text and the status, and refuses a bad
+    /// limit or status instead of answering a plausible-looking empty window.
+    #[tokio::test]
+    async fn task_list_filters_orders_and_validates() {
+        let dir = test_dir("task-list");
+        let state = test_state(&dir);
+        // No saved profile: listing must not resolve one (or open SSH).
+        let repository = JsonTaskRepository::new(dir.join(TASKS_DIR)).expect("task repository");
+        let record = |host_id: &str, host: &str, status: &str, started_at: u64| {
+            let created = repository
+                .create(TaskDraft {
+                    host_id: host_id.into(),
+                    host: host.into(),
+                    command: format!("echo {host}"),
+                    ..TaskDraft::default()
+                })
+                .expect("task record");
+            let mut created = created;
+            created.status = status.into();
+            created.started_at = started_at;
+            created.finished_at = Some(started_at + 1);
+            repository.save(&created).expect("record must save");
+            created
+        };
+        let alpha_old = record("conn-alpha", "Alpha", "failed", 100);
+        let beta = record("conn-beta", "Beta", "succeeded", 300);
+        let alpha_new = record("conn-alpha", "Alpha", "succeeded", 200);
+        drop(repository);
+
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        async fn list(
+            client: &mut Client,
+            token: &str,
+            params: serde_json::Value,
+        ) -> serde_json::Value {
+            let id = client.send(protocol::METHOD_TASK_LIST, params, token).await;
+            client.next_for(&id).await
+        }
+
+        let event = list(&mut client, &token, serde_json::json!({})).await;
+        assert_eq!(event["event"], "result", "{event}");
+        let tasks = event["data"]["tasks"].as_array().expect("task list");
+        let ids: Vec<&str> = tasks
+            .iter()
+            .map(|task| task["id"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            ids,
+            [beta.id.as_str(), alpha_new.id.as_str(), alpha_old.id.as_str()],
+            "newest first: {event}"
+        );
+
+        // The saved host id and the recorded host text both match verbatim.
+        let event = list(&mut client, &token, serde_json::json!({ "host": "conn-alpha" })).await;
+        assert_eq!(event["data"]["tasks"].as_array().expect("list").len(), 2);
+        let event = list(&mut client, &token, serde_json::json!({ "host": "Beta" })).await;
+        let tasks = event["data"]["tasks"].as_array().expect("list");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], beta.id.as_str());
+        let event = list(&mut client, &token, serde_json::json!({ "host": "alpha" })).await;
+        assert!(event["data"]["tasks"].as_array().expect("list").is_empty());
+
+        let event = list(&mut client, &token, serde_json::json!({ "status": "failed" })).await;
+        let tasks = event["data"]["tasks"].as_array().expect("list");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], alpha_old.id.as_str());
+
+        // Filters combine and the limit counts matching records.
+        let event = list(
+            &mut client,
+            &token,
+            serde_json::json!({ "limit": 1, "status": "succeeded" }),
+        )
+        .await;
+        let tasks = event["data"]["tasks"].as_array().expect("list");
+        assert_eq!(tasks.len(), 1);
+        // Beta is the newest succeeded record (startedAt 300), so it wins the
+        // one-record window after the status filter.
+        assert_eq!(tasks[0]["id"], beta.id.as_str());
+
+        // A bad filter is a validation error, not an empty list.
+        for params in [
+            serde_json::json!({ "status": "bogus" }),
+            serde_json::json!({ "status": "RUNNING" }),
+            serde_json::json!({ "limit": 0 }),
+            serde_json::json!({ "limit": tasks_limit_over_max() }),
+            serde_json::json!({ "limit": -1 }),
+        ] {
+            let id = client
+                .send(protocol::METHOD_TASK_LIST, params.clone(), &token)
+                .await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(
+                event["code"],
+                protocol::CODE_VALIDATION,
+                "{params} must be refused: {event}"
+            );
+        }
+
+        // The allowed listing is audited as a read, with the host filter it used.
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_LIST && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_LISTED);
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// M2-2a: `task.list` applies the policy's host rules to every record, and
+    /// does so before the cap. A refused host's newer records must not consume
+    /// the caller's `limit` and leave the allowed record out of the window.
+    #[tokio::test]
+    async fn task_list_applies_host_policy_before_the_limit() {
+        let dir = test_dir("task-list-policy");
+        let state = test_state(&dir);
+        // No saved profile is needed: listing never resolves one, so the policy
+        // only sees the host id and host text saved with the record.
+        let repository = JsonTaskRepository::new(dir.join(TASKS_DIR)).expect("task repository");
+        let record = |host_id: &str, host: &str, started_at: u64| {
+            let created = repository
+                .create(TaskDraft {
+                    host_id: host_id.into(),
+                    host: host.into(),
+                    command: format!("echo {host}"),
+                    ..TaskDraft::default()
+                })
+                .expect("task record");
+            let mut created = created;
+            created.status = "succeeded".into();
+            created.started_at = started_at;
+            created.finished_at = Some(started_at + 1);
+            repository.save(&created).expect("record must save");
+            created
+        };
+        let allowed = record("conn-alpha", "Alpha", 100);
+        // Two newer records of the denied host: a cap before the policy filter
+        // would spend the one-record window on them and return nothing.
+        let denied_new = record("conn-beta", "Beta", 300);
+        let denied_mid = record("conn-beta", "Beta", 200);
+        drop(repository);
+        write_policy(&dir, r#"{"hosts": {"deny": ["Beta"]}}"#);
+
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        async fn list(
+            client: &mut Client,
+            token: &str,
+            params: serde_json::Value,
+        ) -> serde_json::Value {
+            let id = client.send(protocol::METHOD_TASK_LIST, params, token).await;
+            client.next_for(&id).await
+        }
+
+        let ids = |event: &serde_json::Value| -> Vec<String> {
+            event["data"]["tasks"]
+                .as_array()
+                .expect("task list")
+                .iter()
+                .map(|task| task["id"].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+
+        // The denied host's records are gone; the allowed host's record stays.
+        let event = list(&mut client, &token, serde_json::json!({})).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(
+            ids(&event).as_slice(),
+            std::slice::from_ref(&allowed.id),
+            "{event}"
+        );
+
+        // `limit` counts allowed records only: the denied records did not take
+        // the single slot of the window.
+        let event = list(&mut client, &token, serde_json::json!({ "limit": 1 })).await;
+        assert_eq!(
+            ids(&event).as_slice(),
+            std::slice::from_ref(&allowed.id),
+            "{event}"
+        );
+
+        // Naming the denied host explicitly is not a way around the rule.
+        let event = list(
+            &mut client,
+            &token,
+            serde_json::json!({ "host": "conn-beta" }),
+        )
+        .await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert!(ids(&event).is_empty(), "{event}");
+
+        // A non-empty allow list is an intersection, exactly as for hosts.list.
+        write_policy(&dir, r#"{"hosts": {"allow": ["alpha"]}}"#);
+        let event = list(&mut client, &token, serde_json::json!({})).await;
+        assert_eq!(
+            ids(&event).as_slice(),
+            std::slice::from_ref(&allowed.id),
+            "{event}"
+        );
+        write_policy(&dir, r#"{"hosts": {"allow": ["beta"]}}"#);
+        let event = list(&mut client, &token, serde_json::json!({})).await;
+        assert_eq!(
+            ids(&event),
+            [denied_new.id.clone(), denied_mid.id.clone()],
+            "newest first, and only the now-allowed host: {event}"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One past the `task.list` ceiling, as a JSON number.
+    fn tasks_limit_over_max() -> serde_json::Value {
+        serde_json::json!(tasks::MAX_LIST_LIMIT + 1)
+    }
+
+    /// `task.delete` removes one terminal record locally, answers
+    /// `{id, deleted}`, is idempotent for a record that is gone, and refuses a
+    /// `running` one with its own code. The remote side is never dialled: the
+    /// saved host points at a closed port, and nothing here connects.
+    #[tokio::test]
+    async fn task_delete_removes_a_terminal_record_and_refuses_a_running_one() {
+        let dir = test_dir("task-delete");
+        let state = test_state(&dir);
+        save_host(&state, "conn-fixture", "Fixture", "127.0.0.1", 1);
+
+        // The records are written after the bridge starts: its startup sweep
+        // closes an ordinary `running` record as `interrupted`, so a running
+        // record created before `start` would already be terminal here.
+        let handle = start(Arc::clone(&state), &dir).expect("agent must start");
+        let token = handle.token().to_string();
+        let mut client = Client::connect(&handle).await;
+
+        let repository = JsonTaskRepository::new(dir.join(TASKS_DIR)).expect("task repository");
+        let record = |command: &str, status: &str, detached: bool| {
+            let created = repository
+                .create(TaskDraft {
+                    host_id: "conn-fixture".into(),
+                    host: "Fixture".into(),
+                    command: command.into(),
+                    detached,
+                    runtime: detached.then(|| "remote-detached".to_string()),
+                    remote_dir: detached.then(|| "~/.srs/tasks/t".to_string()),
+                    ..TaskDraft::default()
+                })
+                .expect("task record");
+            let mut created = created;
+            created.status = status.into();
+            created.finished_at = Some(created.started_at + 1);
+            repository.save(&created).expect("record must save");
+            created
+        };
+        let done = record("echo secret-command-text", "succeeded", false);
+        let running = record("make test", "running", false);
+        let detached_running = record("long job", "running", true);
+        drop(repository);
+
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELETE,
+                serde_json::json!({ "id": done.id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["id"], done.id.as_str());
+        assert_eq!(event["data"]["deleted"], true, "{event}");
+        assert!(!dir.join(TASKS_DIR).join(&done.id).exists());
+        assert!(
+            dir.join(TASKS_DIR).join(&running.id).join("meta.json").is_file(),
+            "the other records are untouched"
+        );
+
+        // Deleting the same id again is not an error: nothing was there.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELETE,
+                serde_json::json!({ "id": done.id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["deleted"], false, "{event}");
+
+        // A `running` record (attached or detached) must be cancelled first.
+        for task in [&running, &detached_running] {
+            let id = client
+                .send(
+                    protocol::METHOD_TASK_DELETE,
+                    serde_json::json!({ "id": task.id }),
+                    &token,
+                )
+                .await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(event["code"], protocol::CODE_TASK_NOT_DELETABLE, "{event}");
+            assert!(dir.join(TASKS_DIR).join(&task.id).join("meta.json").is_file());
+        }
+
+        // An id that could escape the task root is `invalid_task_id`, not
+        // `not_found`: no directory is looked at.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_DELETE,
+                serde_json::json!({ "id": "../agent/token" }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_INVALID_TASK_ID, "{event}");
+
+        // The audit line names the task and its host, and never the command.
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELETE && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_TASK_DELETED);
+        assert_eq!(entry["task"], done.id.as_str());
+        assert_eq!(entry["host"], "conn-fixture");
+        assert!(
+            !entry.to_string().contains("secret-command-text"),
+            "{entry}"
+        );
+        let refused = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_DELETE
+                && entry["reason"] == policy::REASON_TASK_NOT_DELETABLE
+        })
+        .await;
+        assert_eq!(refused["decision"], "deny");
 
         handle.stop();
         let _ = fs::remove_dir_all(&dir);
@@ -4653,6 +6493,714 @@ pub(crate) mod tests {
         cleanup_fixture(&fixture, &dir, handle);
     }
 
+    /// M2-2b1: `task.run` with `detached: true` uploads the runner below the
+    /// remote home, starts it, records its coordinates and closes the stream
+    /// with `reason: detached` — without registering the task for `task.cancel`
+    /// (this process does not own the runner) and without a completion line.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_detached_task_uploads_and_starts_a_remote_runner() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("detached").await
+        else {
+            eprintln!("skipping detached task test: node fixture unavailable");
+            return;
+        };
+
+        let mut client = Client::connect(&handle).await;
+        let id = client
+            .send(
+                protocol::METHOD_TASK_RUN,
+                serde_json::json!({
+                    "host": "Fixture",
+                    "command": "echo detached-ok",
+                    "cwd": "/srv/app",
+                    "shell": "posix",
+                    "timeoutSec": 600,
+                    "detached": true,
+                }),
+                &token,
+            )
+            .await;
+        // The first event is the started record, the second closes the stream.
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "task", "{event}");
+        let record = &event["task"];
+        assert_eq!(record["status"], "running", "{event}");
+        assert_eq!(record["detached"], true, "{event}");
+        assert_eq!(record["runtime"], detached::RUNTIME, "{event}");
+        assert_eq!(record["remotePid"], 4242, "{event}");
+        assert_eq!(record["shell"], "posix", "{event}");
+        assert!(record["lastCheckedAt"].is_u64(), "{event}");
+        let task_id = record["id"].as_str().expect("task id").to_string();
+        let remote_dir = record["remoteDir"]
+            .as_str()
+            .expect("remote dir must be recorded")
+            .to_string();
+        assert_eq!(remote_dir, format!("/.srs/tasks/{task_id}"), "{event}");
+
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "closed", "{event}");
+        assert_eq!(event["reason"], "detached", "{event}");
+
+        // The upload really happened: the command is the recorded text with its
+        // cwd prefix, the runner is the static template, and the timeout is a
+        // file the runner reads.
+        let upload_dir = fixture.root.join(".srs").join("tasks").join(&task_id);
+        let command = fs::read_to_string(upload_dir.join("command.sh")).expect("command.sh");
+        assert_eq!(command, "cd '/srv/app' && echo detached-ok");
+        let runner = fs::read_to_string(upload_dir.join("run.sh")).expect("run.sh");
+        assert_eq!(runner, detached::runner_script());
+        assert_eq!(
+            fs::read_to_string(upload_dir.join("timeout")).expect("timeout"),
+            "600\n"
+        );
+
+        // The record reached the store with the same coordinates.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({ "id": task_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "running", "{event}");
+        assert_eq!(event["data"]["detached"], true, "{event}");
+        assert_eq!(event["data"]["remotePid"], 4242, "{event}");
+        assert_eq!(event["data"]["remoteDir"], remote_dir, "{event}");
+
+        // No local cancel handle: the runner is not this process's to stop.
+        // M2-2b2 stops it by writing the runner's `cancel` file, and the record
+        // stays running until the runner's own state is read.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({ "id": task_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "cancel_requested", "{event}");
+        assert_eq!(
+            fs::read_to_string(upload_dir.join("cancel")).expect("cancel file"),
+            "1\n"
+        );
+
+        // The start is audited as a request; a completion line is not written,
+        // because nothing finished here.
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_RUN && entry["decision"] == "allow"
+        })
+        .await;
+        // `task.run` audits the resolved host id, not the caller's text.
+        assert_eq!(entry["host"], "conn-fixture");
+        assert!(
+            !audit_entries(&dir)
+                .iter()
+                .any(|entry| entry["method"] == protocol::METHOD_TASK_RUN
+                    && entry["phase"] == "completion"),
+            "a detached start must not fake a completion"
+        );
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// M2-2b1: the detached-only shell rules are refused as validation before
+    /// any SSH work, and no task record is left behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_detached_task_refuses_a_windows_shell_before_connecting() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("detached-shell").await
+        else {
+            eprintln!("skipping detached shell test: node fixture unavailable");
+            return;
+        };
+
+        let mut client = Client::connect(&handle).await;
+        for shell in ["cmd", "powershell"] {
+            let id = client
+                .send(
+                    protocol::METHOD_TASK_RUN,
+                    serde_json::json!({
+                        "host": "Fixture",
+                        "command": "echo ok",
+                        "shell": shell,
+                        "detached": true,
+                    }),
+                    &token,
+                )
+                .await;
+            let event = next_error(&mut client, &id).await;
+            assert_eq!(event["code"], protocol::CODE_VALIDATION, "{event}");
+            let message = event["message"].as_str().unwrap_or_default();
+            assert!(message.contains("POSIX shell"), "{shell}: {message}");
+            assert!(message.contains("Linux or macOS"), "{shell}: {message}");
+        }
+        assert!(
+            fs::read_dir(dir.join(TASKS_DIR))
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+                == 0,
+            "a refused detached run must not create a task record"
+        );
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// M2-2b2: `task.status` of a running detached record reads the runner's
+    /// files. A missing or unusable `state` keeps the record running (only
+    /// `lastCheckedAt` moves and no `error` is invented), a terminal state
+    /// closes it with the remote exit code and finish time, and the record is
+    /// stored so the next read needs no SSH work.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_detached_task_status_reconciles_its_remote_state() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("detached-status").await
+        else {
+            eprintln!("skipping detached status test: node fixture unavailable");
+            return;
+        };
+
+        let mut client = Client::connect(&handle).await;
+        let (task_id, remote_dir) = start_detached_task(&mut client, &token, "echo status-ok").await;
+        assert_eq!(remote_dir, format!("/.srs/tasks/{task_id}"));
+        let task_dir = fixture.root.join(".srs").join("tasks").join(&task_id);
+
+        // The fixture never ran the runner, so there is no state file yet: the
+        // record stays running and only the check time moves.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({ "id": task_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "running", "{event}");
+        assert!(
+            event["data"]["lastCheckedAt"].as_u64().is_some(),
+            "a reconcile records when it happened: {event}"
+        );
+        assert!(event["data"]["error"].is_null(), "{event}");
+        let first_check = event["data"]["lastCheckedAt"].as_u64().expect("check time");
+
+        // A state file the runner never writes is a diagnosis, not a state: the
+        // record must not become `interrupted` or carry an error field.
+        fs::write(task_dir.join("state"), "done\n").expect("state file");
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({ "id": task_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "running", "{event}");
+        assert!(event["data"]["error"].is_null(), "{event}");
+        assert!(
+            event["data"]["lastCheckedAt"].as_u64().expect("check time") >= first_check,
+            "{event}"
+        );
+
+        // The terminal state is the commit point: exit code, finish time and the
+        // status the runner itself wrote.
+        fs::write(task_dir.join("exit_code"), "0\n").expect("exit code file");
+        fs::write(task_dir.join("finished_at"), "1700000000\n").expect("finish time file");
+        fs::write(task_dir.join("state"), "succeeded\n").expect("state file");
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({ "id": task_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "succeeded", "{event}");
+        assert_eq!(event["data"]["exitCode"], 0, "{event}");
+        assert_eq!(
+            event["data"]["finishedAt"], 1_700_000_000_000u64,
+            "the runner writes seconds; the record holds milliseconds: {event}"
+        );
+
+        // The reconciled record reached the store.
+        let stored: protocol::TaskRecord = serde_json::from_slice(
+            &fs::read(dir.join(TASKS_DIR).join(&task_id).join("meta.json")).expect("meta file"),
+        )
+        .expect("stored record");
+        assert_eq!(stored.status, "succeeded");
+        assert_eq!(stored.exit_code, Some(0));
+        assert_eq!(stored.finished_at, Some(1_700_000_000_000));
+
+        // A timed-out run carries the finish time and no exit code, even when a
+        // stale exit code file is present: the runner never wrote one.
+        let (timeout_id, _) = start_detached_task(&mut client, &token, "echo slow").await;
+        let timeout_dir = fixture.root.join(".srs").join("tasks").join(&timeout_id);
+        fs::write(timeout_dir.join("exit_code"), "137\n").expect("stale exit code");
+        fs::write(timeout_dir.join("finished_at"), "1700000001\n").expect("finish time");
+        fs::write(timeout_dir.join("state"), "timeout\n").expect("state file");
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({ "id": timeout_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "timeout", "{event}");
+        assert!(event["data"]["exitCode"].is_null(), "{event}");
+        assert_eq!(event["data"]["finishedAt"], 1_700_000_001_000u64, "{event}");
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// M2-2b2 hardening: a `state` that still says `running` plus a runner pid
+    /// the host no longer has is a ghost. The reconcile closes the record as
+    /// `interrupted` — no exit code, the time the check observed, an explanation
+    /// in `error` — instead of leaving it `running` forever, while a live pid
+    /// only refreshes `lastCheckedAt`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_detached_task_with_a_dead_runner_pid_is_recorded_interrupted() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("detached-ghost").await
+        else {
+            eprintln!("skipping detached ghost test: node fixture unavailable");
+            return;
+        };
+
+        let mut client = Client::connect(&handle).await;
+        // The fixture answers `kill -0 4242` with 0 (alive) and `kill -0 4243`
+        // with 1 (gone); 4242 is also the pid its start reports.
+        let (alive_id, _) = start_detached_task(&mut client, &token, "echo alive").await;
+        let alive_dir = fixture.root.join(".srs").join("tasks").join(&alive_id);
+        fs::write(alive_dir.join("state"), "running\n").expect("state file");
+        fs::write(alive_dir.join("pid"), "4242\n").expect("pid file");
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({ "id": alive_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(
+            event["data"]["status"], "running",
+            "a live runner pid keeps the record running: {event}"
+        );
+        assert!(
+            event["data"]["lastCheckedAt"].as_u64().is_some(),
+            "a check that found the runner alive still moves lastCheckedAt: {event}"
+        );
+        assert!(event["data"]["error"].is_null(), "{event}");
+
+        let (dead_id, _) = start_detached_task(&mut client, &token, "echo dead").await;
+        let dead_dir = fixture.root.join(".srs").join("tasks").join(&dead_id);
+        fs::write(dead_dir.join("state"), "running\n").expect("state file");
+        fs::write(dead_dir.join("pid"), "4243\n").expect("pid file");
+        let before = tasks::now_millis();
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({ "id": dead_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(
+            event["data"]["status"], "interrupted",
+            "a dead runner must not stay running: {event}"
+        );
+        assert!(
+            event["data"]["exitCode"].is_null(),
+            "a runner that died wrote no exit status: {event}"
+        );
+        let finished = event["data"]["finishedAt"].as_u64().expect("finish time");
+        assert!(
+            finished >= before,
+            "{finished} must not predate the check that observed the end ({before})"
+        );
+        let error = event["data"]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("without writing a final state"), "{error}");
+
+        // The stored record carries the same end, so a later read needs no SSH
+        // and no second guess.
+        let stored: protocol::TaskRecord = serde_json::from_slice(
+            &fs::read(dir.join(TASKS_DIR).join(&dead_id).join("meta.json")).expect("meta file"),
+        )
+        .expect("stored record");
+        assert_eq!(stored.status, "interrupted");
+        assert_eq!(stored.exit_code, None);
+        assert_eq!(stored.finished_at, Some(finished));
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// M2-2b2/M2-2c: `task.logs` of a detached task is one bounded snapshot of
+    /// the remote log, `--follow` streams that same remote log to the runner's
+    /// own end, and `task.cancel` writes the runner's `cancel` file and answers
+    /// `cancel_requested` without rewriting the record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_detached_task_log_snapshot_and_cancel_request() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("detached-logs").await
+        else {
+            eprintln!("skipping detached log test: node fixture unavailable");
+            return;
+        };
+
+        let mut client = Client::connect(&handle).await;
+        let (task_id, _) = start_detached_task(&mut client, &token, "echo log-ok").await;
+        let task_dir = fixture.root.join(".srs").join("tasks").join(&task_id);
+
+        // Cancel: the answer is the admission, the runner's file is the stop and
+        // the record stays running until the runner's own state is read.
+        let id = client
+            .send(
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({ "id": task_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "result", "{event}");
+        assert_eq!(event["data"]["status"], "cancel_requested", "{event}");
+        assert_eq!(event["data"]["id"], task_id, "{event}");
+        assert_eq!(
+            fs::read_to_string(task_dir.join("cancel")).expect("cancel file"),
+            "1\n"
+        );
+        let stored: protocol::TaskRecord = serde_json::from_slice(
+            &fs::read(dir.join(TASKS_DIR).join(&task_id).join("meta.json")).expect("meta file"),
+        )
+        .expect("stored record");
+        assert_eq!(
+            stored.status, "running",
+            "a cancel request must not rewrite the record"
+        );
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["method"] == protocol::METHOD_TASK_CANCEL && entry["decision"] == "allow"
+        })
+        .await;
+        assert_eq!(entry["reason"], policy::REASON_CANCEL_REQUESTED);
+        assert_eq!(entry["task"], task_id);
+
+        // The log snapshot is the remote `output.log`, base64 on the wire.
+        fs::write(task_dir.join("output.log"), "line one\nline two\n").expect("log file");
+        let id = client
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({ "id": task_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "stdout", "{event}");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(event["data"].as_str().expect("base64 stdout"))
+            .expect("stdout must be base64");
+        assert_eq!(String::from_utf8(bytes).expect("UTF-8"), "line one\nline two\n");
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "exit", "{event}");
+        assert_eq!(event["code"], 0, "a snapshot exits 0 like the local one: {event}");
+
+        // `follow` streams that remote log instead of refusing: the snapshot
+        // bytes arrive first, then the task's own end (M2-2c). The runner's
+        // verdict is written before the follower arrives, so one pass carries
+        // the remaining bytes and the closing `exit`.
+        fs::write(task_dir.join("exit_code"), "0\n").expect("exit code file");
+        fs::write(task_dir.join("finished_at"), "1700000000\n").expect("finish time file");
+        fs::write(task_dir.join("state"), "succeeded\n").expect("state file");
+        let id = client
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({ "id": task_id, "follow": true }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "stdout", "{event}");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(event["data"].as_str().expect("base64 stdout"))
+            .expect("stdout must be base64");
+        assert_eq!(
+            String::from_utf8(bytes).expect("UTF-8"),
+            "line one\nline two\n",
+            "a follow starts with the same bounded tail a snapshot answers"
+        );
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "exit", "{event}");
+        assert_eq!(
+            event["code"], 0,
+            "an ended detached task exits with its own code: {event}"
+        );
+        assert_eq!(event["cancelled"], false, "{event}");
+        assert_eq!(event["timedOut"], false, "{event}");
+
+        // A runner that has not written a log yet is an empty answer, not an
+        // error: the reconcile failure (no state file) must not hide it either.
+        fs::remove_file(task_dir.join("output.log")).expect("remove log file");
+        let id = client
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({ "id": task_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "notice", "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("output.log"),
+            "{event}"
+        );
+        let event = client.next_for(&id).await;
+        assert_eq!(event["event"], "exit", "{event}");
+        assert_eq!(event["code"], 0, "{event}");
+
+        // A run that already ended is never cancelled after the fact: the
+        // reconcile before the request answers `task_not_running`, writes no
+        // cancel file into the finished directory, and stores what the runner
+        // itself wrote.
+        let (finished_id, _) = start_detached_task(&mut client, &token, "echo done").await;
+        let finished_dir = fixture.root.join(".srs").join("tasks").join(&finished_id);
+        fs::write(finished_dir.join("exit_code"), "0\n").expect("exit code");
+        fs::write(finished_dir.join("finished_at"), "1700000000\n").expect("finish time");
+        fs::write(finished_dir.join("state"), "succeeded\n").expect("state file");
+        let id = client
+            .send(
+                protocol::METHOD_TASK_CANCEL,
+                serde_json::json!({ "id": finished_id }),
+                &token,
+            )
+            .await;
+        let event = next_error(&mut client, &id).await;
+        assert_eq!(event["code"], protocol::CODE_TASK_NOT_RUNNING, "{event}");
+        assert!(
+            !finished_dir.join("cancel").exists(),
+            "a finished run must not receive a cancel file"
+        );
+        let stored: protocol::TaskRecord = serde_json::from_slice(
+            &fs::read(dir.join(TASKS_DIR).join(&finished_id).join("meta.json"))
+                .expect("meta file"),
+        )
+        .expect("stored record");
+        assert_eq!(
+            stored.status, "succeeded",
+            "the check before the cancel stores the runner's own verdict"
+        );
+        assert_eq!(stored.exit_code, Some(0));
+
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// One `task.logs --follow` event of a detached task, base64 decoded when it
+    /// is stdout.
+    async fn next_detached_log_event(client: &mut Client, id: &str) -> (String, Value) {
+        let event = tokio::time::timeout(Duration::from_secs(60), client.next_for(id))
+            .await
+            .expect("the followed detached log must not hang");
+        let stdout = if event["event"] == "stdout" {
+            String::from_utf8(
+                base64::engine::general_purpose::STANDARD
+                    .decode(event["data"].as_str().expect("log data"))
+                    .expect("log must be base64"),
+            )
+            .expect("the test log is UTF-8")
+        } else {
+            String::new()
+        };
+        (stdout, event)
+    }
+
+    /// M2-2c: `task.logs --follow` of a detached task reads the remote log from
+    /// the snapshot's offset on, so the bytes a running runner appends arrive
+    /// while it works. A log that was truncated or replaced is re-read from the
+    /// start with a notice instead of looking silent, and the stream ends with
+    /// the record's own status: the runner's exit code, `cancelled` with no code,
+    /// or `timedOut`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_detached_log_follow_streams_new_bytes_and_reports_the_end() {
+        let Some((fixture, dir, _state, handle, token)) =
+            start_fixture_bridge("detached-follow").await
+        else {
+            eprintln!("skipping detached log follow test: node fixture unavailable");
+            return;
+        };
+
+        let mut client = Client::connect(&handle).await;
+        let (task_id, remote_dir) = start_detached_task(&mut client, &token, "echo follow").await;
+        assert_eq!(remote_dir, format!("/.srs/tasks/{task_id}"));
+        let task_dir = fixture.root.join(".srs").join("tasks").join(&task_id);
+        let log_path = task_dir.join("output.log");
+        // A runner that is still working: the fixture answers `kill -0 4242`
+        // with 0, so each reconcile keeps the record running.
+        fs::write(task_dir.join("state"), "running\n").expect("state file");
+        fs::write(task_dir.join("pid"), "4242\n").expect("pid file");
+        fs::write(&log_path, "line one\n").expect("log file");
+
+        let mut follower = Client::connect(&handle).await;
+        let follow_id = follower
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({ "id": task_id, "follow": true }),
+                &token,
+            )
+            .await;
+
+        // The first event is the snapshot tail, taken from the offset the
+        // follower continues at.
+        let (stdout, event) = next_detached_log_event(&mut follower, &follow_id).await;
+        assert_eq!(event["event"], "stdout", "{event}");
+        assert_eq!(stdout, "line one\n", "{event}");
+
+        // Bytes the runner appends after the follower arrived are picked up by
+        // a later poll, once, without repeating the snapshot.
+        append_task_log(&log_path.to_string_lossy(), "line two\n");
+        let (stdout, event) = next_detached_log_event(&mut follower, &follow_id).await;
+        assert_eq!(event["event"], "stdout", "{event}");
+        assert_eq!(stdout, "line two\n", "{event}");
+
+        // A log replaced by a shorter one is shorter than the followed offset:
+        // the follower restarts at 0 and says why.
+        fs::write(&log_path, "xy\n").expect("rotated log");
+        let (_, event) = next_detached_log_event(&mut follower, &follow_id).await;
+        assert_eq!(event["event"], "notice", "{event}");
+        assert!(
+            event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("shorter than byte offset"),
+            "{event}"
+        );
+        let (stdout, event) = next_detached_log_event(&mut follower, &follow_id).await;
+        assert_eq!(event["event"], "stdout", "{event}");
+        assert_eq!(stdout, "xy\n", "the rotated log is read from its start: {event}");
+
+        // The runner's own verdict ends the follow with its exit status.
+        fs::write(task_dir.join("exit_code"), "0\n").expect("exit code file");
+        fs::write(task_dir.join("finished_at"), "1700000000\n").expect("finish time");
+        fs::write(task_dir.join("state"), "succeeded\n").expect("state file");
+        let (stdout, event) = next_detached_log_event(&mut follower, &follow_id).await;
+        assert_eq!(event["event"], "exit", "no bytes were left: {event}");
+        assert_eq!(stdout, "", "{event}");
+        assert_eq!(event["code"], 0, "{event}");
+        assert_eq!(event["cancelled"], false, "{event}");
+        assert_eq!(event["timedOut"], false, "{event}");
+        let stored: protocol::TaskRecord = serde_json::from_slice(
+            &fs::read(dir.join(TASKS_DIR).join(&task_id).join("meta.json")).expect("meta file"),
+        )
+        .expect("stored record");
+        assert_eq!(
+            stored.status, "succeeded",
+            "following a log stores the reconciled record"
+        );
+        assert_eq!(stored.exit_code, Some(0));
+
+        // A cancelled runner ends the follow as a cancellation with no code,
+        // exactly like the local follow's 130.
+        let (cancelled_id, _) = start_detached_task(&mut client, &token, "echo stop").await;
+        let cancelled_dir = fixture.root.join(".srs").join("tasks").join(&cancelled_id);
+        fs::write(cancelled_dir.join("state"), "running\n").expect("state file");
+        fs::write(cancelled_dir.join("pid"), "4242\n").expect("pid file");
+        let mut follower = Client::connect(&handle).await;
+        let follow_id = follower
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({ "id": cancelled_id, "follow": true }),
+                &token,
+            )
+            .await;
+        // A runner without a log yet is a notice, not an error.
+        let (_, event) = next_detached_log_event(&mut follower, &follow_id).await;
+        assert_eq!(event["event"], "notice", "{event}");
+        fs::write(cancelled_dir.join("finished_at"), "1700000001\n").expect("finish time");
+        fs::write(cancelled_dir.join("state"), "cancelled\n").expect("state file");
+        let (_, event) = next_detached_log_event(&mut follower, &follow_id).await;
+        assert_eq!(event["event"], "exit", "{event}");
+        assert_eq!(event["cancelled"], true, "{event}");
+        assert!(event["code"].is_null(), "a cancelled run has no code: {event}");
+        assert_eq!(event["timedOut"], false, "{event}");
+
+        // A timed-out runner is flagged, with no exit code of its own.
+        let (timeout_id, _) = start_detached_task(&mut client, &token, "echo slow").await;
+        let timeout_dir = fixture.root.join(".srs").join("tasks").join(&timeout_id);
+        fs::write(timeout_dir.join("state"), "running\n").expect("state file");
+        fs::write(timeout_dir.join("pid"), "4242\n").expect("pid file");
+        fs::write(timeout_dir.join("output.log"), "partial\n").expect("log file");
+        let mut follower = Client::connect(&handle).await;
+        let follow_id = follower
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({ "id": timeout_id, "follow": true }),
+                &token,
+            )
+            .await;
+        let (stdout, event) = next_detached_log_event(&mut follower, &follow_id).await;
+        assert_eq!(event["event"], "stdout", "{event}");
+        assert_eq!(stdout, "partial\n", "{event}");
+        fs::write(timeout_dir.join("finished_at"), "1700000002\n").expect("finish time");
+        fs::write(timeout_dir.join("state"), "timeout\n").expect("state file");
+        let (_, event) = next_detached_log_event(&mut follower, &follow_id).await;
+        assert_eq!(event["event"], "exit", "{event}");
+        assert_eq!(event["timedOut"], true, "{event}");
+        assert_eq!(event["cancelled"], false, "{event}");
+        assert!(event["code"].is_null(), "a timeout has no code: {event}");
+
+        // A viewer that leaves only stops watching: the detached runner and its
+        // record are untouched (a follow never writes the cancel file).
+        let (watched_id, _) = start_detached_task(&mut client, &token, "echo watch").await;
+        let watched_dir = fixture.root.join(".srs").join("tasks").join(&watched_id);
+        fs::write(watched_dir.join("state"), "running\n").expect("state file");
+        fs::write(watched_dir.join("pid"), "4242\n").expect("pid file");
+        fs::write(watched_dir.join("output.log"), "watching\n").expect("log file");
+        let mut viewer = Client::connect(&handle).await;
+        let watch_id = viewer
+            .send(
+                protocol::METHOD_TASK_LOGS,
+                serde_json::json!({ "id": watched_id, "follow": true }),
+                &token,
+            )
+            .await;
+        let (stdout, event) = next_detached_log_event(&mut viewer, &watch_id).await;
+        assert_eq!(stdout, "watching\n", "{event}");
+        drop(viewer);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !watched_dir.join("cancel").exists(),
+            "a viewer must never cancel a detached runner"
+        );
+        let id = client
+            .send(
+                protocol::METHOD_TASK_STATUS,
+                serde_json::json!({ "id": watched_id }),
+                &token,
+            )
+            .await;
+        let event = client.next_for(&id).await;
+        assert_eq!(
+            event["data"]["status"], "running",
+            "a disconnected viewer leaves the task running: {event}"
+        );
+
+        drop(follower);
+        drop(client);
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
     #[tokio::test]
     async fn command_rules_refuse_denied_patterns_and_require_allow_matches() {
         let dir = test_dir("policy-commands");
@@ -5007,6 +7555,41 @@ pub(crate) mod tests {
             RemoteShell::PowerShell
         );
         assert!(RemoteShell::parse(Some("bash")).is_err());
+    }
+
+    /// M2-2b1: the runner gets the same timeout rules the attached runtime applies,
+/// because it has to enforce the limit on its own once the bridge is gone.
+    #[test]
+    fn a_detached_runner_gets_the_same_timeout_rules() {
+        assert_eq!(detached_timeout_sec(None), DEFAULT_TIMEOUT_SEC);
+        assert_eq!(detached_timeout_sec(Some(0)), 0);
+        assert_eq!(detached_timeout_sec(Some(600)), 600);
+        assert_eq!(detached_timeout_sec(Some(u64::MAX)), MAX_TIMEOUT_SEC);
+    }
+
+    /// M2-2b1: a detached run is a POSIX shell script on the remote host, so the
+    /// `cwd` shell must be POSIX. An attached run keeps accepting all three.
+    #[test]
+    fn a_detached_run_refuses_a_windows_shell() {
+        for detached in [false] {
+            for shell in [
+                RemoteShell::Posix,
+                RemoteShell::Cmd,
+                RemoteShell::PowerShell,
+            ] {
+                assert!(
+                    check_detached_shell(detached, shell).is_ok(),
+                    "{detached}/{shell:?}"
+                );
+            }
+        }
+        assert!(check_detached_shell(true, RemoteShell::Posix).is_ok());
+        for shell in [RemoteShell::Cmd, RemoteShell::PowerShell] {
+            let error = check_detached_shell(true, shell).expect_err("must be refused");
+            assert!(error.contains("POSIX shell"), "{shell:?}: {error}");
+            assert!(error.contains("Linux or macOS"), "{shell:?}: {error}");
+            assert!(error.contains("Windows remote"), "{shell:?}: {error}");
+        }
     }
 
     #[test]
@@ -7259,7 +9842,13 @@ pub(crate) mod tests {
             record.command
         );
         assert!(!record.command.contains("line one"), "{}", record.command);
-        assert_eq!(record.cwd, None);
+        // A blank cwd dispatches in the shared session directory below the
+        // remote home; the record keeps the absolute path that actually ran.
+        assert_eq!(record.cwd.as_deref(), Some("/.srs/sessions"));
+        assert!(
+            fixture.root.join(".srs").join("sessions").is_dir(),
+            "the default session directory must be created on the remote host"
+        );
         assert_eq!(
             record.agent.as_deref(),
             Some("custom"),
@@ -7295,6 +9884,7 @@ pub(crate) mod tests {
         .await;
         assert_eq!(entry["host"], "conn-fixture");
         assert_eq!(entry["agent"], "custom");
+        assert_eq!(entry["cwd"], "/.srs/sessions");
         assert_eq!(entry["promptSha256"], policy::command_digest(prompt));
         assert_eq!(
             entry["commandSha256"],
@@ -8572,5 +11162,208 @@ pub(crate) mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------- detached startup sweep (M2-2c1)
+
+    /// A detached record in the shape `task.run --detach` stores.
+    fn detached_record(status: &str, exit_code: Option<i32>) -> protocol::TaskRecord {
+        protocol::TaskRecord {
+            id: "task-det-1".into(),
+            host_id: "conn-fixture".into(),
+            host: "Fixture".into(),
+            command: "make test".into(),
+            cwd: Some("/srv/app".into()),
+            agent: None,
+            shell: Some("posix".into()),
+            timeout_sec: None,
+            model: None,
+            sandbox: None,
+            custom_command: None,
+            retry_of: None,
+            detached: true,
+            runtime: Some(detached::RUNTIME.into()),
+            remote_pid: Some(4321),
+            remote_dir: Some("/home/deploy/.srs/tasks/task-det-1".into()),
+            last_checked_at: Some(1),
+            status: status.into(),
+            exit_code,
+            signal: None,
+            started_at: 1,
+            finished_at: Some(2),
+            stdout_path: "a".into(),
+            stderr_path: "b".into(),
+            log_path: "c".into(),
+            error: None,
+        }
+    }
+
+    /// M2-2c1: the sweep writes the completion line `run_task_stream` writes —
+    /// task id, host, cwd, command digest, status and exit code/timeout — and
+    /// never the command text.
+    #[test]
+    fn a_reconciled_detached_task_gets_the_streamed_completion_line() {
+        let entry = detached_completion_entry(&detached_record("succeeded", Some(0)));
+        assert_eq!(entry.phase, "completion");
+        assert_eq!(entry.method, protocol::METHOD_TASK_RUN);
+        assert_eq!(
+            entry.id, "",
+            "no request in this process answered for the task"
+        );
+        assert_eq!(entry.task.as_deref(), Some("task-det-1"));
+        assert_eq!(entry.host.as_deref(), Some("conn-fixture"));
+        assert_eq!(entry.cwd.as_deref(), Some("/srv/app"));
+        assert_eq!(entry.decision, "allow");
+        assert_eq!(entry.reason, policy::REASON_COMPLETED);
+        assert_eq!(entry.exit_code, Some(0));
+        assert_eq!(entry.timed_out, Some(false));
+        // Exactly like the streamed completion line: the command digest belongs
+        // to the admission line of the run, not to its end.
+        assert_eq!(entry.command_sha256, None);
+        assert_eq!(entry.command_len, None);
+        let encoded = serde_json::to_string(&entry).expect("the line must encode");
+        assert!(
+            !encoded.contains("make test"),
+            "the command text never reaches the trail: {encoded}"
+        );
+
+        let failed = detached_completion_entry(&detached_record("failed", Some(3)));
+        assert_eq!(failed.exit_code, Some(3));
+        assert_eq!(failed.timed_out, Some(false));
+        assert_eq!(failed.reason, policy::REASON_COMPLETED);
+
+        let timeout = detached_completion_entry(&detached_record("timeout", None));
+        assert_eq!(timeout.exit_code, None);
+        assert_eq!(timeout.timed_out, Some(true));
+
+        let cancelled = detached_completion_entry(&detached_record("cancelled", None));
+        assert_eq!(cancelled.reason, policy::REASON_CANCELLED);
+        assert_eq!(cancelled.exit_code, None);
+        assert_eq!(cancelled.timed_out, Some(false));
+
+        let interrupted = detached_completion_entry(&detached_record("interrupted", None));
+        assert_eq!(interrupted.reason, policy::REASON_RUNNER_GONE);
+        assert_eq!(interrupted.exit_code, None);
+    }
+
+    /// M2-2c1: a bridge start closes out a detached task whose runner finished
+    /// while no front end was looking, audits the end, and leaves a record whose
+    /// host cannot be reached exactly as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_startup_sweep_closes_a_finished_detached_task_and_audits_it() {
+        let Some((fixture, dir, state, handle, token)) =
+            start_fixture_bridge("detached-sweep").await
+        else {
+            eprintln!("skipping detached startup sweep test: node fixture unavailable");
+            return;
+        };
+        write_policy(&dir, r#"{"audit": true}"#);
+
+        let mut client = Client::connect(&handle).await;
+        let (task_id, remote_dir) = start_detached_task(&mut client, &token, "echo sweep-done").await;
+        drop(client);
+        // The fixture does not run the runner: its verdict files are written the
+        // way `run.sh` writes them, so the sweep reads a real finished task.
+        let fixture_task_dir = fixture.root.join(".srs").join("tasks").join(&task_id);
+        fs::write(fixture_task_dir.join("exit_code"), "0\n").expect("exit code file");
+        let finished = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        fs::write(fixture_task_dir.join("finished_at"), format!("{finished}\n"))
+            .expect("finish time file");
+        fs::write(fixture_task_dir.join("state"), "succeeded\n").expect("state file");
+
+        // A detached record on a host that no longer exists: the sweep must
+        // report it and go on, not stop the whole start.
+        let tasks_dir = dir.join(TASKS_DIR);
+        let repository: Arc<dyn TaskRepository> =
+            Arc::new(JsonTaskRepository::new(&tasks_dir).expect("task repository"));
+        let missing = repository
+            .create(TaskDraft {
+                host_id: "conn-gone".into(),
+                host: "Gone".into(),
+                command: "sleep 60".into(),
+                detached: true,
+                runtime: Some(detached::RUNTIME.into()),
+                ..TaskDraft::default()
+            })
+            .expect("detached record");
+        let context = PolicyContext::new(&dir);
+
+        reconcile_detached_at_startup(&state, &repository, &context, &tasks_dir).await;
+
+        let stored = tasks::read_task_record(&tasks_dir, &task_id).expect("record must read");
+        assert_eq!(
+            stored.status, "succeeded",
+            "the finished runner must close its record ({remote_dir})"
+        );
+        assert_eq!(stored.exit_code, Some(0));
+        assert_eq!(stored.finished_at, Some(finished * 1000));
+
+        let entry = wait_for_audit(&dir, |entry| {
+            entry["task"] == task_id.as_str() && entry["phase"] == "completion"
+        })
+        .await;
+        assert_eq!(entry["method"], protocol::METHOD_TASK_RUN);
+        assert_eq!(entry["host"], "conn-fixture");
+        assert_eq!(entry["reason"], policy::REASON_COMPLETED);
+        assert_eq!(entry["exitCode"], 0);
+        assert_eq!(entry["timedOut"], false);
+        let encoded = serde_json::to_string(&entry).expect("audit line");
+        assert!(
+            !encoded.contains("echo sweep-done"),
+            "the audit never carries the command text: {encoded}"
+        );
+
+        // The unreachable host only skipped its own record: it stays running so
+        // the next start tries again, and nothing was audited for it.
+        let skipped = tasks::read_task_record(&tasks_dir, &missing.id).expect("record");
+        assert_eq!(skipped.status, "running");
+        assert_eq!(skipped.last_checked_at, None);
+        assert_eq!(
+            audit_entries(&dir)
+                .into_iter()
+                .filter(|entry| entry["task"] == missing.id.as_str())
+                .count(),
+            0,
+            "a record that could not be checked gets no completion line"
+        );
+
+        cleanup_fixture(&fixture, &dir, handle);
+    }
+
+    /// B1: when the precheck only found the CLI through the login shell's
+    /// `PATH`, the admission line and the task record must name the same command
+    /// line. Auditing `PATH=...; <body>` while storing `<body>` meant the digest
+    /// could never match `record.command` on a machine whose CLI lives below the
+    /// profile (nvm, `~/.pi/agent/bin`).
+    #[test]
+    fn an_admitted_agent_command_audits_the_login_path_it_runs_with() {
+        let body = "codex exec --json --sandbox workspace-write --skip-git-repo-check < '/home/u/.srs-agent/prompt-1.md'";
+        let admitted = adapters::with_login_path(body, Some("/opt/nvm/bin"));
+        let prefix = "PATH='/opt/nvm/bin':\"$PATH\"; ";
+        assert_eq!(admitted, format!("{prefix}{body}"));
+        assert_eq!(admitted.len(), body.len() + prefix.len());
+
+        let entry = policy::AuditEntry::request(protocol::METHOD_AGENT_RUN, "req-login-path")
+            .with_command(&admitted);
+        let draft = TaskDraft {
+            command: admitted.clone(),
+            ..TaskDraft::default()
+        };
+        assert_eq!(
+            entry.command_sha256,
+            Some(policy::command_digest(&draft.command)),
+            "the audit digest must cover the command the record keeps"
+        );
+        assert_eq!(entry.command_len, Some(draft.command.len()));
+        // The record stores the line that actually runs: the login `PATH` is part
+        // of it, the `cd` stays a separate field.
+        assert!(draft.command.starts_with("PATH="));
+        assert_eq!(
+            policy::command_digest(&draft.command),
+            policy::command_digest(&admitted)
+        );
     }
 }

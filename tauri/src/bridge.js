@@ -604,6 +604,36 @@
         taskId,
         maxBytes: maxBytes ?? 65536,
       }),
+      // Structured events (stage 2) live in the task's events.jsonl. `since` is
+      // the `next` of the previous page; the first poll omits it. The answer is
+      // { events, next, truncated, available }. Older backends lack the command,
+      // so the caller treats an unknown-command rejection as "unsupported".
+      events: (taskId, since) => invoke('agent_task_events', {
+        taskId: String(taskId),
+        since: since == null ? null : Number(since),
+      }),
+      // Local-only record delete (terminal states); the remote detached dir is
+      // cleaned by the backend retention policy. Older backends lack the
+      // command, so the caller treats an unknown-command rejection as
+      // "unsupported" and keeps the list intact.
+      deleteTask: (taskId) => invoke('agent_task_delete', { taskId: String(taskId) }),
+    },
+    // Custom runtimes live in <data>/agent-runtimes.json. Only the custom list
+    // is persisted here; the known CLIs and their capabilities are the backend's
+    // descriptor table (`inventory`), and a probe is a backend detection run on
+    // the host id. `probeLocal` detects this machine from the same fixed table
+    // (no caller command, no general local exec).
+    runtimes: {
+      list: () => invoke('agent_runtimes_list'),
+      // The descriptor table (`builtins` + `runtimes`) is backend-owned: the page
+      // renders whatever the backend knows about instead of keeping its own copy.
+      inventory: () => invoke('agent_runtimes_inventory'),
+      // Detect one host's CLIs. The backend ensures the session first and runs
+      // its fixed detection scripts; the page sends only the host id.
+      probe: (hostId) => invoke('agent_runtimes_probe', { hostId: String(hostId) }),
+      probeLocal: () => invoke('agent_runtimes_probe_local'),
+      save: (runtime) => invoke('agent_runtime_save', { runtime }),
+      remove: (id) => invoke('agent_runtime_delete', { runtimeId: String(id) }),
     },
     terminal: {
       open: openTerminal,

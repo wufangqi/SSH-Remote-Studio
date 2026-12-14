@@ -5,6 +5,8 @@ use tauri::{AppHandle, Manager, State};
 use crate::agent::cli;
 use crate::agent::client::AgentClient;
 use crate::agent::protocol::{self, Event, TaskRecord};
+use crate::agent::runtime_registry;
+use crate::agent::runtimes;
 use crate::agent::tasks;
 use crate::approvals::{ApprovalDecision, PendingApproval};
 use crate::commands::{
@@ -1596,6 +1598,193 @@ fn cancel_bridged_task(
     }
 }
 
+/// The bridge's answer to `task.delete`. `deleted` is `false` when nothing was
+/// stored under that id any more, which is not an error: deleting twice is
+/// harmless.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDeleteView {
+    pub id: String,
+    pub deleted: bool,
+}
+
+/// Delete one task's local record and logs (task center, local only).
+///
+/// The bridge owns the task directory, so the delete goes through `task.delete`
+/// like every other task write: the App never opens the repository, which would
+/// close a live `srsd` task as `interrupted`. Only a terminal record can be
+/// deleted; a `running` one answers `task_not_deletable` under the `agent` code
+/// and must be cancelled first. The remote host is never contacted, so a
+/// detached task's remote directory keeps its own retention policy.
+#[tauri::command]
+pub async fn agent_task_delete(
+    app: AppHandle,
+    task_id: String,
+) -> Result<TaskDeleteView, AppError> {
+    let endpoint_path = agent_endpoint_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || delete_bridged_task(&endpoint_path, &task_id))
+        .await
+        .map_err(|error| {
+            agent_error(format!("The agent task delete request stopped unexpectedly: {error}"))
+        })?
+        .map_err(agent_error)
+}
+
+/// Map a bridge error from `task.delete` to the message the page shows. An
+/// adopted bridge from an older app build does not know the method at all, so
+/// say what to do about it instead of echoing `Unknown method: task.delete`.
+fn delete_bridge_error(code: &str, message: &str) -> String {
+    if code == protocol::CODE_INVALID_METHOD {
+        return "The running agent host is from an older app version and cannot delete tasks. Stop it with `srsd --stop`, then restart SSH Remote Studio.".to_string();
+    }
+    bridge_error_message(code, message)
+}
+
+/// The blocking half of [`agent_task_delete`]: one short-lived connection that
+/// sends `task.delete` and reads the result (or the bridge's error).
+fn delete_bridged_task(
+    endpoint_path: &std::path::Path,
+    task_id: &str,
+) -> Result<TaskDeleteView, String> {
+    let mut client = AgentClient::connect_at(endpoint_path)?;
+    let id = client.request(
+        protocol::METHOD_TASK_DELETE,
+        serde_json::json!({ "id": task_id }),
+    )?;
+    loop {
+        let envelope = client.read_for(&id)?;
+        match envelope.event {
+            Event::Result { data } => {
+                let id = data["id"]
+                    .as_str()
+                    .ok_or_else(|| "The agent did not report which task it deleted".to_string())?;
+                let deleted = data["deleted"].as_bool().ok_or_else(|| {
+                    "The agent did not report whether the task was deleted".to_string()
+                })?;
+                return Ok(TaskDeleteView {
+                    id: id.to_string(),
+                    deleted,
+                });
+            }
+            // Nothing about a delete is informational; a notice cannot end it.
+            Event::Notice { .. } => continue,
+            Event::Error { code, message } => return Err(delete_bridge_error(&code, &message)),
+            Event::Closed { reason } => {
+                return Err(format!("The agent bridge closed the request: {reason}"))
+            }
+            // Other events belong to other methods' streams; an unrecognised
+            // one must not end the wait early.
+            _ => continue,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom agent runtimes (P0 runtimes page)
+//
+// `agent-runtimes.json` is configuration, not task state, so it is read and
+// written directly by the App (no bridge round trip): the bridge never needs it
+// to serve a request, and the file must stay editable while `srsd` runs.
+// ---------------------------------------------------------------------------
+
+fn runtime_error(error: runtimes::RuntimeError) -> AppError {
+    AppError::new(error.app_code(), error.message())
+}
+
+/// Every stored custom runtime, in file order. A file that cannot be used is
+/// answered as an empty list plus `error`, so the page still renders and can
+/// offer to fix it; this command never fails on a broken file.
+#[tauri::command]
+pub fn agent_runtimes_list(app: AppHandle) -> Result<runtimes::RuntimeList, AppError> {
+    Ok(runtimes::list(&agent_data_dir(&app)?))
+}
+
+/// Create (`runtime.id` absent) or replace (`runtime.id` present) one runtime.
+/// The stored definition comes back with its generated id.
+#[tauri::command]
+pub fn agent_runtime_save(
+    app: AppHandle,
+    runtime: runtimes::RuntimeInput,
+) -> Result<runtimes::RuntimeConfig, AppError> {
+    runtimes::save(&agent_data_dir(&app)?, runtime).map_err(runtime_error)
+}
+
+/// Remove one runtime by id; `false` means it was not stored any more, which is
+/// not an error.
+#[tauri::command]
+pub fn agent_runtime_delete(app: AppHandle, runtime_id: String) -> Result<bool, AppError> {
+    runtimes::delete(&agent_data_dir(&app)?, &runtime_id).map_err(runtime_error)
+}
+
+/// Detect the agent CLIs installed on this machine (`codex`, `pi`, …).
+///
+/// The candidate list is the backend's fixed descriptor table: the caller
+/// passes nothing and there is no general local exec behind this command.
+/// Windows uses `Get-Command -CommandType Application` through PowerShell;
+/// macOS/Linux reuse the login-shell script through the user's `$SHELL`. The
+/// answer has the same shape as the remote `probe` member (`hostId` is
+/// `local`), and every entry carries the `source` that found it.
+#[tauri::command]
+pub async fn agent_runtimes_probe_local() -> Result<runtime_registry::RuntimeProbe, AppError> {
+    runtime_registry::probe_local_runtimes()
+        .await
+        .map_err(|message| AppError::new("internal", message))
+}
+
+/// The runtime inventory the page renders: the legacy `builtins` inventory and
+/// the descriptor table behind it.
+///
+/// Both members come from [`runtime_registry`], so the page no longer keeps its
+/// own copy of the known CLIs and their order. Nothing is probed here; the
+/// answer is static and needs no arguments.
+#[tauri::command]
+pub fn agent_runtimes_inventory() -> serde_json::Value {
+    serde_json::json!({
+        "builtins": runtime_registry::builtin_runtimes(),
+        "runtimes": runtime_registry::runtimes_json(),
+    })
+}
+
+/// Detect the agent CLIs on one host (`codex`, `pi`, …).
+///
+/// The host has to be known but need not be connected: the session is ensured
+/// first through [`commands::session_connect_transient`], exactly what the
+/// renderer relies on, so a probe never fails just because the page was opened
+/// before the session tab. The local machine is not a host id here; it has its
+/// own command ([`agent_runtimes_probe_local`]).
+#[tauri::command]
+pub async fn agent_runtimes_probe(
+    state: State<'_, std::sync::Arc<AppState>>,
+    host_id: String,
+) -> Result<runtime_registry::RuntimeProbe, AppError> {
+    let host_id = host_id.trim().to_string();
+    if host_id.is_empty() {
+        return Err(AppError::new("validation", "Host id must not be empty"));
+    }
+    if host_id == runtime_registry::LOCAL_HOST_ID {
+        return Err(AppError::new(
+            "validation",
+            "Local runtime probing uses agent_runtimes_probe_local",
+        ));
+    }
+    commands::session_connect_transient(
+        state.inner(),
+        ConnectRequest {
+            connection_id: host_id.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(ssh_error)?;
+    let entries = runtime_registry::probe_remote_runtimes(state.inner(), &host_id)
+        .await
+        .map_err(exec_error)?;
+    Ok(runtime_registry::RuntimeProbe {
+        host_id,
+        entries,
+    })
+}
+
 /// Recent agent tasks, newest first. Only `agent.run` records are listed: the
 /// page is the Agents page, and a plain `task.run` has no adapter to show.
 ///
@@ -1617,10 +1806,11 @@ pub async fn agent_tasks_list(
         .map_err(agent_error)
 }
 
-/// The tail of one task's interleaved output log. `truncated` tells the page
-/// whether it is looking at the whole log or only its last `maxBytes` (default
-/// 64 KiB, clamped by the task module). The file read runs on a blocking
-/// thread: the page tails the log once a second while a task is selected.
+/// The tail of one task's log plus whether anything was cut off.
+///
+/// An ordinary task's log is a local file tail; a detached task's output belongs
+/// to its remote runner, so it is one bounded `task.logs` snapshot through the
+/// bridge (M2-2c1). Either way `truncated` says the page is looking at a tail.
 #[tauri::command]
 pub async fn agent_task_log(
     app: AppHandle,
@@ -1628,14 +1818,197 @@ pub async fn agent_task_log(
     max_bytes: Option<usize>,
 ) -> Result<TaskLogView, AppError> {
     let root = agent_data_dir(&app)?.join(crate::agent::TASKS_DIR);
+    let endpoint_path = agent_endpoint_path(&app)?;
     let max_bytes = max_bytes.unwrap_or(65536);
+    // The record read is a file read and the detached branch waits on a loopback
+    // socket; neither belongs on the IPC thread.
     tauri::async_runtime::spawn_blocking(move || {
-        tasks::read_task_log(&root, &task_id, max_bytes)
+        task_log_view(&root, &endpoint_path, &task_id, max_bytes)
     })
     .await
     .map_err(|error| agent_error(format!("Could not read the agent task log: {error}")))?
-    .map(|(text, truncated)| TaskLogView { text, truncated })
+    .map_err(task_log_error)
+}
+
+/// One page of a task's structured events (stage 2). The renderer polls this
+/// with the `next` value it got last time; `truncated` says events inside the
+/// requested range were not returned, and `available: false` means the task has
+/// no structured timeline (an ordinary or custom task, a detached run, or one
+/// that predates the event log).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskEventsView {
+    pub events: Vec<serde_json::Value>,
+    pub next: u64,
+    pub truncated: bool,
+    pub available: bool,
+}
+
+/// Read the structured events of one task after `since`.
+///
+/// The file is local (the bridge writes it beside the record), so this is a
+/// bounded tail read, not a bridge call: at most the last 512 KiB are parsed,
+/// `limit` defaults to 200 and is clamped to 1000. The read happens on a
+/// blocking thread because it touches the disk.
+#[tauri::command]
+pub async fn agent_task_events(
+    app: AppHandle,
+    task_id: String,
+    since: Option<u64>,
+    limit: Option<usize>,
+) -> Result<TaskEventsView, AppError> {
+    let root = agent_data_dir(&app)?.join(crate::agent::TASKS_DIR);
+    let since = since.unwrap_or(0);
+    let limit = limit.unwrap_or(crate::agent::stream_events::DEFAULT_EVENTS_LIMIT);
+    tauri::async_runtime::spawn_blocking(move || {
+        // Only a structured agent run writes events.jsonl. An ordinary task, a
+        // custom agent and a detached run have no timeline even though the
+        // repository pre-creates the file for every task; answering
+        // `available: false` keeps the drawer from showing a permanent empty
+        // section for them.
+        let record = crate::agent::tasks::read_task_record(&root, &task_id)?;
+        if record.detached || record.agent.as_deref().map_or(true, |agent| agent == "custom") {
+            return Ok(TaskEventsView {
+                events: Vec::new(),
+                next: since,
+                truncated: false,
+                available: false,
+            });
+        }
+        let page = crate::agent::stream_events::read_task_events(&root, &task_id, since, limit)?;
+        let events = page
+            .events
+            .iter()
+            .map(|event| {
+                serde_json::to_value(event).map_err(|error| {
+                    format!("Could not serialize a task event: {error}")
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(TaskEventsView {
+            events,
+            next: page.next,
+            truncated: page.truncated,
+            available: page.available,
+        })
+    })
+    .await
+    .map_err(|error| agent_error(format!("Could not read the agent task events: {error}")))?
     .map_err(agent_error)
+}
+
+/// The log answer for one task: the record decides where the log lives.
+///
+/// * An ordinary record keeps its `output.log` beside the record and is read
+///   exactly like before (bounded tail, invalid UTF-8 replaced).
+/// * A detached record's output is the remote runner's `output.log`, so the
+///   bridge is asked for one `task.logs` snapshot. The bridge reconciles the
+///   record first (best effort) and answers with a base64 stdout event, an
+///   optional notice and an `exit`.
+///
+/// A record that cannot be read is reported in the repository's own words
+/// ("Task not found: ..."), which the caller maps to `not_found`.
+fn task_log_view(
+    root: &std::path::Path,
+    endpoint_path: &std::path::Path,
+    task_id: &str,
+    max_bytes: usize,
+) -> Result<TaskLogView, String> {
+    let record = tasks::read_task_record(root, task_id)?;
+    if record.detached {
+        read_detached_task_log(endpoint_path, task_id, max_bytes)
+    } else {
+        let (text, truncated) = tasks::read_task_log(root, task_id, max_bytes)?;
+        Ok(TaskLogView { text, truncated })
+    }
+}
+
+/// One `task.logs` snapshot of a detached task's log, read through the bridge.
+///
+/// The bridge caps its snapshot at its own byte budget, so the whole answer is
+/// bounded; it is still tailed to the caller's `max_bytes` here, because the page
+/// asks for 64 KiB and an unbounded IPC payload would undo the local reader's
+/// limit. The returned text is the *last* `max_bytes` of the snapshot, exactly
+/// what a local tail would be, and invalid UTF-8 is replaced rather than refused.
+///
+/// A notice is how the bridge announces a tail (`task.logs` has no structured
+/// truncation flag on the wire), so a snapshot that was already truncated by the
+/// bridge stays truncated even when it fits the caller's budget. Bridge failures
+/// keep their message and code; the endpoint token is never part of either.
+fn read_detached_task_log(
+    endpoint_path: &std::path::Path,
+    task_id: &str,
+    max_bytes: usize,
+) -> Result<TaskLogView, String> {
+    let max_bytes = max_bytes.clamp(tasks::MIN_LOG_TAIL, tasks::MAX_LOG_TAIL);
+    let mut client = AgentClient::connect_at(endpoint_path)?;
+    let request_id = client.request(
+        protocol::METHOD_TASK_LOGS,
+        serde_json::json!({ "id": task_id }),
+    )?;
+    let mut output: Vec<u8> = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = false;
+    loop {
+        let envelope = client.read_for(&request_id)?;
+        match envelope.event {
+            Event::Stdout { data } => {
+                let chunk = crate::agent::client::decode_output(&data)?;
+                total += chunk.len();
+                output.extend_from_slice(&chunk);
+                // Keep only the tail, so a chatty runner cannot grow the buffer
+                // past the caller's budget during the read.
+                if output.len() > max_bytes {
+                    let excess = output.len() - max_bytes;
+                    output.drain(..excess);
+                }
+            }
+            Event::Notice { message } => truncated |= is_detached_tail_notice(&message),
+            Event::Exit { .. } => break,
+            Event::Error { code, message } => {
+                return Err(bridge_error_message(&code, &message));
+            }
+            Event::Closed { reason } => {
+                return Err(format!("The agent bridge closed the request: {reason}"))
+            }
+            // A task/record snapshot belongs to another method's stream; it must
+            // not be read as log text or end the wait early.
+            _ => continue,
+        }
+    }
+    Ok(TaskLogView {
+        text: String::from_utf8_lossy(&output).into_owned(),
+        truncated: truncated || total > output.len(),
+    })
+}
+
+/// True when a bridge notice says the detached snapshot is a tail. The bridge
+/// words it as `showing the last N bytes of the M byte remote task log`; the
+/// missing-log notice (the runner has not written its log yet) is not a tail.
+fn is_detached_tail_notice(message: &str) -> bool {
+    message.trim_start().starts_with("showing the last ")
+}
+
+/// Keep a bridge error readable: its own message, plus the code when the message
+/// does not name it.
+fn bridge_error_message(code: &str, message: &str) -> String {
+    if message.contains(code) {
+        message.to_string()
+    } else {
+        format!("{message} ({code})")
+    }
+}
+
+/// Map a log-read failure onto the renderer's codes: a missing task (or a task
+/// whose record cannot be used) is `not_found` in the repository's wording, and
+/// every other problem is reported under the bridge `agent` code like the other
+/// task commands.
+fn task_log_error(message: String) -> AppError {
+    if message.starts_with("Task not found") {
+        AppError::new("not_found", message)
+    } else {
+        agent_error(message)
+    }
 }
 
 #[cfg(test)]
@@ -1726,6 +2099,304 @@ mod tests {
             cancel_bridge_error(protocol::CODE_TASK_NOT_RUNNING, "task_not_running: gone"),
             "task_not_running: gone"
         );
+    }
+
+    // ------------------------------------------- agent task log routing (M2-2c1)
+    //
+    // The record decides whether the log is a local file tail or a bridge
+    // snapshot. The bridge side is exercised against a fake bridge on loopback:
+    // it answers exactly the events `task.logs` for a detached record sends, so
+    // the parsing (stdout, notice, exit, error) is what is under test.
+
+    use std::io::{BufRead, BufReader, Write};
+
+    /// A writable scratch directory under the cargo target directory: a
+    /// restricted Windows sandbox can point the system temp directory at an
+    /// admin-only location.
+    fn log_test_root(label: &str) -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "srs-task-log-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch root");
+        root
+    }
+
+    /// One task record written by hand, so the test controls `detached` and the
+    /// log path instead of racing the clock.
+    fn write_log_task_record(root: &std::path::Path, id: &str, detached: bool) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).expect("task dir");
+        let record = TaskRecord {
+            id: id.into(),
+            host_id: "conn-1".into(),
+            host: "web".into(),
+            command: "make test".into(),
+            cwd: None,
+            agent: None,
+            shell: Some("posix".into()),
+            timeout_sec: None,
+            model: None,
+            sandbox: None,
+            custom_command: None,
+            retry_of: None,
+            detached,
+            runtime: detached.then(|| "remote-detached".to_string()),
+            remote_pid: detached.then_some(4321),
+            remote_dir: detached.then(|| format!("~/.srs/tasks/{id}")),
+            last_checked_at: None,
+            status: "running".into(),
+            exit_code: None,
+            signal: None,
+            started_at: 1,
+            finished_at: None,
+            stdout_path: dir.join("stdout.log").to_string_lossy().into_owned(),
+            stderr_path: dir.join("stderr.log").to_string_lossy().into_owned(),
+            log_path: dir.join("output.log").to_string_lossy().into_owned(),
+            error: None,
+        };
+        std::fs::write(
+            dir.join("meta.json"),
+            serde_json::to_vec(&record).expect("record must encode"),
+        )
+        .expect("meta file");
+    }
+
+    fn base64_text(text: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+    }
+
+    /// A loopback bridge that greets, answers the one request it receives with
+    /// `events`, and closes. `events` gets the request id so every event is
+    /// addressed like the real bridge's are.
+    struct FakeBridge {
+        root: std::path::PathBuf,
+        endpoint: std::path::PathBuf,
+        request: std::sync::mpsc::Receiver<String>,
+    }
+
+    impl FakeBridge {
+        fn start(
+            label: &str,
+            events: impl FnOnce(&str) -> Vec<serde_json::Value> + Send + 'static,
+        ) -> Self {
+            let root = log_test_root(label);
+            let agent_dir = root.join(crate::agent::AGENT_DIR);
+            std::fs::create_dir_all(&agent_dir).expect("agent dir");
+            std::fs::write(agent_dir.join(crate::agent::TOKEN_FILE), "test-token\n")
+                .expect("token file");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+            let address = listener.local_addr().expect("loopback address");
+            let endpoint = agent_dir.join(crate::agent::ENDPOINT_FILE);
+            std::fs::write(
+                &endpoint,
+                serde_json::to_vec(&serde_json::json!({
+                    "transport": "tcp",
+                    "address": address.to_string(),
+                    "protocol": protocol::PROTOCOL_VERSION,
+                    "tokenFile": crate::agent::TOKEN_FILE,
+                }))
+                .expect("endpoint must encode"),
+            )
+            .expect("endpoint file");
+            let (sender, request) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("client must connect");
+                let hello = serde_json::json!({
+                    "id": "",
+                    "event": "hello",
+                    "protocol": protocol::PROTOCOL_VERSION,
+                    "app": "test",
+                    "transport": "tcp",
+                });
+                stream
+                    .write_all(format!("{hello}\n").as_bytes())
+                    .expect("hello must be written");
+                let mut reader =
+                    BufReader::new(stream.try_clone().expect("the stream must clone"));
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("request must arrive");
+                let request: serde_json::Value =
+                    serde_json::from_str(line.trim_end()).expect("request must be JSON");
+                let id = request["id"].as_str().expect("request id").to_string();
+                for event in events(&id) {
+                    stream
+                        .write_all(format!("{event}\n").as_bytes())
+                        .expect("event must be written");
+                }
+                let _ = sender.send(line);
+            });
+            Self {
+                root,
+                endpoint,
+                request,
+            }
+        }
+
+        fn request_line(&self) -> String {
+            self.request
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the bridge must have received the request")
+        }
+    }
+
+    impl Drop for FakeBridge {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// M2-2c1: a detached record's log comes from the bridge's `task.logs`
+    /// snapshot, and a bridge that says it sent a tail stays truncated even when
+    /// the text fits the caller's budget.
+    #[test]
+    fn a_detached_log_is_read_from_the_bridge_snapshot() {
+        let bridge = FakeBridge::start("detached", |id| {
+            vec![
+                serde_json::json!({
+                    "id": id,
+                    "event": "notice",
+                    "message": "showing the last 1048576 bytes of the 2097152 byte remote task log",
+                }),
+                serde_json::json!({
+                    "id": id,
+                    "event": "stdout",
+                    "data": base64_text("detached output\n"),
+                }),
+                serde_json::json!({
+                    "id": id,
+                    "event": "exit",
+                    "code": 0,
+                    "signal": null,
+                    "timedOut": false,
+                    "cancelled": false,
+                }),
+            ]
+        });
+        let root = log_test_root("detached-record");
+        write_log_task_record(&root, "task-det-1", true);
+
+        let view = task_log_view(&root, &bridge.endpoint, "task-det-1", 65536)
+            .expect("the detached log must read");
+        assert_eq!(view.text, "detached output\n");
+        assert!(view.truncated, "the bridge's own tail notice must survive");
+
+        let request: serde_json::Value =
+            serde_json::from_str(bridge.request_line().trim_end()).expect("request JSON");
+        assert_eq!(request["method"], protocol::METHOD_TASK_LOGS);
+        assert_eq!(request["params"]["id"], "task-det-1");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M2-2c1: the bridge snapshot is bounded but larger than the page's 64 KiB,
+    /// so the answer is tailed to the requested budget and reported as truncated.
+    #[test]
+    fn a_detached_log_is_tailed_to_the_requested_budget() {
+        let body = format!("{}TAIL", "x".repeat(tasks::MIN_LOG_TAIL + 10));
+        let (head, tail) = body.split_at(body.len() - tasks::MIN_LOG_TAIL);
+        let (head, tail) = (head.to_string(), tail.to_string());
+        let bridge = FakeBridge::start("detached-tail", move |id| {
+            vec![
+                serde_json::json!({"id": id, "event": "stdout", "data": base64_text(&head)}),
+                serde_json::json!({"id": id, "event": "stdout", "data": base64_text(&tail)}),
+                serde_json::json!({
+                    "id": id,
+                    "event": "exit",
+                    "code": 0,
+                    "signal": null,
+                    "timedOut": false,
+                    "cancelled": false,
+                }),
+            ]
+        });
+        let root = log_test_root("detached-tail-record");
+        write_log_task_record(&root, "task-det-2", true);
+
+        let view = task_log_view(&root, &bridge.endpoint, "task-det-2", tasks::MIN_LOG_TAIL)
+            .expect("the detached log must read");
+        assert_eq!(view.text.len(), tasks::MIN_LOG_TAIL);
+        assert!(view.text.ends_with("TAIL"), "the tail must be kept");
+        assert!(view.truncated);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M2-2c1: a bridge error keeps its own message and code, and never carries
+    /// the endpoint token.
+    #[test]
+    fn a_detached_log_error_keeps_the_bridge_message_without_the_token() {
+        let bridge = FakeBridge::start("detached-error", |id| {
+            vec![serde_json::json!({
+                "id": id,
+                "event": "error",
+                "code": "internal",
+                "message": "Could not reach host web to read the log of detached task task-det-3: SSH connection failed",
+            })]
+        });
+        let root = log_test_root("detached-error-record");
+        write_log_task_record(&root, "task-det-3", true);
+
+        let error = task_log_view(&root, &bridge.endpoint, "task-det-3", 65536)
+            .expect_err("a bridge error must fail the read");
+        assert!(error.contains("Could not reach host web"), "{error}");
+        assert!(error.contains("(internal)"), "{error}");
+        assert!(!error.contains("test-token"), "{error}");
+        assert_eq!(task_log_error(error).code, "agent");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M2-2c1: an ordinary task keeps the local `output.log` path, so its log does
+    /// not depend on a bridge being up.
+    #[test]
+    fn an_ordinary_task_log_still_comes_from_its_local_file() {
+        let root = log_test_root("local-record");
+        write_log_task_record(&root, "task-plain", false);
+        std::fs::write(root.join("task-plain").join("output.log"), "local output\n")
+            .expect("log file");
+
+        let missing_endpoint = root.join("no-endpoint.json");
+        let view = task_log_view(&root, &missing_endpoint, "task-plain", 65536)
+            .expect("a local log must read without a bridge");
+        assert_eq!(view.text, "local output\n");
+        assert!(!view.truncated);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M2-2c1: a missing record is the repository's `not_found` wording, and a
+    /// corrupt one is refused instead of being guessed from its log file.
+    #[test]
+    fn a_missing_or_unreadable_task_record_is_reported() {
+        let root = log_test_root("missing-record");
+        let endpoint = root.join("no-endpoint.json");
+        let error = task_log_view(&root, &endpoint, "task-404", 65536)
+            .expect_err("an unknown task must fail");
+        assert!(error.contains("Task not found: task-404"), "{error}");
+        assert_eq!(task_log_error(error).code, "not_found");
+
+        std::fs::create_dir_all(root.join("task-broken")).expect("task dir");
+        std::fs::write(root.join("task-broken").join("meta.json"), b"{ not json")
+            .expect("broken record");
+        let error = task_log_view(&root, &endpoint, "task-broken", 65536)
+            .expect_err("a corrupt record must fail");
+        assert!(error.contains("is not readable"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_tail_notice_marks_a_detached_snapshot_truncated() {
+        assert!(is_detached_tail_notice(
+            "showing the last 1048576 bytes of the 2097152 byte remote task log"
+        ));
+        assert!(!is_detached_tail_notice(
+            "the detached runner has not written output.log yet; the task has produced no output"
+        ));
     }
 
     #[test]

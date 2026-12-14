@@ -43,7 +43,7 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.2 release](https
 - **Port forwarding**: local `-L`, remote `-R` and dynamic SOCKS5 `-D`, with status, traffic, batch start/stop and persisted definitions.
 - **Transfer Station**: remote/local → local cache → any remote host; batch drag-and-drop, skip-by-default conflicts, rollback-safe overwrite.
 - **Markdown preview**: safe subset, tables, code blocks, Mermaid and local/remote image preview.
-- **AI agent tasks (optional)**: a local agent bridge (`srs` CLI, `srs-mcp` stdio MCP, `srsd` headless), optional remote adapters `pi` / `codex` / a custom command, `read-only` / `ask` policy with an approval queue and audit log, and an Agents page with cancel and log follow. The base SSH workspace needs **no remote component**; the optional adapters require `codex` / `pi` or a custom command on the target host.
+- **AI agent tasks (optional)**: a local agent bridge (`srs` CLI, `srs-mcp` stdio MCP, `srsd` headless), optional remote adapters `pi` / `codex` / `claude` / `cursor-agent` / `qoderclicn` / a custom command, `read-only` / `ask` policy with an approval queue and audit log. A task center on the right of the status bar tracks running/finished tasks and flags failures plus pending approvals; the Runtimes page detects the agent CLIs installed on each host (cached for 30 minutes), dispatches the built-in Codex/Pi and the detected Claude/Cursor/Qoder runtimes, and lists Gemini as detection-only; custom runtimes stay local and can dispatch straight from a runtime row (optionally following the terminal directory). The base SSH workspace needs **no remote component**; the optional adapters require the matching CLI, or a custom command, on the target host.
 
 ## Features
 
@@ -104,13 +104,16 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.2 release](https
 ### AI agent tasks (srs / srsd / srs-mcp)
 
 - **Local bridge**: the app exposes a token-protected IPC on the loopback interface (`agent/endpoint.json` plus a token file, `127.0.0.1` only). Three entry points share it: the `srs` CLI, `srs-mcp` (a stdio MCP server) and `srsd` (headless resident daemon). The base SSH workspace and local file features do not depend on them.
-- **Task API**: `task.run` / `task.status` / `task.logs` / `task.cancel` / `task.retry` and `agent.run`; the CLI maps them to `srs task ...` and `srs agent run ...`, MCP to the `srs_task_run` / `srs_agent_run` tool set.
-- **Remote adapters (optional)**: `agent.run` invokes `pi`, `codex` or a `--custom-command` on the target host; the prompt is uploaded over SFTP and the remote side reads `SRS_AGENT_PROMPT_FILE`. This requires codex/pi or a usable command on the target—it is not a local model bundled with the app.
+- **Task API**: `task.run` / `task.list` / `task.status` / `task.logs` / `task.cancel` / `task.delete` / `task.retry`, `agent.run` and the read-only `runtimes.list`; the CLI maps them to `srs task ...`, `srs agent run ...` and `srs runtimes ...`, MCP to the `srs_task_run` / `srs_agent_run` / `srs_runtimes_list` tool set. `task.delete` removes only the local record and logs, never anything on the remote host.
+- **Remote adapters (optional)**: `agent.run` invokes `pi`, `codex`, `claude`, `cursor-agent`, `qoderclicn` or a `--custom-command` on the target host; the prompt is uploaded over SFTP and the remote side reads `SRS_AGENT_PROMPT_FILE`. A blank working directory runs in the remote `~/.srs/sessions` (created 0700 on first dispatch), and the record keeps the absolute path that ran. This requires the matching CLI, or a usable command, on the target—it is not a local model bundled with the app; detection only proves the executable exists, while login state and model availability still come from the remote CLI.
 - **Prompts are never persisted**: a prompt only travels in the request and in memory; task records keep no prompt text (an agent task keeps only the command template/path), so an agent task can only be re-run with `srs agent run` after re-entering the prompt.
 - **Policy, approval and audit**: `agent-policy.json` supports `read-only` (refuses `ssh exec` / forwarding / task writes) and `ask` (host/command/network rules first, then the request parks in the approval queue until a human answers, 300 s default timeout); every decision is appended to `logs/agent-audit.jsonl`. Approval guards against mistakes and leaves a trail; it is not a security sandbox.
 - **Cancel and retry**: `task.cancel` closes the task's SSH channel and marks the record cancelled (`read-only` refuses it, `ask` never parks it); `task.retry` on an ordinary task creates a new task whose record carries `retryOf` pointing at the original, which is left unchanged, and the retry re-applies the host/command rules, `ask` approval and audit trail.
-- **Logs**: `task.logs` is a one-shot snapshot by default (exit 0 whether the task succeeded or failed); only `srs task logs --follow` keeps streaming and then returns the task's own exit status (124 timeout / 130 cancelled). The MCP `srs_task_logs` call always stays a snapshot.
-- **Agents page**: task list and detail, cancel and log follow; after a reload it restores the task selected by id (no prompt is stored). The manual dispatch form is gone — tasks are started by the `srs` CLI / `srs-mcp`.
+- **Logs**: `task.logs` is a one-shot snapshot by default (exit 0 whether the task succeeded or failed); only `srs task logs --follow` keeps streaming and then returns the task's own exit status (124 timeout / 130 cancelled). A detached task can be followed too: the tail arrives first, then the bridge polls the remote `output.log` for new bytes until the remote runner writes its final state. The MCP `srs_task_logs` call always stays a snapshot.
+- **Remote task retention**: each host keeps at most the **50 newest finished** detached task directories and no finished directory older than **7 days** (either limit triggers cleanup); the pass runs at bridge startup and on every new detached task, and a new-task pass runs in the background and removes at most 100 directories. A running task, a task whose `state` is missing or unreadable, and an unknown state are never removed. The startup pass covers only the hosts the sweep actually touches; other hosts wait for their next new task. The local task record survives cleanup, but its remote log is no longer readable.
+- **Status-bar task center**: the right side of the status bar holds the task list and notification entries, polled once per second while the page is visible, with task detail, logs, cancel and delete. Failed / timed-out / errored / interrupted tasks and pending approvals raise a notification; successes stay quiet by default. Unread state is local only, and delete removes only the local record and logs (a running task must be cancelled first).
+- **Runtimes page (Agents)**: detects `codex` / `pi` / `claude` / `cursor-agent` / `qoderclicn` / `gemini` per host (cached for 30 minutes; an offline host shows its cache), dispatches the built-in Codex/Pi and the detected structured CLIs (Claude/Cursor/Qoder), and lists Gemini as detection-only; detection only proves the executable exists, while login state and model availability still come from the remote CLI. Custom runtimes live in `<data>/agent-runtimes.json`, and a runtime row or its properties panel opens a prefilled dispatch form.
+- **Follow the terminal directory**: the dispatch form has its own remembered switch (on by default) that reads the current terminal directory at submit time and refuses to dispatch while it is waiting/unsupported; it does not touch the Files page switch.
 - **MCP configuration**: while the Agent service is running, Settings can copy the `srs-mcp` `mcpServers` snippet (with `--allow-exec` and `SRS_DATA_DIR`) for an MCP-capable client; calls still obey `agent-policy.json`. **A missing policy file defaults to `allow` with no host/command limits** — configure `read-only` / `ask` or an allowlist before exposing it to an MCP client. On a Linux AppImage the sidecar is copied to `bin/` under the app data directory first, so the snippet never points at a temporary mount that disappears on exit.
 - **Agent Skills**: `skills/` holds the Agent Skills shipped with the code (currently `srs`); `node scripts/sync-skills.mjs` copies the canonical files into the local `.qoder/skills/`, which stays untracked.
 
@@ -118,7 +121,7 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.2 release](https
 
 - Four themes, Chinese/English UI, mini window, draggable connection/file/transfer panel widths, persisted layout and a Windows autostart toggle.
 - The Transfer Station panel stays resident across terminal/file/port-forwarding tabs and connections; narrow windows switch it to a right-side drawer.
-- The status bar shows connection state, forwarding traffic and session count.
+- The status bar shows connection state, forwarding traffic and session count, with the task center and notification entry on the right.
 
 ## Architecture and layout
 
@@ -126,12 +129,13 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.2 release](https
 tauri/
   src-tauri/        # Rust backend: auth/host keys, ProxyJump, terminals, SFTP, forwarding, transfer station, persistence
     src/transfer/   # TransferManager, cache/index, fetch/send queues, conflict plans
-    src/agent/      # Agent bridge: loopback endpoint/token, task registry, policy/approval/audit, pi/codex/custom adapters, srsd
+    src/agent/      # Agent bridge: loopback endpoint/token, task registry, policy/approval/audit, runtime detection and pi/codex/claude/cursor-agent/qoderclicn/custom adapters, srsd
     src/bin/        # ssh-remote-studio (app), srs (CLI), srs-mcp (stdio MCP), srsd (headless)
   src/              # Native HTML/CSS/JS frontend (xterm.js bundled locally)
     transfer.js     # Transfer Station panel/events/conflicts/settings
     transfer-drag.js# Pointer-based internal drag + OS file drop
-    agents.js       # Agents page: task list/detail, cancel and log follow (tasks come from the CLI/MCP)
+    task-center.js  # status-bar task center: task/notification popovers, drawer, delete and read state
+    runtimes.js     # Runtimes page: detection, display, custom config and the dispatch form (terminal-directory follow)
     approvals.js    # Approval bar: approve/deny the pending queue
   test/             # Renderer/contract tests + in-process SSH/SFTP/PTY fixtures
   smoke-server.js   # Real SSH fixture launcher (smoke and startup acceptance)
@@ -150,8 +154,8 @@ The repository root contains only the Tauri app, README, LICENSE and CI; the roo
 npm --prefix tauri ci                    # Install Tauri CLI/API and ssh2 test deps only
 npm --prefix tauri run contract:check    # Contract snapshot check
 npm --prefix tauri run test:contract     # 4 contract tests
-npm --prefix tauri run test:renderer     # 399 renderer tests (Agents/approvals/Transfer Station, file preview, Markdown and Mermaid)
-npm --prefix tauri test                  # 399 renderer + 4 contract (403 total) + 362 Rust tests (1 ignored)
+npm --prefix tauri run test:renderer     # 448 renderer tests (task center/runtimes/dispatch cwd follow/approvals/Transfer Station, file preview, Markdown and Mermaid)
+npm --prefix tauri test                  # 448 renderer + 4 contract (452 total) + 502 Rust tests (1 ignored)
 npm --prefix tauri run smoke             # Real SSH/SFTP/PTY smoke (76 checks as of v0.5.0; use the run output on this branch)
 npm --prefix tauri run smoke:transfer    # Transfer station fetch/send/conflict/cancel/disconnect/clear (12 checks as of v0.5.0)
 # Real local PTY smoke (ignored by default; run manually before Windows releases):
@@ -192,7 +196,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
   --expected-exe-sha256 <canonical EXE sha256> --evidence <evidence dir>
 ```
 
-`accept:startup` and `accept:installed` target Windows x64: the data root must be a **not-yet-existing** `startup-data` next to the EXE; acceptance cleans it up afterwards. `accept:installed` installs/uninstalls in an isolated directory and restores existing registry entries and shortcuts. macOS/Linux currently have no equivalent install acceptance script or manual record.
+`accept:startup` and `accept:installed` target Windows x64: the data root must be a **not-yet-existing** `startup-data` next to the EXE; acceptance cleans it up afterwards. `accept:installed` installs/uninstalls in an isolated directory and restores existing registry entries and shortcuts. macOS/Linux still have no equivalent automated install acceptance script; the 0.5.3 manual upgrade and remote detached/retention records are listed under "Current evidence" below.
 
 ## Data directories and platforms
 
@@ -202,17 +206,20 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 
 ## Verification status (Windows x64)
 
-**Current evidence (0.5.2, 2026-12-08)**
+**Current evidence (0.5.3 candidate build, 2026-12-11; not released)**
 
 | Check | Result |
 |---|---|
 | Contract tests | 4/4 |
-| Renderer unit tests | 399/399 (Agents/approvals/Transfer Station, image and PDF preview, JSON-CSV-hex read-only views, Markdown reading mode and code highlight, Mermaid zoom); `node --test tauri/test/*.test.js` totals 403/403 (including 4 contract tests) |
-| Rust tests | lib 362 passed + 1 ignored (the ignored one is the real PTY smoke); bridge host tests 8; srsd tests 8 |
-| CI (0.5.2 release) | run `48043865427`: verify (all platforms) / package (all platforms) / create prerelease / merge SHA256SUMS all succeeded |
+| Renderer unit tests | 448/448 (task center, notifications and delete, runtime detection/custom/dispatch, terminal cwd follow, Needs-you inbox) |
+| Rust tests | lib 505 passed + 1 ignored (serial run; the ignored one is the real PTY smoke); bridge host 8 and srsd 8 passed on the same behavioral code in the previous round and were not re-run |
+| 0.5.3 build (local) | 2026-12-11 final structured multi-CLI + stdin-fix rebuild: Windows NSIS `9b3af402…` (8,885,715 B); installed EXE `1cbc544a…`, `srs` `c14fe65e…`, `srs-mcp` `091bfe8d…`, `srsd` `b1242632…` all match the NSIS payload. macOS dmg `365d7dfc…` / zip `d0c7c35c…`; Linux AppImage `d3a92019…` / deb `d4808964…` / rpm `85b59330…`; all six `SHA256SUMS` entries verify |
+| Structured multi-CLI (real-device acceptance) | ZXdev detects five login-shell CLIs (Codex 0.162.1 / Pi 1.9.0 / Claude 2.1.296 / Cursor 2026.12.10 / Qoder 1.1.97); Mac has only Pi 1.8.0. Real structured tasks succeeded with events for ZXdev Pi/Claude/Qoder and Mac Pi; Cursor fails as expected on workspace trust and Codex is blocked by the remote not being logged in. UI probing, prefill, the event drawer and a UI-dispatched Pi task passed with zero console errors |
+| 0.5.3 tri-platform upgrade | Windows uninstalled the old build, installed the new one and verified all four payload hashes; macOS dmg installed under `~/Applications` with Info.plist and sidecars at 0.5.3; Linux AppImage installed under `~/Applications` with a symlink and a 0.5.3 `srsd` running under Xvfb. All installs are per-user without sudo |
+| Real detached acceptance (ZXdev / MacminiM6) | Start, `status`, log snapshot, `--follow` (exit 130 on cancel), cancel, timeout and post-restart reconcile all passed; policy `read-only` refused writes, `ask` timed out after 12 s and wrote the audit line, and the approval queue plus Needs-you bar/Agents page were visible |
+| Remote retention (7 days + 50 finished per host) | ZXdev start-triggered pass: 61 finished → 50 kept (11 oldest removed, 2 older than 7 days); app-startup sweep: 62 → 50 (12 removed). MacminiM6 start-triggered pass: 60 → 50 (10 removed). Stale `running` and stateless directories were always kept |
 | 0.5.2 install (Windows) | 2026-12-08: silent install succeeded; installed EXE matches the NSIS payload hash (`96f02a72…`); shortcuts and launch verified |
 | Tri-platform install and acceptance (0.5.1) | 2026-12-07: all three machines uninstalled the old build and installed 0.5.1; version and SHA256 checks matched, and launch plus sidecar report 0.5.1 on each. Windows additionally verified retry / log follow / Agents UI (M1b-7) |
-| 0.5.2 macOS / Linux upgrade | Pending: test machines (10.100.9.167 / 10.100.9.60) were unreachable on 2026-12-08 |
 
 **Historical evidence (v0.5.0 release cycle, kept for reference and not the current branch)**
 
@@ -224,7 +231,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | Transfer Station focused acceptance | Main flow 60/60; degraded startup 16/16; hardening regression 41/42 (only failure was a harness picking the wrong job; focused rerun 2/2) |
 | Build | release + NSIS; 7z payload verification passed; `tauri-v0.5.0` CI verify/package succeeded on all three platforms |
 
-> Evidence lives under `tauri/evidence/` (gitignored; regenerate with the commands above). macOS/Linux are built by CI and pass dmg-mount / deb-install launch smoke, but have not completed the equivalent manual Windows UI acceptance and should not be described as feature-equivalent.
+> Evidence lives under `tauri/evidence/` (gitignored; regenerate with the commands above). The 0.5.3 manual records cover uninstall/install, launch and the remote detached/retention path on all three platforms; macOS/Linux still have not completed the Windows-equivalent UI automation acceptance and should not be described as feature-equivalent.
 
 ## Milestones
 
@@ -254,7 +261,8 @@ Multi-tab terminals (8 per host, reconnect rebuild, rejection handling and zero-
 - AI agent tasks: the local bridge listens on loopback only (`127.0.0.1` plus a token file); there is no remote or multi-user access path, and it serves only the SSH connections already open in this app.
 - AI agent tasks: prompts are never persisted—records hold only the id, command template and log—so an agent task cannot be replayed and must be re-run with `srs agent run` after re-entering the prompt; MCP task logs stay snapshot-only.
 - AI agent tasks: human approval guards against accidental writes and leaves an audit trail but is **not a security boundary**: the queue is plain local files and the decision label is not verified; an MCP/agent caller cannot approve its own request.
-- AI agent tasks: remote adapters depend on `codex` / `pi` or a custom command already present on the target; the policy gates only the dispatch, and what the remote agent then does on that host is outside the app's policy.
+- AI agent tasks: remote adapters depend on `codex` / `pi` / `claude` / `cursor-agent` / `qoderclicn` or a custom command already present on the target; a detected CLI is not proof of a login or of model availability; the policy gates only the dispatch, and what the remote agent then does on that host is outside the app's policy. Cursor's workspace trust stays cursor-agent's own decision, so the adapter never passes `-f`: the default cwd `~/.srs/sessions` is a new directory, and a first dispatch there can stop at a trust prompt or fail, which acceptance must record rather than bypass silently.
+- AI agent tasks: `--detach` keeps a command alive in a remote detached runner (`~/.srs/tasks/<task-id>`), but only on POSIX Linux/macOS remotes; a cancel or a timeout is a best-effort process-tree stop (the whole process group where `setsid` exists, otherwise the visible children found with `pgrep -P`), so a daemon that leaves the tree can survive; following its log polls the remote file (about once a second, at most 64 KiB per read and 1 MiB per poll), a log that was rotated or truncated is re-read from 0 because it is shorter than the followed offset, and a final state with a process still writing to the inherited stdout keeps the follow reading until no new bytes land. The state and finish time still come from `task status` on request. Remote retention removes a finished task when a host has more than 50 finished tasks or the task is older than 7 days, at most 100 per pass; the rest waits for the next start/new task, and a cleaned remote log is no longer readable. If a runner is killed with `kill -9` or the host reboots and its `state` stays `running` forever, the policy never removes that directory automatically; such directories can accumulate and need manual cleanup.
 - No single-instance lock; launching two instances may overwrite configuration or compete for listening ports. The Windows installer auto-launches the app after install, so close the old instance manually before upgrading or reinstalling instead of relying on single-instance protection.
 - Upgrading does not stop a running older `srsd`: on Linux/macOS, if the previous version's resident process is still alive, the new app adopts its old bridge (observed while accepting 0.5.1). Stop the old `srsd` manually; on Windows, stop `srsd.exe` before upgrading.
 - ProxyJump: up to 4 hops; no ProxyCommand, SOCKS jump host or per-hop host-key policy; connection setup cannot be cancelled.

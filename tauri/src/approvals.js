@@ -14,6 +14,16 @@
 // approve by accident, and keeps command text in the DOM only (no logging, no
 // localStorage, no automatic decision). Loading it also wires the static bar
 // and panel from index.html; app.js boot calls start().
+//
+// M2-1a: the same bar is the global "Needs you" inbox. Besides pending
+// approvals it lists agent tasks that need attention — a task whose status is
+// failed, timeout, error or interrupted. Task rows are navigation only: a click
+// opens the statusbar task drawer on that task. Nothing here cancels, retries or
+// approves a task, and a task leaves the group as soon as its status changes.
+//
+// A finished task never changes status again, so opening it is also the user's
+// acknowledgement: the task center's bounded read store hides it from the group
+// from then on.
 
 (function () {
   const POLL_MS = 1000;
@@ -23,10 +33,22 @@
   // The bridge caps its own preview, but `display` comes from a user-writable
   // file: bound what the panel lays out and say when the text was cut.
   const DISPLAY_PREVIEW_CHARS = 4000;
+  // Same page size the task center asks for; the inbox reads the same list.
+  const TASKS_LIMIT = 50;
+  // Only finished tasks the user still has to look at belong in the inbox.
+  // running, succeeded, cancelled and cancel_requested never do.
+  const ATTENTION_STATUSES = new Set(['failed', 'timeout', 'error', 'interrupted']);
+  const TASK_SUMMARY_CHARS = 120;
   const approvalsApi = () => (window.api && window.api.approvals) || null;
-  // A hidden window has nothing to show; skip the IPC round-trip until the
-  // document is visible again (visibilitychange triggers an immediate refresh).
+  const agentsApi = () => (window.api && window.api.agents) || null;
+
+  // A task that needs attention never changes status again, so the inbox would
+  // count it forever. The task center owns the read state (it also shows the
+  // same tasks in the statusbar and the drawer), so opening a row delegates the
+  // acknowledgement there rather than keeping a second store. A hidden or
+  // unloaded task center means "nothing read yet" and never stops the inbox.
   const pageVisible = () => !(document && document.hidden === true);
+
   const errorText = (error) => {
     // Keep the specific backend message: the shared `err.not_found` text talks
     // about sessions/terminals, which would misdescribe a finished approval.
@@ -38,6 +60,10 @@
     if (raw) return raw;
     return typeof App.errMsg === 'function' ? App.errMsg(error) : String(error || '');
   };
+
+  // A task row navigates to the statusbar task drawer, which works with or
+  // without a live session. The inbox itself has no navigation gate: an
+  // attention task is a local record.
 
   // Accept only rows that can actually be decided: the backend already
   // filters, but a stray entry must not create a button without an id.
@@ -84,9 +110,64 @@
     };
   }
 
+  // One line, bounded, code-point safe: a task command is summarized in the
+  // inbox row, never laid out whole (the task drawer keeps the full command).
+  function summarize(text, max = TASK_SUMMARY_CHARS) {
+    const flat = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    const characters = Array.from(flat);
+    if (characters.length <= max) return flat;
+    return characters.slice(0, max).join('') + '…';
+  }
+
+  // Keep only finished tasks that need attention. The id check and the Set
+  // make sure one task never appears twice even if a page hands the list over
+  // twice (the inbox count must match the number of rows).
+  function normalizeTasks(list) {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set();
+    const tasks = [];
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id) continue;
+      const status = typeof entry.status === 'string' ? entry.status : '';
+      if (!ATTENTION_STATUSES.has(status)) continue;
+      if (seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      tasks.push({
+        id: entry.id,
+        agent: typeof entry.agent === 'string' && entry.agent ? entry.agent : null,
+        host: typeof entry.host === 'string' ? entry.host : '',
+        hostId: typeof entry.hostId === 'string' ? entry.hostId : '',
+        command: typeof entry.command === 'string' ? entry.command : '',
+        status,
+        startedAt: Number.isFinite(entry.startedAt) ? entry.startedAt
+          : Number.isFinite(entry.started_at) ? entry.started_at : 0,
+        finishedAt: Number.isFinite(entry.finishedAt) ? entry.finishedAt
+          : Number.isFinite(entry.finished_at) ? entry.finished_at : null,
+      });
+    }
+    return tasks;
+  }
+
+  // Reuse the task center's label helpers: the inbox row and the drawer it
+  // opens must name the same host and status. The fallbacks keep this module
+  // readable when it runs alone (test harness).
+  function taskHostLabel(task) {
+    if (App.tasks && typeof App.tasks.hostLabel === 'function') return App.tasks.hostLabel(task);
+    return task.host || task.hostId || t('approvals.noHost');
+  }
+
+  function taskStatusText(status) {
+    if (App.tasks && typeof App.tasks.statusText === 'function') return App.tasks.statusText(status);
+    const key = 'agents.status.' + status;
+    return typeof hasText === 'function' && hasText(key) ? t(key) : status;
+  }
+
   const approvals = {
     items: [],
+    // Attention tasks shown in the second group; refreshed with every poll.
+    tasks: [],
     lastError: null,
+    _tasksError: null,
     open: false,
     pendingIds: new Set(),
     rowErrors: {},
@@ -95,6 +176,25 @@
     _started: false,
     _inFlight: false,
     _listKey: '',
+
+    // The acknowledged tasks are the task center's read set (the same one the
+    // statusbar unread dot uses). A task center that is not loaded yet means
+    // "nothing read", so a row is still listed once and the click works.
+    filterRead(tasks) {
+      const center = App.tasks;
+      if (!center || typeof center.isRead !== 'function') return tasks;
+      return tasks.filter((task) => !center.isRead(task));
+    },
+
+    // An opened task is acknowledged, not decided: no approve, no cancel, no
+    // retry and no status change. The task center owns the bounded store.
+    markTaskRead(id) {
+      if (!id) return;
+      const center = App.tasks;
+      if (center && typeof center.markRead === 'function') center.markRead(id);
+      this.tasks = this.tasks.filter((task) => task.id !== id);
+      this.render();
+    },
 
     start() {
       if (this._started) return;
@@ -118,6 +218,8 @@
     async tick() {
       if (!pageVisible()) return;
       if (this._inFlight) return;
+      // The inbox needs the approvals API (it stays off when the bridge has
+      // none); tasks are read from the task center snapshot or the agents API.
       if (!approvalsApi()) return;
       this._inFlight = true;
       try {
@@ -127,35 +229,71 @@
       }
     },
 
-    // Re-read the pending directory. A failure is rendered inline (the bar
-    // stays visible with a Retry button) instead of toasting once a second.
+    // Re-read the pending directory and the attention tasks. A failure is
+    // rendered inline (the bar stays visible with a Retry button) instead of
+    // toasting once a second. Both reads run together so one failing store
+    // never stops the other group from updating.
     async refresh() {
       const bridge = approvalsApi();
-      if (!bridge || typeof bridge.list !== 'function') return;
-      try {
-        const listed = normalizeItems(await bridge.list());
-        // The bridge polls for the decision on its own schedule; until it
-        // removes the pending file, a row we already answered stays hidden.
-        const now = Date.now();
-        for (const [id, at] of this.decided) {
-          if (now - at > DECIDED_GRACE_MS) this.decided.delete(id);
+      const tasksRead = this.loadAttentionTasks();
+      if (bridge && typeof bridge.list === 'function') {
+        try {
+          const listed = normalizeItems(await bridge.list());
+          // The bridge polls for the decision on its own schedule; until it
+          // removes the pending file, a row we already answered stays hidden.
+          const now = Date.now();
+          for (const [id, at] of this.decided) {
+            if (now - at > DECIDED_GRACE_MS) this.decided.delete(id);
+          }
+          this.items = listed.filter((item) => !this.decided.has(item.id));
+          for (const id of [...this.decided.keys()]) {
+            if (!listed.some((item) => item.id === id)) this.decided.delete(id);
+          }
+          this.lastError = null;
+          for (const id of Object.keys(this.rowErrors)) {
+            if (!this.items.some((item) => item.id === id)) delete this.rowErrors[id];
+          }
+        } catch (error) {
+          this.lastError = errorText(error);
         }
-        this.items = listed.filter((item) => !this.decided.has(item.id));
-        for (const id of [...this.decided.keys()]) {
-          if (!listed.some((item) => item.id === id)) this.decided.delete(id);
-        }
-        this.lastError = null;
-        for (const id of Object.keys(this.rowErrors)) {
-          if (!this.items.some((item) => item.id === id)) delete this.rowErrors[id];
-        }
-      } catch (error) {
-        this.lastError = errorText(error);
       }
+      await tasksRead;
       this.render();
+    },
+
+    // The attention group. The task center polls the same list once a second
+    // for the statusbar, so its snapshot is reused instead of asking the bridge
+    // a second time; before that poll lands the inbox reads the list itself.
+    // Reading tasks never decides anything.
+    async loadAttentionTasks() {
+      const snapshot = App.tasks && typeof App.tasks.taskSnapshot === 'function'
+        ? App.tasks.taskSnapshot()
+        : null;
+      if (Array.isArray(snapshot)) {
+        this.tasks = this.filterRead(normalizeTasks(snapshot));
+        this._tasksError = null;
+        return;
+      }
+      const agents = agentsApi();
+      if (!agents || typeof agents.tasks !== 'function') {
+        this.tasks = [];
+        this._tasksError = null;
+        return;
+      }
+      try {
+        this.tasks = this.filterRead(normalizeTasks(await agents.tasks(TASKS_LIMIT)));
+        this._tasksError = null;
+      } catch (error) {
+        // Keep the approvals group usable: the inbox says the task list could
+        // not be read instead of dropping a stale attention group.
+        this.tasks = [];
+        this._tasksError = errorText(error);
+      }
     },
 
     async retry() {
       this.lastError = null;
+      this._tasksError = null;
       this.render();
       await this.refresh();
     },
@@ -198,8 +336,12 @@
     render() {
       const bar = $('#approvals-bar');
       if (!bar) return;
-      const count = this.items.length;
-      const visible = count > 0 || !!this.lastError;
+      const approvalsCount = this.items.length;
+      const tasksCount = this.tasks.length;
+      // The entry counts both groups: everything the user still has to look at.
+      const count = approvalsCount + tasksCount;
+      const error = this.lastError || this._tasksError;
+      const visible = count > 0 || !!error;
       bar.hidden = !visible;
       if (!visible) {
         this.open = false;
@@ -214,13 +356,15 @@
         // Drop the rendered rows so hidden markup never retains a command.
         const hiddenList = $('#approvals-list');
         if (hiddenList) hiddenList.innerHTML = '';
+        const hiddenTasks = $('#approvals-tasks');
+        if (hiddenTasks) hiddenTasks.innerHTML = '';
         this._listKey = '';
         return;
       }
 
-      bar.dataset.state = this.lastError ? 'error' : 'pending';
+      bar.dataset.state = error ? 'error' : 'pending';
       const label = $('#approvals-label');
-      if (label && label.textContent !== t('approvals.title')) label.textContent = t('approvals.title');
+      if (label && label.textContent !== t('needsYou.title')) label.textContent = t('needsYou.title');
       const badge = $('#approvals-count');
       if (badge) {
         const text = String(count);
@@ -229,15 +373,15 @@
       }
       const hint = $('#approvals-hint');
       if (hint) {
-        const text = this.lastError
-          ? t('approvals.error', { message: this.lastError })
-          : t('approvals.pending', { count });
+        const text = error
+          ? t(this.lastError ? 'approvals.error' : 'needsYou.tasksError', { message: error })
+          : this.summaryText(approvalsCount, tasksCount);
         // A live region must not re-announce the same sentence every second.
         if (hint.textContent !== text) hint.textContent = text;
         hint.title = text;
       }
       const retry = $('#approvals-retry');
-      if (retry) retry.hidden = !this.lastError;
+      if (retry) retry.hidden = !error;
       const toggle = $('#approvals-toggle');
       if (toggle) {
         toggle.hidden = count === 0;
@@ -254,17 +398,33 @@
         // rows are cheap to rebuild when it is reopened.
         const hiddenList = $('#approvals-list');
         if (hiddenList) hiddenList.innerHTML = '';
+        const hiddenTasks = $('#approvals-tasks');
+        if (hiddenTasks) hiddenTasks.innerHTML = '';
         this._listKey = '';
         return;
       }
       this.renderList();
     },
 
+    // One sentence for the bar: keep the approvals wording when there is
+    // nothing else, so an approvals-only inbox reads exactly as before.
+    summaryText(approvalsCount, tasksCount) {
+      if (approvalsCount > 0 && tasksCount > 0) {
+        return t('needsYou.summary', { approvals: approvalsCount, tasks: tasksCount });
+      }
+      if (tasksCount > 0) return t('needsYou.tasksOnly', { count: tasksCount });
+      return t('approvals.pending', { count: approvalsCount });
+    },
+
+    // The inbox is one panel with two groups. A group without rows is hidden
+    // entirely (title included), and the rows carry text only — never markup.
     renderList() {
       const list = $('#approvals-list');
       if (!list) return;
+      const taskList = $('#approvals-tasks');
       const key = JSON.stringify({
         items: this.items,
+        tasks: this.tasks,
         errors: this.rowErrors,
         pending: [...this.pendingIds],
       });
@@ -272,8 +432,26 @@
       // nothing changed by skipping the rebuild.
       if (key === this._listKey) return;
       this._listKey = key;
+
+      const pendingGroup = $('#approvals-group-pending');
+      if (pendingGroup) pendingGroup.hidden = this.items.length === 0;
+      const tasksGroup = $('#approvals-group-tasks');
+      if (tasksGroup) tasksGroup.hidden = this.tasks.length === 0;
+      const pendingTitle = $('#approvals-group-pending-title');
+      if (pendingTitle) {
+        pendingTitle.textContent = t('needsYou.group.approvals', { count: this.items.length });
+      }
+      const tasksTitle = $('#approvals-group-tasks-title');
+      if (tasksTitle) {
+        tasksTitle.textContent = t('needsYou.group.tasks', { count: this.tasks.length });
+      }
+
       list.innerHTML = '';
       for (const item of this.items) list.append(this.renderRow(item));
+      if (taskList) {
+        taskList.innerHTML = '';
+        for (const task of this.tasks) taskList.append(this.renderTaskRow(task));
+      }
     },
 
     renderRow(item) {
@@ -337,6 +515,58 @@
           ? el('div', { class: 'approval-row-error', role: 'alert' }, this.rowErrors[item.id])
           : null,
         el('div', { class: 'approval-actions' }, approve, deny));
+    },
+
+    // A task that needs attention. The whole row is one button: a click only
+    // opens the task drawer with this task selected — the inbox has no
+    // cancel, retry or approve action for tasks. Every field is backend text
+    // and goes in with textContent.
+    renderTaskRow(task) {
+      const command = summarize(task.command);
+      const when = fmtTime(task.finishedAt || task.startedAt);
+      const meta = [el('span', { class: 'approval-meta-item' }, t('needsYou.openHint'))];
+      if (when) meta.push(el('span', { class: 'approval-meta-item' }, t('needsYou.taskTime', { time: when })));
+      const open = el('button', {
+        type: 'button',
+        class: 'approval-task',
+        title: t('needsYou.openTitle'),
+        onclick: () => this.openTask(task.id),
+      },
+        el('div', { class: 'approval-head' },
+          el('span', { class: 'approval-method' }, task.agent || t('agents.agentUnknown')),
+          el('span', { class: 'approval-host' }, taskHostLabel(task)),
+          el('span', { class: 'spacer' }),
+          el('span', { class: 'agent-status', 'data-status': task.status }, taskStatusText(task.status))),
+        el('code', { class: 'approval-command approval-task-command', title: task.command || task.id },
+          command || '—'),
+        el('div', { class: 'approval-meta' }, meta));
+      return el('div', { class: 'approval-row approval-task-row', 'data-id': task.id, role: 'listitem' }, open);
+    },
+
+    // Navigation only: close the panel, then let the task center open the
+    // drawer. The drawer is a body-level layer, so it works on the welcome page
+    // too; nothing about the task is decided.
+    openTask(id) {
+      if (!id) return;
+      this.open = false;
+      this.render();
+      // Acknowledged only after the task center accepted the task, so a failed
+      // navigation keeps the row. Nothing about the task is decided.
+      const settle = (pending) => {
+        if (!pending || typeof pending.then !== 'function') {
+          this.markTaskRead(id);
+          return pending;
+        }
+        return pending.then(
+          (value) => { if (value !== false) this.markTaskRead(id); return value; },
+          () => { /* navigation failed: the row stays unread */ },
+        );
+      };
+      if (App.tasks && typeof App.tasks.openTask === 'function') {
+        // The promise is returned so a caller (or a test) can wait for it.
+        return settle(App.tasks.openTask(id));
+      }
+      return settle(null);
     },
 
     onLocaleChanged() {
