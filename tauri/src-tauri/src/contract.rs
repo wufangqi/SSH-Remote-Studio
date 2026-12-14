@@ -245,7 +245,15 @@ mod tests {
                 "agent_service_stop",
                 "agent_tasks_list",
                 "agent_task_log",
+                "agent_task_events",
                 "agent_task_cancel",
+                "agent_task_delete",
+                "agent_runtimes_list",
+                "agent_runtimes_inventory",
+                "agent_runtimes_probe",
+                "agent_runtimes_probe_local",
+                "agent_runtime_save",
+                "agent_runtime_delete",
             ]
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));

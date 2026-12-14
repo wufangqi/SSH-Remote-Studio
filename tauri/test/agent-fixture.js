@@ -76,6 +76,85 @@ const { TestSshServer, startEchoServer } = require('./test-server');
       try { stream.stderr.write('not logged in\n'); } catch {}
       return exit(1);
     }
+    // M2-2b1 `task.run --detach` starts the uploaded runner with this exact
+    // shape, and the pid line carries the `srs-pid=` marker the bridge parses.
+    // The fixture has no POSIX shell, so it only answers the start contract: a
+    // marked runner pid on stdout and exit 0. The upload itself is real (the
+    // test reads command.sh/run.sh below the SFTP root), and `run.sh` is
+    // exercised by its own Rust unit test.
+    const detachedLaunch =
+      /^cd '([^']+)' && \{ nohup sh \.\/run\.sh >\/dev\/null 2>&1 <\/dev\/null & echo srs-pid=\$!; \}$/.exec(cmd);
+    if (detachedLaunch) {
+      try { stream.write('srs-pid=4242\n'); } catch {}
+      return exit(0);
+    }
+    // M2-2b2 reconcile checks a runner pid with `kill -0 <pid>`. The fixture is
+    // its own pid space: 4242 (the pid its start reported) is alive, 4243 is a
+    // runner that died without a verdict, so both reconcile paths are reachable.
+    const pidProbe = /^kill -0 (\d+)$/.exec(cmd);
+    if (pidProbe) {
+      return exit(Number(pidProbe[1]) === 4243 ? 1 : 0);
+    }
+    // M2-2b2 `task.logs` reads a detached runner's log with this exact shape
+    // (`tail -c <bytes> '<path>'`). The fixture serves the real uploaded tree,
+    // so the answer is the last bytes of the file inside the SFTP root.
+    const tailRead = /^tail -c (\d+) (.+)$/.exec(cmd);
+    if (tailRead) {
+      const parsed = singleQuoted(tailRead[2]);
+      if (parsed && parsed[1].trim() === '') {
+        const [virtual] = parsed;
+        const count = Number(tailRead[1]);
+        let fsPath;
+        try {
+          fsPath = server._toFs(virtual);
+        } catch {
+          try { stream.stderr.write('log path escapes the fixture root\n'); } catch {}
+          return exit(1);
+        }
+        if (!Number.isSafeInteger(count) || count < 0) return exit(1);
+        return fs.readFile(fsPath, (error, data) => {
+          if (error) {
+            try { stream.stderr.write(`${error.message}\n`); } catch {}
+            return exit(1);
+          }
+          const tail = data.subarray(Math.max(0, data.length - count));
+          try { stream.write(tail); } catch {}
+          exit(0);
+        });
+      }
+    }
+    // M2-2c `task.logs --follow` of a detached runner reads the bytes after an
+    // offset with this exact shape (`tail -c +<n> '<path>' | head -c <m>`). The
+    // answer is the file's bytes from that 1-based offset, bounded by the head
+    // budget, so the fixture proves the follower's offsets really advance.
+    const followRead = /^tail -c \+(\d+) (.+) \| head -c (\d+)$/.exec(cmd);
+    if (followRead) {
+      const parsed = singleQuoted(followRead[2]);
+      if (parsed && parsed[1].trim() === '') {
+        const [virtual] = parsed;
+        const first = Number(followRead[1]);
+        const budget = Number(followRead[3]);
+        let fsPath;
+        try {
+          fsPath = server._toFs(virtual);
+        } catch {
+          try { stream.stderr.write('log path escapes the fixture root\n'); } catch {}
+          return exit(1);
+        }
+        if (!Number.isSafeInteger(first) || first < 1) return exit(1);
+        if (!Number.isSafeInteger(budget) || budget < 0) return exit(1);
+        return fs.readFile(fsPath, (error, data) => {
+          if (error) {
+            try { stream.stderr.write(`${error.message}\n`); } catch {}
+            return exit(1);
+          }
+          const from = first - 1;
+          const slice = data.subarray(from, from + budget);
+          try { stream.write(slice); } catch {}
+          exit(0);
+        });
+      }
+    }
     const envMarker = 'SRS_AGENT_PROMPT_FILE=';
     const envAt = cmd.indexOf(envMarker);
     if (envAt !== -1) {
@@ -85,7 +164,21 @@ const { TestSshServer, startEchoServer } = require('./test-server');
         // `agent.run` custom on POSIX writes `export SRS_AGENT_PROMPT_FILE='…';
         // <customCommand>`, so the assignment is not the only command. Accept
         // that shape and the bare assignment an older bridge could send.
-        const command = rest.trim().replace(/^;\s*/, '');
+        let command = rest.trim().replace(/^;\s*/, '');
+        // A cwd wraps the user command as `cd '<dir>' && { <command>\n}`. The
+        // directory must exist, which is how the default session directory
+        // proves it was created before the task started.
+        if (command.startsWith('cd ')) {
+          const parsedCwd = singleQuoted(command.slice(3));
+          const group = parsedCwd && /^&&\s*\{\s*([\s\S]*?)\s*\}$/.exec(parsedCwd[1].trim());
+          if (!group) return exit(1);
+          try {
+            if (!fs.statSync(server._toFs(parsedCwd[0])).isDirectory()) return exit(1);
+          } catch {
+            return exit(1);
+          }
+          command = group[1];
+        }
         if (command.startsWith("sh -c 'cat \"$SRS_AGENT_PROMPT_FILE\"'")) {
           let fsPath;
           try {

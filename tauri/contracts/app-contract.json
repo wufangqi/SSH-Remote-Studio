@@ -93,7 +93,15 @@
     { "name": "agent_service_stop", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
     { "name": "agent_tasks_list", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
     { "name": "agent_task_log", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
-    { "name": "agent_task_cancel", "domain": "agent", "status": "implemented", "sensitiveInputs": [] }
+    { "name": "agent_task_events", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_task_cancel", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_task_delete", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_runtimes_list", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_runtimes_inventory", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_runtimes_probe", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_runtimes_probe_local", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_runtime_save", "domain": "agent", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "agent_runtime_delete", "domain": "agent", "status": "implemented", "sensitiveInputs": [] }
   ],
   "events": [
     { "name": "session:state", "status": "reserved" },

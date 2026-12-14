@@ -28,12 +28,30 @@ pub const METHOD_HOSTS_LIST: &str = "hosts.list";
 pub const METHOD_SSH_EXEC: &str = "ssh.exec";
 pub const METHOD_NET_OPEN: &str = "net.open";
 pub const METHOD_TASK_RUN: &str = "task.run";
+/// Read one task record. A `running` detached task (M2-2b2) is reconciled with
+/// its remote runner first, so the answer can be a terminal record; every other
+/// record is answered as stored.
 pub const METHOD_TASK_STATUS: &str = "task.status";
+/// Read a task's log. For a detached task this is one bounded tail of the
+/// runner's remote `output.log`; `follow` is refused there (`validation`)
+/// because following a remote runner is not part of M2-2b2.
 pub const METHOD_TASK_LOGS: &str = "task.logs";
+/// List persisted task records, newest first (M2-2a). Read-only: it never
+/// resolves a profile, opens a connection or rewrites a record, so it is
+/// available in policy mode `read-only` beside `task.status`/`task.logs`.
+pub const METHOD_TASK_LIST: &str = "task.list";
 /// Stop a task that is still running in this bridge process (M1b-6). Answers
 /// at once with `{id, status: "cancel_requested"}`; the task itself ends its
-/// SSH channel and closes its record as `cancelled`.
+/// SSH channel and closes its record as `cancelled`. A detached task (M2-2b2)
+/// is stopped through the `cancel` file its remote runner polls; its record
+/// stays `running` until a later reconcile reads the runner's own state.
 pub const METHOD_TASK_CANCEL: &str = "task.cancel";
+/// Delete one persisted task record and its logs (task center, local only).
+/// Answers `{id, deleted}`: `deleted: false` when nothing was stored under that
+/// id (idempotent), and a `running` task is refused with `task_not_deletable`
+/// until it is cancelled. The remote host is not touched: a detached task's
+/// remote directory keeps its own retention policy.
+pub const METHOD_TASK_DELETE: &str = "task.delete";
 /// Re-run one finished ordinary task from its own record (M1b-7). Streams the
 /// same `task`/stdout/stderr/exit events as `task.run`; the new record carries
 /// `retryOf`. An agent task is refused because its prompt is never persisted.
@@ -41,6 +59,13 @@ pub const METHOD_TASK_RETRY: &str = "task.retry";
 /// Run one prompt through a `codex`/`pi`/custom CLI on a saved remote host
 /// (M1b-5a). Streams the same `task`/stdout/stderr/exit events as `task.run`.
 pub const METHOD_AGENT_RUN: &str = "agent.run";
+/// List the agent runtimes this app knows: the built-in Codex/Pi dispatchers,
+/// the structured CLIs detected on one host and the custom definitions in
+/// `<data>/agent-runtimes.json`.
+/// Read-only without `probe`; `probe` runs the fixed `command -v`/`--version`
+/// scripts (a login-shell pass only for candidates the plain PATH misses)
+/// through the host rules like `ssh.exec`.
+pub const METHOD_RUNTIMES_LIST: &str = "runtimes.list";
 
 /// Error codes the server reports. They mirror the renderer's error vocabulary
 /// where it exists (`not_found`, `validation`, `authentication`, `ETIMEDOUT`).
@@ -58,6 +83,13 @@ pub const CODE_TASK_NOT_RUNNING: &str = "task_not_running";
 /// `interrupted`; an agent task is never retryable from its record because the
 /// prompt was deliberately not persisted.
 pub const CODE_TASK_NOT_RETRYABLE: &str = "task_not_retryable";
+/// `task.delete`: the id is not a task id at all (it names a path, or is blank
+/// or too long), so it is refused before any directory is looked at.
+pub const CODE_INVALID_TASK_ID: &str = "invalid_task_id";
+/// `task.delete`: the record is still `running`, so its work may still be alive
+/// on the remote host. Cancel first; deleting the record now would leave work
+/// running with nothing pointing at it.
+pub const CODE_TASK_NOT_DELETABLE: &str = "task_not_deletable";
 pub const CODE_AUTHENTICATION: &str = "authentication";
 pub const CODE_TIMEOUT: &str = "ETIMEDOUT";
 /// The command produced more output than the bridge's budget allows. The
@@ -195,6 +227,15 @@ pub struct TaskRunParams {
     pub shell: Option<String>,
     #[serde(default)]
     pub timeout_sec: Option<u64>,
+    /// Run the command in a detached remote runner instead of this bridge's SSH
+    /// stream (M2-2b1): the app uploads `command.sh`/`run.sh` below
+    /// `<home>/.srs/tasks/<task-id>` and starts the runner with `nohup`, so the
+    /// command keeps running after the app exits. Only POSIX remotes (Linux,
+    /// macOS) are supported; `shell` `cmd`/`powershell` is refused as
+    /// `validation`. `false` (the default, and every older client) keeps the
+    /// SSH streaming runtime unchanged.
+    #[serde(default)]
+    pub detached: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -214,6 +255,54 @@ pub struct TaskLogsParams {
     pub id: String,
     #[serde(default)]
     pub follow: bool,
+}
+
+/// One `task.list` request (M2-2a).
+///
+/// Every filter is optional and stays absent on the wire when the caller named
+/// none, so the bridge default applies: `limit` becomes
+/// [`super::tasks::TASK_LIST_DEFAULT_LIMIT`] (bounded by
+/// [`super::tasks::MAX_LIST_LIMIT`]), `host` matches every host and `status`
+/// every status. `host` is matched literally against the record's saved
+/// `hostId` or its `host` text: no profile is resolved and no SSH connection is
+/// opened, so a host the policy would refuse elsewhere still matches here.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskListParams {
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+impl TaskListParams {
+    /// Wire payload for `task.list`. An omitted filter stays omitted instead of
+    /// becoming a `null` the bridge has to special-case.
+    pub fn to_params(&self) -> Value {
+        let mut params = serde_json::Map::new();
+        if let Some(limit) = self.limit {
+            params.insert("limit".into(), Value::from(limit));
+        }
+        if let Some(host) = self
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+        {
+            params.insert("host".into(), Value::from(host));
+        }
+        if let Some(status) = self
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|status| !status.is_empty())
+        {
+            params.insert("status".into(), Value::from(status));
+        }
+        Value::Object(params)
+    }
 }
 
 /// One `agent.run` request (M1b-5a). Validation happens in
@@ -244,9 +333,46 @@ pub struct AgentRunParams {
     pub timeout_sec: Option<u64>,
 }
 
+/// One `runtimes.list` request. Without `host` the answer is the built-ins,
+/// the runtime inventory and the stored custom definitions only, and nothing
+/// connects. With `probe` the bridge runs the fixed detection scripts on `host`
+/// first; that path follows the same host rules and audit trail as `ssh.exec`
+/// and needs the host to be connected.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimesListParams {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub probe: bool,
+}
+
+impl RuntimesListParams {
+    /// Wire payload for `runtimes.list`; an unused filter stays absent.
+    pub fn to_params(&self) -> Value {
+        let mut params = serde_json::Map::new();
+        if let Some(host) = self
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+        {
+            params.insert("host".into(), Value::from(host));
+        }
+        if self.probe {
+            params.insert("probe".into(), Value::Bool(true));
+        }
+        Value::Object(params)
+    }
+}
+
 /// One persisted task. `status` is one of `running`, `succeeded`, `failed`,
-/// `timeout`, `error`, `cancelled` or `interrupted` (the app stopped before the
-/// task finished; the record is closed out at the next start). Timestamps are
+/// `timeout`, `error`, `cancelled` or `interrupted`. `interrupted` is an
+/// ordinary (`detached: false`) task that was still `running` when the bridge
+/// restarted: the SSH stream that owned it is gone, so the startup sweep closes
+/// the record out once. A `detached` task that is still `running` is *not*
+/// closed out that way — its remote runner may outlive the bridge — so it stays
+/// `running` until an explicit reconcile reads the remote side. Timestamps are
 /// Unix milliseconds (UTC). A timed-out, over-budget or cancelled task has no
 /// `exit_code`: none of those values is something the remote command produced.
 /// `cancelled` is final: only a task that is still `running` in a live bridge
@@ -298,6 +424,28 @@ pub struct TaskRecord {
     /// a task started from scratch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<String>,
+    /// True when the task runs in a detached remote runner instead of the SSH
+    /// stream this bridge process owns (M2-2a). A `detached` record stays
+    /// `running` across a restart: the remote side owns it, so the startup
+    /// sweep must not close it out. Every record written before M2-2a is `false`,
+    /// and `agent.run`/`task.retry` still start the SSH streaming runtime;
+    /// `task.run` sets it when the caller passed `detached: true` (M2-2b1).
+    #[serde(default)]
+    pub detached: bool,
+    /// Where a detached task actually runs (`None` for the legacy SSH streaming
+    /// runtime, which is what every pre-M2-2a record is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Process id of the detached remote runner, when one was reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_pid: Option<u32>,
+    /// Remote directory the detached runner owns (its pid/status files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_dir: Option<String>,
+    /// Unix ms of the last successful reconcile with a detached runner, so a
+    /// reader can tell how stale a `running` detached record is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<u64>,
     pub status: String,
     #[serde(default)]
     pub exit_code: Option<i32>,
@@ -312,6 +460,24 @@ pub struct TaskRecord {
     pub log_path: String,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// Every status a [`TaskRecord`] can hold, in the order the state machine
+/// reaches them. `task.list --status` accepts exactly these words; anything else
+/// is a `validation` error, not an empty list.
+pub const TASK_STATUSES: [&str; 7] = [
+    "running",
+    "succeeded",
+    "failed",
+    "timeout",
+    "error",
+    "cancelled",
+    "interrupted",
+];
+
+/// Whether `status` is one of [`TASK_STATUSES`].
+pub fn is_known_task_status(status: &str) -> bool {
+    TASK_STATUSES.contains(&status)
 }
 
 /// Contents of `agent/endpoint.json`. The token itself lives in a sibling file
@@ -469,6 +635,31 @@ mod tests {
         assert_eq!(minimal.timeout_sec, None);
     }
 
+    /// M2-2b1: `detached` is a new optional flag. An older request line without
+    /// it is the SSH streaming runtime, and an explicit `true` survives the
+    /// round trip that `srs task run --detach` and `srs_task_run` rely on.
+    #[test]
+    fn task_run_params_default_to_attached_and_round_trip_detached() {
+        let attached: TaskRunParams =
+            serde_json::from_str(r#"{"host":"h","command":"echo ok"}"#).expect("params");
+        assert!(!attached.detached);
+
+        let explicit: TaskRunParams = serde_json::from_str(
+            r#"{"host":"h","command":"echo ok","detached":false}"#,
+        )
+        .expect("an explicit false must parse");
+        assert!(!explicit.detached);
+
+        let detached: TaskRunParams = serde_json::from_str(
+            r#"{"host":"h","command":"echo ok","cwd":"/srv/app","shell":"posix","timeoutSec":600,"detached":true}"#,
+        )
+        .expect("detached params must parse");
+        assert!(detached.detached);
+        assert_eq!(detached.cwd.as_deref(), Some("/srv/app"));
+        assert_eq!(detached.shell.as_deref(), Some("posix"));
+        assert_eq!(detached.timeout_sec, Some(600));
+    }
+
     #[test]
     fn task_record_round_trips_through_json() {
         let record = TaskRecord {
@@ -484,6 +675,11 @@ mod tests {
             sandbox: Some("read-only".into()),
             custom_command: Some("my-agent --print".into()),
             retry_of: Some("task-0".into()),
+            detached: false,
+            runtime: None,
+            remote_pid: None,
+            remote_dir: None,
+            last_checked_at: None,
             status: "succeeded".into(),
             exit_code: Some(0),
             signal: None,
@@ -502,6 +698,127 @@ mod tests {
         assert_eq!(parsed.timeout_sec, Some(120));
         assert_eq!(parsed.retry_of.as_deref(), Some("task-0"));
         assert_eq!(parsed.custom_command.as_deref(), Some("my-agent --print"));
+        assert!(!parsed.detached, "a legacy-shaped record is not detached");
+    }
+
+    /// M2-2a: the detached-runner fields are new, so a `meta.json` written by an
+    /// older build has none of them. It must still parse as the legacy SSH
+    /// streaming runtime, and the absent fields must stay absent on the way out
+    /// instead of becoming nulls the renderer has to special-case.
+    #[test]
+    fn a_record_without_detached_fields_is_the_legacy_runtime() {
+        let legacy = r#"{
+            "id": "task-1",
+            "hostId": "conn-1",
+            "host": "web",
+            "command": "echo ok",
+            "status": "running",
+            "startedAt": 1,
+            "stdoutPath": "a",
+            "stderrPath": "b",
+            "logPath": "c"
+        }"#;
+        let parsed: TaskRecord = serde_json::from_str(legacy).expect("legacy record must parse");
+        assert!(!parsed.detached);
+        assert_eq!(parsed.runtime, None);
+        assert_eq!(parsed.remote_pid, None);
+        assert_eq!(parsed.remote_dir, None);
+        assert_eq!(parsed.last_checked_at, None);
+
+        let text = serde_json::to_string(&parsed).expect("record must serialize");
+        // `detached` is always written (false is the legacy behaviour); the
+        // optional runner fields stay away entirely.
+        assert!(text.contains("\"detached\":false"), "{text}");
+        for key in ["\"runtime\"", "\"remotePid\"", "\"remoteDir\"", "\"lastCheckedAt\""] {
+            assert!(!text.contains(key), "{key} must stay absent: {text}");
+        }
+    }
+
+    /// M2-2a: a detached task keeps its remote runner coordinates through a
+    /// save/load cycle, which is what a later reconcile needs.
+    #[test]
+    fn detached_runner_fields_round_trip() {
+        let record = TaskRecord {
+            id: "task-2".into(),
+            host_id: "conn-1".into(),
+            host: "web".into(),
+            command: "make test".into(),
+            cwd: Some("/srv/app".into()),
+            agent: None,
+            shell: Some("posix".into()),
+            timeout_sec: Some(600),
+            model: None,
+            sandbox: None,
+            custom_command: None,
+            retry_of: None,
+            detached: true,
+            runtime: Some("remote-detached".into()),
+            remote_pid: Some(4321),
+            remote_dir: Some("~/.srs/tasks/task-2".into()),
+            last_checked_at: Some(1_700_000_000_000),
+            status: "running".into(),
+            exit_code: None,
+            signal: None,
+            started_at: 1_700_000_000_000,
+            finished_at: None,
+            stdout_path: "a".into(),
+            stderr_path: "b".into(),
+            log_path: "c".into(),
+            error: None,
+        };
+        let text = serde_json::to_string(&record).expect("record must serialize");
+        for key in [
+            "\"detached\":true",
+            "\"runtime\":\"remote-detached\"",
+            "\"remotePid\":4321",
+            "\"remoteDir\":\"~/.srs/tasks/task-2\"",
+            "\"lastCheckedAt\":1700000000000",
+        ] {
+            assert!(text.contains(key), "{key} must be written: {text}");
+        }
+        let parsed: TaskRecord = serde_json::from_str(&text).expect("record must parse");
+        assert_eq!(parsed, record);
+    }
+
+    /// M2-2a: `task.list` filters are optional and stay off the wire when the
+    /// caller named none, so the bridge default applies instead of a null.
+    #[test]
+    fn task_list_params_encode_only_the_filters_that_were_given() {
+        assert_eq!(TaskListParams::default().to_params(), serde_json::json!({}));
+
+        let all = TaskListParams {
+            limit: Some(10),
+            host: Some("  web  ".into()),
+            status: Some("running".into()),
+        };
+        let encoded = all.to_params();
+        assert_eq!(
+            encoded,
+            serde_json::json!({ "limit": 10, "host": "web", "status": "running" })
+        );
+        let parsed: TaskListParams =
+            serde_json::from_value(encoded).expect("the encoded filters must parse back");
+        assert_eq!(parsed.limit, Some(10));
+        assert_eq!(parsed.host.as_deref(), Some("web"));
+        assert_eq!(parsed.status.as_deref(), Some("running"));
+
+        // Blank filters are treated as absent: they would match nothing if sent.
+        let blank = TaskListParams {
+            limit: None,
+            host: Some("   ".into()),
+            status: Some(String::new()),
+        };
+        assert_eq!(blank.to_params(), serde_json::json!({}));
+    }
+
+    #[test]
+    fn the_task_status_vocabulary_matches_the_record_states() {
+        for status in TASK_STATUSES {
+            assert!(is_known_task_status(status), "{status}");
+        }
+        for status in ["", "RUNNING", "cancel_requested", "succeeded ", "unknown"] {
+            assert!(!is_known_task_status(status), "{status:?}");
+        }
     }
 
     /// M1b-7: a record written before the parameter fields existed has none of

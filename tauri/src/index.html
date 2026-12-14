@@ -57,6 +57,8 @@
     <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M19.4 13.5a7.7 7.7 0 0 0 0-3l2-1.5-2-3.4-2.3 1a7.6 7.6 0 0 0-2.6-1.5L14.2 2h-4l-.3 3.1A7.6 7.6 0 0 0 7.3 6.6l-2.3-1-2 3.4 2 1.5a7.7 7.7 0 0 0 0 3l-2 1.5 2 3.4 2.3-1a7.6 7.6 0 0 0 2.6 1.5l.3 3.1h4l.3-3.1a7.6 7.6 0 0 0 2.6-1.5l2.3 1 2-3.4-2-1.5Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
     <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="18.5" cy="12" r="1.6" fill="currentColor"/></symbol>
     <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="7" r="1.3" fill="currentColor"/><circle cx="15" cy="7" r="1.3" fill="currentColor"/><circle cx="9" cy="12" r="1.3" fill="currentColor"/><circle cx="15" cy="12" r="1.3" fill="currentColor"/><circle cx="9" cy="17" r="1.3" fill="currentColor"/><circle cx="15" cy="17" r="1.3" fill="currentColor"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 9.5a6 6 0 0 1 12 0c0 3.3 1.2 4.8 2.2 5.7H3.8C4.8 14.3 6 12.8 6 9.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M9.8 18.8a2.4 2.4 0 0 0 4.4 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9.5 3.5V6M14.5 3.5V6M9.5 18v2.5M14.5 18v2.5M3.5 9.5H6M3.5 14.5H6M18 9.5h2.5M18 14.5h2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
   </svg>
 
   <!-- Custom titlebar (UI option A): menu, window title, active connection and
@@ -109,20 +111,28 @@
     <div id="sidebar-resizer" class="pane-resizer" role="separator" aria-orientation="vertical" data-i18n-title="layout.resizeSidebar"></div>
 
     <main id="main">
-      <!-- Agent approvals (M1b-4b): a bar that only appears while the bridge
-           has pending requests. The list opens on an explicit click and is
-           rendered by approvals.js; no inline script or style. -->
-      <div id="approvals-bar" class="approvals-bar" role="region" data-i18n-aria="approvals.region" hidden>
-        <svg class="ic"><use href="#i-shield"/></svg>
-        <span id="approvals-label" class="approvals-label" data-i18n="approvals.title">Agent 审批</span>
+      <!-- Needs-you inbox (M2-1a): one global entry for pending approvals and
+           agent tasks that need attention (failed/timeout/error/interrupted).
+           The bar only appears while something is waiting and the list opens
+           on an explicit click; approvals.js renders it, no inline script. -->
+      <div id="approvals-bar" class="approvals-bar" role="region" data-i18n-aria="needsYou.region" hidden>
+        <svg class="ic"><use href="#i-inbox"/></svg>
+        <span id="approvals-label" class="approvals-label" data-i18n="needsYou.title">需要你</span>
         <span id="approvals-count" class="approvals-count" hidden>0</span>
         <span id="approvals-hint" class="approvals-hint" role="status"></span>
         <span class="spacer"></span>
         <button id="approvals-retry" class="ghost small" type="button" data-i18n="approvals.retry" hidden>重试</button>
         <button id="approvals-toggle" class="ghost small" type="button" aria-controls="approvals-panel" aria-expanded="false" data-i18n="approvals.review" hidden>查看</button>
       </div>
-      <div id="approvals-panel" class="approvals-panel" role="dialog" aria-modal="false" data-i18n-aria="approvals.title" hidden>
-        <div id="approvals-list" class="approvals-list" role="list"></div>
+      <div id="approvals-panel" class="approvals-panel" role="dialog" aria-modal="false" data-i18n-aria="needsYou.region" hidden>
+        <section id="approvals-group-pending" class="approvals-group" role="group" aria-labelledby="approvals-group-pending-title" hidden>
+          <h2 id="approvals-group-pending-title" class="approvals-group-title"></h2>
+          <div id="approvals-list" class="approvals-list" role="list"></div>
+        </section>
+        <section id="approvals-group-tasks" class="approvals-group" role="group" aria-labelledby="approvals-group-tasks-title" hidden>
+          <h2 id="approvals-group-tasks-title" class="approvals-group-title"></h2>
+          <div id="approvals-tasks" class="approvals-list" role="list"></div>
+        </section>
       </div>
       <div id="welcome">
         <div class="welcome-bg" aria-hidden="true"></div>
@@ -144,6 +154,13 @@
               <div class="wcard-text">
                 <h3 data-i18n="welcome.files.title">远程文件</h3>
                 <p data-i18n="welcome.files.desc">浏览、编辑、上传下载远端文件并维护目录，Ctrl+S 保存、二进制与大小保护；在「终端」页直接使用完整交互式 shell。</p>
+              </div>
+            </div>
+            <div class="wcard">
+              <span class="wcard-ic agents"><svg class="ic"><use href="#i-cpu"/></svg></span>
+              <div class="wcard-text">
+                <h3 data-i18n="welcome.agents.title">AI 运行时</h3>
+                <p data-i18n="welcome.agents.desc">按主机探测 Codex、Pi、Claude 等 CLI，补齐自定义运行时；在运行时内派发任务可跟随终端目录，状态栏跟踪进度、日志与审批，并可通过 srs CLI / MCP 读取。</p>
               </div>
             </div>
             <div class="wcard">
@@ -365,40 +382,75 @@
           </div>
         </section>
 
+        <!-- Agents -> Runtimes (P0): probe the CLIs installed on the connected
+             hosts, show built-in adapters, detected CLIs and custom runtimes,
+             and dispatch a task from the selected runtime. Task history lives
+             in the statusbar task center, so this page holds no task list. -->
         <section id="view-agents" class="view" hidden>
-          <div id="agents-body">
-            <div id="agents-monitor" class="agents-monitor">
-              <div class="agents-monitor-head">
-                <svg class="ic"><use href="#i-activity"/></svg>
-                <span class="agents-monitor-title" data-i18n="agents.title">Agent 任务</span>
-                <span id="agents-count" class="badge" hidden>0</span>
+          <div id="runtimes-body">
+            <div id="runtimes-main">
+              <div class="rt-head">
+                <div class="rt-head-text">
+                  <div class="rt-title" data-i18n="runtimes.title">运行时</div>
+                  <div id="rt-sub" class="rt-sub"></div>
+                </div>
                 <span class="spacer"></span>
-                <button id="agents-refresh" class="ghost small" type="button" data-i18n-title="agents.refreshTitle">
-                  <svg class="ic"><use href="#i-refresh"/></svg><span data-i18n="agents.refresh">刷新</span>
+                <button id="rt-refresh" class="ghost small" type="button" data-i18n-title="runtimes.refreshTitle">
+                  <svg class="ic"><use href="#i-refresh"/></svg><span data-i18n="runtimes.refresh">刷新探测</span>
+                </button>
+                <button id="rt-add" class="primary small" type="button" data-i18n-title="runtimes.addTitle">
+                  <svg class="ic"><use href="#i-plus"/></svg><span data-i18n="runtimes.add">添加自定义运行时</span>
                 </button>
               </div>
-              <p class="agents-intro muted" data-i18n="agents.intro">任务由 srs CLI 或 srs-mcp 发起；此页用于查看任务列表、详情与日志，并可停止运行中的任务。</p>
-              <p id="agents-list-error" class="agents-error" role="alert" hidden></p>
-              <div id="agents-empty" class="agents-empty" hidden>
-                <span class="empty-ic"><svg class="ic"><use href="#i-activity"/></svg></span>
-                <p data-i18n="agents.empty">还没有 Agent 任务。</p>
+              <div id="rt-hosts" class="rt-hosts" role="tablist" data-i18n-aria="runtimes.hosts"></div>
+              <div class="rt-summary">
+                <span class="rt-summary-ic"><svg class="ic"><use href="#i-server"/></svg></span>
+                <div class="rt-summary-text">
+                  <div id="rt-daemon" class="rt-daemon">—</div>
+                  <div id="rt-daemon-meta" class="rt-daemon-meta"></div>
+                </div>
+                <div class="rt-stats">
+                  <div class="rt-stat"><div id="rt-stat-total" class="n">0</div><div class="l" data-i18n="runtimes.stat.total">运行时</div></div>
+                  <div class="rt-stat"><div id="rt-stat-dispatch" class="n">0</div><div class="l" data-i18n="runtimes.stat.dispatch">可派发</div></div>
+                  <div class="rt-stat"><div id="rt-stat-running" class="n">0</div><div class="l" data-i18n="runtimes.stat.running">进行中任务</div></div>
+                </div>
               </div>
-              <div id="agents-list" class="agents-list" role="list" data-i18n-aria="agents.tasks"></div>
-              <div id="agents-detail" class="agents-detail" hidden>
-                <div class="agents-detail-head">
-                  <span class="agents-detail-title" data-i18n="agents.detail">任务详情</span>
-                  <button id="agents-stop" type="button" class="ghost small" data-i18n="agents.stop" data-i18n-title="agents.stopTitle" hidden>停止</button>
+              <p id="rt-notice" class="rt-notice">
+                <svg class="ic" aria-hidden="true"><use href="#i-info"/></svg>
+                <span data-i18n="runtimes.detectedNote">已检测只证明可执行文件存在；Codex / Pi / Claude / Cursor / Qoder 可直接派发，Gemini 仅检测；登录状态与模型可用性仍以远端 CLI 为准。</span>
+              </p>
+              <p id="rt-status" class="rt-status" role="status"></p>
+              <p id="rt-error" class="rt-error" role="alert" hidden></p>
+              <div class="rt-table-wrap">
+                <table class="rt-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="runtimes.th.runtime">运行时</th>
+                      <th data-i18n="runtimes.th.source">来源</th>
+                      <th data-i18n="runtimes.th.health">健康度</th>
+                      <th data-i18n="runtimes.th.version">版本</th>
+                      <th data-i18n="runtimes.th.recent">最近任务</th>
+                      <th data-i18n="runtimes.th.week">近 7 天任务</th>
+                      <th data-i18n="runtimes.th.actions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="rt-rows"></tbody>
+                </table>
+                <div id="rt-empty" class="rt-empty" hidden>
+                  <span class="empty-ic"><svg class="ic"><use href="#i-cpu"/></svg></span>
+                  <p data-i18n="runtimes.empty">这台主机上还没有可用的运行时。连接主机后刷新探测，或添加一个自定义运行时。</p>
                 </div>
-                <div id="agents-detail-meta" class="agents-detail-meta"></div>
-                <p id="agents-detail-status" class="agents-status" role="status" hidden></p>
-                <div class="agents-log-wrap">
-                  <pre id="agents-log" class="agents-log" role="log" aria-live="off" tabindex="0" data-i18n-aria="agents.log"></pre>
-                  <p id="agents-log-empty" class="agents-log-empty muted" data-i18n="agents.logEmpty">没有日志输出。</p>
-                  <p id="agents-log-truncated" class="agents-log-note" role="status" hidden data-i18n="agents.logTruncated">日志较长，仅显示末尾内容。</p>
-                  <p id="agents-log-error" class="agents-log-note danger" role="alert" hidden></p>
-                </div>
+                <div class="rt-table-note" data-i18n="runtimes.note">探测通过已连接的 SSH 会话执行 command -v 与 --version，结果缓存 30 分钟；离线主机显示上次探测结果。</div>
               </div>
             </div>
+            <aside id="rt-props" class="rt-props" hidden data-i18n-aria="runtimes.props">
+              <div class="rt-props-head">
+                <h3 id="rt-props-title">—</h3>
+                <button id="rt-props-close" class="icon-btn" type="button" data-i18n-title="runtimes.closeProps"><svg class="ic"><use href="#i-x"/></svg></button>
+              </div>
+              <div id="rt-props-body" class="rt-props-body"></div>
+              <div id="rt-props-actions" class="rt-props-actions"></div>
+            </aside>
           </div>
         </section>
 
@@ -488,8 +540,243 @@
     <span id="status-dot" class="status-dot"></span>
     <span id="status-text">就绪</span>
     <span class="spacer"></span>
+    <div id="status-tasks" class="status-tasks">
+      <button id="task-center-btn" class="status-item" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="task-popover" data-i18n-title="tasks.title" data-i18n-aria="tasks.open">
+        <svg class="ic" aria-hidden="true"><use href="#i-activity"/></svg>
+        <span data-i18n="tasks.label">任务</span>
+        <span id="task-badge" class="status-badge" hidden>0</span>
+      </button>
+      <button id="notify-btn" class="status-item" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="notify-popover" data-i18n-title="notify.title" data-i18n-aria="notify.open">
+        <svg class="ic" aria-hidden="true"><use href="#i-bell"/></svg>
+        <span id="notify-dot" class="status-ping" aria-hidden="true" hidden></span>
+      </button>
+    </div>
+    <span class="status-sep" aria-hidden="true">|</span>
     <span id="status-right"></span>
   </div>
+
+  <!-- Task center + notifications: statusbar popovers rendered by task-center.js.
+       Static markup only (CSP needs no inline style or script). -->
+  <section id="task-popover" class="status-popover" role="dialog" aria-labelledby="task-pop-title" hidden>
+    <header class="pop-head">
+      <div class="pop-head-text">
+        <div id="task-pop-title" class="pop-title" data-i18n="tasks.title">任务</div>
+        <div id="task-pop-sub" class="pop-sub"></div>
+      </div>
+      <span class="spacer"></span>
+      <button id="task-clear-finished" class="link-btn" type="button" data-i18n="tasks.clearFinished">清除已结束</button>
+      <button id="task-mark-read" class="link-btn" type="button" data-i18n="tasks.markAllRead">全部标记已读</button>
+    </header>
+    <div id="task-filters" class="pop-filters" role="group" data-i18n-aria="tasks.filters">
+      <button class="pop-chip active" type="button" data-filter="all" aria-pressed="true"></button>
+      <button class="pop-chip" type="button" data-filter="running" aria-pressed="false"></button>
+      <button class="pop-chip" type="button" data-filter="finished" aria-pressed="false"></button>
+    </div>
+    <div id="task-list" class="task-list" role="list" data-i18n-aria="tasks.list"></div>
+    <p id="task-empty" class="pop-empty" hidden data-i18n="tasks.empty">还没有任务。</p>
+    <p id="task-list-error" class="pop-error" role="alert" hidden></p>
+    <div id="task-confirm" class="pop-confirm" role="alertdialog" aria-labelledby="task-confirm-q" hidden>
+      <div id="task-confirm-q" class="pop-confirm-q"></div>
+      <div id="task-confirm-body" class="pop-confirm-body"></div>
+      <div class="pop-confirm-actions">
+        <button id="task-confirm-cancel" class="ghost small" type="button" data-i18n="cancel">取消</button>
+        <button id="task-confirm-ok" class="ghost small danger" type="button" data-i18n="tasks.confirmOk">删除</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="notify-popover" class="status-popover notify-popover" role="dialog" aria-labelledby="notify-pop-title" hidden>
+    <header class="pop-head">
+      <div class="pop-head-text">
+        <div id="notify-pop-title" class="pop-title" data-i18n="notify.title">通知</div>
+        <div id="notify-pop-sub" class="pop-sub"></div>
+      </div>
+      <span class="spacer"></span>
+      <button id="notify-mark-read" class="link-btn" type="button" data-i18n="notify.markAllRead">全部已读</button>
+    </header>
+    <div id="notify-filters" class="pop-filters" role="group" data-i18n-aria="notify.filters">
+      <button class="pop-chip active" type="button" data-filter="all" aria-pressed="true"></button>
+      <button class="pop-chip" type="button" data-filter="unread" aria-pressed="false"></button>
+      <button class="pop-chip" type="button" data-filter="approvals" aria-pressed="false"></button>
+    </div>
+    <div id="notify-list" class="notify-list" role="list" data-i18n-aria="notify.list"></div>
+    <p id="notify-empty" class="pop-empty" hidden data-i18n="notify.empty">没有需要提醒的事项。</p>
+    <footer class="pop-foot">
+      <span class="pop-foot-hint" data-i18n="notify.hint">任务失败/超时、审批与中断会在这里提醒。</span>
+      <button id="notify-open-tasks" class="link-btn" type="button" data-i18n="notify.openTasks">打开任务中心</button>
+    </footer>
+  </section>
+
+  <div id="task-drawer-scrim" class="drawer-scrim" hidden></div>
+  <aside id="task-drawer" class="task-drawer" role="dialog" aria-modal="false" aria-labelledby="task-drawer-title" hidden>
+    <header class="task-drawer-head">
+      <span id="task-drawer-title" class="task-drawer-title" data-i18n="tasks.details">任务详情</span>
+      <span id="task-drawer-status" class="agent-status" data-status=""></span>
+      <span class="spacer"></span>
+      <button id="task-drawer-cancel" class="ghost small" type="button" data-i18n="agents.stop" hidden>停止任务</button>
+      <button id="task-drawer-delete" class="ghost small danger" type="button" data-i18n="tasks.delete" hidden>删除</button>
+      <button id="task-drawer-close" class="icon-btn" type="button" data-i18n-title="tasks.close"><svg class="ic"><use href="#i-x"/></svg></button>
+    </header>
+    <div id="task-drawer-meta" class="task-drawer-meta"></div>
+    <p id="task-drawer-notice" class="agents-status task-drawer-notice" role="status" hidden></p>
+    <section id="task-drawer-events" class="task-drawer-events" aria-labelledby="task-drawer-events-title" hidden>
+      <header class="task-drawer-events-head">
+        <h3 id="task-drawer-events-title" data-i18n="tasks.events">结构化事件</h3>
+        <span id="task-drawer-events-count" class="muted"></span>
+        <span class="spacer"></span>
+      </header>
+      <ol id="task-drawer-event-list" class="task-event-list" aria-live="off"></ol>
+      <p id="task-drawer-events-empty" class="agents-log-empty muted" data-i18n="tasks.eventsEmpty" hidden>任务还没有结构化事件。</p>
+      <p id="task-drawer-events-note" class="agents-log-note" role="status" hidden data-i18n="tasks.eventsTruncated">事件较多，仅显示本次读取到的事件。</p>
+      <p id="task-drawer-events-error" class="agents-log-note danger" role="alert" hidden></p>
+    </section>
+    <div class="task-drawer-log-wrap">
+      <pre id="task-drawer-log" class="task-drawer-log" role="log" aria-live="off" tabindex="0" data-i18n-aria="agents.log"></pre>
+      <p id="task-drawer-log-empty" class="agents-log-empty muted" data-i18n="agents.logEmpty">没有日志输出。</p>
+      <p id="task-drawer-log-truncated" class="agents-log-note" role="status" hidden data-i18n="agents.logTruncated">日志较长，仅显示末尾内容。</p>
+      <p id="task-drawer-log-error" class="agents-log-note danger" role="alert" hidden></p>
+    </div>
+  </aside>
+
+  <!-- Custom runtime editor and task dispatch dialogs (runtime page). Both are
+       static markup so CSP keeps working; runtimes.js owns the behaviour. -->
+  <div id="rt-scrim" class="app-dialog-scrim" hidden></div>
+  <section id="rt-add-dialog" class="app-dialog" role="dialog" aria-modal="true" aria-labelledby="rt-add-title" hidden>
+    <header class="app-dialog-head">
+      <h2 id="rt-add-title" data-i18n="runtimes.add.title">添加自定义运行时</h2>
+      <button id="rt-add-close" class="icon-btn" type="button" data-i18n-title="runtimes.add.close"><svg class="ic"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="app-dialog-body">
+      <div class="field">
+        <label for="rt-name" data-i18n="runtimes.field.name">名称</label>
+        <input id="rt-name" type="text" maxlength="64" spellcheck="false" data-i18n-placeholder="runtimes.field.namePlaceholder" placeholder="review-bot" />
+      </div>
+      <div class="field">
+        <label for="rt-kind" data-i18n="runtimes.field.kind">适配器</label>
+        <select id="rt-kind">
+          <option value="custom" data-i18n="runtimes.kind.custom">自定义</option>
+          <option value="codex" data-i18n="runtimes.kind.codex">Codex</option>
+          <option value="pi" data-i18n="runtimes.kind.pi">Pi</option>
+        </select>
+        <div class="field-hint" data-i18n="runtimes.field.kindHint">自定义运行时的适配器只用内置 Codex / Pi 适配器或自定义命令；检测到的 Claude / Cursor / Qoder 在运行时列表中直接派发，Gemini 仅检测。</div>
+      </div>
+      <div class="field">
+        <label for="rt-command" data-i18n="runtimes.field.command">命令</label>
+        <input id="rt-command" type="text" spellcheck="false" data-i18n-placeholder="runtimes.field.commandPlaceholder" placeholder="./bin/review" />
+        <div class="field-hint" data-i18n="runtimes.field.commandHint">单个可执行文件或相对路径，不允许管道、重定向、变量展开等 shell 元字符。</div>
+      </div>
+      <div class="field">
+        <label for="rt-args" data-i18n="runtimes.field.args">固定参数（可选）</label>
+        <input id="rt-args" type="text" spellcheck="false" data-i18n-placeholder="runtimes.field.argsPlaceholder" placeholder="--json --fast" />
+        <div class="field-hint" data-i18n="runtimes.field.argsHint">按空格分隔；同样不允许 shell 元字符。</div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="rt-cwd" data-i18n="runtimes.field.cwd">工作目录（可选）</label>
+          <input id="rt-cwd" type="text" spellcheck="false" data-i18n-placeholder="runtimes.field.cwdPlaceholder" placeholder="~/work" />
+        </div>
+        <div class="field">
+          <label for="rt-timeout" data-i18n="runtimes.field.timeout">超时（秒）</label>
+          <input id="rt-timeout" type="number" min="0" step="1" value="300" />
+        </div>
+      </div>
+      <p id="rt-add-error" class="agents-error" role="alert" hidden></p>
+    </div>
+    <footer class="app-dialog-foot">
+      <button id="rt-add-cancel" class="ghost" type="button" data-i18n="cancel">取消</button>
+      <button id="rt-add-save" class="primary" type="button" data-i18n="runtimes.add.save">保存</button>
+    </footer>
+  </section>
+
+  <section id="dispatch-dialog" class="app-dialog wide" role="dialog" aria-modal="true" aria-labelledby="dispatch-title" hidden>
+    <header class="app-dialog-head">
+      <h2 id="dispatch-title" data-i18n="runtimes.dispatch.title">派发任务</h2>
+      <button id="dispatch-close" class="icon-btn" type="button" data-i18n-title="runtimes.dispatch.close"><svg class="ic"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="app-dialog-body">
+      <div id="dispatch-runtime" class="dispatch-runtime"></div>
+      <form id="agents-form" class="dispatch-form" novalidate>
+        <div class="field">
+          <label for="agents-host" data-i18n="agents.host">目标主机</label>
+          <select id="agents-host"></select>
+          <div id="agents-no-host" class="field-hint warn" hidden>
+            <span data-i18n="agents.noHost">还没有保存的主机，先新建一个连接。</span>
+            <button id="agents-new-conn" class="ghost small" type="button">
+              <svg class="ic"><use href="#i-plus"/></svg><span data-i18n="agents.newConnection">新建连接</span>
+            </button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="agents-agent" data-i18n="agents.agent">Agent</label>
+          <select id="agents-agent">
+            <option value="codex" data-i18n="agents.agent.codex">Codex</option>
+            <option value="pi" data-i18n="agents.agent.pi">Pi</option>
+            <option value="claude" data-i18n="agents.agent.claude">Claude</option>
+            <option value="cursor-agent" data-i18n="agents.agent.cursor">Cursor Agent</option>
+            <option value="qoderclicn" data-i18n="agents.agent.qoder">Qoder CLI</option>
+            <option value="custom" data-i18n="agents.agent.custom">自定义</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="agents-prompt" data-i18n="agents.prompt">Prompt</label>
+          <textarea id="agents-prompt" rows="7" spellcheck="false" data-i18n-placeholder="agents.prompt.placeholder" placeholder="描述要在这台主机上完成的任务"></textarea>
+          <div id="agents-prompt-count" class="field-hint"></div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="agents-cwd" data-i18n="agents.cwd">工作目录（可选）</label>
+            <input id="agents-cwd" type="text" spellcheck="false" data-i18n-placeholder="agents.cwd.placeholder" placeholder="/srv/app（留空则使用远端 ~/.srs/sessions/）" />
+          </div>
+          <div class="field">
+            <label for="agents-model" data-i18n="agents.model">模型（可选）</label>
+            <input id="agents-model" type="text" spellcheck="false" data-i18n-placeholder="agents.model.placeholder" placeholder="gpt-5" />
+          </div>
+        </div>
+        <div class="field dispatch-follow">
+          <label class="switch dispatch-follow-switch" for="chk-dispatch-follow" data-i18n-title="runtimes.dispatch.follow.title">
+            <input type="checkbox" id="chk-dispatch-follow" />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-label" data-i18n="runtimes.dispatch.follow.label">目录跟随终端</span>
+          </label>
+          <span id="dispatch-follow-state" class="field-hint" role="status"></span>
+        </div>
+        <div id="agents-sandbox-field" class="field">
+          <label for="agents-sandbox" data-i18n="agents.sandbox">沙箱</label>
+          <select id="agents-sandbox">
+            <option value="workspace-write" data-i18n="agents.sandbox.workspace">workspace-write</option>
+            <option value="read-only" data-i18n="agents.sandbox.readonly">read-only</option>
+          </select>
+        </div>
+        <div id="agents-shell-field" class="field" hidden>
+          <label for="agents-shell" data-i18n="agents.shell">Shell</label>
+          <select id="agents-shell">
+            <option value="posix">posix</option>
+            <option value="cmd">cmd</option>
+            <option value="powershell">powershell</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="agents-timeout" data-i18n="agents.timeout">超时（秒）</label>
+          <input id="agents-timeout" type="number" min="0" step="1" value="300" />
+          <div class="field-hint" data-i18n="agents.timeout.hint">0 表示不限制；留空使用服务端默认值。</div>
+        </div>
+        <div id="agents-custom-field" class="field" hidden>
+          <label for="agents-custom-command" data-i18n="agents.customCommand">自定义命令</label>
+          <input id="agents-custom-command" type="text" spellcheck="false" data-i18n-placeholder="agents.customCommand.placeholder" placeholder="my-agent --prompt $SRS_AGENT_PROMPT_FILE" />
+        </div>
+      </form>
+      <p id="agents-form-error" class="agents-error" role="alert" hidden></p>
+      <p class="field-hint agents-ask" data-i18n="agents.ask">若策略为 ask，请在顶部审批条批准后任务才会开始；本页不会自动批准。</p>
+    </div>
+    <footer class="app-dialog-foot">
+      <span id="agents-form-status" class="dispatch-status" role="status"></span>
+      <span class="spacer"></span>
+      <button id="agents-clear" class="ghost" type="button" data-i18n="runtimes.dispatch.clear">清空</button>
+      <button id="agents-start" class="primary" type="button">
+        <svg class="ic"><use href="#i-activity"/></svg><span id="agents-start-label" data-i18n="runtimes.dispatch.start">开始任务</span>
+      </button>
+    </footer>
+  </section>
 
   <!-- Application menu: settings that used to live in the second app bar.
        Body-level so it can drop up/right from the sidebar footer or rail. -->
@@ -715,7 +1002,8 @@
   <script src="terminal.js"></script>
   <script src="mini.js"></script>
   <script src="approvals.js"></script>
-  <script src="agents.js"></script>
+  <script src="task-center.js"></script>
+  <script src="runtimes.js"></script>
   <script src="settings.js"></script>
   <script src="app.js"></script>
 </body>

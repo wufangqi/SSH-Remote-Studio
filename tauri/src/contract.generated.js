@@ -552,7 +552,55 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
+      "name": "agent_task_events",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
       "name": "agent_task_cancel",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "agent_task_delete",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "agent_runtimes_list",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "agent_runtimes_inventory",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "agent_runtimes_probe",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "agent_runtimes_probe_local",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "agent_runtime_save",
+      "domain": "agent",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "agent_runtime_delete",
       "domain": "agent",
       "status": "implemented",
       "sensitiveInputs": []

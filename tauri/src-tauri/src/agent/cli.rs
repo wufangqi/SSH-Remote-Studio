@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use crate::agent::approvals;
 use crate::agent::client::{self, AgentClient};
 use crate::agent::protocol::{self, Event, TaskRecord};
+use crate::agent::tasks;
 
 /// Prompt bound the bridge accepts (48 KiB). It mirrors the bridge's own
 /// `agent::adapters::MAX_PROMPT_BYTES`; `srs-mcp` reads this one so both front
@@ -57,13 +58,16 @@ srs — local agent bridge for SSH Remote Studio
 
 Usage:
   srs hosts list [--json]
+  srs runtimes [--host <id|name>] [--probe] [--json]
   srs ssh exec --host <id|name> [--timeout <seconds>] -- <command>
   srs net open --host <id|name> --dest <host:port> [--ttl <duration>]
-  srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>]
-  srs agent run --host <id|name> --agent pi|codex|custom --prompt-file <file> [--cwd <dir>] [--model <model>] [--sandbox read-only|workspace-write] [--shell posix|cmd|powershell] [--timeout <seconds>] [--custom-command <cmd>] [--json]
+  srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>] [--detach]
+  srs agent run --host <id|name> --agent pi|codex|claude|cursor-agent|qoderclicn|custom --prompt-file <file> [--cwd <dir>] [--model <model>] [--sandbox read-only|workspace-write] [--shell posix|cmd|powershell] [--timeout <seconds>] [--custom-command <cmd>] [--json]
   srs task status <task-id> [--json]
   srs task logs <task-id> [--follow]
+  srs task list [--limit N] [--host <id|name>] [--status <status>] [--json]
   srs task cancel <task-id> [--json]
+  srs task delete <task-id> [--json]
   srs task retry <task-id>
   srs approvals list [--json]
   srs approvals approve <id> [--by <label>]
@@ -80,7 +84,7 @@ Options:
                         Windows remote needs `--shell cmd` or
                         `--shell powershell`.
   --agent <name>        Agent an `agent run` dispatches on the remote host:
-                        pi, codex or custom.
+                        pi, codex, claude, cursor-agent, qoderclicn or custom.
   --prompt-file <path>  Local UTF-8 file holding the prompt (at most 48 KiB,
                         not empty). The prompt reaches the bridge byte for
                         byte; the bound is 49152 bytes, not characters. pi
@@ -90,7 +94,8 @@ Options:
   --sandbox <mode>      read-only or workspace-write (default
                         workspace-write) for `agent run`.
   --custom-command <cmd>  Command `agent run --agent custom` runs remotely;
-                        required for that agent, refused for pi and codex. It
+                        required for that agent, refused for the built-in
+                        agents. It
                         runs on the remote host as given and reads the prompt
                         from SRS_AGENT_PROMPT_FILE: $SRS_AGENT_PROMPT_FILE for
                         --shell posix, $env:SRS_AGENT_PROMPT_FILE for
@@ -101,11 +106,36 @@ Options:
   --json                Print the raw JSON result instead of a table. For
                         `agent run` it replaces the streamed output with the
                         final task record.
+  --limit <n>           `task list` returns at most n records, newest first
+                        (1..=200, default 50). Out of range is an error, not a
+                        silent clamp.
+  --host <id|name>      Saved host the call targets: required by `ssh exec`,
+                        `net open`, `task run` and `agent run`; optional for
+                        `task list`, where it keeps only that host's records and
+                        matches the record's host id or its recorded host text
+                        exactly (no profile is loaded and no SSH is opened), and
+                        for `runtimes --probe`.
+  --probe               `runtimes` runs fixed detection scripts on --host
+                        (command -v + --version for codex, pi, claude,
+                        cursor-agent, qoderclicn and gemini). A candidate the
+                        non-interactive PATH misses is looked for once more
+                        through the login shell of bash/zsh/sh/dash/ksh. The
+                        host rules of agent-policy.json apply; without it the
+                        list never connects. Requires --host.
+  --status <status>     `task list` keeps only records in that status: running,
+                        succeeded, failed, timeout, error, cancelled or
+                        interrupted. Any other word is refused.
   --follow              `task logs` keeps streaming: the existing log first,
                         then everything the running task appends, until the
                         task ends. The exit status is then the task's own
                         (124 timeout, 130 cancelled). Without it the log is a
                         one-shot snapshot that exits 0.
+  --detach              `task run` starts the command in a detached runner on
+                        the remote host instead of streaming it: srs prints
+                        `task: <id>` and exits 0 as soon as the runner is up,
+                        and the command survives srs and the app exiting. Only
+                        a POSIX shell on a Linux/macOS remote (--shell posix,
+                        the default); cmd and powershell are refused.
   --by <label>          Self-declared label recorded as the decision maker in
                         the decision file (default cli). It is not verified.
   --reason <text>       Why a pending request is denied (at most 4096 bytes).
@@ -121,7 +151,7 @@ Policy:
   The host app reads agent-policy.json from its data directory (next to
   config.json) on every request. mode \"read-only\" refuses ssh exec, net open,
   task run, task retry and agent run (and task cancel) while hosts list, task
-  status, task logs and ping stay available; mode \"ask\" runs the same
+  list, task status, task logs and ping stay available; mode \"ask\" runs the same
   host/command/network rules and then parks an allowed write request in
   agent/approvals/pending/ until a human answers it (approvalTimeoutSec,
   default 300, then approval_timeout).
@@ -154,10 +184,11 @@ them. Stop one explicitly with `srs task cancel <task-id>`: its SSH channel is
 closed, the record ends as cancelled, and a `task run` or `agent run` viewer
 exits 130.
 
-`agent run` dispatches an Agent task to the remote host (pi, codex or a custom
-command) and streams its output. It is remote dispatch, not a local agent: a
-local Pi or Codex terminal hands work to a remote host through srs-mcp
-(srs_agent_run) or through this command, and nothing here starts a local agent.
+`agent run` dispatches an Agent task to the remote host (pi, codex, claude,
+cursor-agent, qoderclicn or a custom command) and streams its output. It is
+remote dispatch, not a local agent: a local Pi or Codex terminal hands work to a
+remote host through srs-mcp (srs_agent_run) or through this command, and nothing
+here starts a local agent.
 A policy in mode \"ask\" may park the dispatch until a human approves it.
 
 The installed app ships srs next to the app binary, and the app's local terminal
@@ -196,10 +227,12 @@ network.maxTtlSec, which may also refuse a TTL above its maximum).
 ";
 
 const TASK_HELP: &str = "\
-srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>]
+srs task run --host <id|name> --command <command> [--cwd <dir>] [--shell posix|cmd|powershell] [--timeout <seconds>] [--detach]
 srs task status <task-id> [--json]
 srs task logs <task-id> [--follow]
+srs task list [--limit N] [--host <id|name>] [--status <status>] [--json]
 srs task cancel <task-id> [--json]
+srs task delete <task-id> [--json]
 srs task retry <task-id>
 
 `task run` persists the record and its logs in the app data directory, prints
@@ -209,12 +242,65 @@ exits (or is killed), the command keeps running and keeps writing its log, and
 the log files); past that the command is stopped and the task is recorded with
 status error.
 
+`--detach` starts the command in a detached runner on the remote host instead:
+the app writes `command.sh` and `run.sh` below <home>/.srs/tasks/<task-id>
+(mode 0700) and starts `run.sh` with nohup, so the command keeps running after
+srs *and* the app exit. It is a start, not a view: srs prints `task: <id>` and
+exits 0 as soon as the runner is up, without waiting for the command, and the
+task record carries `detached`, `runtime: \"remote-detached\"`, the runner pid
+and its remote directory. Only a POSIX shell on a Linux/macOS remote is
+supported: `--shell cmd` and `--shell powershell` are refused as validation.
+`--timeout` bounds the runner itself, with the same rules as an attached task
+(omitted means 300 seconds, 0 means no limit); the runner enforces it without
+the app. If the runner cannot be started, the record ends as error and srs
+fails with that message; no id is printed then, because nothing was started.
+
+A detached task is read and stopped through that runner: `task status` reads the
+runner's state files on the remote host before it answers -- a still-running or
+not-yet-written state keeps the record running and only refreshes lastCheckedAt
+while the runner pid still answers `kill -0`; a pid the host no longer has closes
+the record as interrupted, with no exit code and the time the check observed, so
+a dead runner does not stay running forever. An unreachable host, a failed read
+or a check that cannot be made is an error and the record is left alone, and a
+terminal state closes the record with the runner's own exit code and finish time
+(timeout/cancelled have none). `task logs` prints a bounded tail of the remote
+output.log (at most 1 MiB, announced on stderr when truncated), and `--follow`
+keeps reading that remote log from the tail on until the runner's state is
+final, ending with the same exit status rules as an attached task; a log that
+was truncated or rotated is re-read from the start with a notice. `task
+cancel` checks the runner first and writes its cancel file only while the run is
+still open: a task that already ended answers task_not_running, a failed check is
+an error, and an accepted stop answers cancel_requested at once -- the record
+ends cancelled only after the runner itself reports it. Stopping is best effort
+on the remote side: the command's process group where `setsid` exists, otherwise
+the visible children found with `pgrep -P`, so a daemon that leaves the tree can
+survive. All of this needs a POSIX remote (Linux/macOS), because a detached
+runner is a shell script below the remote user's home.
+
 `task logs` prints the log written so far. It is a snapshot: the command exits 0
 whether the task succeeded or failed, so use `task status` for the record.
 `--follow` keeps the stream open instead: the existing log first, then what the
 still-running task appends, until the task ends, and the exit status is then the
 task's own (124 when the bridge timed it out, 130 when `task cancel` stopped
 it).
+
+`task status` prints the record of one task. The columns of `task list` are the
+id, status, host, start time (UTC) and a one-line command summary; `--json`
+prints the same payload the bridge answered ({ \"tasks\": [ ... ] }).
+
+`task list` is a read-only listing of the persisted records, newest first
+(startedAt descending). Without --limit it returns at most 50; --limit accepts
+1..=200 and refuses anything else instead of clamping it. --host matches the
+record's saved host id or the host text recorded with it, exactly: the profile
+is not loaded and no SSH connection is opened, so a deleted or renamed host's
+older tasks still match their own text. Records of a host the policy refuses
+(hosts.deny, or a non-empty hosts.allow that does not name it) are omitted, and
+they are dropped before the limit, so they never consume the window. --status
+accepts running, succeeded, failed, timeout, error, cancelled and interrupted;
+any other word is a usage error, and the bridge refuses it as validation if it
+reaches the wire. Listing never rewrites a record: a task that is still running
+stays running. The policy mode \"read-only\" allows it, exactly like `task
+status` and `task logs`.
 
 `task retry` runs the recorded command again as a new task: a fresh id, a fresh
 log, and `retryOf` pointing at the original record, which is left untouched. It
@@ -238,7 +324,24 @@ task that already finished, or a `running` record left by a bridge that is gone,
 answers task_not_running, and an unknown id answers not_found. Stopping is best
 effort by closing the channel; a local `task run`, `task retry`,
 `task logs --follow` or `agent run` viewer exits 130 once it sees the
-cancelled end.
+cancelled end. A detached task is stopped through its runner instead: the bridge
+checks the runner's state first and writes the runner's `cancel` file only while
+the run is still open (a run that already ended -- or whose pid is gone -- answers
+task_not_running, and a failed check is an error, not a stop), the record stays
+`running` until the runner's own state is read back by `task status`, and a
+detached record that is not running (or has no recorded remote directory)
+answers task_not_running.
+
+`task delete` removes one task's local record and logs: the whole
+<data>/tasks/<id> directory, so `task status` answers not_found afterwards and
+`task logs` has nothing left to read. It is local only -- nothing on the remote
+host is deleted, and a detached task's own directory below <home>/.srs/tasks
+keeps that host's retention policy -- and only a task that has finished can be
+deleted: a `running` one (including a detached task still running remotely)
+answers task_not_deletable, so cancel it first. Deleting an id that is already
+gone is not an error: the answer carries `deleted: false` and the exit status
+stays 0. The policy mode \"read-only\" refuses a delete, because it changes local
+state.
 
 `--command` is one argument, handed to the remote shell verbatim.
 
@@ -253,7 +356,7 @@ passing --cwd, or invoke srs from cmd/PowerShell.
 ";
 
 const AGENT_HELP: &str = "\
-srs agent run --host <id|name> --agent pi|codex|custom --prompt-file <local file>
+srs agent run --host <id|name> --agent pi|codex|claude|cursor-agent|qoderclicn|custom --prompt-file <local file>
               [--cwd <dir>] [--model <model>] [--sandbox read-only|workspace-write]
               [--shell posix|cmd|powershell] [--timeout <seconds>]
               [--custom-command <cmd>] [--json]
@@ -295,7 +398,9 @@ variable is also set for a wrapper script, which cmd only returns from with
 `call wrapper.bat` or `cmd /c wrapper.bat`. With --cwd, --shell cmd runs
 `cd /d <dir> || exit /b 1 & set ... & <command>`: a failed cd ends the script
 before the command runs, and the command is not wrapped in a `( ... )` group,
-so an unquoted `(` or `)` in it is ordinary text. pi reads a message whose first
+so an unquoted `(` or `)` in it is ordinary text. The task channel's stdin
+stays open, so a custom command must not wait on stdin; a command that would
+read stdin should add `</dev/null` itself. pi reads a message whose first
 token starts with `@` as a file reference, so a prompt that begins with `@`
 should be reworded or prefixed with a space.
 
@@ -313,7 +418,7 @@ the prompt file.
 
 --sandbox is read-only or workspace-write (default workspace-write) and is
 forwarded to the agents that support a sandbox level. codex always runs as
-`codex exec --sandbox <level> --skip-git-repo-check`: that flag only skips
+`codex exec --json --sandbox <level> --skip-git-repo-check`: that flag only skips
 codex's trusted-directory/git-repo check, so a remote directory outside a git
 checkout (a plain home directory) works, and it does not weaken the sandbox.
 --model is optional.
@@ -405,6 +510,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<
             Ok(0)
         }
         "hosts" => hosts(&args[1..], out),
+        "runtimes" => runtimes(&args[1..], out, err),
         "ssh" => ssh(&args[1..], out, err),
         "net" => net(&args[1..], out, err),
         "task" => task(&args[1..], out, err),
@@ -454,6 +560,98 @@ fn hosts(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
                         text(host, "authType")
                     ),
                 )?;
+            }
+            Ok(0)
+        }
+        Event::Error { code, message } => Err(format!("{message} ({code})")),
+        other => Err(format!("unexpected agent response: {other:?}")),
+    }
+}
+
+/// List the runtimes this app knows: the built-in Codex/Pi dispatchers, the
+/// structured CLIs detected on one host, and the custom definitions in
+/// `<data>/agent-runtimes.json`. Without `--probe` nothing connects; probing
+/// runs the fixed detection scripts (plain PATH first, then the login shell for
+/// anything still missing) through the host rules.
+fn runtimes(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
+    const USAGE_LINE: &str = "usage: srs runtimes [--host <id|name>] [--probe] [--json]";
+    if wants_help(args) {
+        emit(out, USAGE_LINE.as_bytes())?;
+        return Ok(0);
+    }
+    let flags = parse_flags(args, &["host"], &["probe", "json"])?;
+    if !flags.rest.is_empty() {
+        return Err(USAGE_LINE.into());
+    }
+    let host = non_empty(flags.value("host"));
+    let probe = flags.switch("probe");
+    if probe && host.is_none() {
+        return Err("--probe needs --host <id|name>".into());
+    }
+    let params = protocol::RuntimesListParams { host, probe };
+    let mut client = AgentClient::connect()?;
+    let id = client.request(protocol::METHOD_RUNTIMES_LIST, params.to_params())?;
+    match client.read_for(&id)?.event {
+        Event::Result { data } => {
+            if flags.switch("json") {
+                emit_line(
+                    out,
+                    &serde_json::to_string_pretty(&data)
+                        .map_err(|error| format!("could not encode the result: {error}"))?,
+                )?;
+                return Ok(0);
+            }
+            if let Some(error) = data["customError"].as_str() {
+                emit_line(
+                    err,
+                    &format!("srs: custom runtimes could not be read: {error}"),
+                )?;
+            }
+            emit_line(out, "KIND\tNAME\tHOST\tCOMMAND\tSTATUS")?;
+            for builtin in data["builtins"].as_array().into_iter().flatten() {
+                emit_line(
+                    out,
+                    &format!(
+                        "{}\t{}\t-\t{}\tdispatchable",
+                        clean(&text(builtin, "kind")),
+                        clean(&text(builtin, "name")),
+                        clean(&text(builtin, "command"))
+                    ),
+                )?;
+            }
+            for custom in data["custom"].as_array().into_iter().flatten() {
+                let mut command = text(custom, "command");
+                if let Some(extra) = custom["args"].as_array() {
+                    for arg in extra.iter().filter_map(|arg| arg.as_str()) {
+                        command.push(' ');
+                        command.push_str(arg);
+                    }
+                }
+                emit_line(
+                    out,
+                    &format!(
+                        "{}\t{}\t{}\t{}\tcustom",
+                        clean(&text(custom, "kind")),
+                        clean(&text(custom, "name")),
+                        clean(&text(custom, "hostId")),
+                        summarise(&command)
+                    ),
+                )?;
+            }
+            if let Some(entries) = data["probe"]["entries"].as_array() {
+                let host = data["probe"]["hostId"].as_str().unwrap_or("-");
+                for entry in entries {
+                    emit_line(
+                        out,
+                        &format!(
+                            "detected\t{}\t{}\t{}\t{}",
+                            clean(&text(entry, "cmd")),
+                            clean(host),
+                            clean(&text(entry, "path")),
+                            clean(&text(entry, "version"))
+                        ),
+                    )?;
+                }
             }
             Ok(0)
         }
@@ -598,16 +796,18 @@ fn net_open(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
 
 fn task(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
     let Some(sub) = args.first() else {
-        return Err("usage: srs task run|status|logs|cancel|retry ...".into());
+        return Err("usage: srs task run|status|logs|list|cancel|delete|retry ...".into());
     };
     match sub.as_str() {
         "run" => task_run(&args[1..], out, err),
         "status" => task_status(&args[1..], out),
         "logs" => task_logs(&args[1..], out, err),
+        "list" => task_list(&args[1..], out),
         "cancel" => task_cancel(&args[1..], out),
+        "delete" => task_delete(&args[1..], out),
         "retry" => task_retry(&args[1..], out, err),
         other => Err(format!(
-            "unknown command `task {other}`; expected `task run`, `task status`, `task logs`, `task cancel` or `task retry`"
+            "unknown command `task {other}`; expected `task run`, `task status`, `task logs`, `task list`, `task cancel`, `task delete` or `task retry`"
         )),
     }
 }
@@ -617,7 +817,11 @@ fn task_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
         emit(out, TASK_HELP.as_bytes())?;
         return Ok(0);
     }
-    let flags = parse_flags(args, &["host", "command", "cwd", "shell", "timeout"], &[])?;
+    let flags = parse_flags(
+        args,
+        &["host", "command", "cwd", "shell", "timeout"],
+        &["detach"],
+    )?;
     if !flags.rest.is_empty() {
         return Err(
             "unexpected positional arguments; pass the whole command via --command \"...\"".into(),
@@ -631,12 +835,50 @@ fn task_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
         Some(raw) => Some(parse_seconds(raw, "--timeout")?),
         None => None,
     };
+    let detach = flags.switch("detach");
+    let mut params = json!({ "host": host, "command": command, "cwd": cwd, "shell": shell, "timeoutSec": timeout });
+    // An attached run leaves the flag off the wire entirely, so an older bridge
+    // reads exactly the request it always got. `detached` is a plain bool on the
+    // bridge, which a null would fail to parse.
+    if detach {
+        params["detached"] = json!(true);
+    }
     let mut client = AgentClient::connect()?;
-    let id = client.request(
-        protocol::METHOD_TASK_RUN,
-        json!({ "host": host, "command": command, "cwd": cwd, "shell": shell, "timeoutSec": timeout }),
-    )?;
+    let id = client.request(protocol::METHOD_TASK_RUN, params)?;
+    if detach {
+        // A detached run is a start: answer at the first task record instead of
+        // waiting for an exit event that this bridge process will never send.
+        return stream_detached_task(&mut client, &id, err);
+    }
     stream_task(&mut client, &id, out, err)
+}
+
+/// The answer to a detached `task run` (M2-2b1): the task id once on stderr,
+/// then exit 0. The remote runner keeps going, so there is no exit status to
+/// wait for. A failure to start arrives as the bridge's error event (or as a
+/// close without any task), and is reported as such.
+fn stream_detached_task(
+    client: &mut AgentClient,
+    id: &str,
+    err: &mut dyn Write,
+) -> Result<u8, String> {
+    loop {
+        let envelope = client.read_for(id)?;
+        match envelope.event {
+            Event::Task { task } => {
+                emit_line(err, &format!("task: {}", task.id))?;
+                return Ok(0);
+            }
+            Event::Notice { message } => emit_line(err, &format!("srs: {message}"))?,
+            Event::Error { code, message } => return Err(format!("{message} ({code})")),
+            Event::Closed { reason } => {
+                return Err(format!(
+                    "the agent closed the request before the task started ({reason})"
+                ))
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Runs the recorded command of one finished task again (M1b-7). The bridge
@@ -711,6 +953,98 @@ fn stream_task(
             _ => {}
         }
     }
+}
+
+/// Print persisted task records (M2-2a). Read-only: the bridge scans its own
+/// store, so this works in policy mode `read-only` and never opens SSH. The
+/// filters are forwarded only when given, so the bridge default (50) applies.
+fn task_list(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
+    const USAGE_LINE: &str =
+        "usage: srs task list [--limit N] [--host <id|name>] [--status <status>] [--json]";
+    if wants_help(args) {
+        emit(out, TASK_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    let flags = parse_flags(args, &["limit", "host", "status"], &["json"])?;
+    if !flags.rest.is_empty() {
+        return Err(USAGE_LINE.into());
+    }
+    let limit = match flags.value("limit") {
+        Some(raw) => Some(parse_task_list_limit(raw)?),
+        None => None,
+    };
+    let host = non_empty(flags.value("host"));
+    // Refused here as well as on the bridge, so a typo is a local error even
+    // when the app is not running.
+    let status = match non_empty(flags.value("status")) {
+        Some(status) => {
+            tasks::validate_list_status(&status)?;
+            Some(status)
+        }
+        None => None,
+    };
+    let params = protocol::TaskListParams {
+        limit,
+        host,
+        status,
+    };
+    let mut client = AgentClient::connect()?;
+    let id = client.request(protocol::METHOD_TASK_LIST, params.to_params())?;
+    match client.read_for(&id)?.event {
+        Event::Result { data } => {
+            if flags.switch("json") {
+                emit_line(
+                    out,
+                    &serde_json::to_string_pretty(&data)
+                        .map_err(|error| format!("could not encode the result: {error}"))?,
+                )?;
+                return Ok(0);
+            }
+            let listed = data["tasks"]
+                .as_array()
+                .ok_or_else(|| "the agent did not return a task list".to_string())?;
+            emit_line(out, "ID\tSTATUS\tHOST\tSTARTED\tCOMMAND")?;
+            for task in listed {
+                // A record's host and command are caller text; clean them like
+                // an approval row so they cannot move the cursor or forge one.
+                let host = clean(&text(task, "host"));
+                let host = if host.is_empty() {
+                    "-".to_string()
+                } else {
+                    host
+                };
+                let started = match task["startedAt"].as_u64() {
+                    Some(started) => format_timestamp(started),
+                    None => "-".to_string(),
+                };
+                emit_line(
+                    out,
+                    &format!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        clean(&text(task, "id")),
+                        clean(&text(task, "status")),
+                        host,
+                        started,
+                        summarise(&text(task, "command"))
+                    ),
+                )?;
+            }
+            Ok(0)
+        }
+        Event::Error { code, message } => Err(format!("{message} ({code})")),
+        other => Err(format!("unexpected agent response: {other:?}")),
+    }
+}
+
+/// `--limit` of `task list`: a whole number in `1..=MAX_LIST_LIMIT`. Out of
+/// range is refused rather than clamped, so a truncated window is never mistaken
+/// for the whole list.
+fn parse_task_list_limit(raw: &str) -> Result<u64, String> {
+    let value: u64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("--limit must be a whole number, got `{raw}`"))?;
+    tasks::validate_list_limit(value).map(|_| value)
 }
 
 fn task_status(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
@@ -867,6 +1201,46 @@ fn task_cancel(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
     }
 }
 
+/// Delete one task's local record and logs through the bridge. The bridge owns
+/// the task directory, so the delete is its answer, not a local filesystem
+/// change here. Only a finished task can be deleted: a `running` one answers
+/// `task_not_deletable`, and an id that is already gone answers
+/// `deleted: false` rather than an error, so a repeated delete stays harmless.
+fn task_delete(args: &[String], out: &mut dyn Write) -> Result<u8, String> {
+    if wants_help(args) {
+        emit(out, TASK_HELP.as_bytes())?;
+        return Ok(0);
+    }
+    let flags = parse_flags(args, &[], &["json"])?;
+    if flags.rest.len() > 1 {
+        return Err("usage: srs task delete <task-id> [--json]".into());
+    }
+    let task_id = flags
+        .rest
+        .first()
+        .ok_or_else(|| "usage: srs task delete <task-id> [--json]".to_string())?
+        .clone();
+    let mut client = AgentClient::connect()?;
+    let id = client.request(protocol::METHOD_TASK_DELETE, json!({ "id": task_id }))?;
+    match client.read_for(&id)?.event {
+        Event::Result { data } => {
+            if flags.switch("json") {
+                emit_line(
+                    out,
+                    &serde_json::to_string_pretty(&data)
+                        .map_err(|error| format!("could not encode the result: {error}"))?,
+                )?;
+                return Ok(0);
+            }
+            emit_line(out, &format!("id: {}", text(&data, "id")))?;
+            emit_line(out, &format!("deleted: {}", data["deleted"].as_bool().unwrap_or(false)))?;
+            Ok(0)
+        }
+        Event::Error { code, message } => Err(format!("{message} ({code})")),
+        other => Err(format!("unexpected agent response: {other:?}")),
+    }
+}
+
 // ------------------------------------------------------------------- agent
 
 fn agent(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
@@ -877,7 +1251,7 @@ fn agent(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8
     }
     let Some(sub) = args.first() else {
         return Err(
-            "usage: srs agent run --host <id|name> --agent pi|codex|custom --prompt-file <file>"
+            "usage: srs agent run --host <id|name> --agent pi|codex|claude|cursor-agent|qoderclicn|custom --prompt-file <file>"
                 .into(),
         );
     };
@@ -938,7 +1312,7 @@ fn agent_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Resul
         ("custom", true) => {}
         (_, true) => {
             return Err(
-                "--custom-command is only valid with --agent custom; pi and codex run their own command on the remote host"
+                "--custom-command is only valid with --agent custom; the built-in agents run their own command on the remote host"
                     .into(),
             )
         }
@@ -1546,15 +1920,18 @@ fn non_empty(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `--agent` is one of the three shared protocol values. The bridge refuses
+/// `--agent` is one of the shared protocol values. The bridge refuses
 /// anything else, so a typo fails here instead of as a remote error.
 fn parse_agent(raw: &str) -> Result<&'static str, String> {
     match raw.trim() {
         "pi" => Ok("pi"),
         "codex" => Ok("codex"),
+        "claude" => Ok("claude"),
+        "cursor-agent" | "cursor" => Ok("cursor-agent"),
+        "qoderclicn" | "qoder" => Ok("qoderclicn"),
         "custom" => Ok("custom"),
         other => Err(format!(
-            "--agent must be pi, codex or custom, got `{other}`"
+            "--agent must be pi, codex, claude, cursor-agent, qoderclicn or custom, got `{other}`"
         )),
     }
 }
@@ -2050,11 +2427,11 @@ mod tests {
                     "--host",
                     "web",
                     "--agent",
-                    "claude",
+                    "bogus",
                     "--prompt-file",
                     "p.md",
                 ],
-                "--agent must be pi, codex or custom, got `claude`",
+                "--agent must be pi, codex, claude, cursor-agent, qoderclicn or custom, got `bogus`",
             ),
             (
                 vec!["agent", "run", "--host", "web", "--agent", "pi"],
@@ -2452,6 +2829,240 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // ------------------------------------------------------ task list (M2-2a)
+
+    /// `srs task list` sends the documented filters, keeps the ones it was not
+    /// given out of the request, and prints the bridge's records as a table or
+    /// as the same JSON with `--json`.
+    #[test]
+    fn task_list_encodes_the_filters_and_prints_the_records() {
+        let _env = env_guard();
+        let record = json!({
+            "id": "task-7",
+            "hostId": "conn-fixture",
+            "host": "Fixture",
+            "command": "make test",
+            "detached": false,
+            "status": "running",
+            "startedAt": 1,
+            "stdoutPath": "a",
+            "stderrPath": "b",
+            "logPath": "c",
+        });
+        let (address, server) = fake_bridge(vec![
+            vec![json!({ "event": "result", "data": { "tasks": [record.clone()] } })],
+            vec![json!({ "event": "result", "data": { "tasks": [] } })],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "task", "list", "--limit", "10", "--host", "Fixture", "--status", "running",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("task list must answer");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8(out).expect("output must be UTF-8");
+        assert!(text.starts_with("ID\tSTATUS\tHOST\tSTARTED\tCOMMAND"), "{text}");
+        assert!(
+            text.contains("task-7\trunning\tFixture\t1970-01-01 00:00:00Z\tmake test"),
+            "{text}"
+        );
+
+        // An empty window is not an error, and an omitted filter stays absent
+        // so the bridge default applies.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(&args(&["task", "list", "--json"]), &mut out, &mut err)
+            .expect("an empty list must succeed");
+        let value: Value = serde_json::from_slice(&out).expect("--json prints the payload");
+        assert_eq!(value["tasks"], json!([]));
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        for request in &requests {
+            assert_eq!(request["method"], protocol::METHOD_TASK_LIST);
+        }
+        assert_eq!(
+            requests[0]["params"],
+            json!({ "limit": 10, "host": "Fixture", "status": "running" })
+        );
+        assert_eq!(
+            requests[1]["params"],
+            json!({}),
+            "omitted filters must not be sent as nulls"
+        );
+    }
+
+    /// A bad `--limit` or `--status` is a local usage error: it never needs a
+    /// running bridge, and it is not silently clamped into a shorter window.
+    #[test]
+    fn task_list_refuses_bad_filters_locally() {
+        for (argv, needle) in [
+            (
+                vec!["task", "list", "--limit", "0"],
+                "between 1 and 200",
+            ),
+            (
+                vec!["task", "list", "--limit", "201"],
+                "between 1 and 200",
+            ),
+            (
+                vec!["task", "list", "--limit", "many"],
+                "whole number",
+            ),
+            (
+                vec!["task", "list", "--status", "RUNNING"],
+                "unknown task status",
+            ),
+            (
+                vec!["task", "list", "extra"],
+                "usage: srs task list",
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let error = run(&args(&argv), &mut out, &mut err).expect_err("must be a usage error");
+            assert!(error.contains(needle), "{argv:?}: {error}");
+            assert!(out.is_empty(), "{argv:?}");
+        }
+    }
+
+    // ------------------------------------------- detached task run (M2-2b1)
+
+    /// `--detach` is a *start*: the flag goes on the wire, the id is printed at
+    /// the first task record, and srs answers 0 without waiting for an exit
+    /// event (the bridge closes the stream with `reason: detached`). An attached
+    /// run keeps the pre-M2-2b1 wire shape and exit mapping.
+    #[test]
+    fn task_run_detach_marks_the_request_and_answers_at_the_task() {
+        let _env = env_guard();
+        let mut detached = agent_task("running", None);
+        detached["detached"] = json!(true);
+        detached["runtime"] = json!("remote-detached");
+        detached["remotePid"] = json!(4321);
+        detached["remoteDir"] = json!("/home/deploy/.srs/tasks/task-7");
+        let (address, server) = fake_bridge(vec![
+            vec![
+                json!({ "event": "task", "task": detached.clone() }),
+                json!({ "event": "closed", "reason": "detached" }),
+                // A detached stream has no exit status here: consuming this one
+                // would prove srs waited.
+                json!({ "event": "exit", "code": 9, "signal": null, "timedOut": false, "cancelled": false }),
+            ],
+            // A start that failed answers with an error and no task record.
+            vec![json!({
+                "event": "error",
+                "code": "internal",
+                "message": "Could not start the detached runner in /home/deploy/.srs/tasks/task-7",
+            })],
+            // The attached runtime is unchanged.
+            vec![
+                json!({ "event": "task", "task": agent_task("running", None) }),
+                json!({ "event": "exit", "code": 3, "signal": null, "timedOut": false, "cancelled": false }),
+            ],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "task",
+                "run",
+                "--host",
+                "Fixture",
+                "--command",
+                "sleep 600",
+                "--detach",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("a detached start must answer");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "a detached start prints no command output");
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        assert!(stderr.contains("task: task-7"), "{stderr}");
+
+        // No id is printed when nothing started; the bridge error is reported.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(
+            &args(&[
+                "task",
+                "run",
+                "--host",
+                "Fixture",
+                "--command",
+                "sleep 600",
+                "--detach",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect_err("a failed start must be an error");
+        assert!(error.contains("Could not start the detached runner"), "{error}");
+        assert!(error.contains("internal"), "{error}");
+        assert!(!String::from_utf8_lossy(&err).contains("task: "));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&[
+                "task",
+                "run",
+                "--host",
+                "Fixture",
+                "--command",
+                "exit 3",
+            ]),
+            &mut out,
+            &mut err,
+        )
+        .expect("an attached run still streams");
+        assert_eq!(code, 3);
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[0]["method"], protocol::METHOD_TASK_RUN);
+        assert_eq!(requests[0]["params"]["detached"], true);
+        assert_eq!(requests[0]["params"]["command"], "sleep 600");
+        assert_eq!(requests[1]["params"]["detached"], true);
+        assert!(
+            requests[2]["params"].get("detached").is_none(),
+            "an attached run must not send the flag: {:?}",
+            requests[2]
+        );
+    }
+
+    /// The `--detach` contract is in the help a caller reads, including the
+    /// POSIX-only limit and the fact that it is a start, not a stream.
+    #[test]
+    fn task_help_documents_detach_and_its_platform_limit() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(&args(&["task", "run", "--help"]), &mut out, &mut err).expect("help");
+        let help = String::from_utf8(out).expect("help must be UTF-8");
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("[--detach]"), "{help}");
+        assert!(flat.contains("remote-detached"), "{help}");
+        assert!(flat.contains("Linux/macOS"), "{help}");
+        assert!(flat.contains("--shell cmd"), "{help}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(&args(&["--help"]), &mut out, &mut err).expect("usage");
+        let usage = String::from_utf8(out).expect("usage must be UTF-8");
+        assert!(usage.contains("[--detach]"), "{usage}");
+    }
+
     // ------------------------------------------------- task cancel (M1b-6)
 
     /// `srs task cancel` sends the documented request and prints the bridge's
@@ -2609,7 +3220,7 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let error = run(&args(&["task"]), &mut out, &mut err).expect_err("usage error");
-        assert!(error.contains("run|status|logs|cancel"), "{error}");
+        assert!(error.contains("run|status|logs|list|cancel"), "{error}");
         let mut out = Vec::new();
         let mut err = Vec::new();
         let error = run(&args(&["task", "stop"]), &mut out, &mut err).expect_err("usage error");
@@ -2624,6 +3235,101 @@ mod tests {
         assert!(usage.contains("srs task cancel <task-id>"), "{usage}");
         assert!(flat.contains("and task cancel"), "{usage}");
         assert!(flat.contains("task cancel is never parked"), "{usage}");
+    }
+
+    // ------------------------------------------------- task delete (M1b-8)
+
+    /// `srs task delete` sends the documented request and reports the bridge's
+    /// answer: a real delete, the harmless `deleted: false` of a second one, and
+    /// the `task_not_deletable` refusal of a task that is still running.
+    #[test]
+    fn task_delete_sends_the_task_id_and_reports_the_result() {
+        let _env = env_guard();
+        let (address, server) = fake_bridge(vec![
+            vec![json!({ "event": "result", "data": { "id": "task-7", "deleted": true } })],
+            vec![json!({ "event": "result", "data": { "id": "task-7", "deleted": false } })],
+            vec![json!({
+                "event": "error",
+                "code": protocol::CODE_TASK_NOT_DELETABLE,
+                "message": "Task task-7 is still running, so it cannot be deleted; cancel it first",
+            })],
+        ]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["task", "delete", "task-7"]), &mut out, &mut err)
+            .expect("a finished task must be deletable");
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8(out).expect("output must be UTF-8");
+        assert!(text.contains("id: task-7"), "{text}");
+        assert!(text.contains("deleted: true"), "{text}");
+
+        // Deleting again is not an error: the answer says nothing was left.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let value: Value = {
+            let code = run(&args(&["task", "delete", "task-7", "--json"]), &mut out, &mut err)
+                .expect("a repeated delete stays harmless");
+            assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+            serde_json::from_slice(&out).expect("--json prints the result")
+        };
+        assert_eq!(value["id"], "task-7");
+        assert_eq!(value["deleted"], false);
+
+        // A running task is refused, and the refusal keeps its own code.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["task", "delete", "task-7"]), &mut out, &mut err)
+            .expect_err("a running task must not be deleted");
+        assert!(error.contains(protocol::CODE_TASK_NOT_DELETABLE), "{error}");
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        for request in &requests {
+            assert_eq!(request["method"], protocol::METHOD_TASK_DELETE);
+            assert_eq!(request["params"]["id"], "task-7");
+        }
+    }
+
+    /// The delete is documented where a caller looks: the subcommand's own help,
+    /// the group usage and the top-level usage all name it, with the two answers
+    /// a caller has to handle (a running task and an id that is already gone).
+    #[test]
+    fn task_delete_is_documented_and_the_group_names_it() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args(&["task", "delete", "--help"]), &mut out, &mut err)
+            .expect("help must be reachable");
+        assert_eq!(code, 0);
+        let help = String::from_utf8(out).expect("help output must be UTF-8");
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("srs task delete <task-id> [--json]"), "{help}");
+        assert!(flat.contains("local only"), "{help}");
+        assert!(flat.contains("task_not_deletable"), "{help}");
+        assert!(flat.contains("`deleted: false`"), "{help}");
+
+        // A usage error names the form, and the group lists the subcommand.
+        for argv in [vec!["task", "delete"], vec!["task", "delete", "a", "b"]] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let error = run(&args(&argv), &mut out, &mut err).expect_err("a usage error");
+            assert!(
+                error.contains("usage: srs task delete <task-id> [--json]"),
+                "{argv:?}: {error}"
+            );
+        }
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["task", "remove"]), &mut out, &mut err).expect_err("usage error");
+        assert!(error.contains("`task delete`"), "{error}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run(&args(&["--help"]), &mut out, &mut err).expect("usage");
+        let usage = String::from_utf8(out).expect("usage must be UTF-8");
+        assert!(usage.contains("srs task delete <task-id> [--json]"), "{usage}");
     }
 
     // --------------------------------- task retry / followed logs (M1b-7)
@@ -2828,6 +3534,7 @@ mod tests {
         for argv in [
             vec!["task", "retry", "--help"],
             vec!["task", "logs", "--help"],
+            vec!["task", "list", "--help"],
         ] {
             let mut out = Vec::new();
             let mut err = Vec::new();
@@ -2840,9 +3547,17 @@ mod tests {
                 help.contains("srs task logs <task-id> [--follow]"),
                 "{help}"
             );
+            assert!(
+                help.contains("srs task list [--limit N] [--host <id|name>] [--status <status>]"),
+                "{help}"
+            );
             assert!(flat.contains("retryOf"), "{help}");
             assert!(flat.contains("task_not_retryable"), "{help}");
             assert!(flat.contains("`--follow` keeps the stream open"), "{help}");
+            assert!(
+                flat.contains("newest first (startedAt descending)"),
+                "task list must document its order: {help}"
+            );
         }
 
         // `srs --help` lists both, with the exit status --follow reports.
@@ -2854,6 +3569,10 @@ mod tests {
         assert!(usage.contains("srs task retry <task-id>"), "{usage}");
         assert!(
             usage.contains("srs task logs <task-id> [--follow]"),
+            "{usage}"
+        );
+        assert!(
+            usage.contains("srs task list [--limit N] [--host <id|name>] [--status <status>] [--json]"),
             "{usage}"
         );
         assert!(flat.contains("--follow"), "{usage}");
@@ -2902,10 +3621,73 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let error = run(&args(&["task"]), &mut out, &mut err).expect_err("usage error");
-        assert!(error.contains("run|status|logs|cancel|retry"), "{error}");
+        assert!(
+            error.contains("run|status|logs|list|cancel|delete|retry"),
+            "{error}"
+        );
         let mut out = Vec::new();
         let mut err = Vec::new();
         let error = run(&args(&["task", "again"]), &mut out, &mut err).expect_err("usage error");
         assert!(error.contains("`task retry`"), "{error}");
+    }
+
+    #[test]
+    fn runtimes_lists_the_inventory_and_probes_one_host() {
+        let _env = env_guard();
+        let (address, server) = fake_bridge(vec![vec![json!({
+            "event": "result",
+            "data": {
+                "builtins": [{ "kind": "codex", "name": "Codex", "command": "codex" }],
+                "custom": [{
+                    "id": "rt-1",
+                    "hostId": "conn-1",
+                    "name": "review",
+                    "kind": "custom",
+                    "command": "/opt/review",
+                    "args": ["--json"]
+                }],
+                "probe": {
+                    "hostId": "conn-1",
+                    "entries": [{ "cmd": "claude", "path": "/usr/bin/claude", "version": "1.2" }]
+                }
+            }
+        })]]);
+        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
+        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &args(&["runtimes", "--host", "web", "--probe"]),
+            &mut out,
+            &mut err,
+        )
+        .expect("the inventory must print");
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("KIND\tNAME\tHOST\tCOMMAND\tSTATUS"), "{text}");
+        assert!(text.contains("codex\tCodex\t-\tcodex\tdispatchable"), "{text}");
+        assert!(text.contains("custom\treview\tconn-1\t/opt/review --json\tcustom"), "{text}");
+        assert!(text.contains("detected\tclaude\tconn-1\t/usr/bin/claude\t1.2"), "{text}");
+
+        let requests = server.join().expect("fake bridge must end");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0]["method"], protocol::METHOD_RUNTIMES_LIST);
+        assert_eq!(requests[0]["params"]["host"], "web");
+        assert_eq!(requests[0]["params"]["probe"], true);
+    }
+
+    #[test]
+    fn runtimes_refuses_probe_without_a_host() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run(&args(&["runtimes", "--probe"]), &mut out, &mut err)
+            .expect_err("probe needs a host");
+        assert!(error.contains("--probe needs --host"), "{error}");
+        assert!(
+            out.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
     }
 }

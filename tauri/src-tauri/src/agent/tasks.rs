@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::agent::protocol::TaskRecord;
+use crate::agent::protocol::{self, TaskRecord};
 
 static NEXT_TASK: AtomicU64 = AtomicU64::new(1);
 
@@ -34,6 +34,10 @@ pub const OUTPUT_LOG: &str = "output.log";
 /// Upper bound for [`list_task_records`]. A caller asking for "everything"
 /// still gets a bounded answer, so a large task directory cannot stall the UI.
 pub const MAX_LIST_LIMIT: usize = 200;
+/// `task.list` limit when the caller names none (M2-2a). The bridge picks the
+/// default, not the client, so every front end (`srs`, `srs-mcp`) gets the same
+/// window without sending a number of its own.
+pub const TASK_LIST_DEFAULT_LIMIT: usize = 50;
 /// Bounds for [`read_task_log`]: a tiny tail is useless for a log view and a
 /// multi-megabyte tail would be shipped through IPC on every refresh.
 pub const MIN_LOG_TAIL: usize = 4096;
@@ -66,6 +70,19 @@ pub struct TaskDraft {
     pub custom_command: Option<String>,
     /// Id of the task this one retries, for a `task.retry` record.
     pub retry_of: Option<String>,
+    /// Run in a detached remote runner instead of this bridge's SSH stream
+    /// (M2-2a). `task.run --detach` sets it (M2-2b1); `agent.run` and
+    /// `task.retry` still leave it `false`, so the startup sweep, the record and
+    /// `task.list` carry the distinction the detached runner adds.
+    pub detached: bool,
+    /// Which runtime owns a detached task; `None` is the SSH streaming runtime.
+    pub runtime: Option<String>,
+    /// Remote runner process id, once one is known.
+    pub remote_pid: Option<u32>,
+    /// Remote directory the runner owns.
+    pub remote_dir: Option<String>,
+    /// Last successful reconcile (Unix ms).
+    pub last_checked_at: Option<u64>,
 }
 
 /// Persistence port. `JsonTaskRepository` is the M0 implementation; a future
@@ -104,6 +121,13 @@ impl JsonTaskRepository {
     /// recoverable job journal). Only `running` is rewritten: `succeeded`,
     /// `failed`, `timeout`, `error`, `cancelled` and `interrupted` are final,
     /// so a task the user stopped is never turned back into an interruption.
+    ///
+    /// A detached record is skipped (M2-2a): its work runs in a remote runner,
+    /// not in this process, so a restarted bridge knows nothing about whether it
+    /// is still alive. Closing it out here would turn a still-running remote job
+    /// into a permanent `interrupted`; it stays `running` until an explicit
+    /// reconcile reads the remote side. Every pre-M2-2a record is
+    /// `detached: false`, so the sweep behaves exactly as before for them.
     fn close_interrupted_tasks(&self) {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return;
@@ -116,7 +140,7 @@ impl JsonTaskRepository {
             let Ok(mut record) = serde_json::from_slice::<TaskRecord>(&bytes) else {
                 continue;
             };
-            if record.status != "running" {
+            if record.status != "running" || record.detached {
                 continue;
             }
             record.status = "interrupted".into();
@@ -148,7 +172,8 @@ impl TaskRepository for JsonTaskRepository {
         let stdout_path = dir.join(STDOUT_LOG);
         let stderr_path = dir.join(STDERR_LOG);
         let log_path = dir.join(OUTPUT_LOG);
-        for path in [&stdout_path, &stderr_path, &log_path] {
+        let events_path = dir.join(super::stream_events::EVENTS_LOG);
+        for path in [&stdout_path, &stderr_path, &log_path, &events_path] {
             fs::File::create(path)
                 .map_err(|error| format!("Could not create {}: {error}", path.display()))?;
         }
@@ -165,6 +190,11 @@ impl TaskRepository for JsonTaskRepository {
             sandbox: draft.sandbox,
             custom_command: draft.custom_command,
             retry_of: draft.retry_of,
+            detached: draft.detached,
+            runtime: draft.runtime,
+            remote_pid: draft.remote_pid,
+            remote_dir: draft.remote_dir,
+            last_checked_at: draft.last_checked_at,
             status: "running".into(),
             exit_code: None,
             signal: None,
@@ -228,14 +258,76 @@ pub fn list_task_records(root: &Path, limit: usize) -> Result<Vec<TaskRecord>, S
     list_task_records_where(root, limit, |_| true)
 }
 
-/// Agent tasks only (`agent.run` records, M1b-5b).
+/// The records the Agents page watches: `agent.run` tasks plus detached
+/// `task.run` tasks (M2-2c). A detached run is an ordinary command, but it is
+/// the only place its state and log can be inspected, so it belongs beside the
+/// agent tasks; an attached plain `task.run` stays out of this view.
 ///
-/// The predicate runs *before* the sort and the cap, so ordinary `task.run`
-/// records cannot push an agent task out of the window no matter how many newer
-/// ordinary tasks the host has run. A caller gets at most `limit`
-/// (clamped to `1..=`[`MAX_LIST_LIMIT`]) agent records, newest first.
+/// The predicate runs *before* the sort and the cap, so ordinary attached
+/// `task.run` records cannot push a watched task out of the window no matter how
+/// many newer ordinary tasks the host has run. A caller gets at most `limit`
+/// (clamped to `1..=`[`MAX_LIST_LIMIT`]) records, newest first.
 pub fn list_agent_task_records(root: &Path, limit: usize) -> Result<Vec<TaskRecord>, String> {
-    list_task_records_where(root, limit, |record| record.agent.is_some())
+    list_task_records_where(root, limit, |record| record.agent.is_some() || record.detached)
+}
+
+/// Filtered, policy-aware read-only view behind `task.list` (M2-2a).
+///
+/// `host` matches the record's saved `host_id` or its `host` text verbatim; no
+/// profile is resolved and no connection is opened, so a host whose profile was
+/// edited or deleted still matches its record. `status` matches exactly.
+/// `None` (or blank) means "no filter".
+///
+/// `accept` is the caller's allow predicate, used for the host rules of
+/// `agent-policy.json`: the module deliberately knows nothing about
+/// [`super::policy::Policy`], so the bridge passes `check_task_host` in. It
+/// applies on top of the filters and, like them, runs *before* the sort and the
+/// cap: a record the policy refuses never consumes a slot of `limit`, so a
+/// denied host that pushed newer records down the window cannot hide an allowed
+/// one.
+///
+/// Callers validate `limit` and `status` first (see [`validate_list_limit`] and
+/// [`validate_list_status`]) so a typo is a `validation` error instead of an
+/// empty list.
+pub fn list_task_records_filtered(
+    root: &Path,
+    limit: usize,
+    host: Option<&str>,
+    status: Option<&str>,
+    accept: impl Fn(&TaskRecord) -> bool,
+) -> Result<Vec<TaskRecord>, String> {
+    let host = host.map(str::trim).filter(|host| !host.is_empty());
+    let status = status.map(str::trim).filter(|status| !status.is_empty());
+    list_task_records_where(root, limit, |record| {
+        host.is_none_or(|host| record.host_id == host || record.host == host)
+            && status.is_none_or(|status| record.status == status)
+            && accept(record)
+    })
+}
+
+/// Validate a `task.list` limit: `1..=`[`MAX_LIST_LIMIT`]. Out of range is a
+/// `validation` error rather than a silent clamp, because a caller that asked
+/// for 500 records and got 200 would read a truncated window as the whole list.
+pub fn validate_list_limit(limit: u64) -> Result<usize, String> {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    if limit == 0 || limit > MAX_LIST_LIMIT {
+        return Err(format!(
+            "limit must be between 1 and {MAX_LIST_LIMIT}, got {limit}"
+        ));
+    }
+    Ok(limit)
+}
+
+/// Validate a `task.list` status against the record vocabulary. An unknown word
+/// is a `validation` error so a typo cannot read as "no tasks match".
+pub fn validate_list_status(status: &str) -> Result<(), String> {
+    if protocol::is_known_task_status(status) {
+        return Ok(());
+    }
+    Err(format!(
+        "unknown task status `{status}`; expected one of {}",
+        protocol::TASK_STATUSES.join(", ")
+    ))
 }
 
 /// Shared read-only scan behind [`list_task_records`] and
@@ -320,6 +412,182 @@ pub fn read_task_log(root: &Path, id: &str, max_bytes: usize) -> Result<(String,
     Ok((String::from_utf8_lossy(&tail).into_owned(), truncated))
 }
 
+/// Read one task record without touching the task directory (M2-2c1).
+///
+/// Deliberately not [`JsonTaskRepository::get`]: opening the repository closes
+/// every ordinary `running` record as `interrupted`, and the App only wants to
+/// learn whether a record is detached before it decides where the log lives
+/// (see [`list_task_records`] for the same reason). Nothing is created or
+/// rewritten. An unknown id is the repository's own `Task not found` wording, so
+/// the renderer sees one message for a missing task.
+pub fn read_task_record(root: &Path, id: &str) -> Result<TaskRecord, String> {
+    validate_task_id(id)?;
+    let path = root.join(id).join(META_FILE);
+    let bytes = fs::read(&path).map_err(|error| format!("Task not found: {id} ({error})"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Task record {} is not readable: {error}", path.display()))
+}
+
+/// What one local delete found: the record was removed, or there was none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// `tasks/<id>/` was removed: the record, `stdout.log`, `stderr.log` and
+    /// `output.log` are gone.
+    Deleted,
+    /// Nothing was stored under that id (already deleted, or never existed).
+    /// The bridge answers `deleted: false`; this is not an error.
+    AlreadyGone,
+}
+
+/// The result of [`delete_task_record`]. `host_id` is the record's own
+/// `hostId` (when a record was read), so the bridge can write its audit line
+/// without the caller having to read the record a second time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteReport {
+    pub outcome: DeleteOutcome,
+    pub host_id: Option<String>,
+}
+
+impl DeleteReport {
+    /// The wire `deleted` flag.
+    pub fn deleted(&self) -> bool {
+        matches!(self.outcome, DeleteOutcome::Deleted)
+    }
+}
+
+/// Why a local delete did not happen. Each variant maps to its own bridge code,
+/// so a caller can tell "not a task id" from "still running" from "I/O failed".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteError {
+    /// `validate_task_id` refused the id; the message is its own.
+    InvalidId(String),
+    /// The record is `running`. Cancelling first is the only path: deleting the
+    /// record while the work may still be alive would hide a live remote task.
+    Running(String),
+    /// The record exists but cannot be read, or the directory cannot be
+    /// removed.
+    Failed(String),
+}
+
+impl DeleteError {
+    /// Bridge error code for this refusal.
+    pub fn code(&self) -> &'static str {
+        match self {
+            DeleteError::InvalidId(_) => protocol::CODE_INVALID_TASK_ID,
+            DeleteError::Running(_) => protocol::CODE_TASK_NOT_DELETABLE,
+            DeleteError::Failed(_) => protocol::CODE_INTERNAL,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            DeleteError::InvalidId(message) | DeleteError::Failed(message) => message.clone(),
+            DeleteError::Running(id) => format!(
+                "Task {id} is still running; cancel it before deleting the local record, because its work may still be alive on the remote host"
+            ),
+        }
+    }
+}
+
+/// Delete one task's local directory (task center, local only).
+///
+/// Deliberately free of the repository: the App and `srsd` may both call it, and
+/// opening [`JsonTaskRepository`] would close every `running` record as
+/// `interrupted` on the way. This function only reads the one record, so an
+/// unrelated task is never rewritten.
+///
+/// * An id that is not a task id is [`DeleteError::InvalidId`]; nothing is read.
+/// * A missing record answers [`DeleteOutcome::AlreadyGone`] instead of an
+///   error, so deleting twice is harmless.
+/// * A `running` record is refused ([`DeleteError::Running`]); a terminal one
+///   (`succeeded`/`failed`/`timeout`/`error`/`cancelled`/`interrupted`) is
+///   removed with its three log files.
+/// * Only `tasks/<id>/` is removed. A detached task's remote directory is left
+///   to the retention policy: this never reaches a host.
+pub fn delete_task_record(root: &Path, id: &str) -> Result<DeleteReport, DeleteError> {
+    let id = id.trim();
+    validate_task_id(id).map_err(DeleteError::InvalidId)?;
+    let dir = root.join(id);
+    let meta = dir.join(META_FILE);
+    let bytes = match fs::read(&meta) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DeleteReport {
+                outcome: DeleteOutcome::AlreadyGone,
+                host_id: None,
+            })
+        }
+        Err(error) => {
+            return Err(DeleteError::Failed(format!(
+                "Could not read task record {}: {error}",
+                meta.display()
+            )))
+        }
+    };
+    let record: TaskRecord = serde_json::from_slice(&bytes).map_err(|error| {
+        // A record that cannot be read is not known to be terminal, so it is
+        // refused instead of destroyed: the reader can still inspect the file.
+        DeleteError::Failed(format!(
+            "Task record {} is not readable: {error}",
+            meta.display()
+        ))
+    })?;
+    if record.status == "running" {
+        return Err(DeleteError::Running(id.to_string()));
+    }
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(DeleteReport {
+            outcome: DeleteOutcome::Deleted,
+            host_id: Some(record.host_id),
+        }),
+        // Another viewer deleted it between the read and the removal: the end
+        // state the caller asked for holds, so this is the idempotent answer.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DeleteReport {
+            outcome: DeleteOutcome::AlreadyGone,
+            host_id: Some(record.host_id),
+        }),
+        Err(error) => Err(DeleteError::Failed(format!(
+            "Could not delete the task directory {}: {error}",
+            dir.display()
+        ))),
+    }
+}
+
+/// How many detached records one bridge start reconciles (M2-2c1). The sweep is
+/// background work: it must not hold the bridge, dial an unbounded number of
+/// hosts or turn a large task directory into a startup stall. A later start
+/// sweeps what is left.
+pub const STARTUP_RECONCILE_LIMIT: usize = 50;
+/// True for the records a bridge start reconciles with their remote runner
+/// (M2-2c1): work owned by a detached runner that was still `running` when the
+/// last bridge stopped.
+///
+/// An ordinary `running` record is *not* one of them: the repository's startup
+/// sweep closed those as `interrupted`, because their work ran inside the
+/// process that died. A terminal record is not either: the remote side already
+/// answered.
+pub fn is_detached_running(record: &TaskRecord) -> bool {
+    record.detached && record.status == "running"
+}
+
+/// The detached `running` records a bridge start reconciles, oldest first, at
+/// most `limit` (clamped to `1..=`[`STARTUP_RECONCILE_LIMIT`]).
+///
+/// The predicate runs before the cap, so ordinary tasks never consume a slot.
+/// Oldest first on purpose: the record that has waited longest for a reconcile
+/// is the one most likely to be a ghost, and a cap must not starve it while
+/// newer records keep arriving. Read-only, like the list functions above.
+pub fn list_reconcilable_detached_records(
+    root: &Path,
+    limit: usize,
+) -> Result<Vec<TaskRecord>, String> {
+    let limit = limit.clamp(1, STARTUP_RECONCILE_LIMIT);
+    let mut records = list_task_records_where(root, MAX_LIST_LIMIT, is_detached_running)?;
+    records.reverse();
+    records.truncate(limit);
+    Ok(records)
+}
+
 /// Write through a temporary file and rename, so a reader never observes a
 /// half-written record even if the process dies mid-save.
 fn write_record(path: &Path, record: &TaskRecord) -> Result<(), String> {
@@ -383,13 +651,28 @@ mod tests {
     /// Write one task directory by hand so the tests control `started_at` and
     /// the persisted shape instead of racing the clock.
     fn write_task(root: &Path, id: &str, started_at: u64, agent: Option<&str>) {
+        write_task_full(root, id, started_at, "conn-1", "web", "succeeded", agent);
+    }
+
+    /// As [`write_task`], with the host and status chosen by the caller: the
+    /// `task.list` filters match on both.
+    #[allow(clippy::too_many_arguments)]
+    fn write_task_full(
+        root: &Path,
+        id: &str,
+        started_at: u64,
+        host_id: &str,
+        host: &str,
+        status: &str,
+        agent: Option<&str>,
+    ) {
         let dir = root.join(id);
         fs::create_dir_all(&dir).expect("task dir must be created");
         fs::write(dir.join(OUTPUT_LOG), format!("output of {id}\n")).expect("log file");
         let record = TaskRecord {
             id: id.into(),
-            host_id: "conn-1".into(),
-            host: "web".into(),
+            host_id: host_id.into(),
+            host: host.into(),
             command: "echo ok".into(),
             cwd: None,
             agent: agent.map(str::to_string),
@@ -399,11 +682,57 @@ mod tests {
             sandbox: None,
             custom_command: None,
             retry_of: None,
-            status: "succeeded".into(),
+            detached: false,
+            runtime: None,
+            remote_pid: None,
+            remote_dir: None,
+            last_checked_at: None,
+            status: status.into(),
             exit_code: Some(0),
             signal: None,
             started_at,
             finished_at: Some(started_at + 1),
+            stdout_path: dir.join(STDOUT_LOG).to_string_lossy().into_owned(),
+            stderr_path: dir.join(STDERR_LOG).to_string_lossy().into_owned(),
+            log_path: dir.join(OUTPUT_LOG).to_string_lossy().into_owned(),
+            error: None,
+        };
+        fs::write(
+            dir.join(META_FILE),
+            serde_json::to_vec(&record).expect("record must encode"),
+        )
+        .expect("meta file");
+    }
+
+    /// One detached record as `task.run --detach` leaves it: the runner's
+    /// coordinates plus the status the caller wants to test.
+    fn write_detached_task(root: &Path, id: &str, started_at: u64, status: &str) {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).expect("task dir must be created");
+        fs::write(dir.join(OUTPUT_LOG), "").expect("log file");
+        let record = TaskRecord {
+            id: id.into(),
+            host_id: "conn-1".into(),
+            host: "web".into(),
+            command: "make test".into(),
+            cwd: None,
+            agent: None,
+            shell: Some("posix".into()),
+            timeout_sec: None,
+            model: None,
+            sandbox: None,
+            custom_command: None,
+            retry_of: None,
+            detached: true,
+            runtime: Some("remote-detached".into()),
+            remote_pid: Some(4321),
+            remote_dir: Some(format!("/home/deploy/.srs/tasks/{id}")),
+            last_checked_at: None,
+            status: status.into(),
+            exit_code: None,
+            signal: None,
+            started_at,
+            finished_at: None,
             stdout_path: dir.join(STDOUT_LOG).to_string_lossy().into_owned(),
             stderr_path: dir.join(STDERR_LOG).to_string_lossy().into_owned(),
             log_path: dir.join(OUTPUT_LOG).to_string_lossy().into_owned(),
@@ -549,11 +878,23 @@ mod tests {
         assert_eq!(ids, ["task-agent-new", "task-agent-old"]);
         assert_eq!(agents[0].agent.as_deref(), Some("codex"));
 
-        // The limit counts agent records, not scanned directories, and clamps
-        // like the plain list.
+        // A detached plain `task.run` is watched like an agent task: it is the
+        // only place its state and log can be inspected.
+        write_task_full(&root, "task-detached", 30, "conn-1", "web", "succeeded", None);
+        let meta = root.join("task-detached").join(META_FILE);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta).expect("meta")).expect("json");
+        value["detached"] = serde_json::json!(true);
+        fs::write(&meta, serde_json::to_vec(&value).expect("json")).expect("meta");
+        let watched = list_agent_task_records(&root, 50).expect("watched list");
+        let ids: Vec<&str> = watched.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, ["task-detached", "task-agent-new", "task-agent-old"]);
+
+        // The limit counts watched records (agent or detached), not scanned
+        // directories, and clamps like the plain list.
         let one = list_agent_task_records(&root, 1).expect("agent list must succeed");
         assert_eq!(one.len(), 1);
-        assert_eq!(one[0].id, "task-agent-new");
+        assert_eq!(one[0].id, "task-detached");
         assert_eq!(
             list_agent_task_records(&root, 0).expect("agent list").len(),
             1
@@ -639,6 +980,111 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// M2-2c1: the App reads a record to decide whether a task's log is local or
+    /// remote. The read must not rewrite anything, and an unknown id keeps the
+    /// repository's `Task not found` wording.
+    #[test]
+    fn a_task_record_is_read_as_stored_without_rewriting_it() {
+        let root = test_dir("read-record");
+        write_task(&root, "task-a", 100, Some("custom"));
+        let meta = root.join("task-a").join(META_FILE);
+        // A `running` record is exactly what the App gets to see: reading it must
+        // not close it out the way `JsonTaskRepository::new` would.
+        let mut running: TaskRecord =
+            serde_json::from_slice(&fs::read(&meta).expect("meta")).expect("record");
+        running.status = "running".into();
+        running.finished_at = None;
+        fs::write(&meta, serde_json::to_vec(&running).expect("record")).expect("meta");
+        let before = fs::read(&meta).expect("meta bytes");
+
+        let record = read_task_record(&root, "task-a").expect("record must read");
+        assert_eq!(record, running);
+        assert_eq!(
+            fs::read(&meta).expect("meta bytes"),
+            before,
+            "reading a record must not rewrite it"
+        );
+
+        // A detached record round-trips with its runner coordinates, which is
+        // what routes the log to the bridge.
+        fs::create_dir_all(root.join("task-det")).expect("task dir");
+        let mut detached = running.clone();
+        detached.id = "task-det".into();
+        detached.detached = true;
+        detached.runtime = Some("remote-detached".into());
+        detached.remote_dir = Some("~/.srs/tasks/task-det".into());
+        detached.remote_pid = Some(4321);
+        fs::write(
+            root.join("task-det").join(META_FILE),
+            serde_json::to_vec(&detached).expect("record"),
+        )
+        .expect("meta");
+        assert_eq!(
+            read_task_record(&root, "task-det").expect("detached record"),
+            detached
+        );
+
+        let error = read_task_record(&root, "task-404").expect_err("unknown task must fail");
+        assert!(error.contains("Task not found: task-404"), "{error}");
+        for id in ["", "..", "../escape", "a/b", ".hidden"] {
+            assert!(
+                read_task_record(&root, id).is_err(),
+                "{id} must be refused as a task id"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2-2c1: the startup sweep only takes detached records that are still
+    /// `running`; ordinary `running` records belong to the repository's own
+    /// interrupt sweep and terminal records already have their verdict.
+    #[test]
+    fn the_startup_sweep_selects_only_detached_running_records() {
+        let root = test_dir("startup-select");
+        write_detached_task(&root, "task-det-old", 100, "running");
+        write_detached_task(&root, "task-det-new", 300, "running");
+        write_detached_task(&root, "task-det-done", 200, "succeeded");
+        write_detached_task(&root, "task-det-cancelled", 250, "cancelled");
+        write_task_full(&root, "task-plain-run", 50, "conn-1", "web", "running", None);
+        write_task_full(&root, "task-plain-new", 400, "conn-1", "web", "running", None);
+
+        let selected = list_reconcilable_detached_records(&root, STARTUP_RECONCILE_LIMIT)
+            .expect("selection must succeed");
+        let ids: Vec<&str> = selected.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["task-det-old", "task-det-new"],
+            "only detached running records, oldest first"
+        );
+        assert!(selected.iter().all(|record| record.detached));
+        assert!(selected.iter().all(|record| record.status == "running"));
+
+        // The limit counts matching records and clamps to at least one, so a
+        // sweep always makes progress on the oldest record.
+        let one = list_reconcilable_detached_records(&root, 1).expect("limit");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].id, "task-det-old");
+        let clamped = list_reconcilable_detached_records(&root, 0).expect("clamped limit");
+        assert_eq!(clamped.len(), 1);
+        assert_eq!(clamped[0].id, "task-det-old");
+
+        // The predicate is the whole rule; a plain record never qualifies even
+        // when it is running, and a terminal detached record does not either.
+        assert!(is_detached_running(&selected[0]));
+        for id in ["task-det-done", "task-det-cancelled"] {
+            let record = read_task_record(&root, id).expect("record");
+            assert!(!is_detached_running(&record), "{id}");
+        }
+        let plain = read_task_record(&root, "task-plain-run").expect("record");
+        assert!(!is_detached_running(&plain));
+
+        // A missing task directory is an empty sweep, not an error.
+        assert!(list_reconcilable_detached_records(&test_dir("startup-missing"), 50)
+            .expect("a missing root is an empty sweep")
+            .is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn records_and_logs_live_below_the_task_directory() {
         let root = test_dir("roundtrip");
@@ -648,6 +1094,11 @@ mod tests {
         assert!(Path::new(&record.stdout_path).is_file());
         assert!(Path::new(&record.stderr_path).is_file());
         assert!(Path::new(&record.log_path).is_file());
+        // Stage 2: the structured event log exists from the start, so a reader
+        // can poll it before the first event arrives.
+        assert!(Path::new(&record.log_path)
+            .with_file_name(crate::agent::stream_events::EVENTS_LOG)
+            .is_file());
 
         record.status = "succeeded".into();
         record.exit_code = Some(0);
@@ -730,6 +1181,257 @@ mod tests {
         assert_eq!(stored.signal, None);
         assert_eq!(stored.finished_at, record.finished_at);
         assert_eq!(stored.error, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2-2a: a detached task's work runs in a remote runner, so a restarted
+    /// bridge cannot know it ended. The startup sweep must leave it `running`
+    /// (an explicit reconcile decides later) while an ordinary `running` record
+    /// is still closed out exactly as before.
+    #[test]
+    fn a_detached_running_task_survives_a_restart() {
+        let root = test_dir("detached-running");
+        let (detached, ordinary) = {
+            let repository = JsonTaskRepository::new(&root).expect("repository must open");
+            let mut detached_draft = draft();
+            detached_draft.detached = true;
+            detached_draft.runtime = Some("remote-detached".into());
+            detached_draft.remote_pid = Some(4321);
+            detached_draft.remote_dir = Some("~/.srs/tasks/detached".into());
+            detached_draft.last_checked_at = Some(1_700_000_000_000);
+            let detached = repository
+                .create(detached_draft)
+                .expect("detached task must be created");
+            let ordinary = repository.create(draft()).expect("task must be created");
+            (detached, ordinary)
+        };
+        assert_eq!(detached.status, "running");
+        assert!(detached.detached);
+
+        let repository = JsonTaskRepository::new(&root).expect("repository must reopen");
+        let stored = repository.get(&detached.id).expect("detached task must load");
+        assert_eq!(stored.status, "running", "a detached task must stay running");
+        assert_eq!(stored.finished_at, None);
+        assert_eq!(stored.error, None);
+        // Its runner coordinates are untouched by the sweep.
+        assert_eq!(stored.runtime.as_deref(), Some("remote-detached"));
+        assert_eq!(stored.remote_pid, Some(4321));
+        assert_eq!(stored.remote_dir.as_deref(), Some("~/.srs/tasks/detached"));
+        assert_eq!(stored.last_checked_at, Some(1_700_000_000_000));
+
+        // The non-detached neighbour keeps the pre-M2-2a behaviour.
+        let stored = repository.get(&ordinary.id).expect("task must load");
+        assert_eq!(stored.status, "interrupted");
+        assert!(stored.finished_at.is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2-2a: `task.list` filters on the saved host id, the record's host text
+    /// and the status, newest first, with the limit counting *matching* records.
+    #[test]
+    fn task_list_filters_by_host_and_status_before_the_cap() {
+        let root = test_dir("task-list-filters");
+        write_task_full(&root, "task-a", 100, "conn-1", "web", "succeeded", None);
+        write_task_full(&root, "task-b", 200, "conn-2", "db", "failed", None);
+        write_task_full(&root, "task-c", 300, "conn-1", "web", "failed", None);
+
+        let all = list_task_records_filtered(&root, TASK_LIST_DEFAULT_LIMIT, None, None, |_| true)
+            .expect("unfiltered list");
+        let ids: Vec<&str> = all.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, ["task-c", "task-b", "task-a"], "newest first");
+
+        // The saved host id and the record's host text both match verbatim.
+        let by_id = list_task_records_filtered(&root, 50, Some("conn-1"), None, |_| true)
+            .expect("by id");
+        let ids: Vec<&str> = by_id.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, ["task-c", "task-a"]);
+        let by_text = list_task_records_filtered(&root, 50, Some("db"), None, |_| true)
+            .expect("by text");
+        let ids: Vec<&str> = by_text.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, ["task-b"]);
+        // Matching is exact: no profile lookup, no case folding.
+        assert!(list_task_records_filtered(&root, 50, Some("WEB"), None, |_| true)
+            .expect("case-sensitive")
+            .is_empty());
+        assert!(list_task_records_filtered(&root, 50, Some("conn-404"), None, |_| true)
+            .expect("unknown host")
+            .is_empty());
+
+        let by_status = list_task_records_filtered(&root, 50, None, Some("failed"), |_| true)
+            .expect("by status");
+        let ids: Vec<&str> = by_status.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, ["task-c", "task-b"]);
+
+        // Host and status combine, and the cap counts matches rather than
+        // scanned directories.
+        let both = list_task_records_filtered(&root, 1, Some("conn-1"), Some("failed"), |_| true)
+            .expect("both filters");
+        let ids: Vec<&str> = both.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, ["task-c"]);
+
+        // The allow predicate (the bridge passes the policy's host rules here)
+        // runs with the other filters and before the cap: the newest record is
+        // `task-c` on conn-1, so a cap first would return nothing once conn-1
+        // is refused instead of the allowed `task-b`.
+        let allowed = list_task_records_filtered(&root, 1, None, None, |record| {
+            record.host_id == "conn-2"
+        })
+        .expect("policy-filtered list");
+        let ids: Vec<&str> = allowed.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, ["task-b"]);
+
+        // A blank filter is "no filter", exactly like an omitted one.
+        let blank = list_task_records_filtered(&root, 50, Some("  "), Some(""), |_| true)
+            .expect("blank");
+        assert_eq!(blank.len(), 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2-2a: a bad `task.list` argument is refused, not clamped or silently
+    /// turned into an empty result.
+    #[test]
+    fn task_list_arguments_are_validated() {
+        assert_eq!(validate_list_limit(1).expect("1 is in range"), 1);
+        assert_eq!(
+            validate_list_limit(MAX_LIST_LIMIT as u64).expect("the maximum is in range"),
+            MAX_LIST_LIMIT
+        );
+        for bad in [0, MAX_LIST_LIMIT as u64 + 1, u64::MAX] {
+            let error = validate_list_limit(bad).expect_err("out of range must be refused");
+            assert!(error.contains("between 1 and 200"), "{bad}: {error}");
+        }
+
+        for status in protocol::TASK_STATUSES {
+            assert!(validate_list_status(status).is_ok(), "{status}");
+        }
+        let error = validate_list_status("RUNNING").expect_err("statuses are exact words");
+        assert!(error.contains("unknown task status"), "{error}");
+        assert!(error.contains("running"), "the message names the vocabulary");
+    }
+
+    /// `task.delete` never turns an id into a path: a traversal, a separator or
+    /// a hidden name is refused before the filesystem is touched, with its own
+    /// code so a caller does not read it as a missing task.
+    #[test]
+    fn a_delete_refuses_an_id_that_could_escape_the_task_root() {
+        let root = test_dir("delete-bad-id");
+        write_task(&root, "task-keep", 10, None);
+        let too_long = "x".repeat(129);
+        let mut bad_ids = vec!["", "  ", "..", "../escape", "a/b", "a\\b", ".hidden"];
+        bad_ids.push(too_long.as_str());
+        for id in bad_ids {
+            match delete_task_record(&root, id) {
+                Err(DeleteError::InvalidId(message)) => {
+                    assert!(!message.is_empty(), "{id:?} must explain the refusal");
+                }
+                other => panic!("{id:?} must be refused, got {other:?}"),
+            }
+        }
+        // Nothing else was removed on the way to the refusal.
+        assert!(root.join("task-keep").join(META_FILE).is_file());
+        assert_eq!(
+            delete_task_record(&root, "../escape").expect_err("refused").code(),
+            protocol::CODE_INVALID_TASK_ID
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A `running` record is not deletable: its work may still be alive, so the
+    /// record and its logs stay where a later status read can find them.
+    #[test]
+    fn a_running_task_is_refused_and_left_in_place() {
+        let root = test_dir("delete-running");
+        write_task_full(&root, "task-run", 10, "conn-1", "web", "running", Some("codex"));
+        let error = delete_task_record(&root, "task-run").expect_err("a running task is refused");
+        assert_eq!(error.code(), protocol::CODE_TASK_NOT_DELETABLE);
+        assert!(error.message().contains("task-run"), "{}", error.message());
+        assert!(error.message().contains("cancel"), "{}", error.message());
+        assert!(root.join("task-run").join(META_FILE).is_file());
+        assert!(root.join("task-run").join(OUTPUT_LOG).is_file());
+
+        // A detached runner is `running` for the same reason: the remote side
+        // owns the work, so the record must not disappear from under it.
+        write_detached_task(&root, "task-det", 20, "running");
+        assert_eq!(
+            delete_task_record(&root, "task-det").expect_err("detached running").code(),
+            protocol::CODE_TASK_NOT_DELETABLE
+        );
+        assert!(root.join("task-det").join(META_FILE).is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Every terminal status is removable, and the whole directory goes with it
+    /// (record plus the three logs) while the neighbouring task is untouched.
+    #[test]
+    fn a_terminal_task_directory_is_removed_with_its_logs() {
+        for status in ["succeeded", "failed", "timeout", "error", "cancelled", "interrupted"] {
+            let root = test_dir(&format!("delete-{status}"));
+            write_task_full(&root, "task-done", 10, "conn-9", "web", status, None);
+            fs::write(root.join("task-done").join(STDOUT_LOG), "out").expect("stdout");
+            fs::write(root.join("task-done").join(STDERR_LOG), "err").expect("stderr");
+            write_task(&root, "task-neighbour", 20, None);
+
+            let report = delete_task_record(&root, "task-done").expect("a terminal task deletes");
+            assert!(report.deleted(), "{status}");
+            assert_eq!(report.outcome, DeleteOutcome::Deleted);
+            assert_eq!(report.host_id.as_deref(), Some("conn-9"));
+            assert!(!root.join("task-done").exists(), "{status}: the directory is gone");
+            assert!(
+                root.join("task-neighbour").join(META_FILE).is_file(),
+                "{status}: another task must survive"
+            );
+            // A whitespace-padded id is trimmed, not treated as a different id.
+            assert_eq!(
+                delete_task_record(&root, "  task-neighbour  ").expect("trimmed id").outcome,
+                DeleteOutcome::Deleted
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Deleting twice is harmless: an id with no record answers `deleted: false`
+    /// instead of an error, so a double click or a stale list row is not a
+    /// failure. A missing task root is answered the same way.
+    #[test]
+    fn a_missing_record_is_an_idempotent_no_op() {
+        let root = test_dir("delete-missing");
+        fs::create_dir_all(&root).expect("task root");
+        let report = delete_task_record(&root, "task-gone").expect("a missing record is not an error");
+        assert_eq!(report.outcome, DeleteOutcome::AlreadyGone);
+        assert!(!report.deleted());
+        assert_eq!(report.host_id, None);
+        // No directory was invented for it.
+        assert!(!root.join("task-gone").exists());
+
+        // A half-written record (no meta.json) is "already gone" too, and the
+        // stray directory is left alone rather than guessed at.
+        fs::create_dir_all(root.join("task-partial")).expect("partial dir");
+        assert_eq!(
+            delete_task_record(&root, "task-partial").expect("partial").outcome,
+            DeleteOutcome::AlreadyGone
+        );
+        assert!(root.join("task-partial").exists());
+
+        let missing = test_dir("delete-no-root");
+        assert_eq!(
+            delete_task_record(&missing, "task-x").expect("missing root").outcome,
+            DeleteOutcome::AlreadyGone
+        );
+        assert!(!missing.exists(), "a delete must not create the task root");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A record that cannot be parsed is refused, not destroyed: its status is
+    /// unknown, so nothing proves it is terminal.
+    #[test]
+    fn an_unreadable_record_is_refused_instead_of_deleted() {
+        let root = test_dir("delete-corrupt");
+        fs::create_dir_all(root.join("task-broken")).expect("task dir");
+        fs::write(root.join("task-broken").join(META_FILE), b"{ not json").expect("broken meta");
+        let error = delete_task_record(&root, "task-broken").expect_err("corrupt record");
+        assert_eq!(error.code(), protocol::CODE_INTERNAL);
+        assert!(error.message().contains("not readable"), "{}", error.message());
+        assert!(root.join("task-broken").join(META_FILE).is_file());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -16,6 +16,9 @@ App.terminal = {
   _observer: null,
   _resizeTimer: null,
   _homeCache: new Map(),
+  // Read-only cwd observers used by the dispatch dialog. Follow-terminal is a
+  // separate, file-page concern; these listeners never write to the PTY.
+  _cwdListeners: new Set(),
   SCROLLBACK: 5000,
 
   // ---------- library / theme ----------
@@ -305,6 +308,7 @@ App.terminal = {
     // the active host (NEW-2).
     if (host.connectionId === this.currentHostId()) this.showActivePane(host);
     else this.syncActive();
+    this.notifyCwd(host.connectionId);
     this.render();
   },
 
@@ -341,6 +345,7 @@ App.terminal = {
     if (activate && this.visible() && connectionId === this.currentHostId()) {
       this.openPane(pane);
     }
+    this.notifyCwd(connectionId);
     return pane;
   },
 
@@ -356,6 +361,7 @@ App.terminal = {
     if (!this.isLocal(pane.hostId) && App.files && App.files.followTerminal) {
       this.ensureIntegration(pane);
     }
+    this.notifyCwd(pane.hostId);
     this.render();
   },
 
@@ -378,6 +384,7 @@ App.terminal = {
     host.lastActiveIndex = activeIndex >= 0 ? activeIndex : 0;
     this.showActivePane(host);
     this.openActive(host);
+    this.notifyCwd(host.connectionId);
     this.render();
   },
 
@@ -478,14 +485,17 @@ App.terminal = {
       // The Windows backend installs its OSC7 hook before the first prompt;
       // this also covers reopening an existing local pane.
       if (this.isLocal(host.connectionId) && pane.shell === 'powershell') pane.integration = true;
-      if (pane.status === 'opening') pane.status = 'ready';
+      if (pane.status === 'opening') {
+        pane.status = 'ready';
+        this.notifyCwd(pane.hostId);
+      }
       pane.cols = result.cols || pane.cols;
       pane.rows = result.rows || pane.rows;
       this.flushInput(pane);
       this.render();
       this.fit(pane);
       this.focus(pane);
-      if (App.files && App.files.followTerminal) {
+      if ((App.files && App.files.followTerminal) || pane.forceIntegration) {
         this.ensureIntegration(pane);
       }
     } catch (error) {
@@ -510,7 +520,10 @@ App.terminal = {
         // revive a pane that already reached a terminal state.
         if (pane.status === 'closed' || pane.status === 'error') break;
         pane.backendId = event.terminalId;
-        if (pane.status === 'opening') pane.status = 'ready';
+        if (pane.status === 'opening') {
+          pane.status = 'ready';
+          this.notifyCwd(pane.hostId);
+        }
         this.flushInput(pane);
         this.render();
         break;
@@ -783,9 +796,14 @@ App.terminal = {
     return null;
   },
 
-  async ensureIntegration(pane) {
+  // `force` lets the dispatch dialog ask for the OSC 7 hook once even while
+  // the file page's follow-terminal setting is off. It leaves that setting
+  // alone; the hook only prints cwd and the dialog consumes it.
+  async ensureIntegration(pane, { force = false } = {}) {
     if (!pane) return;
-    if (!App.files || !App.files.followTerminal) return;
+    if (force) pane.forceIntegration = true;
+    const wanted = () => Boolean((App.files && App.files.followTerminal) || pane.forceIntegration);
+    if (!wanted()) return;
     if (pane.status !== 'ready' || !pane.backendId) return;
     if (pane.integration || pane.integrationPending) return;
     if (this.panes.get(pane.localId) !== pane) return;
@@ -796,6 +814,8 @@ App.terminal = {
         // The backend reports the fixed local shell; never exec a local probe.
         pane.followError = t('follow.unsupported');
         pane.followDeferred = '';
+        pane.cwdError = 'unsupported';
+        pane.forceIntegration = false;
         this.renderFollow();
         return;
       }
@@ -804,17 +824,21 @@ App.terminal = {
       if (pane.shell !== 'bash' && pane.shell !== 'zsh') {
         pane.followError = t('follow.unsupported');
         pane.followDeferred = '';
+        pane.cwdError = 'unsupported';
+        pane.forceIntegration = false;
         this.renderFollow();
         return;
       }
-      if (!App.files.followTerminal) return;
       const script = this.integrationScript(pane.shell);
       if (!script) {
         pane.followError = t('follow.unsupported');
         pane.followDeferred = '';
+        pane.cwdError = 'unsupported';
+        pane.forceIntegration = false;
         this.renderFollow();
         return;
       }
+      if (!wanted()) return;
       // Never submit a half-typed command or write into a full-screen app.
       // The gate either proves a clean prompt, clears the line with Ctrl-U
       // (only when a prompt boundary is visible), or defers until the shell
@@ -823,6 +847,7 @@ App.terminal = {
       if (!gate.ok) {
         pane.followError = '';
         pane.followDeferred = gate.reason;
+        pane.cwdError = '';
         this.renderFollow();
         return;
       }
@@ -830,12 +855,16 @@ App.terminal = {
       await window.api.terminal.write(pane.backendId, (gate.clearInput ? '\x15' : '') + script + '\r');
       pane.integration = true;
       pane.followError = '';
+      pane.cwdError = '';
+      pane.forceIntegration = false;
       if (gate.clearInput && gate.hadInput && App.toast) {
         App.toast(t('follow.clearedInput'), { type: 'info', timeout: 2600 });
       }
     } catch {
       pane.followError = t('follow.failed');
       pane.followDeferred = '';
+      pane.cwdError = 'failed';
+      pane.forceIntegration = false;
     } finally {
       pane.integrationPending = false;
       this.renderFollow();
@@ -939,7 +968,8 @@ App.terminal = {
   },
 
   maybeRetryIntegration(pane) {
-    if (!pane || !App.files || !App.files.followTerminal) return;
+    if (!pane) return;
+    if (!((App.files && App.files.followTerminal) || pane.forceIntegration)) return;
     if (pane.integration || pane.integrationPending || pane.status !== 'ready') return;
     if (!pane.followDeferred) return;
     const now = Date.now();
@@ -985,12 +1015,67 @@ App.terminal = {
   onOscCwd(pane, path) {
     if (!path || this.panes.get(pane.localId) !== pane) return;
     pane.remoteCwd = path;
+    pane.cwdError = '';
+    const host = this.hosts.get(pane.hostId);
+    if (host && host.activeId === pane.localId) this.notifyCwd(pane.hostId, path);
     if (!App.files || !App.files.followTerminal) { this.renderFollow(); return; }
     // Sync only while the terminal is the visible view; opening the files tab
     // applies the latest cwd through Files.applyFollowCwd().
     if (!this.visible() || this.activePane() !== pane) { this.renderFollow(); return; }
     App.files.followCwd(path);
     this.renderFollow();
+  },
+
+  // ---------- read-only cwd for dispatch ----------
+  // Resolve the cwd of the host's selected terminal tab. This is deliberately
+  // independent of the file page's follow-terminal switch: the dispatch dialog
+  // only needs an observation, never a follow action.
+  cwdStateFor(connectionId) {
+    const host = this.hosts.get(connectionId);
+    const localId = host && host.activeId;
+    const pane = localId ? this.panes.get(localId) : null;
+    if (!pane) return { ok: false, cwd: null, reason: 'noTerminal' };
+    if (pane.status !== 'ready') return { ok: false, cwd: null, reason: 'notReady' };
+    if (pane.cwdError === 'unsupported') return { ok: false, cwd: null, reason: 'unsupported' };
+    if (pane.cwdError === 'failed') return { ok: false, cwd: null, reason: 'failed' };
+    if (pane.remoteCwd) return { ok: true, cwd: pane.remoteCwd, reason: '' };
+    return { ok: false, cwd: null, reason: 'waiting' };
+  },
+
+  cwdFor(connectionId) {
+    return this.cwdStateFor(connectionId).cwd;
+  },
+
+  // Ask the active pane for its cwd. When the hook was never installed, inject
+  // it once (without touching Files.followTerminal) and wait for OSC 7.
+  async requestCwd(connectionId) {
+    let state = this.cwdStateFor(connectionId);
+    if (state.ok || state.reason !== 'waiting') return state;
+    const host = this.hosts.get(connectionId);
+    const pane = host && this.panes.get(host.activeId);
+    if (!pane) return state;
+    pane.forceIntegration = true;
+    await this.ensureIntegration(pane, { force: true });
+    state = this.cwdStateFor(connectionId);
+    return state;
+  },
+
+  onCwdChange(callback) {
+    if (typeof callback !== 'function') return () => {};
+    this._cwdListeners.add(callback);
+    return () => this._cwdListeners.delete(callback);
+  },
+
+  notifyCwd(connectionId, cwdOverride) {
+    if (!this._cwdListeners.size) return;
+    const host = this.hosts.get(connectionId);
+    const localId = host && host.activeId;
+    const pane = localId ? this.panes.get(localId) : null;
+    const cwd = cwdOverride !== undefined ? cwdOverride : ((pane && pane.remoteCwd) || null);
+    const event = { hostId: connectionId, localId: localId || null, cwd, state: this.cwdStateFor(connectionId) };
+    for (const callback of [...this._cwdListeners]) {
+      try { callback(event); } catch { /* observers must not break the terminal */ }
+    }
   },
 
   // ---------- M1: clickable remote paths ----------
