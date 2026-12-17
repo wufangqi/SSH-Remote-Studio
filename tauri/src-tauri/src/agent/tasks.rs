@@ -55,7 +55,8 @@ pub struct TaskDraft {
     pub host: String,
     pub command: String,
     pub cwd: Option<String>,
-    /// `pi`/`codex`/`custom` for an `agent.run` task, `None` for `task.run`.
+    /// The adapter id (`pi`, `codex`, `claude`, `cursor-agent`, `qoderclicn`
+    /// or `custom`) for an `agent.run` task, `None` for `task.run`.
     pub agent: Option<String>,
     /// `posix`/`cmd`/`powershell` that runs the `cwd` prefix.
     pub shell: Option<String>,

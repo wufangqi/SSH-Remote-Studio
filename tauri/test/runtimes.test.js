@@ -1831,6 +1831,29 @@ test('the composed instructions plus prompt are measured against the prompt cap'
     quotes.t('profiles.err.combinedEscaped', { bytes: escaped, max: 49152 }));
 });
 
+test('the escaped prompt cap counts UTF-8 bytes, not UTF-16 code units', async () => {
+  const r = createRenderer({ storage: cacheStorage({ 'conn-1': [codexEntry] }) });
+  await r.ready;
+  r.runtimes.openDispatch(r.runtimes.rowByKey('builtin:codex', 'conn-1'));
+  // A non-ASCII character below the BMP is one JS code unit (so the old
+  // `.length` check saw one byte) but three UTF-8 bytes; U+10000 is four
+  // UTF-8 bytes in two code units. The JSON escape keeps both literal.
+  const prompt = '\u1000'.repeat(16379) + '\u{10000}'.repeat(3) + '"'.repeat(3);
+  assert.equal(prompt.length, 16388);
+  assert.equal(Buffer.byteLength(prompt, 'utf8'), 49152);
+  const escapedBytes = Buffer.byteLength(JSON.stringify(prompt).slice(1, -1), 'utf8');
+  assert.equal(escapedBytes, 49155);
+  r.node('agents-prompt').value = prompt;
+  const checked = r.runtimes.validate();
+  assert.equal(checked.error,
+    r.t('agents.err.promptEscaped', { bytes: escapedBytes, max: 49152 }));
+  // A prompt at the escaped-byte boundary is still accepted.
+  const exact = '\u1000'.repeat(16384);
+  assert.equal(Buffer.byteLength(exact, 'utf8'), 49152);
+  r.node('agents-prompt').value = exact;
+  assert.equal(r.runtimes.validate().error, undefined);
+});
+
 test('the profile editor validates input and saves camelCase fields without a revision', async () => {
   const r = createRenderer({ profiles: [storedProfile('ap-1')] });
   await r.ready;
@@ -2523,6 +2546,340 @@ test('dispatch model dropdown writes the chosen model into the request', async (
   assert.equal(empty.error, undefined);
   assert.equal('model' in empty.request, false);
   r.runtimes.closeDispatch();
+});
+
+test('Pi model dropdowns show and save the bare model name without the provider prefix', async () => {
+  const piModels = [
+    { id: 'qwen-token-plan-cn/qwen3.8-max', label: 'qwen3.8-max', provider: 'qwen-token-plan-cn' },
+    { id: 'qwen-token-plan-cn/qwen3.8-mini', label: 'qwen3.8-mini', provider: 'qwen-token-plan-cn' },
+  ];
+  const piProfile = (extra) => storedProfile('ap-pi', {
+    name: 'Pi Coder', agent: 'pi', model: 'old-model', ...extra,
+  });
+
+  // Profile editor: the option shows label and provider separately, the pick
+  // writes the bare label and the saved payload carries it.
+  const editor = createRenderer({
+    profiles: [piProfile()],
+    storage: cacheStorage({ 'conn-1': [piEntry] }),
+    models: { 'conn-1|pi': { hostId: 'conn-1', agent: 'pi', models: piModels } },
+  });
+  await editor.ready;
+  await editor.runtimes.loadProfiles();
+  editor.runtimes.render();
+  editor.runtimes.openProfile(editor.runtimes.profiles[0]);
+  await editor.runtimes.fetchModels('conn-1', 'pi', { force: false });
+  await tick();
+  editor.node('profile-model-toggle').listeners.click[0](clickEvent);
+  let options = within(editor.node('profile-model-options'), 'model-option');
+  assert.equal(options.length, 2);
+  assert.equal(within(options[0], 'model-option-label')[0].textContent, 'qwen3.8-max');
+  assert.equal(within(options[0], 'model-option-id').length, 0,
+    'the provider/model id is not repeated as a second model name line');
+  assert.equal(within(options[0], 'model-option-provider')[0].textContent, 'qwen-token-plan-cn');
+  assert.equal(options[0].title, 'qwen3.8-max · qwen-token-plan-cn');
+  assert.equal(options[0].textContent.includes('qwen-token-plan-cn/qwen3.8-max'), false);
+  assert.equal(options[0]['data-id'], 'qwen-token-plan-cn/qwen3.8-max');
+  options[0].listeners.click[0](clickEvent);
+  assert.equal(editor.node('profile-model').value, 'qwen3.8-max');
+  assert.equal(editor.node('profile-model-menu').hidden, true);
+  assert.equal(await editor.runtimes.saveProfile(), true);
+  assert.equal(editor.calls.profileSave[editor.calls.profileSave.length - 1].model, 'qwen3.8-max');
+  assert.equal(editor.calls.profileSave[editor.calls.profileSave.length - 1].agent, 'pi');
+
+  // Reopening with the saved bare name highlights the matching option.
+  editor.runtimes.openProfile(editor.runtimes.profiles[0]);
+  await tick();
+  assert.equal(editor.node('profile-model').value, 'qwen3.8-max');
+  editor.node('profile-model-toggle').listeners.click[0](clickEvent);
+  options = within(editor.node('profile-model-options'), 'model-option');
+  assert.equal(hasClass(options[0], 'selected'), true);
+  assert.equal(options[0]['aria-selected'], 'true');
+  assert.equal(hasClass(options[1], 'selected'), false);
+  editor.runtimes.closeProfile();
+
+  // Inline row chip: picking saves the bare label and repaints the chip.
+  const row = createRenderer({
+    profiles: [piProfile()],
+    storage: cacheStorage({ 'conn-1': [piEntry] }),
+    models: { 'conn-1|pi': { hostId: 'conn-1', agent: 'pi', models: piModels } },
+  });
+  await row.ready;
+  await row.runtimes.loadProfiles();
+  row.runtimes.render();
+  const chip = within(row.node('rt-profiles-list'), 'agent-model-chip')[0];
+  chip.listeners.click[0](clickEvent);
+  await row.runtimes.fetchModels('conn-1', 'pi', { force: false });
+  await tick();
+  const option = within(row.node('rt-profiles-list'), 'model-option')
+    .find((item) => item['data-id'] === 'qwen-token-plan-cn/qwen3.8-max');
+  assert.ok(option);
+  assert.equal(within(option, 'model-option-id').length, 0);
+  assert.equal(option.title, 'qwen3.8-max · qwen-token-plan-cn');
+  option.listeners.click[0](clickEvent);
+  await tick();
+  await tick();
+  assert.equal(row.calls.profileSave.length, 1);
+  assert.equal(row.calls.profileSave[0].model, 'qwen3.8-max');
+  const card = within(row.node('rt-profiles-list'), 'profile-card')[0];
+  assert.equal(within(card, 'agent-model-name')[0].textContent, 'qwen3.8-max');
+  assert.equal(row.runtimes.profiles[0].model, 'qwen3.8-max');
+
+  // Dispatch dialog: picking a Pi entry writes the bare label into the form.
+  const dispatch = createRenderer({
+    storage: cacheStorage({ 'conn-1': [piEntry] }),
+    models: { 'conn-1|pi': { hostId: 'conn-1', agent: 'pi', models: piModels } },
+  });
+  await dispatch.ready;
+  const builtinPi = dispatch.runtimes.rowByKey('builtin:pi', 'conn-1');
+  assert.equal(dispatch.runtimes.openDispatch(builtinPi), true);
+  await dispatch.runtimes.fetchModels('conn-1', 'pi', { force: false });
+  await tick();
+  dispatch.node('agents-model-toggle').listeners.click[0](clickEvent);
+  const dispatchOptions = within(dispatch.node('agents-model-options'), 'model-option');
+  assert.equal(dispatchOptions.length, 2);
+  assert.equal(within(dispatchOptions[0], 'model-option-id').length, 0);
+  assert.equal(dispatchOptions[0].title, 'qwen3.8-max · qwen-token-plan-cn');
+  dispatchOptions[0].listeners.click[0](clickEvent);
+  assert.equal(dispatch.node('agents-model').value, 'qwen3.8-max');
+  assert.equal(dispatch.node('agents-model-menu').hidden, true);
+  dispatch.runtimes.closeDispatch();
+
+  // Regression: Codex entries with a provider keep their real id, not the label.
+  const codex = createRenderer({
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: {
+      'conn-1|codex': {
+        hostId: 'conn-1',
+        agent: 'codex',
+        models: [{ id: 'gpt-5', label: 'GPT-5', provider: 'openai' }],
+      },
+    },
+  });
+  await codex.ready;
+  codex.runtimes.openProfile(null);
+  await codex.runtimes.fetchModels('conn-1', 'codex', { force: false });
+  await tick();
+  codex.node('profile-model-toggle').listeners.click[0](clickEvent);
+  const codexOptions = within(codex.node('profile-model-options'), 'model-option');
+  assert.equal(within(codexOptions[0], 'model-option-id')[0].textContent, 'gpt-5',
+    'ids that are not provider/label still show their id line');
+  assert.equal(codexOptions[0].title, 'gpt-5 · openai');
+  codexOptions[0].listeners.click[0](clickEvent);
+  assert.equal(codex.node('profile-model').value, 'gpt-5');
+  codex.node('profile-name').value = 'Codex Picker';
+  assert.equal(await codex.runtimes.saveProfile(), true);
+  assert.equal(codex.calls.profileSave[codex.calls.profileSave.length - 1].model, 'gpt-5');
+});
+
+test('a legacy Pi provider/model value normalizes only on an exact snapshot match', async () => {
+  const piModels = [
+    { id: 'qwen-token-plan-cn/qwen3.8-max', label: 'qwen3.8-max', provider: 'qwen-token-plan-cn' },
+  ];
+  const legacy = storedProfile('ap-pi', {
+    name: 'Pi Legacy', agent: 'pi', model: 'qwen-token-plan-cn/qwen3.8-max',
+  });
+  const cachedAt = Date.now() - 10 * 60 * 1000;
+
+  // With the model list already cached the row chip, editor and dispatch form
+  // show the bare label without waiting for a live probe.
+  const withSnapshot = createRenderer({
+    profiles: [legacy],
+    storage: {
+      ...cacheStorage({ 'conn-1': [piEntry] }),
+      ...modelCacheStorage({
+        'conn-1': { pi: modelCacheRecord(cachedAt, piModels) },
+      }),
+    },
+    models: { 'conn-1|pi': { hostId: 'conn-1', agent: 'pi', models: piModels } },
+  });
+  await withSnapshot.ready;
+  await withSnapshot.runtimes.loadProfiles();
+  withSnapshot.runtimes.render();
+  const chipCard = within(withSnapshot.node('rt-profiles-list'), 'profile-card')[0];
+  assert.equal(within(chipCard, 'agent-model-name')[0].textContent, 'qwen3.8-max');
+
+  withSnapshot.runtimes.openProfile(withSnapshot.runtimes.profiles[0]);
+  await tick();
+  assert.equal(withSnapshot.node('profile-model').value, 'qwen3.8-max');
+  withSnapshot.runtimes.closeProfile();
+
+  const builtinPi = withSnapshot.runtimes.rowByKey('builtin:pi', 'conn-1');
+  assert.equal(withSnapshot.runtimes.openDispatch(builtinPi, withSnapshot.runtimes.profiles[0]), true);
+  await tick();
+  assert.equal(withSnapshot.node('agents-model').value, 'qwen3.8-max');
+  withSnapshot.runtimes.closeDispatch();
+
+  // Without a loaded snapshot (offline, no cache) the value is kept verbatim:
+  // the page does not guess by splitting on '/'.
+  const offline = createRenderer({
+    profiles: [legacy],
+    storage: cacheStorage({ 'conn-1': [piEntry] }),
+    modelsError: 'offline',
+  });
+  await offline.ready;
+  await offline.runtimes.loadProfiles();
+  offline.runtimes.render();
+  offline.runtimes.openProfile(offline.runtimes.profiles[0]);
+  await tick();
+  assert.equal(offline.node('profile-model').value, 'qwen-token-plan-cn/qwen3.8-max');
+  offline.runtimes.closeProfile();
+});
+
+test('a late Pi model snapshot rewrites legacy values and guards save and dispatch', async () => {
+  const piModels = [
+    { id: 'qwen-token-plan-cn/qwen3.8-max', label: 'qwen3.8-max', provider: 'qwen-token-plan-cn' },
+  ];
+  const legacy = storedProfile('ap-pi', {
+    name: 'Pi Legacy', agent: 'pi', model: 'qwen-token-plan-cn/qwen3.8-max',
+  });
+  const delayed = () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    return {
+      responder: async (hostId, agent) => {
+        await gate;
+        return { hostId, agent, models: piModels };
+      },
+      release: () => release(),
+    };
+  };
+
+  // Profile editor: opened with no cache, the delayed reply lands while the
+  // editor stays open and its repaint rewrites the input without a reopen.
+  const editorModels = delayed();
+  const editor = createRenderer({
+    profiles: [legacy],
+    storage: cacheStorage({ 'conn-1': [piEntry] }),
+  });
+  editor.setModelsResponder(editorModels.responder);
+  await editor.ready;
+  await editor.runtimes.loadProfiles();
+  editor.runtimes.render();
+  editor.runtimes.openProfile(editor.runtimes.profiles[0]);
+  await tick();
+  assert.equal(editor.node('profile-model').value, 'qwen-token-plan-cn/qwen3.8-max',
+    'before the snapshot arrives the legacy value stays untouched');
+  editorModels.release();
+  await tick();
+  await tick();
+  assert.equal(editor.node('profile-model').value, 'qwen3.8-max');
+  // The save boundary normalizes too, even if the input still holds old text.
+  editor.node('profile-model').value = 'qwen-token-plan-cn/qwen3.8-max';
+  assert.equal(await editor.runtimes.saveProfile(), true);
+  assert.equal(editor.calls.profileSave[editor.calls.profileSave.length - 1].model, 'qwen3.8-max');
+  // A value with no exact snapshot match is kept verbatim by the save boundary.
+  editor.node('profile-name').value = 'Pi Custom Name';
+  editor.node('profile-model').value = 'qwen-token-plan-cn/not-listed';
+  assert.equal(await editor.runtimes.saveProfile(), true);
+  assert.equal(editor.calls.profileSave[editor.calls.profileSave.length - 1].model,
+    'qwen-token-plan-cn/not-listed');
+  editor.runtimes.closeProfile();
+
+  // Dispatch dialog: opened from the legacy profile with no cache; the late
+  // reply rewrites #agents-model and the request carries the bare label.
+  const dispatchModels = delayed();
+  const dispatch = createRenderer({
+    profiles: [legacy],
+    storage: cacheStorage({ 'conn-1': [piEntry] }),
+  });
+  dispatch.setModelsResponder(dispatchModels.responder);
+  await dispatch.ready;
+  await dispatch.runtimes.loadProfiles();
+  const piRow = dispatch.runtimes.rowByKey('builtin:pi', 'conn-1');
+  assert.equal(dispatch.runtimes.openDispatch(piRow, dispatch.runtimes.profiles[0]), true);
+  await tick();
+  assert.equal(dispatch.node('agents-model').value, 'qwen-token-plan-cn/qwen3.8-max');
+  dispatchModels.release();
+  await tick();
+  await tick();
+  assert.equal(dispatch.node('agents-model').value, 'qwen3.8-max');
+  dispatch.node('agents-prompt').value = 'run';
+  const checked = dispatch.runtimes.validate();
+  assert.equal(checked.error, undefined);
+  assert.equal(checked.request.model, 'qwen3.8-max');
+  // Put the legacy text back to prove validate()/start() normalize at the
+  // dispatch boundary, not only through the repainted input.
+  dispatch.node('agents-model').value = 'qwen-token-plan-cn/qwen3.8-max';
+  await dispatch.runtimes.start();
+  assert.equal(dispatch.calls.start.length, 1);
+  assert.equal(dispatch.calls.start[0].model, 'qwen3.8-max');
+  assert.equal(dispatch.calls.start[0].agent, 'pi');
+  dispatch.runtimes.closeDispatch();
+
+  // A successful snapshot without the legacy id keeps the old value in both
+  // surfaces: normalization never guesses by stripping a provider prefix.
+  const otherModels = createRenderer({
+    profiles: [legacy],
+    storage: cacheStorage({ 'conn-1': [piEntry] }),
+    models: {
+      'conn-1|pi': {
+        hostId: 'conn-1',
+        agent: 'pi',
+        models: [{ id: 'other/qwen3.8-max', label: 'qwen3.8-max', provider: 'other' }],
+      },
+    },
+  });
+  await otherModels.ready;
+  await otherModels.runtimes.loadProfiles();
+  otherModels.runtimes.render();
+  otherModels.runtimes.openProfile(otherModels.runtimes.profiles[0]);
+  await tick();
+  await tick();
+  assert.equal(otherModels.node('profile-model').value, 'qwen-token-plan-cn/qwen3.8-max');
+  otherModels.runtimes.closeProfile();
+  const otherRow = otherModels.runtimes.rowByKey('builtin:pi', 'conn-1');
+  assert.equal(otherModels.runtimes.openDispatch(otherRow, otherModels.runtimes.profiles[0]), true);
+  await tick();
+  await tick();
+  assert.equal(otherModels.node('agents-model').value, 'qwen-token-plan-cn/qwen3.8-max');
+  otherModels.runtimes.closeDispatch();
+
+  // Failed/offline snapshot replies leave the legacy value untouched and the
+  // validation boundary also keeps unmatched values as-is.
+  const failed = createRenderer({
+    profiles: [legacy],
+    storage: cacheStorage({ 'conn-1': [piEntry] }),
+    modelsError: 'offline',
+  });
+  await failed.ready;
+  await failed.runtimes.loadProfiles();
+  failed.runtimes.render();
+  failed.runtimes.openProfile(failed.runtimes.profiles[0]);
+  await tick();
+  await tick();
+  assert.equal(failed.node('profile-model').value, 'qwen-token-plan-cn/qwen3.8-max');
+  failed.runtimes.closeProfile();
+  const failedRow = failed.runtimes.rowByKey('builtin:pi', 'conn-1');
+  assert.equal(failed.runtimes.openDispatch(failedRow, failed.runtimes.profiles[0]), true);
+  await tick();
+  await tick();
+  assert.equal(failed.node('agents-model').value, 'qwen-token-plan-cn/qwen3.8-max');
+  failed.node('agents-prompt').value = 'hello';
+  const failedCheck = failed.runtimes.validate();
+  assert.equal(failedCheck.error, undefined);
+  assert.equal(failedCheck.request.model, 'qwen-token-plan-cn/qwen3.8-max');
+  failed.runtimes.closeDispatch();
+
+  // Regression: a Codex id that only carries a provider label is not rewritten.
+  const codex = createRenderer({
+    storage: cacheStorage({ 'conn-1': [codexEntry] }),
+    models: {
+      'conn-1|codex': {
+        hostId: 'conn-1',
+        agent: 'codex',
+        models: [{ id: 'gpt-5', label: 'GPT-5', provider: 'openai' }],
+      },
+    },
+  });
+  await codex.ready;
+  codex.runtimes.openProfile(null);
+  await codex.runtimes.fetchModels('conn-1', 'codex', { force: false });
+  await tick();
+  codex.node('profile-name').value = 'Codex Keep';
+  codex.node('profile-model').value = 'gpt-5';
+  assert.equal(await codex.runtimes.saveProfile(), true);
+  assert.equal(codex.calls.profileSave[codex.calls.profileSave.length - 1].model, 'gpt-5');
 });
 
 test('profile model validation trims, enforces name rules and saves the trimmed value', async () => {

@@ -64,6 +64,7 @@ function createNode(id = '') {
     },
     addEventListener(type, handler) { (this.listeners[type] = this.listeners[type] || []).push(handler); },
     setAttribute(key, value) { this.attrs[key] = String(value); },
+    getAttribute(key) { return this.attrs[key]; },
     focus() { this.focused = true; },
     append(...nodes) {
       for (const child of nodes) {
@@ -135,6 +136,9 @@ function createRenderer(options = {}) {
     'task-drawer-cancel', 'task-drawer-delete', 'task-drawer-notice',
     'task-drawer-log-truncated', 'task-drawer-log-error',
     'task-drawer-events', 'task-drawer-events-note', 'task-drawer-events-error',
+    'task-drawer-steps-panel', 'task-drawer-log-panel', 'task-drawer-meta',
+    'task-drawer-error-line', 'task-drawer-exit', 'task-drawer-duration',
+    'task-drawer-steps-empty', 'task-drawer-steps-truncated', 'task-drawer-raw-toggle',
   ]) {
     node(id).hidden = true;
   }
@@ -252,8 +256,17 @@ function createRenderer(options = {}) {
   };
 
   const intervals = [];
+  const copies = [];
+  let clipboardFail = null;
+  const clipboard = options.clipboard === false ? undefined : {
+    writeText: async (text) => {
+      if (clipboardFail) throw new Error(clipboardFail);
+      copies.push(text);
+    },
+  };
   const sandbox = {
     console,
+    navigator: clipboard ? { clipboard } : {},
     setTimeout,
     clearTimeout,
     setInterval: (fn, ms) => {
@@ -300,6 +313,8 @@ function createRenderer(options = {}) {
     toasts,
     confirmCalls,
     approvalRenders,
+    copies,
+    setClipboardFail(message) { clipboardFail = message; },
     setTasks(next) { listed.splice(0, listed.length, ...next.map((task) => ({ ...task }))); },
     setFailTasks(message) { failTasks = message; },
     setFailLog(message) { failLog = message; },
@@ -348,6 +363,15 @@ test('the statusbar keeps #status-right and wires the task and notification entr
     'task-drawer-log-truncated', 'task-drawer-log-error', 'task-drawer-close',
     'task-drawer-events', 'task-drawer-event-list', 'task-drawer-events-empty',
     'task-drawer-events-note', 'task-drawer-events-error',
+    'task-drawer-icon', 'task-drawer-subline', 'task-drawer-result',
+    'task-drawer-result-title', 'task-drawer-exit', 'task-drawer-duration',
+    'task-drawer-result-text', 'task-drawer-error-line', 'task-drawer-copy',
+    'task-drawer-copy-label', 'task-drawer-view-log', 'task-drawer-steps-section',
+    'task-drawer-steps-toggle', 'task-drawer-steps-sub', 'task-drawer-steps-toggle-label',
+    'task-drawer-steps-panel', 'task-drawer-steps-empty', 'task-drawer-steps-truncated',
+    'task-drawer-steps', 'task-drawer-raw-toggle', 'task-drawer-log-section', 'task-drawer-log-toggle',
+    'task-drawer-log-toggle-label', 'task-drawer-log-panel', 'task-drawer-info-section',
+    'task-drawer-info-toggle', 'task-drawer-info-sub', 'task-drawer-info-toggle-label',
   ]) {
     assert.ok(html.includes(`id="${id}"`), id);
   }
@@ -365,6 +389,20 @@ test('the statusbar keeps #status-right and wires the task and notification entr
   assert.match(html, /id="task-list"[^>]*role="list"/);
   assert.match(html, /id="task-drawer-log"[^>]*role="log"/);
   assert.match(html, /id="task-drawer"[^>]*role="dialog"/);
+  // Each collapsible section header points at its panel and starts collapsed.
+  for (const pair of [
+    ['task-drawer-steps-toggle', 'task-drawer-steps-panel'],
+    ['task-drawer-log-toggle', 'task-drawer-log-panel'],
+    ['task-drawer-info-toggle', 'task-drawer-meta'],
+  ]) {
+    const tag = new RegExp(`id="${pair[0]}"[^>]*aria-expanded="false"[^>]*aria-controls="${pair[1]}"`).exec(html);
+    assert.ok(tag, `${pair[0]} controls ${pair[1]} and starts collapsed`);
+    assert.match(html, new RegExp(`id="${pair[1]}"[^>]*hidden`), pair[1]);
+  }
+  assert.match(html, /id="task-drawer-raw-toggle"[^>]*aria-controls="task-drawer-events"/);
+  assert.match(html, /id="task-drawer-events"[^>]*hidden/);
+  assert.ok(html.indexOf('src="runtimes.js"') < html.indexOf('src="terminal-dispatch.js"'));
+  assert.ok(html.indexOf('src="terminal-dispatch.js"') < html.indexOf('src="app.js"'));
   // One global poller: task-center loads after approvals (the decision owner)
   // and before the runtimes page and app.js.
   assert.ok(html.indexOf('src="task-center.js"') > html.indexOf('src="approvals.js"'));
@@ -441,6 +479,8 @@ test('both locales carry every tasks/notify key and stay symmetric', () => {
     'agents.finished', 'tab.agents',
     'tasks.delegated', 'tasks.parentRef', 'agents.parentTask', 'agents.rootTask',
     'agents.delegationDepth', 'agents.delegates', 'agents.children',
+    'tasks.result.loading', 'tasks.copyProgress', 'tasks.step.toolUnknown',
+    'tasks.stepsTruncated',
   ];
   for (const key of keysUsed) {
     assert.equal(sandbox.hasText(key), true, key);
@@ -719,8 +759,18 @@ test('the structured-event timeline polls by seq, appends, and stays text-only',
   await r.tasks.refresh();
   await r.tasks.openTask('task-e');
   assert.deepEqual(r.eventCalls, [['task-e', null]]);
+  // Raw events are collapsed by default behind their toggle; expanding it
+  // reveals the same paged, merged-event list.
   const section = r.node('task-drawer-events');
-  assert.equal(section.hidden, false);
+  assert.equal(section.hidden, true, 'raw events start collapsed');
+  const rawToggle = r.node('task-drawer-raw-toggle');
+  assert.equal(rawToggle.hidden, false);
+  assert.equal(rawToggle.getAttribute('aria-expanded'), 'false');
+  assert.match(rawToggle.textContent, /2/);
+  rawToggle.listeners.click[0]();
+  assert.equal(section.hidden, false, 'the toggle expands raw events');
+  assert.equal(rawToggle.getAttribute('aria-expanded'), 'true');
+  assert.match(rawToggle.textContent, /Hide/);
   const items = within(r.node('task-drawer-event-list'), 'task-event');
   assert.equal(items.length, 2);
   assert.equal(items[1].children.find((child) => hasClass(child, 'task-event-text')).textContent,
@@ -822,6 +872,14 @@ test('the log is text only, announces truncation, follows the tail and reports f
   assert.equal(log.children.every((child) => typeof child === 'string'), true);
   assert.equal(r.node('task-drawer-log-truncated').hidden, false);
   assert.equal(r.node('task-drawer-log-empty').hidden, true);
+  // Opening reads the log once; expanding the collapsed section refreshes it.
+  const opened = r.logCalls.length;
+  assert.equal(opened, 1);
+  r.tasks.toggleAccordion('log');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(r.logCalls.length, opened + 1);
+  assert.equal(r.logCalls[0][0], 'task-x');
+  r.tasks.toggleAccordion('log');
 
   // A failed read is inline and leaves the drawer usable.
   r.setFailLog('log file unavailable');
@@ -1166,11 +1224,16 @@ test('one 1s poll runs only while the document is visible and the window is not 
   assert.equal(r.taskCalls.length, before + 1);
   assert.equal(r.taskCalls[r.taskCalls.length - 1], 50);
 
-  // The tick follows an open drawer log without a second timer.
+  // The tick follows an open drawer's events without a second timer. Its log
+  // section starts collapsed, so the full 64 KiB log is not fetched per tick.
   await r.tasks.openTask('task-1');
   const logs = r.logCalls.length;
   await r.tasks.tick();
-  assert.equal(r.logCalls.length, logs + 1);
+  assert.equal(r.logCalls.length, logs, 'a collapsed log is not polled every second');
+  r.tasks.toggleAccordion('log');
+  assert.equal(r.logCalls.length, logs + 1, 'expanding the log fetches the current tail');
+  await r.tasks.tick();
+  assert.equal(r.logCalls.length, logs + 2, 'an open log is refreshed on each tick');
 
   r.tasks.stop();
   assert.equal(r.intervals[0].cleared, true);
@@ -1184,6 +1247,457 @@ test('a task deleted elsewhere closes its drawer and the entry points share one 
   await r.tasks.refresh();
   assert.equal(r.node('task-drawer').hidden, true, 'a vanished task cannot stay open');
   assert.equal(r.tasks.taskSnapshot().length, 1);
+});
+
+test('the result card prefers the final result event, then the last message, then errors', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [
+      task('task-result', {
+        status: 'succeeded',
+        finishedAt: 4000,
+      }),
+    ],
+  });
+  r.setEvents(async () => ({
+    events: [
+      { seq: 1, at: 10, kind: 'message', text: 'still working' },
+      { seq: 2, at: 20, kind: 'tool', text: 'ran tests', data: { name: 'bash' } },
+      { seq: 3, at: 30, kind: 'result', text: 'final answer' },
+    ],
+    next: 3,
+    truncated: false,
+    available: true,
+  }));
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-result');
+  const card = r.node('task-drawer-result');
+  const resultTitle = () => {
+    const children = r.node('task-drawer-result-title').children.filter((c) => c && c.tagName === 'SPAN');
+    return children[children.length - 1].textContent;
+  };
+  assert.equal(resultTitle(), 'Result');
+  assert.equal(r.node('task-drawer-status').getAttribute('data-status'), 'succeeded');
+  assert.match(r.node('task-drawer-subline').textContent, /Prod@codex/);
+  assert.equal(r.node('task-drawer-result-text').textContent, 'final answer');
+  assert.equal(r.node('task-drawer-result-text').classList.contains('missing'), false);
+  assert.equal(r.node('task-drawer-exit').hidden, false);
+  assert.equal(r.node('task-drawer-exit').textContent, 'exit 0');
+  assert.equal(r.node('task-drawer-duration').hidden, false);
+  assert.equal(r.node('task-drawer-error-line').hidden, true);
+  assert.equal(r.node('task-drawer-copy-label').textContent, 'Copy result');
+  assert.equal(r.node('task-drawer-copy').disabled, false);
+  assert.equal(card.classList.contains('running'), false);
+  assert.equal(card.classList.contains('error'), false);
+  assert.equal(card.classList.contains('warn'), false);
+
+  // Copy uses the existing clipboard path and reports through the shared toast.
+  const copyBtn = r.node('task-drawer-copy');
+  await r.tasks.copyResult();
+  assert.deepEqual(r.copies, ['final answer']);
+  assert.equal(r.toasts[r.toasts.length - 1].message, 'Copied to clipboard');
+  assert.equal(r.toasts[r.toasts.length - 1].type, 'success');
+  assert.ok(copyBtn.listeners.click.length > 0);
+
+  // Without a result event, the last assistant message (merged deltas) wins.
+  r.setEvents(async () => ({
+    events: [
+      { seq: 1, at: 10, kind: 'message', text: 'hel' },
+      { seq: 2, at: 11, kind: 'message', text: 'lo' },
+      { seq: 3, at: 12, kind: 'reasoning', text: 'hidden reasoning' },
+    ],
+    next: 3,
+    truncated: false,
+    available: true,
+  }));
+  await r.tasks.openTask('task-result');
+  assert.equal(r.node('task-drawer-result-text').textContent, 'hello');
+
+  // A failure keeps the result prominent and shows the recorded error inline.
+  r.setTasks([task('task-result', { status: 'failed', exitCode: 2 })]);
+  await r.tasks.refresh();
+  r.setEvents(async () => ({
+    events: [
+      { seq: 1, at: 10, kind: 'message', text: 'assistant text' },
+      { seq: 2, at: 20, kind: 'error', text: 'permission denied' },
+      { seq: 3, at: 30, kind: 'result', text: 'could not finish' },
+    ],
+    next: 3,
+    truncated: false,
+    available: true,
+  }));
+  await r.tasks.openTask('task-result');
+  assert.equal(resultTitle(), 'Result');
+  assert.equal(r.node('task-drawer-result-text').textContent, 'could not finish');
+  assert.equal(r.node('task-drawer-error-line').hidden, false);
+  assert.equal(r.node('task-drawer-error-line').textContent, 'permission denied');
+  assert.equal(r.node('task-drawer-copy-label').textContent, 'Copy error');
+  assert.equal(r.node('task-drawer-copy').disabled, false);
+  assert.equal(r.node('task-drawer-exit').textContent, 'exit 2');
+  assert.equal(card.classList.contains('error'), true);
+  await r.tasks.copyResult();
+  assert.equal(r.copies[r.copies.length - 1], 'permission denied', 'an error copy prefers the error line');
+
+  // A failed task with no event text falls back to the record error, then to a
+  // neutral fallback; it never fakes success.
+  r.setTasks([task('task-result', { status: 'failed', exitCode: 1, error: 'meta error' })]);
+  await r.tasks.refresh();
+  r.setEvents(async () => ({ events: [], next: 0, truncated: false, available: true }));
+  await r.tasks.openTask('task-result');
+  assert.equal(r.node('task-drawer-error-line').hidden, true);
+  assert.ok(r.tasks.resultState(r.tasks.taskById('task-result')).text.includes('meta error'));
+});
+
+test('a succeeded task without any result is honest, copy stays disabled and the log is one click away', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('task-empty-result', { status: 'succeeded', exitCode: 0 })],
+  });
+  r.setEvents(async () => ({
+    events: [{ seq: 1, at: 10, kind: 'session', text: 'started' }],
+    next: 1,
+    truncated: false,
+    available: true,
+  }));
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-empty-result');
+  const card = r.node('task-drawer-result');
+  assert.equal(r.node('task-drawer-result-text').textContent,
+    'No final result recorded — open the log for details.');
+  assert.equal(r.node('task-drawer-result-text').classList.contains('missing'), true);
+  assert.equal(card.classList.contains('missing'), true);
+  assert.equal(r.node('task-drawer-copy').disabled, true);
+  assert.equal(await r.tasks.copyResult(), false);
+  assert.equal(r.copies.length, 0, 'nothing is copied when there is no result');
+
+  // "View log" unfolds the log section, focuses the log and follows its tail.
+  const log = r.node('task-drawer-log');
+  log.scrollHeight = 300;
+  log.scrollTop = 0;
+  log.focused = false;
+  r.node('task-drawer-view-log').listeners.click[0]();
+  assert.equal(r.node('task-drawer-log-panel').hidden, false);
+  assert.equal(r.node('task-drawer-log-section').classList.contains('open'), true);
+  assert.equal(r.node('task-drawer-log-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(log.focused, true);
+  assert.equal(log.scrollTop, 300);
+  assert.equal(r.tasks._logAtBottom, true);
+});
+
+test('a running task shows progress, never a fake result, and cancel_requested says stopping', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('task-live', { status: 'running', startedAt: 1000 })],
+  });
+  r.setEvents(async () => ({
+    events: [
+      { seq: 1, at: 20, kind: 'message', text: 'working on it' },
+      { seq: 2, at: 21, kind: 'tool', text: 'running tests', data: { name: 'npm' } },
+    ],
+    next: 2,
+    truncated: false,
+    available: true,
+  }));
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-live');
+  const card = r.node('task-drawer-result');
+  const resultTitle = () => {
+    const children = r.node('task-drawer-result-title').children.filter((c) => c && c.tagName === 'SPAN');
+    return children[children.length - 1].textContent;
+  };
+  assert.equal(resultTitle(), 'Progress');
+  assert.equal(r.node('task-drawer-result-text').textContent, 'working on it');
+  assert.equal(r.node('task-drawer-result-text').classList.contains('missing'), false);
+  assert.equal(card.classList.contains('running'), true);
+  assert.equal(card.classList.contains('error'), false);
+  assert.equal(r.node('task-drawer-copy').disabled, false, 'a recent message remains copyable');
+
+  r.setTasks([task('task-live', { status: 'cancel_requested', startedAt: 1000 })]);
+  await r.tasks.refresh();
+  assert.equal(r.node('task-drawer-result-text').textContent, 'Stopping…');
+  assert.equal(card.classList.contains('running'), true);
+
+  // No recent message: a neutral placeholder, never a fabricated success.
+  r.setTasks([task('task-live', { status: 'running', startedAt: 1000 })]);
+  await r.tasks.refresh();
+  r.setEvents(async () => ({
+    events: [{ seq: 1, at: 10, kind: 'reasoning', text: 'thinking' }],
+    next: 1,
+    truncated: false,
+    available: true,
+  }));
+  await r.tasks.openTask('task-live');
+  assert.equal(r.node('task-drawer-result-text').textContent, 'Running…');
+  assert.equal(r.node('task-drawer-copy').disabled, true);
+});
+
+test('the three detail sections start collapsed with accessible toggles and keep all meta fields', async () => {
+  const r = createRenderer({
+    connections: hosts,
+    tasks: [task('task-acc')],
+  });
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-acc');
+  assert.deepEqual(JSON.parse(JSON.stringify(r.tasks._acc)), { process: false, log: false, info: false });
+  for (const pair of [
+    ['task-drawer-steps-section', 'task-drawer-steps-toggle', 'task-drawer-steps-panel', 'task-drawer-steps-toggle-label'],
+    ['task-drawer-log-section', 'task-drawer-log-toggle', 'task-drawer-log-panel', 'task-drawer-log-toggle-label'],
+    ['task-drawer-info-section', 'task-drawer-info-toggle', 'task-drawer-meta', 'task-drawer-info-toggle-label'],
+  ]) {
+    const [sectionId, toggleId, panelId, labelId] = pair;
+    assert.equal(r.node(panelId).hidden, true, panelId + ' starts collapsed');
+    assert.equal(r.node(sectionId).classList.contains('open'), false);
+    assert.equal(r.node(toggleId).getAttribute('aria-expanded'), 'false');
+    assert.equal(r.node(labelId).textContent, 'Expand');
+  }
+  assert.equal(r.node('task-drawer-info-sub').textContent,
+    'Task ID, command, host, timing and 9 items');
+
+  // Toggling unfolds the panel, updates aria-expanded and the label, and a
+  // second toggle collapses it again.
+  r.node('task-drawer-steps-toggle').listeners.click[0]();
+  assert.equal(r.node('task-drawer-steps-panel').hidden, false);
+  assert.equal(r.node('task-drawer-steps-section').classList.contains('open'), true);
+  assert.equal(r.node('task-drawer-steps-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(r.node('task-drawer-steps-toggle-label').textContent, 'Collapse');
+  r.node('task-drawer-steps-toggle').listeners.click[0]();
+  assert.equal(r.node('task-drawer-steps-panel').hidden, true);
+  assert.equal(r.node('task-drawer-steps-toggle-label').textContent, 'Expand');
+
+  r.node('task-drawer-info-toggle').listeners.click[0]();
+  assert.equal(r.node('task-drawer-meta').hidden, false);
+  const metaRows = within(r.node('task-drawer-meta'), 'task-drawer-meta-row').map((row) => row.textContent);
+  for (const needle of [
+    'Task IDtask-acc', 'StatusSucceeded', 'Target hostProd', 'Agentcodex',
+    'Commandcodex exec /tmp/prompt.md', 'Working directory (optional)/srv/app', 'StartedT1000',
+    'FinishedT4000', 'Exit code0',
+  ]) {
+    assert.ok(metaRows.includes(needle), needle);
+  }
+
+  // Reopening resets the sections to collapsed.
+  await r.tasks.openTask('task-acc');
+  assert.deepEqual(JSON.parse(JSON.stringify(r.tasks._acc)), { process: false, log: false, info: false });
+  assert.equal(r.node('task-drawer-meta').hidden, true);
+  assert.equal(r.node('task-drawer-info-toggle-label').textContent, 'Expand');
+});
+
+test('process steps hide reasoning/usage/raw, merge messages and keep raw events available on demand', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-steps')] });
+  r.setEvents(async () => ({
+    events: [
+      { seq: 1, at: 10, kind: 'session', text: 'session started' },
+      { seq: 2, at: 20, kind: 'reasoning', text: 'secret chain of thought' },
+      { seq: 3, at: 21, kind: 'message', text: 'Hel' },
+      { seq: 4, at: 22, kind: 'message', text: 'lo' },
+      { seq: 5, at: 30, kind: 'tool', text: 'ran npm test', data: { name: 'npm test', status: 'error', exitCode: 1 } },
+      { seq: 6, at: 40, kind: 'error', text: 'tests failed' },
+      { seq: 7, at: 50, kind: 'result', text: 'final report' },
+      { seq: 8, at: 60, kind: 'usage', text: '{"tokens":123}' },
+      { seq: 9, at: 70, kind: 'raw', text: 'raw provider payload' },
+    ],
+    next: 9,
+    truncated: false,
+    available: true,
+  }));
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-steps');
+  assert.equal(r.node('task-drawer-steps-sub').textContent,
+    '4 key steps · 9 events · 1 tool calls');
+  const steps = within(r.node('task-drawer-steps'), 'td-step');
+  assert.deepEqual(steps.map((step) => step['data-kind']), ['message', 'tool', 'error', 'result']);
+  const titles = steps.map((step) => within(step, 'td-step-title')[0].textContent);
+  assert.deepEqual(titles, ['Assistant message', 'Tool call · npm test', 'Error', 'Final result']);
+  const subs = steps.map((step) => within(step, 'td-step-sub')[0].textContent);
+  assert.deepEqual(subs, ['Hello', 'ran npm test', 'tests failed', 'final report']);
+  assert.equal(hasClass(within(steps[1], 'td-step-node')[0], 'warn'), true);
+  assert.equal(hasClass(within(steps[3], 'td-step-node')[0], 'ok'), true);
+  const stepsText = steps.map((step) => step.textContent).join(' ');
+  assert.equal(stepsText.includes('secret chain of thought'), false);
+  assert.equal(stepsText.includes('tokens'), false);
+  assert.equal(stepsText.includes('raw provider payload'), false);
+
+  // Raw events are hidden until requested, then include all kinds without
+  // dropping reasoning/usage (adjacent message deltas still group).
+  assert.equal(r.node('task-drawer-events').hidden, true);
+  assert.equal(r.node('task-drawer-raw-toggle').textContent, 'Show raw events (9)');
+  r.node('task-drawer-raw-toggle').listeners.click[0]();
+  assert.equal(r.node('task-drawer-events').hidden, false);
+  assert.equal(r.node('task-drawer-raw-toggle').textContent, 'Hide raw events (9)');
+  const raw = within(r.node('task-drawer-event-list'), 'task-event');
+  assert.deepEqual(raw.map((row) => row['data-kind']),
+    ['session', 'reasoning', 'message', 'tool', 'error', 'result', 'usage', 'raw']);
+  assert.deepEqual(raw.map((row) => row.children.find((c) => hasClass(c, 'task-event-text')).textContent),
+    ['session started', 'secret chain of thought', 'Hello', 'ran npm test', 'tests failed',
+      'final report', '{"tokens":123}', 'raw provider payload']);
+  assert.equal(r.node('task-drawer-events-count').textContent, '9');
+
+  // A failed copy reports inline through the shared toast and stays local.
+  r.setClipboardFail('clipboard unavailable');
+  const originalFallback = r.tasks.copyTextWithSelection;
+  r.tasks.copyTextWithSelection = () => false;
+  assert.equal(await r.tasks.copyResult(), false);
+  assert.equal(r.toasts[r.toasts.length - 1].message, 'Copy failed — select the text and copy manually');
+  assert.equal(r.toasts[r.toasts.length - 1].type, 'error');
+  r.tasks.copyTextWithSelection = originalFallback;
+});
+
+test('a successful task shows loading instead of missing until its events arrive', async () => {
+  const r = createRenderer({ connections: hosts, tasks: [task('task-wait')] });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  r.setEvents(() => gate);
+  await r.tasks.refresh();
+
+  // openTask renders the drawer before awaiting the event page: the result
+  // card must say "loading", not "no final result".
+  const opening = r.tasks.openTask('task-wait');
+  assert.equal(r.node('task-drawer-result-text').textContent, 'Loading result…');
+  assert.equal(r.node('task-drawer-result-text').classList.contains('missing'), false);
+  assert.equal(r.node('task-drawer-result').classList.contains('missing'), false);
+  assert.equal(r.node('task-drawer-copy').disabled, true);
+  assert.equal(r.node('task-drawer-copy-label').textContent, 'Copy result');
+  const pendingState = r.tasks.resultState(r.tasks.taskById('task-wait'));
+  assert.equal(pendingState.loading, true);
+  assert.equal(pendingState.missing, false);
+  assert.equal(pendingState.canCopy, false);
+
+  release({
+    events: [{ seq: 1, at: 10, kind: 'result', text: 'real answer' }],
+    next: 1,
+    truncated: false,
+    available: true,
+  });
+  await opening;
+  assert.equal(r.node('task-drawer-result-text').textContent, 'real answer');
+  assert.equal(r.node('task-drawer-copy').disabled, false);
+  const settledState = r.tasks.resultState(r.tasks.taskById('task-wait'));
+  assert.equal(settledState.loading, false);
+  assert.equal(settledState.missing, false);
+});
+
+test('zero events hide the raw toggle and an events read error stays open without a toggle', async () => {
+  const empty = createRenderer({ connections: hosts, tasks: [task('task-zero')] });
+  empty.setEvents(async () => ({ events: [], next: 0, truncated: false, available: true }));
+  await empty.tasks.refresh();
+  await empty.tasks.openTask('task-zero');
+  assert.equal(empty.node('task-drawer-raw-toggle').hidden, true,
+    'there is no "Show raw events (0)" affordance');
+  assert.equal(empty.node('task-drawer-events').hidden, true);
+  assert.equal(empty.node('task-drawer-events-error').hidden, true);
+
+  const broken = createRenderer({ connections: hosts, tasks: [task('task-broken')] });
+  broken.setFailEvents('events.jsonl is unreadable');
+  await broken.tasks.refresh();
+  await broken.tasks.openTask('task-broken');
+  assert.equal(broken.node('task-drawer-raw-toggle').hidden, true,
+    'an error section is forced open, so there is no toggle to flip');
+  assert.equal(broken.node('task-drawer-events').hidden, false);
+  assert.equal(broken.node('task-drawer-events-error').hidden, false);
+  assert.equal(broken.node('task-drawer-events-error').textContent, 'events.jsonl is unreadable');
+});
+
+test('copy labels name the actual source for progress, failed results and errors', async () => {
+  const live = createRenderer({
+    connections: hosts,
+    tasks: [task('task-live-copy', { status: 'running', finishedAt: undefined, exitCode: undefined })],
+  });
+  live.setEvents(async () => ({
+    events: [{ seq: 1, at: 10, kind: 'message', text: 'step output' }],
+    next: 1,
+    truncated: false,
+    available: true,
+  }));
+  await live.tasks.refresh();
+  await live.tasks.openTask('task-live-copy');
+  assert.equal(live.node('task-drawer-copy-label').textContent, 'Copy current output');
+  assert.equal(live.node('task-drawer-copy').disabled, false);
+  await live.tasks.copyResult();
+  assert.deepEqual(live.copies, ['step output']);
+
+  live.setTasks([task('task-live-copy', { status: 'cancel_requested', startedAt: 1000, finishedAt: undefined })]);
+  await live.tasks.refresh();
+  assert.equal(live.node('task-drawer-copy-label').textContent, 'Copy current output',
+    'cancel_requested copies the latest output, not a result');
+
+  const failed = createRenderer({
+    connections: hosts,
+    tasks: [task('task-failed-copy', { status: 'failed', exitCode: 1 })],
+  });
+  failed.setEvents(async () => ({
+    events: [
+      { seq: 1, at: 10, kind: 'message', text: 'assistant text' },
+      { seq: 2, at: 20, kind: 'result', text: 'final report' },
+    ],
+    next: 2,
+    truncated: false,
+    available: true,
+  }));
+  await failed.tasks.refresh();
+  await failed.tasks.openTask('task-failed-copy');
+  assert.equal(failed.node('task-drawer-copy-label').textContent, 'Copy result',
+    'a failed task with only a result has no error to copy');
+  assert.equal(failed.node('task-drawer-copy').disabled, false);
+  await failed.tasks.copyResult();
+  assert.deepEqual(failed.copies, ['final report']);
+
+  // A real error candidate (event or task record) keeps the error label and
+  // the error-priority copy content.
+  failed.setTasks([task('task-failed-copy', { status: 'failed', exitCode: 1, error: 'meta error' })]);
+  await failed.tasks.refresh();
+  await failed.tasks.openTask('task-failed-copy');
+  assert.equal(failed.node('task-drawer-copy-label').textContent, 'Copy error');
+  assert.equal(failed.node('task-drawer-error-line').hidden, false);
+  assert.equal(failed.node('task-drawer-error-line').textContent, 'meta error');
+  await failed.tasks.copyResult();
+  assert.deepEqual(failed.copies, ['final report', 'meta error']);
+});
+
+test('process steps report the true total, truncate the list and label unknown tools', async () => {
+  const events = [];
+  for (let i = 1; i <= 85; i += 1) {
+    events.push({
+      seq: i,
+      at: i,
+      kind: 'tool',
+      text: 'run ' + i,
+      data: { name: i === 85 ? '' : 'tool-' + i },
+    });
+  }
+  const r = createRenderer({ connections: hosts, tasks: [task('task-many-steps')] });
+  r.setEvents(async () => ({
+    events,
+    next: 85,
+    truncated: false,
+    available: true,
+  }));
+  await r.tasks.refresh();
+  await r.tasks.openTask('task-many-steps');
+  assert.equal(r.node('task-drawer-steps-sub').textContent,
+    '85 key steps · 85 events · 85 tool calls');
+  const steps = within(r.node('task-drawer-steps'), 'td-step');
+  assert.equal(steps.length, 80, 'the DOM stays bounded to the newest 80 steps');
+  const subs = steps.map((step) => within(step, 'td-step-sub')[0].textContent);
+  assert.equal(subs[0], 'run 6', 'truncation keeps the newest steps');
+  assert.equal(subs[subs.length - 1], 'run 85');
+  const hint = r.node('task-drawer-steps-truncated');
+  assert.equal(hint.hidden, false);
+  assert.equal(hint.textContent, 'Showing the latest 80 key steps (85 total).');
+  const titles = steps.map((step) => within(step, 'td-step-title')[0].textContent);
+  assert.equal(titles[titles.length - 1], 'Tool call · Unknown tool');
+
+  // Without truncation the hint stays hidden.
+  const small = createRenderer({ connections: hosts, tasks: [task('task-small-steps')] });
+  small.setEvents(async () => ({
+    events: [{ seq: 1, at: 1, kind: 'tool', text: 'run 1', data: { name: 'npm' } }],
+    next: 1,
+    truncated: false,
+    available: true,
+  }));
+  await small.tasks.refresh();
+  await small.tasks.openTask('task-small-steps');
+  assert.equal(small.node('task-drawer-steps-truncated').hidden, true);
+  assert.equal(small.node('task-drawer-steps-truncated').textContent, '');
 });
 
 test('the task centre never decides an approval and writes only its own read key', () => {
