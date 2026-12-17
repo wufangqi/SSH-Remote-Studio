@@ -33,8 +33,8 @@ pub const METHOD_TASK_RUN: &str = "task.run";
 /// record is answered as stored.
 pub const METHOD_TASK_STATUS: &str = "task.status";
 /// Read a task's log. For a detached task this is one bounded tail of the
-/// runner's remote `output.log`; `follow` is refused there (`validation`)
-/// because following a remote runner is not part of M2-2b2.
+/// runner's remote `output.log`; with `follow` the bridge keeps polling that
+/// remote log until the runner writes its terminal state.
 pub const METHOD_TASK_LOGS: &str = "task.logs";
 /// List persisted task records, newest first (M2-2a). Read-only: it never
 /// resolves a profile, opens a connection or rewrites a record, so it is
@@ -62,8 +62,9 @@ pub const METHOD_TASK_RETRY: &str = "task.retry";
 /// Answers with the child's final status once it finishes; the child's own
 /// `agent.run` still goes through the full local gates and approval queue.
 pub const METHOD_TASK_DELEGATE: &str = "task.delegate";
-/// Run one prompt through a `codex`/`pi`/custom CLI on a saved remote host
-/// (M1b-5a). Streams the same `task`/stdout/stderr/exit events as `task.run`.
+/// Run one prompt through a `codex`/`pi`/`claude`/`cursor-agent`/`qoderclicn`
+/// or custom CLI on a saved remote host (M1b-5a). Streams the same
+/// `task`/stdout/stderr/exit events as `task.run`.
 pub const METHOD_AGENT_RUN: &str = "agent.run";
 /// List the agent runtimes this app knows: the built-in Codex/Pi dispatchers,
 /// the structured CLIs detected on one host and the custom definitions in

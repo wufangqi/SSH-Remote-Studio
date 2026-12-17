@@ -1523,9 +1523,15 @@ App.terminal = {
     this.renderTabs();
     if (!pane) {
       this.showEmpty(true);
+      if (App.terminalComposer && typeof App.terminalComposer.sync === 'function') {
+        App.terminalComposer.sync();
+      }
       return;
     }
     this.showEmpty(false);
     this.renderNotice(pane);
+    if (App.terminalComposer && typeof App.terminalComposer.sync === 'function') {
+      App.terminalComposer.sync();
+    }
   },
 };

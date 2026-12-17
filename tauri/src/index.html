@@ -59,6 +59,9 @@
     <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="7" r="1.3" fill="currentColor"/><circle cx="15" cy="7" r="1.3" fill="currentColor"/><circle cx="9" cy="12" r="1.3" fill="currentColor"/><circle cx="15" cy="12" r="1.3" fill="currentColor"/><circle cx="9" cy="17" r="1.3" fill="currentColor"/><circle cx="15" cy="17" r="1.3" fill="currentColor"/></symbol>
     <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 9.5a6 6 0 0 1 12 0c0 3.3 1.2 4.8 2.2 5.7H3.8C4.8 14.3 6 12.8 6 9.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M9.8 18.8a2.4 2.4 0 0 0 4.4 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
     <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9.5 3.5V6M14.5 3.5V6M9.5 18v2.5M14.5 18v2.5M3.5 9.5H6M3.5 14.5H6M18 9.5h2.5M18 14.5h2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4L12 3Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m18.5 15 .8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z" fill="currentColor"/></symbol>
+    <symbol id="i-cmd" viewBox="0 0 24 24"><path d="M8 8h8v8H8z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 4v4M16 4v4M8 16v4M16 16v4M4 8h4M4 16h4M16 8h4M16 16h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5m0 0-6 6m6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   </svg>
 
   <!-- Custom titlebar (UI option A): menu, window title, active connection and
@@ -608,6 +611,51 @@
               <button id="btn-terminal-empty-new" class="primary small" data-i18n="terminal.empty.new" hidden>新建终端</button>
             </div>
           </div>
+          <div id="terminal-composer" class="composer-wrap" hidden>
+            <div id="mention-menu" class="mention-menu" hidden>
+              <div class="mention-head">
+                <div class="mention-search">
+                  <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+                  <input id="mention-search" class="mention-search-input" type="text" autocomplete="off" spellcheck="false" placeholder="搜索主机或智能体" data-i18n-placeholder="terminal.mention.search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="mention-list" aria-activedescendant="" />
+                </div>
+                <span class="mention-head-tag" data-i18n="terminal.mention.currentHost">当前主机</span>
+              </div>
+              <div id="mention-section" class="mention-section"></div>
+              <div id="mention-list" class="mention-list" role="listbox" aria-label="选择主机与智能体" data-i18n-aria="terminal.mention.label"></div>
+              <p id="mention-empty" class="mention-empty" hidden data-i18n="terminal.mention.empty">当前主机没有可派发的智能体。</p>
+              <div class="mention-foot">
+                <span class="kbd"><kbd>↑↓</kbd><span data-i18n="terminal.mention.keysSelect">选择</span></span>
+                <span class="kbd"><kbd>Enter</kbd><span data-i18n="terminal.mention.keysConfirm">确认</span></span>
+                <span class="kbd"><kbd>Esc</kbd><span data-i18n="terminal.mention.keysClose">关闭</span></span>
+                <span class="spacer"></span>
+                <span data-i18n="terminal.mention.scope">仅显示当前终端主机</span>
+              </div>
+            </div>
+            <div class="composer-card">
+              <div class="composer-row">
+                <span class="composer-target-wrap">
+                  <button id="composer-target-btn" class="composer-target-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="mention-list">
+                    <span id="composer-host-tag" class="host-tag"><span class="dot" aria-hidden="true"></span><svg class="ic" aria-hidden="true"><use href="#i-server"/></svg><span id="composer-host-name"></span></span>
+                    <span id="composer-target-chip" class="target-chip" hidden>
+                      <svg class="ic" aria-hidden="true"><use href="#i-terminal"/></svg>
+                      <span id="composer-target-host"></span><span class="at">@</span><span id="composer-target-agent"></span>
+                    </span>
+                  </button>
+                  <button id="composer-target-clear" class="chip-x" type="button" hidden data-i18n-title="terminal.composer.clearTarget" data-i18n-aria="terminal.composer.clearTarget"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+                </span>
+                <textarea id="composer-input" class="composer-textarea" rows="1" spellcheck="false" placeholder="描述任务，@ 选择主机@智能体" data-i18n-placeholder="terminal.composer.placeholder" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="mention-list" aria-activedescendant="" aria-label="任务描述与智能体选择" data-i18n-aria="terminal.composer.inputLabel"></textarea>
+                <button id="composer-send" class="send-btn" type="button" disabled data-i18n-title="terminal.composer.send" data-i18n-aria="terminal.composer.send"><svg class="ic" aria-hidden="true"><use href="#i-arrow-up"/></svg></button>
+              </div>
+              <p id="composer-error" class="composer-error" role="alert" hidden></p>
+              <div class="composer-foot">
+                <span id="composer-scope" class="scope-hint"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg><span id="composer-scope-text"></span></span>
+                <span class="spacer"></span>
+                <span id="composer-foot-hint" class="kbd-hint" hidden><kbd>↑↓</kbd><kbd>Enter</kbd><span data-i18n="terminal.composer.pickHint">选择智能体</span><kbd>Esc</kbd><span data-i18n="terminal.composer.closeHint">关闭候选</span></span>
+                <span id="composer-count" class="mono"></span>
+                <span id="composer-send-hint" class="kbd-hint"><kbd>Enter</kbd><span data-i18n="terminal.composer.sendHint">发送</span> · <kbd>Shift</kbd>+<kbd>Enter</kbd><span data-i18n="terminal.composer.newlineHint">换行</span></span>
+              </div>
+            </div>
+          </div>
         </section>
       </div>
     </main>
@@ -747,32 +795,108 @@
 
   <div id="task-drawer-scrim" class="drawer-scrim" hidden></div>
   <aside id="task-drawer" class="task-drawer" role="dialog" aria-modal="false" aria-labelledby="task-drawer-title" hidden>
-    <header class="task-drawer-head">
-      <span id="task-drawer-title" class="task-drawer-title" data-i18n="tasks.details">任务详情</span>
-      <span id="task-drawer-status" class="agent-status" data-status=""></span>
-      <span class="spacer"></span>
-      <button id="task-drawer-cancel" class="ghost small" type="button" data-i18n="agents.stop" hidden>停止任务</button>
-      <button id="task-drawer-delete" class="ghost small danger" type="button" data-i18n="tasks.delete" hidden>删除</button>
-      <button id="task-drawer-close" class="icon-btn" type="button" data-i18n-title="tasks.close"><svg class="ic"><use href="#i-x"/></svg></button>
+    <header class="td-head">
+      <span id="task-drawer-icon" class="td-head-ico" aria-hidden="true"><svg class="ic"><use href="#i-activity"/></svg></span>
+      <div class="td-head-main">
+        <div class="td-title-row">
+          <span id="task-drawer-title" class="td-title" data-i18n="tasks.details">任务详情</span>
+          <span id="task-drawer-status" class="td-status agent-status" data-status=""></span>
+        </div>
+        <div class="td-subline">
+          <span class="label" data-i18n="tasks.label">任务</span>
+          <span id="task-drawer-subline" class="text"></span>
+        </div>
+      </div>
+      <button id="task-drawer-cancel" class="ghost small" type="button" data-i18n="agents.stop" hidden>停止</button>
+      <button id="task-drawer-close" class="icon-btn" type="button" data-i18n-title="tasks.close" data-i18n-aria="tasks.close"><svg class="ic"><use href="#i-x"/></svg></button>
     </header>
-    <div id="task-drawer-meta" class="task-drawer-meta"></div>
-    <p id="task-drawer-notice" class="agents-status task-drawer-notice" role="status" hidden></p>
-    <section id="task-drawer-events" class="task-drawer-events" aria-labelledby="task-drawer-events-title" hidden>
-      <header class="task-drawer-events-head">
-        <h3 id="task-drawer-events-title" data-i18n="tasks.events">结构化事件</h3>
-        <span id="task-drawer-events-count" class="muted"></span>
-        <span class="spacer"></span>
-      </header>
-      <ol id="task-drawer-event-list" class="task-event-list" aria-live="off"></ol>
-      <p id="task-drawer-events-empty" class="agents-log-empty muted" data-i18n="tasks.eventsEmpty" hidden>任务还没有结构化事件。</p>
-      <p id="task-drawer-events-note" class="agents-log-note" role="status" hidden data-i18n="tasks.eventsTruncated">事件较多，仅显示本次读取到的事件。</p>
-      <p id="task-drawer-events-error" class="agents-log-note danger" role="alert" hidden></p>
-    </section>
-    <div class="task-drawer-log-wrap">
-      <pre id="task-drawer-log" class="task-drawer-log" role="log" aria-live="off" tabindex="0" data-i18n-aria="agents.log"></pre>
-      <p id="task-drawer-log-empty" class="agents-log-empty muted" data-i18n="agents.logEmpty">没有日志输出。</p>
-      <p id="task-drawer-log-truncated" class="agents-log-note" role="status" hidden data-i18n="agents.logTruncated">日志较长，仅显示末尾内容。</p>
-      <p id="task-drawer-log-error" class="agents-log-note danger" role="alert" hidden></p>
+    <div class="td-body">
+      <section id="task-drawer-result" class="td-result" aria-labelledby="task-drawer-result-title">
+        <div class="td-result-head">
+          <span id="task-drawer-result-title" class="td-result-title"></span>
+          <span class="spacer"></span>
+          <span id="task-drawer-exit" class="td-chip" hidden></span>
+          <span id="task-drawer-duration" class="td-chip" hidden></span>
+        </div>
+        <p id="task-drawer-result-text" class="td-result-text"></p>
+        <div id="task-drawer-error-line" class="td-error-line" hidden></div>
+        <div class="td-result-actions">
+          <button id="task-drawer-copy" class="ghost small" type="button">
+            <svg class="ic"><use href="#i-copy"/></svg><span id="task-drawer-copy-label"></span>
+          </button>
+          <button id="task-drawer-view-log" class="ghost small" type="button">
+            <svg class="ic"><use href="#i-file"/></svg><span data-i18n="tasks.viewLog">查看日志</span>
+          </button>
+          <span class="spacer"></span>
+          <button id="task-drawer-delete" class="ghost small danger" type="button" data-i18n="tasks.delete" hidden>删除</button>
+        </div>
+      </section>
+      <p id="task-drawer-notice" class="agents-status task-drawer-notice" role="status" hidden></p>
+      <div class="td-acc-list" aria-label="任务明细" data-i18n-aria="tasks.detailSections">
+        <section id="task-drawer-steps-section" class="td-acc">
+          <button id="task-drawer-steps-toggle" class="td-acc-head" type="button" aria-expanded="false" aria-controls="task-drawer-steps-panel">
+            <span class="td-acc-ico" aria-hidden="true"><svg class="ic"><use href="#i-activity"/></svg></span>
+            <span class="td-acc-text">
+              <span class="td-acc-title" data-i18n="tasks.steps">执行过程</span>
+              <span id="task-drawer-steps-sub" class="td-acc-sub"></span>
+            </span>
+            <span id="task-drawer-steps-toggle-label" class="td-acc-toggle" data-i18n="tasks.expand">展开</span>
+            <svg class="td-chev" aria-hidden="true"><use href="#i-chevron"/></svg>
+          </button>
+          <div id="task-drawer-steps-panel" class="td-acc-body" hidden>
+            <p id="task-drawer-steps-empty" class="agents-log-empty muted" hidden></p>
+            <ol id="task-drawer-steps" class="td-steps"></ol>
+            <p id="task-drawer-steps-truncated" class="agents-log-note td-muted" hidden></p>
+            <div class="td-acc-foot">
+              <button id="task-drawer-raw-toggle" class="td-link" type="button" aria-expanded="false" aria-controls="task-drawer-events" hidden></button>
+              <span class="spacer"></span>
+              <span class="td-muted" data-i18n="tasks.stepsHiddenHint">默认隐藏 reasoning / usage / raw</span>
+            </div>
+            <section id="task-drawer-events" class="task-drawer-events" aria-labelledby="task-drawer-events-title" hidden>
+              <header class="task-drawer-events-head">
+                <h3 id="task-drawer-events-title" data-i18n="tasks.events">结构化事件</h3>
+                <span id="task-drawer-events-count" class="muted"></span>
+                <span class="spacer"></span>
+              </header>
+              <ol id="task-drawer-event-list" class="task-event-list" aria-live="off"></ol>
+              <p id="task-drawer-events-empty" class="agents-log-empty muted" data-i18n="tasks.eventsEmpty" hidden>任务还没有结构化事件。</p>
+              <p id="task-drawer-events-note" class="agents-log-note" role="status" hidden data-i18n="tasks.eventsTruncated">事件较多，仅显示本次读取到的事件。</p>
+              <p id="task-drawer-events-error" class="agents-log-note danger" role="alert" hidden></p>
+            </section>
+          </div>
+        </section>
+        <section id="task-drawer-log-section" class="td-acc">
+          <button id="task-drawer-log-toggle" class="td-acc-head" type="button" aria-expanded="false" aria-controls="task-drawer-log-panel">
+            <span class="td-acc-ico" aria-hidden="true"><svg class="ic"><use href="#i-file"/></svg></span>
+            <span class="td-acc-text">
+              <span class="td-acc-title" data-i18n="tasks.logSection">完整日志</span>
+              <span class="td-acc-sub" data-i18n="tasks.logSub">末尾 64 KiB · 仅需要排查时展开</span>
+            </span>
+            <span id="task-drawer-log-toggle-label" class="td-acc-toggle" data-i18n="tasks.expand">展开</span>
+            <svg class="td-chev" aria-hidden="true"><use href="#i-chevron"/></svg>
+          </button>
+          <div id="task-drawer-log-panel" class="td-acc-body td-log-body" hidden>
+            <div class="task-drawer-log-wrap">
+              <pre id="task-drawer-log" class="task-drawer-log" role="log" aria-live="off" tabindex="0" data-i18n-aria="agents.log"></pre>
+              <p id="task-drawer-log-empty" class="agents-log-empty muted" data-i18n="agents.logEmpty">没有日志输出。</p>
+              <p id="task-drawer-log-truncated" class="agents-log-note" role="status" hidden data-i18n="agents.logTruncated">日志较长，仅显示末尾内容。</p>
+              <p id="task-drawer-log-error" class="agents-log-note danger" role="alert" hidden></p>
+            </div>
+          </div>
+        </section>
+        <section id="task-drawer-info-section" class="td-acc">
+          <button id="task-drawer-info-toggle" class="td-acc-head" type="button" aria-expanded="false" aria-controls="task-drawer-meta">
+            <span class="td-acc-ico" aria-hidden="true"><svg class="ic"><use href="#i-info"/></svg></span>
+            <span class="td-acc-text">
+              <span class="td-acc-title" data-i18n="tasks.infoSection">任务信息</span>
+              <span id="task-drawer-info-sub" class="td-acc-sub"></span>
+            </span>
+            <span id="task-drawer-info-toggle-label" class="td-acc-toggle" data-i18n="tasks.expand">展开</span>
+            <svg class="td-chev" aria-hidden="true"><use href="#i-chevron"/></svg>
+          </button>
+          <div id="task-drawer-meta" class="task-drawer-meta td-acc-body" hidden></div>
+        </section>
+      </div>
     </div>
   </aside>
 
@@ -1279,6 +1403,7 @@
   <script src="approvals.js"></script>
   <script src="task-center.js"></script>
   <script src="runtimes.js"></script>
+  <script src="terminal-dispatch.js"></script>
   <script src="settings.js"></script>
   <script src="app.js"></script>
 </body>

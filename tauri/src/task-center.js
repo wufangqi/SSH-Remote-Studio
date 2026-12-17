@@ -84,9 +84,43 @@
         last.text += text;
         continue;
       }
-      rows.push({ kind, text, at: event.at });
+      rows.push({ kind, text, at: event.at, data: event.data && typeof event.data === 'object' ? event.data : null });
     }
     return rows;
+  };
+
+  // Key steps for the collapsed "process" view: tool calls, assistant text,
+  // errors, the final result and notices. Reasoning/usage/raw deltas stay out
+  // of the summary; they remain available under "raw events".
+  const STEP_KINDS = new Set(['tool', 'message', 'error', 'result', 'notice']);
+  const STEP_LIMIT = 80;
+  const deriveSteps = (events) => {
+    const steps = [];
+    for (const row of mergeMessageEvents(events)) {
+      if (!STEP_KINDS.has(row.kind)) continue;
+      const text = typeof row.text === 'string' ? row.text.trim() : '';
+      if (!text) continue;
+      const data = row.data;
+      let name = '';
+      let tone = '';
+      if (row.kind === 'tool') {
+        name = data ? String(data.name || data.tool || data.command || '').trim() : '';
+        const status = data && typeof data.status === 'string' ? data.status.toLowerCase() : '';
+        const exitCode = data && Number.isInteger(data.exitCode) ? data.exitCode : null;
+        tone = (status === 'error' || status === 'failed' || (exitCode !== null && exitCode !== 0))
+          ? 'warn' : 'ok';
+      } else if (row.kind === 'error') {
+        tone = 'warn';
+      } else if (row.kind === 'result') {
+        tone = data && data.isError === true ? 'warn' : 'ok';
+      }
+      steps.push({ kind: row.kind, tone, name, text, at: row.at });
+    }
+    const total = steps.length;
+    return {
+      steps: total > STEP_LIMIT ? steps.slice(-STEP_LIMIT) : steps,
+      total,
+    };
   };
 
   const contains = (node, target) => {
@@ -234,6 +268,8 @@
     _eventsDropped: false,
     _eventsError: '',
     _eventsKey: '',
+    _rawOpen: false,
+    _acc: { process: false, log: false, info: false },
     _listKey: '',
     _notifyKey: '',
     _detailKey: '',
@@ -729,6 +765,19 @@
         status.textContent = this.statusText(task.status);
         status.setAttribute('data-status', task.status);
       }
+      const subline = $('#task-drawer-subline');
+      if (subline) {
+        const parts = [this.hostLabel(task) + '@' + (task.agent || t('agents.agentUnknown'))];
+        const duration = this.durationText(task);
+        if (duration) parts.push(duration);
+        subline.textContent = parts.join(' · ');
+      }
+      const headIcon = $('#task-drawer-icon');
+      if (headIcon) {
+        const failed = task.status === 'failed' || task.status === 'timeout'
+          || task.status === 'error' || task.status === 'interrupted';
+        headIcon.classList.toggle('error', failed);
+      }
       const pending = this._cancelPending.has(task.id);
       const cancel = $('#task-drawer-cancel');
       if (cancel) {
@@ -744,6 +793,8 @@
         remove.hidden = !TERMINAL.has(task.status);
         remove.disabled = this._deleting === task.id;
       }
+      this.renderResult();
+      this.applyAccordion();
 
       const key = JSON.stringify({
         id: task.id,
@@ -752,6 +803,17 @@
         pending,
         deleting: this._deleting,
         notice: this._detailNotice || null,
+        error: task.error,
+        exit: task.exitCode,
+        started: task.startedAt,
+        checked: task.lastCheckedAt,
+        agent: task.agent,
+        host: task.hostId,
+        hostText: task.host,
+        command: task.command,
+        cwd: task.cwd,
+        runtime: [task.runtime, task.detached],
+        remote: [task.remotePid, task.remoteDir],
         profile: [task.profileId, task.profileRevision, task.profileName],
         delegation: [task.parentTaskId, task.rootTaskId, task.delegationDepth,
           task.delegates, task.childSummary],
@@ -796,6 +858,8 @@
         if (task.exitCode !== null) rows.push(this.metaRow(t('agents.exitCode'), String(task.exitCode)));
         if (task.error) rows.push(this.metaRow(t('agents.detail.error'), task.error));
         meta.append(...rows);
+        const infoSub = $('#task-drawer-info-sub');
+        if (infoSub) infoSub.textContent = t('tasks.infoSummary', { count: rows.length });
       }
       this.renderDetailNotice();
     },
@@ -863,6 +927,272 @@
       const text = t(notice.key, notice.params || {});
       if (slot.textContent !== text) slot.textContent = text;
       slot.hidden = false;
+    },
+
+    // ---------- result summary ----------
+    // Prefer the final `result` event, then the last assistant message, then an
+    // error event / the task record's error. A non-terminal task never pretends
+    // to have finished; a finished task without a result says so and points at
+    // the log.
+    resultState(task) {
+      const events = Array.isArray(this._events) ? this._events : [];
+      const merged = mergeMessageEvents(events);
+      let resultText = '';
+      let lastMessage = '';
+      let errorEvent = '';
+      for (const row of merged) {
+        const text = typeof row.text === 'string' ? row.text.trim() : '';
+        if (!text) continue;
+        if (row.kind === 'result') resultText = text;
+        else if (row.kind === 'message') lastMessage = text;
+        else if (row.kind === 'error') errorEvent = text;
+      }
+      const status = task ? task.status : '';
+      const metaError = task && task.error ? String(task.error) : '';
+      const terminal = TERMINAL.has(status);
+      // The drawer renders before the event page resolves; while a terminal
+      // task still has events in flight, an empty result is "loading", not
+      // "missing". A read error or an unavailable timeline settles it.
+      const eventsPending = this._eventsAvailable !== false
+        && !this._eventsSettled && !this._eventsError;
+      let tone = 'running';
+      if (status === 'succeeded') tone = 'done';
+      else if (status === 'failed' || status === 'timeout' || status === 'error' || status === 'interrupted') tone = 'error';
+      else if (status === 'cancelled') tone = 'warn';
+
+      let text = '';
+      let errorLine = '';
+      let missing = false;
+      let loading = false;
+      let copyText = '';
+      let copyLabelKey = 'tasks.copyResult';
+
+      if (!terminal) {
+        // Running or waiting on a cancel acknowledgement: show the latest
+        // message or a neutral progress placeholder, never a fake result.
+        text = status === 'cancel_requested'
+          ? t('tasks.result.cancelling')
+          : (lastMessage || t('tasks.result.running'));
+        copyText = lastMessage;
+        copyLabelKey = 'tasks.copyProgress';
+      } else if (status === 'succeeded') {
+        text = resultText || lastMessage;
+        if (!text) {
+          if (eventsPending) {
+            loading = true;
+            text = t('tasks.result.loading');
+          } else {
+            missing = true;
+            text = t('tasks.result.missing');
+          }
+        }
+        copyText = (missing || loading) ? '' : text;
+      } else if (status === 'cancelled') {
+        const candidate = resultText || lastMessage || errorEvent || metaError;
+        if (!candidate && eventsPending) {
+          loading = true;
+          text = t('tasks.result.loading');
+        } else {
+          text = candidate || t('tasks.result.cancelledFallback');
+        }
+        copyText = loading ? '' : candidate;
+      } else {
+        const errorCandidate = errorEvent || metaError;
+        text = resultText || lastMessage || errorCandidate;
+        if (!text) {
+          if (eventsPending) {
+            loading = true;
+            text = t('tasks.result.loading');
+          } else {
+            const fallbackKey = 'tasks.result.' + status + 'Fallback';
+            text = typeof hasText === 'function' && hasText(fallbackKey)
+              ? t(fallbackKey) : t('tasks.result.failedFallback');
+          }
+        }
+        if (errorCandidate && errorCandidate !== text) errorLine = errorCandidate;
+        copyLabelKey = errorCandidate ? 'tasks.copyError' : 'tasks.copyResult';
+        copyText = loading ? ''
+          : (!resultText && !lastMessage && !errorCandidate ? '' : (errorLine || errorCandidate || text));
+      }
+
+      const exitText = task && task.exitCode !== null ? t('agents.exit', { code: task.exitCode }) : '';
+      const durationText = task ? this.durationText(task) : '';
+      return {
+        tone,
+        terminal,
+        text,
+        errorLine,
+        missing,
+        loading,
+        copyText,
+        copyLabelKey,
+        canCopy: !!copyText,
+        exitText,
+        durationText,
+      };
+    },
+
+    renderResult() {
+      const task = this._drawerId ? this.taskById(this._drawerId) : null;
+      const card = $('#task-drawer-result');
+      if (!task || !card) return;
+      const state = this.resultState(task);
+      card.classList.toggle('error', state.tone === 'error');
+      card.classList.toggle('warn', state.tone === 'warn');
+      card.classList.toggle('running', state.tone === 'running');
+      card.classList.toggle('missing', state.missing);
+      const iconName = state.tone === 'done' ? 'check'
+        : state.tone === 'error' ? 'alert'
+          : state.tone === 'warn' ? 'x-circle' : 'activity';
+      const title = $('#task-drawer-result-title');
+      if (title) {
+        title.innerHTML = '';
+        title.append(icon(iconName), el('span', {},
+          t(state.terminal ? 'tasks.result.title' : 'tasks.result.progressTitle')));
+      }
+      const exit = $('#task-drawer-exit');
+      if (exit) {
+        exit.textContent = state.exitText;
+        exit.hidden = !state.exitText;
+      }
+      const duration = $('#task-drawer-duration');
+      if (duration) {
+        duration.textContent = state.durationText;
+        duration.hidden = !state.durationText;
+      }
+      const text = $('#task-drawer-result-text');
+      if (text) {
+        text.textContent = state.text;
+        text.classList.toggle('missing', state.missing);
+      }
+      const errorLine = $('#task-drawer-error-line');
+      if (errorLine) {
+        errorLine.textContent = state.errorLine;
+        errorLine.hidden = !state.errorLine;
+      }
+      const copy = $('#task-drawer-copy');
+      if (copy) copy.disabled = !state.canCopy;
+      const copyLabel = $('#task-drawer-copy-label');
+      if (copyLabel) copyLabel.textContent = t(state.copyLabelKey);
+      const viewLog = $('#task-drawer-view-log');
+      if (viewLog) viewLog.hidden = false;
+    },
+
+    // ---------- collapsible detail sections ----------
+    accordionMap() {
+      return {
+        process: {
+          section: '#task-drawer-steps-section',
+          head: '#task-drawer-steps-toggle',
+          panel: '#task-drawer-steps-panel',
+          label: '#task-drawer-steps-toggle-label',
+        },
+        log: {
+          section: '#task-drawer-log-section',
+          head: '#task-drawer-log-toggle',
+          panel: '#task-drawer-log-panel',
+          label: '#task-drawer-log-toggle-label',
+        },
+        info: {
+          section: '#task-drawer-info-section',
+          head: '#task-drawer-info-toggle',
+          panel: '#task-drawer-meta',
+          label: '#task-drawer-info-toggle-label',
+        },
+      };
+    },
+
+    applyAccordion() {
+      const map = this.accordionMap();
+      const state = this._acc || {};
+      for (const name of Object.keys(map)) {
+        const entry = map[name];
+        const open = state[name] === true;
+        const section = $(entry.section);
+        if (section) section.classList.toggle('open', open);
+        const head = $(entry.head);
+        if (head) head.setAttribute('aria-expanded', String(open));
+        const panel = $(entry.panel);
+        if (panel) panel.hidden = !open;
+        const label = $(entry.label);
+        if (label) label.textContent = t(open ? 'tasks.collapse' : 'tasks.expand');
+      }
+    },
+
+    toggleAccordion(name) {
+      if (!this._acc) this._acc = { process: false, log: false, info: false };
+      if (!(name in this._acc)) return;
+      this._acc[name] = !this._acc[name];
+      this.applyAccordion();
+      // The log is loaded on open and only refreshed while its section is
+      // visible; expanding it later must fetch what changed while collapsed.
+      if (name === 'log' && this._acc[name]) this.loadLog().catch(() => {});
+    },
+
+    // "View log" unfolds the log section and puts focus on the tail so keyboard
+    // and screen-reader users land on the log itself.
+    viewLog() {
+      if (!this._acc) this._acc = { process: false, log: false, info: false };
+      this._acc.log = true;
+      this.applyAccordion();
+      this.loadLog().catch(() => {});
+      const pre = $('#task-drawer-log');
+      if (!pre) return;
+      if (typeof pre.focus === 'function') pre.focus();
+      pre.scrollTop = pre.scrollHeight;
+      this._logAtBottom = true;
+    },
+
+    // CSP-safe clipboard fallback, same offscreen-selection pattern as the
+    // terminal and file viewers (no inline style, no textarea.select()).
+    copyTextWithSelection(text) {
+      let box = null;
+      let selection = null;
+      try {
+        box = document.createElement('div');
+        box.className = 'terminal-copy-buffer';
+        box.textContent = text;
+        document.body.append(box);
+        selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+        if (!selection || typeof document.createRange !== 'function') {
+          box.remove();
+          return false;
+        }
+        const range = document.createRange();
+        range.selectNodeContents(box);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+        selection.removeAllRanges();
+        box.remove();
+        return !!ok;
+      } catch {
+        try { if (selection) selection.removeAllRanges(); } catch { /* ignore */ }
+        try { if (box) box.remove(); } catch { /* ignore */ }
+        return false;
+      }
+    },
+
+    async copyResult() {
+      const task = this._drawerId ? this.taskById(this._drawerId) : null;
+      if (!task) return false;
+      const state = this.resultState(task);
+      if (!state.canCopy || !state.copyText) return false;
+      const text = state.copyText;
+      const done = () => {
+        if (App.toast) App.toast(t('tasks.copied'), { type: 'success' });
+        return true;
+      };
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard
+          && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(text);
+          return done();
+        }
+      } catch { /* fall through to the selection fallback */ }
+      if (this.copyTextWithSelection(text)) return done();
+      if (App.toast) App.toast(t('tasks.copyFailed'), { type: 'error' });
+      return false;
     },
 
     // ---------- log (tail + follow, migrated from the old Agents page) ----------
@@ -1002,30 +1332,124 @@
         } else {
           this._eventsError = errorText(error);
           this._eventsSettled = !live;
+          if (this._acc) this._acc.process = true;
+          this.applyAccordion();
         }
         this.renderEvents();
       }
     },
 
     renderEvents() {
+      // The result card reads the same events, so refresh it even when the raw
+      // timeline is collapsed or unchanged.
+      this.renderResult();
       const section = $('#task-drawer-events');
-      if (!section) return;
+      const toggle = $('#task-drawer-raw-toggle');
       const available = this._eventsAvailable === true;
-      if (!available && !this._eventsError) {
-        section.hidden = true;
-        this._eventsKey = '';
-        return;
-      }
-      section.hidden = false;
+      const error = this._eventsError || '';
+      const derived = available ? deriveSteps(this._events) : { steps: [], total: 0 };
+      const steps = derived.steps;
+      const totalSteps = derived.total;
+      const tools = available
+        ? this._events.filter((event) => event && event.kind === 'tool').length : 0;
+
       const key = JSON.stringify({
         id: this._eventsTaskId,
         seqs: this._events.map((event) => event.seq),
         truncated: this._eventsTruncated,
         dropped: this._eventsDropped,
         error: this._eventsError,
+        available: this._eventsAvailable,
+        rawOpen: this._rawOpen,
+        steps: steps.length,
+        totalSteps,
       });
       if (key === this._eventsKey) return;
       this._eventsKey = key;
+
+      // Steps summary + empty state (the panel is collapsed by default but the
+      // one-line summary is always visible).
+      const sub = $('#task-drawer-steps-sub');
+      if (sub) {
+        let label;
+        if (error) label = t('tasks.stepsError');
+        else if (this._eventsAvailable === null) label = t('tasks.stepsLoading');
+        else if (!available) label = t('tasks.stepsUnavailable');
+        else if (this._events.length === 0) label = t('tasks.stepsEmpty');
+        else label = t('tasks.stepsSummary', {
+          steps: totalSteps, events: this._events.length, tools,
+        });
+        sub.textContent = label;
+      }
+      const empty = $('#task-drawer-steps-empty');
+      if (empty) {
+        let label = '';
+        if (!error) {
+          if (this._eventsAvailable === false) label = t('tasks.stepsUnavailable');
+          else if (this._eventsAvailable === null) label = t('tasks.stepsLoading');
+          else if (steps.length === 0) label = t('tasks.stepsEmpty');
+        }
+        empty.textContent = label;
+        empty.hidden = !label;
+      }
+      const stepsList = $('#task-drawer-steps');
+      if (stepsList) {
+        stepsList.innerHTML = '';
+        for (const step of steps) {
+          const tone = step.tone === 'warn' ? 'warn' : step.tone === 'ok' ? 'ok' : '';
+          stepsList.append(el('li', { class: 'td-step', 'data-kind': step.kind },
+            el('span', {
+              class: 'td-step-node' + (tone ? ' ' + tone : ''),
+              'aria-hidden': 'true',
+            }, icon(step.tone === 'warn' ? 'alert' : step.tone === 'ok' ? 'check' : 'activity')),
+            el('div', { class: 'td-step-main' },
+              el('div', { class: 'td-step-row' },
+                el('span', { class: 'td-step-title' },
+                  t('tasks.step.' + step.kind, { name: summarize(step.name, 48) || t('tasks.step.toolUnknown') })),
+                Number.isFinite(step.at) ? el('span', { class: 'td-step-time' }, fmtTime(step.at)) : null),
+              el('div', { class: 'td-step-sub' }, summarize(step.text, 240)))));
+        }
+      }
+      const truncatedHint = $('#task-drawer-steps-truncated');
+      if (truncatedHint) {
+        const cut = totalSteps > steps.length;
+        truncatedHint.textContent = cut
+          ? t('tasks.stepsTruncated', { shown: steps.length, total: totalSteps })
+          : '';
+        truncatedHint.hidden = !cut;
+      }
+
+      // Raw events stay collapsed behind the toggle. Zero events has nothing
+      // to show, and a read error forces the error region open without a toggle
+      // that could not collapse it.
+      if (toggle) toggle.setAttribute('aria-expanded', String(!!error || (available && this._rawOpen)));
+      if (!available && !error) {
+        if (section) section.hidden = true;
+        if (toggle) toggle.hidden = true;
+        const errorSlot = $('#task-drawer-events-error');
+        if (errorSlot) {
+          errorSlot.textContent = '';
+          errorSlot.hidden = true;
+        }
+        return;
+      }
+      if (error) {
+        if (toggle) toggle.hidden = true;
+        if (section) section.hidden = false;
+      } else if (this._events.length === 0) {
+        if (toggle) toggle.hidden = true;
+        if (section) section.hidden = true;
+      } else {
+        const expanded = this._rawOpen;
+        if (toggle) {
+          toggle.hidden = false;
+          toggle.textContent = t(expanded ? 'tasks.rawEventsHide' : 'tasks.rawEvents', {
+            count: this._events.length,
+          });
+          toggle.setAttribute('aria-expanded', String(expanded));
+        }
+        if (section) section.hidden = !expanded;
+      }
       const list = $('#task-drawer-event-list');
       if (list) {
         list.innerHTML = '';
@@ -1038,14 +1462,14 @@
       }
       const count = $('#task-drawer-events-count');
       if (count) count.textContent = t('tasks.eventsCount', { count: this._events.length });
-      const empty = $('#task-drawer-events-empty');
-      if (empty) empty.hidden = !available || this._events.length > 0 || !!this._eventsError;
+      const eventsEmpty = $('#task-drawer-events-empty');
+      if (eventsEmpty) eventsEmpty.hidden = !available || this._events.length > 0 || !!this._eventsError;
       const note = $('#task-drawer-events-note');
       if (note) note.hidden = !available || !(this._eventsTruncated || this._eventsDropped);
-      const error = $('#task-drawer-events-error');
-      if (error) {
-        error.textContent = this._eventsError || '';
-        error.hidden = !this._eventsError;
+      const errorSlot = $('#task-drawer-events-error');
+      if (errorSlot) {
+        errorSlot.textContent = this._eventsError || '';
+        errorSlot.hidden = !this._eventsError;
       }
     },
 
@@ -1103,6 +1527,8 @@
       this._logAtBottom = true;
       this._detailNotice = null;
       this._detailKey = '';
+      this._acc = { process: false, log: false, info: false };
+      this._rawOpen = false;
       this.resetEvents(id);
       const pre = $('#task-drawer-log');
       if (pre) pre.textContent = '';
@@ -1127,6 +1553,8 @@
       this._detailNotice = null;
       this._detailKey = '';
       this._logAtBottom = true;
+      this._acc = { process: false, log: false, info: false };
+      this._rawOpen = false;
       this.resetEvents(null);
       const pre = $('#task-drawer-log');
       if (pre) pre.textContent = '';
@@ -1320,7 +1748,14 @@
       this._tickInFlight = true;
       try {
         await this.refresh();
-        if (this._drawerId) await Promise.all([this.loadLog(), this.loadEvents()]);
+        if (this._drawerId) {
+          // The result card and process steps read events; the full log is
+          // collapsed by default, so a hidden 64 KiB tail is not fetched on
+          // every tick. An open log section is refreshed as before.
+          const work = [this.loadEvents()];
+          if (this._acc && this._acc.log) work.push(this.loadLog());
+          await Promise.all(work);
+        }
         // Pending approvals can change between task polls: keep the
         // notification dot and an open panel in step without a second timer.
         if (this._open === 'notify') this.renderNotify();
@@ -1410,6 +1845,23 @@
       }
       const pre = $('#task-drawer-log');
       if (pre) pre.addEventListener('scroll', () => { this._logAtBottom = this._isAtBottom(pre); });
+      const stepsToggle = $('#task-drawer-steps-toggle');
+      if (stepsToggle) stepsToggle.addEventListener('click', () => this.toggleAccordion('process'));
+      const logToggle = $('#task-drawer-log-toggle');
+      if (logToggle) logToggle.addEventListener('click', () => this.toggleAccordion('log'));
+      const infoToggle = $('#task-drawer-info-toggle');
+      if (infoToggle) infoToggle.addEventListener('click', () => this.toggleAccordion('info'));
+      const rawToggle = $('#task-drawer-raw-toggle');
+      if (rawToggle) {
+        rawToggle.addEventListener('click', () => {
+          this._rawOpen = !this._rawOpen;
+          this.renderEvents();
+        });
+      }
+      const viewLog = $('#task-drawer-view-log');
+      if (viewLog) viewLog.addEventListener('click', () => this.viewLog());
+      const copyResult = $('#task-drawer-copy');
+      if (copyResult) copyResult.addEventListener('click', () => { this.copyResult().catch(() => {}); });
 
       if (typeof document !== 'undefined' && document.addEventListener) {
         document.addEventListener('click', (event) => {

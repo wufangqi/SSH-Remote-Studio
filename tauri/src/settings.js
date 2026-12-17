@@ -70,6 +70,9 @@
     if (App.runtimes && typeof App.runtimes.refresh === 'function') {
       try { App.runtimes.refresh(); } catch { /* the page keeps its last render */ }
     }
+    if (App.terminalComposer && typeof App.terminalComposer.sync === 'function') {
+      try { App.terminalComposer.sync(); } catch { /* the composer keeps its last render */ }
+    }
   }
 
   function renderAutoStart(enabled) {

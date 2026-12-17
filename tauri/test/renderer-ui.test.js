@@ -8487,6 +8487,16 @@ test('app drops files layers on tab/mini changes and skips shortcuts behind a zo
   event = fire('n', { ctrlKey: true });
   assert.deepEqual(actions, ['new']);
   assert.equal(event.prevented, true, 'shortcuts resume when both layers are hidden');
+
+  // The terminal task composer is outside #terminal-host but still belongs to
+  // the terminal workspace: typing there must not trigger the app shortcuts.
+  actions.length = 0;
+  const composerTarget = { closest: (selector) => (String(selector).includes('#terminal-composer') ? {} : null) };
+  event = fire('n', { ctrlKey: true, target: composerTarget });
+  assert.equal(event.prevented, false);
+  fire('m', { ctrlKey: true, target: composerTarget });
+  fire('F', { ctrlKey: true, shiftKey: true, target: composerTarget });
+  assert.deepEqual(actions, [], 'the task composer owns its editing shortcuts');
 });
 // ---------- Read-only in-app PDF preview ----------
 const PDF_LIMIT = 20 * 1024 * 1024;

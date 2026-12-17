@@ -104,6 +104,7 @@
 - 服务端拒绝 PTY/shell 时保留明确错误与 Reopen，并主动发送 EOF/CHANNEL_CLOSE，不泄漏远端通道。
 - 输出走 Tauri Channel 原始字节，Rust 侧有界队列合并后发送，不在 Rust 侧切分 UTF-8；控制事件区分 `started` / `exit` / `closed` / `error`。
 - 另有本机终端，使用 Windows ConPTY / Unix `$SHELL`，与本机文件页共享工作区。
+- **终端页任务派发**：终端页底部的输入区可直接输入 `@` 或点击目标入口，从当前主机可派发的运行时中选择「主机@智能体」，填写任务描述后发送（Enter 发送、Shift+Enter 换行）。请求以结构化的主机/智能体/prompt/工作目录字段走现有 `agent_start`、审批与策略链路，不向终端写入任何输入或注入命令；派发成功后打开对应任务详情，失败时保留输入并就地提示。本机主机需先在设置中启用本机派发，主机未连接时输入区禁用并说明原因。
 
 ### AI Agent 任务（srs / srsd / srs-mcp）
 
@@ -116,8 +117,9 @@
 - **日志**：`task.logs` 默认是一次性快照（成功或失败都退出 0）；`srs task logs --follow` 才持续跟随输出，并在任务结束时返回任务自身的退出码（124 超时 / 130 取消）。detached 任务同样支持 `--follow`：先发尾部快照，之后轮询远端 `output.log` 的新增字节，直到远程 runner 写出终态。MCP 的 `srs_task_logs` 始终是快照。
 - **远端任务保留**：每个主机最多保留 **50 个已结束**的 detached 任务目录，且不保留超过 **7 天**的已结束目录（超过任一条件即清理）；bridge 启动对账和每次新建 detached 任务时执行，新建任务触发的清理在后台进行，单次最多删 100 个。正在运行、`state` 缺失或不可读的任务绝不删除。启动清理只覆盖启动对账实际触及的主机，其他主机等下次新建任务时清理。清理后对应旧任务的本机记录仍在，但远端日志不再可读。
 - **状态栏任务中心**：状态栏右侧提供任务列表与通知入口，1 秒轮询（页面可见时），可查看任务详情、日志、取消与删除。失败 / 超时 / 错误 / 中断的任务与待审批请求会进入通知；成功默认不提醒。未读状态只保存在本机；删除仅移除本地任务记录与日志（running 任务需先取消）。
+- **任务详情（结果优先）**：任务详情抽屉优先展示最终结果（依次取 `result` 事件、最后一条助手消息、错误事件或任务错误），运行中的任务只显示进度、不伪造结果；保留「复制结果 / 复制错误」「查看日志」以及原有的取消、删除。执行过程、完整日志与任务信息默认折叠，展开状态只属于当前查看的任务，切换或重新打开任务时重置。执行过程只列关键步骤（工具调用、助手消息、错误、最终结果、提示），reasoning / usage / raw 默认隐藏，可在「查看原始事件」中按需展开。
 - **运行时页（Agents）**：按主机探测 `codex` / `pi` / `claude` / `cursor-agent` / `qoderclicn` / `gemini`（结果缓存 30 分钟，离线主机只显示缓存）；仅显示该主机**已安装**的运行时。内置 Codex/Pi 与检测到的结构化 CLI（Claude/Cursor/Qoder）都可直接派发，Gemini 仅检测；检测到只证明可执行文件存在，登录状态与模型可用性仍以远端 CLI 为准。自定义运行时保存在 `<data>/agent-runtimes.json`，从运行时行或属性面板打开已预填的派发表单。管理页提供「全部智能体 / 最近使用 / 运行时 / 任务统计」子导航；窄屏（≤980px）折叠属性面板并让表格横向滚动。
-- **运行时真实模型列表**：`runtimes.models` 为只读接口，按目标主机与运行时执行各自唯一的固定列举命令（Codex 用 `codex debug models`，Pi / Cursor / Qoder 用 `--list-models`），解析为 `{id, label, provider?}`；15 秒超时、1 MiB 输出上限，输出仅用于解析，错误不回显原始输出；与探测同级受 `agent-policy.json` 的 host 规则与 `localMode` 约束并写审计（只记录命令长度与 sha256）。`claude`、`gemini` 与自定义运行时不支持自动获取，界面回退手动输入；Qoder 被截断的自定义模型 ID 行会被丢弃并在展开面板提示“部分模型不可用”。智能体编辑、派发对话框与智能体列表行内模型列共用可搜索下拉（固定定位 portal，滚动/缩放跟随并钳制在视口内），按「主机 + 运行时」缓存 30 分钟并对并发请求去重；失败时展示具体原因（截断 180 字符纯文本）并保留手动输入。
+- **运行时真实模型列表**：`runtimes.models` 为只读接口，按目标主机与运行时执行各自唯一的固定列举命令（Codex 用 `codex debug models`，Pi / Cursor / Qoder 用 `--list-models`），解析为 `{id, label, provider?}`；15 秒超时、1 MiB 输出上限，输出仅用于解析，错误不回显原始输出；与探测同级受 `agent-policy.json` 的 host 规则与 `localMode` 约束并写审计（只记录命令长度与 sha256）。`claude`、`gemini` 与自定义运行时不支持自动获取，界面回退手动输入；Qoder 被截断的自定义模型 ID 行会被丢弃并在展开面板提示“部分模型不可用”。智能体编辑、派发对话框与智能体列表行内模型列共用可搜索下拉（固定定位 portal，滚动/缩放跟随并钳制在视口内），按「主机 + 运行时」缓存 30 分钟并对并发请求去重；失败时展示具体原因（截断 180 字符纯文本）并保留手动输入。Pi 模型名保存裸名、不携带 provider 前缀；旧值仅在当前模型快照精确匹配时归一化，保存与派发边界同样兜底归一化。
 - **可复用 Agent Profile**：Profile 保存在 `<data>/agent-profiles.json`，包含名称、Agent、模型、沙箱、Shell、工作目录、超时、可选自定义命令与 instructions。Profile 是配置而非主机绑定：派发仍选择一台已保存主机，页面可新建/编辑/删除，本次请求显式填写的字段优先于 Profile 默认值。instructions 以 `<profile instructions: 名称>` 块放在 prompt 前面；合并后的文本仍受 48 KiB 上限约束，prompt 本身仍不落盘。任务记录保留派发时的 Profile id、名称与 revision。文件不存在视为空列表；文件不可读时报告错误且绝不覆盖；未知 Profile 在任何 SSH 连接前拒绝。
 - **目录跟随终端**：派发表单内提供独立开关（默认开启，可记忆），提交时读取当前终端目录并阻止在等待/不支持时误派发；不会改变文件页的跟随开关。
 - **本机串行委派（Squad-lite）**：仅当目标主机为本机时，派发表单才显示「可委派成员」，列出除当前 leader 外的已保存 Profile 供勾选（远端主机不显示该字段，也不会发送委派列表）。leader 运行期间通过 `srs task delegate` 一次一个地串行调用成员 Profile；默认委派深度 1（成员不能再委派），`agent-policy.json` 的 `maxDelegationDepth` 可提高到 2。任务中心把委派子任务按深度缩进并标记「委派」，详情抽屉展示父任务/根任务、委派深度、可委派成员与子任务摘要（Profile、状态、退出码）。委派目前只通过 `srs` CLI 与应用界面提供，未暴露为 `srs-mcp` 工具。
@@ -161,8 +163,8 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 492 项（含任务中心/智能体与运行时管理/模型下拉与缓存回退/Agent Profile/派发目录跟随/审批/中转站/图片与 PDF 预览/JSON-CSV-hex/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）
-npm --prefix tauri test                  # renderer 492 + Rust 615 项（lib 599、host 8、srsd 8；1 ignored；Linux 完整套件，Windows 因 cfg(unix) 略少）；不含契约测试
+npm --prefix tauri run test:renderer     # renderer 520 项（含任务中心/终端派发/智能体与运行时管理/模型下拉与缓存回退/Agent Profile/派发目录跟随/审批/中转站/图片与 PDF 预览/JSON-CSV-hex/Markdown 阅读体验与代码高亮/Mermaid 图表缩放）
+npm --prefix tauri test                  # renderer 520 + Rust 615 项（lib 599、host 8、srsd 8；1 ignored；Linux 完整套件，Windows 因 cfg(unix) 略少）；不含契约测试
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（v0.5.0 期 76 项，当前分支以运行输出为准）
 npm --prefix tauri run smoke:transfer    # 中转站 fetch/send/冲突/取消/断线/清空（v0.5.0 期 12 项）
 # 本机 PTY 真实 smoke（ignored，默认不跑；Windows 发布前手动执行）：
@@ -218,7 +220,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 检查 | 结果 |
 |---|---|
 | 契约测试 | 4/4 |
-| renderer 单元测试 | 492/492（含模型下拉自动获取、30 分钟缓存、失败回退手动输入、竞态与并发去重、行内菜单 portal 滚动跟随与冷开筛选、智能体与运行时管理页重构、窄屏布局与 ARIA、i18n 文案统一） |
+| renderer 单元测试 | 520/520（含终端 `@` 派发与任务详情结果优先/折叠、模型下拉自动获取、30 分钟缓存、失败回退手动输入、竞态与并发去重、行内菜单 portal 滚动跟随与冷开筛选、Pi 裸模型名与快照延迟归一化、智能体与运行时管理页重构、窄屏布局与 ARIA、i18n 文案统一） |
 | Rust 单元测试 | lib 599 passed + 1 ignored（单线程运行；ignored 为真实 PTY smoke）；bridge host 8、srsd 8 同轮通过，合计 615 |
 | 模型列表功能真机验收（本地 WebView2 CDP） | 本机真实列举 Codex 6、Pi 8、Cursor Agent 369 个模型（qoderclicn 本机未安装，解析仅单测覆盖）；冷开筛选（`deepseek` 2/2、`gpt-5` 18/18、无匹配提示）、行内 portal 菜单横向/纵向滚动跟随与视口钳制、rAF 合并（同帧 5 次滚动只定位 1 次）、菜单内滚动不重位、策略拒绝时状态条展示原因且审计仅含 commandLen/sha256（泄露扫描 0 命中）、派发模型透传与缓存去重、profile 删除/改名路径均通过；零控制台错误 |
 | 0.6.1 发布产物 | 由 `tauri-v0.6.1` 标签 CI 在三平台原生构建并上传（run `49322150348`；macOS 打包因 GitHub 托管 runner 容量问题在第 4 次尝试成功）；六项产物 + 合并 `SHA256SUMS` 全部下载并通过 `sha256sum -c`（6/6 OK）：`x64-setup.exe` `b59d2c3ee230fd610dcf4f4727d4e8ea7436c5606e0e410a79bed740c2a331e4`、`aarch64.dmg` `049a7cd10fa5a463d5629772b67fe62cbde06f29ec6e7d9d177e4728a0187d33`、`arm64.app.zip` `11ee7c122e735734a28d052ddf5027383bc5053bd7a89cfd52f516fd753da61e`、`amd64.AppImage` `54669cb6161a70d42e16bcf2c58389c656b29aaa8db0fdf8a386d751414d4624`、`amd64.deb` `1c21ae4526bfca78aa8067618d48ba37c390de21faaaf513017cadc3a2f92adf`、`x86_64.rpm` `8a67531016a709fdb6945fe8d278389d644049a2f5e869100b837c141363be07` |

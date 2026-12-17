@@ -239,6 +239,48 @@
     return list.map(normalizeModel).filter(Boolean);
   };
 
+  // Pi lists models as `{ id: '<provider>/<model>', label: '<model>',
+  // provider }`. Passing the bare label lets Pi's CLI resolve the provider
+  // from the configured credentials; passing `provider/model` pins that
+  // provider explicitly and fails when it has no key of its own. Other lists
+  // (Codex, Cursor, Qoder) can carry a provider too without being
+  // `provider/label`, so only that exact shape is treated as Pi's.
+  const isProviderModel = (model) => {
+    if (!model) return false;
+    const provider = typeof model.provider === 'string' ? model.provider : '';
+    const label = typeof model.label === 'string' ? model.label : '';
+    if (!provider || !label) return false;
+    return model.id === provider + '/' + label;
+  };
+
+  // The value a picked model writes into a model input or saves as
+  // profile.model: Pi's provider-prefixed entries collapse to their bare
+  // label, every other list keeps the real scheduling id.
+  const modelPickValue = (model) => {
+    if (!model) return '';
+    return isProviderModel(model) ? model.label : model.id;
+  };
+
+  // The tooltip name for a model entry, without repeating Pi's
+  // `provider/model` prefix next to the provider tag.
+  const modelDisplayTitle = (model) => {
+    if (!model) return '';
+    const name = isProviderModel(model) ? model.label : model.id;
+    return model.provider ? name + ' · ' + model.provider : name;
+  };
+
+  // A model value stored before Pi picks used the bare label may still carry
+  // `provider/model`. Only an exact id match in the loaded snapshot maps to
+  // its label; an unknown value (or an unloaded/offline snapshot) is kept
+  // verbatim instead of guessing with string splitting, because model ids may
+  // legitimately contain '/'.
+  const normalizeStoredModel = (snapshot, value) => {
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw || !snapshot || !Array.isArray(snapshot.models)) return raw;
+    const match = snapshot.models.find((model) => model && model.id === raw && isProviderModel(model));
+    return match ? match.label : raw;
+  };
+
   // The persisted model cache: `{version: 1, hosts: {[hostId]: {[agent]:
   // {at, models}}}}`. Anything malformed is dropped rather than trusted.
   const loadModelsCache = () => {
@@ -529,6 +571,16 @@
         };
       }
       return { ...base, status: 'idle' };
+    },
+
+    // What a stored model value shows in an editor, dispatch form or row chip.
+    // A legacy Pi `provider/model` value collapses to the bare label only when
+    // the loaded model snapshot has that exact provider-prefixed entry; an
+    // offline or not-yet-loaded snapshot leaves the value untouched.
+    modelValueForDisplay(hostId, agent, value) {
+      const raw = String(value == null ? '' : value).trim();
+      if (!raw || agent === 'custom') return raw;
+      return normalizeStoredModel(this.modelSnapshot(hostId, agent), raw);
     },
 
     // In-flight dedupe is per host|agent. Each request carries a ticket: if the
@@ -1491,6 +1543,7 @@
     // fetched for is captured too: switching hosts invalidates the menu.
     renderAgentModelCell(profile, host, list) {
       const supports = this.supportsModels(profile.agent);
+      const modelName = this.modelValueForDisplay(host, profile.agent, profile.model);
       const open = !!list && this._modelMenuProfileId === profile.id && this._modelMenuHostId === host;
       const stop = (event) => { if (event && event.stopPropagation) event.stopPropagation(); };
       const chip = el('button', {
@@ -1504,7 +1557,7 @@
           this.toggleAgentModelMenu(profile.id);
         },
       },
-        el('span', { class: 'agent-model-name' }, profile.model || t('runtimes.models.none')),
+        el('span', { class: 'agent-model-name' }, modelName || t('runtimes.models.none')),
         el('span', { class: 'model-tag ' + (supports ? 'live' : 'manual') },
           supports ? t('runtimes.models.liveTag') : t('runtimes.models.manualTag')));
       if (!open) return chip;
@@ -1528,14 +1581,15 @@
           role: 'option',
           'aria-selected': String(selected),
           'data-id': model.id,
-          title: model.provider ? model.id + ' · ' + model.provider : model.id,
+          title: modelDisplayTitle(model),
           onclick: (event) => {
             if (event && event.stopPropagation) event.stopPropagation();
             if (typeof onPick === 'function') onPick(model);
           },
         },
           el('span', { class: 'model-option-label' }, model.label),
-          model.label !== model.id ? el('span', { class: 'model-option-id' }, model.id) : null,
+          model.label !== model.id && !isProviderModel(model)
+            ? el('span', { class: 'model-option-id' }, model.id) : null,
           model.provider ? el('span', { class: 'model-option-provider' }, model.provider) : null));
       }
       if (models.length > 0 && visible.length === 0) {
@@ -1608,7 +1662,7 @@
       const draw = (query) => {
         const live = currentProfile();
         return this.modelOptionsList(options, this.modelSnapshot(host, live.agent), live.model,
-          (model) => { this.saveProfileModel(live, model.id).catch(() => {}); }, query);
+          (model) => { this.saveProfileModel(live, modelPickValue(model)).catch(() => {}); }, query);
       };
       draw(this._modelMenuFilter);
       const filter = el('input', {
@@ -2041,8 +2095,11 @@
       };
       set('profile-name', profile ? profile.name : '');
       set('profile-description', profile ? profile.description : '');
-      set('profile-agent', profile && AGENTS.includes(profile.agent) ? profile.agent : 'codex');
-      set('profile-model', profile ? profile.model : '');
+      const profileAgent = profile && AGENTS.includes(profile.agent) ? profile.agent : 'codex';
+      set('profile-agent', profileAgent);
+      set('profile-model', profile
+        ? this.modelValueForDisplay(this.currentHostId(), profileAgent, profile.model)
+        : '');
       set('profile-cwd', profile ? profile.cwd : '');
       set('profile-timeout', String(profile && Number.isInteger(profile.timeoutSec) ? profile.timeoutSec : 300));
       set('profile-sandbox', profile ? profile.sandbox : 'workspace-write');
@@ -2147,6 +2204,15 @@
       const agentSelect = $('#profile-agent');
       const agent = agentSelect ? agentSelect.value : 'codex';
       const custom = agent === 'custom';
+      const input = $('#profile-model');
+      // A legacy Pi `provider/model` value opened before the snapshot arrived
+      // collapses once the late model reply gets rendered. Only an exact
+      // snapshot match normalizes; custom and unmatched values stay as typed.
+      if (!custom && input) {
+        const raw = String(input.value == null ? '' : input.value).trim();
+        const normalized = this.modelValueForDisplay(this.currentHostId(), agent, raw);
+        if (normalized !== raw) input.value = normalized;
+      }
       const hint = $('#profile-model-hint');
       if (hint) hint.textContent = this.modelHint(agent, this.currentHostId());
       const combo = $('#profile-model-combo');
@@ -2162,12 +2228,11 @@
       if (!open) return;
       const host = this.currentHostId();
       const snapshot = this.modelSnapshot(host, agent);
-      const input = $('#profile-model');
       const current = input ? String(input.value == null ? '' : input.value).trim() : '';
       const filter = $('#profile-model-filter');
       const options = $('#profile-model-options');
       this.modelOptionsList(options, snapshot, current, (model) => {
-        if (input) input.value = model.id;
+        if (input) input.value = modelPickValue(model);
         this._profileModelMenuOpen = false;
         this.renderProfileModelUI();
         if (input && typeof input.focus === 'function') input.focus();
@@ -2224,7 +2289,10 @@
       const custom = agent === 'custom';
       // A custom command never uses a model: the field is disabled and cleared,
       // and the payload always sends null whatever was typed before switching.
-      const model = custom ? '' : value('profile-model');
+      // A legacy Pi `provider/model` value still normalizes on save even if a
+      // late snapshot reply has not repainted the input yet.
+      const model = custom ? ''
+        : this.modelValueForDisplay(this.currentHostId(), agent, value('profile-model'));
       if (model) {
         if (model.startsWith('-') || utf8Length(model) > PROFILE_MODEL_MAX_BYTES) {
           return { error: t('profiles.err.model') };
@@ -2556,7 +2624,7 @@
         ? el('div', { class: 'rt-model-chips' },
           ...models.map((model) => el('span', {
             class: 'model-chip',
-            title: model.provider ? model.id + ' · ' + model.provider : model.id,
+            title: modelDisplayTitle(model),
           },
             el('span', { class: 'model-chip-name' }, model.label),
             model.provider ? el('span', { class: 'model-chip-provider' }, model.provider) : null)))
@@ -2910,6 +2978,15 @@
       const agent = agentSelect ? agentSelect.value : 'codex';
       const custom = agent === 'custom';
       const host = this.dispatchModelHost();
+      const input = $('#agents-model');
+      // Same late-snapshot rewrite as the profile editor: a legacy Pi
+      // `provider/model` value collapses only on an exact snapshot match,
+      // even while the dropdown menu stays closed.
+      if (!custom && input) {
+        const raw = String(input.value == null ? '' : input.value).trim();
+        const normalized = this.modelValueForDisplay(host, agent, raw);
+        if (normalized !== raw) input.value = normalized;
+      }
       const hint = $('#agents-model-hint');
       if (hint) hint.textContent = this.modelHint(agent, host);
       const combo = $('#agents-model-combo');
@@ -2924,12 +3001,11 @@
       if (menu) menu.hidden = !open;
       if (!open) return;
       const snapshot = this.modelSnapshot(host, agent);
-      const input = $('#agents-model');
       const current = input ? String(input.value == null ? '' : input.value).trim() : '';
       const filter = $('#agents-model-filter');
       const options = $('#agents-model-options');
       this.modelOptionsList(options, snapshot, current, (model) => {
-        if (input) input.value = model.id;
+        if (input) input.value = modelPickValue(model);
         this._dispatchModelMenuOpen = false;
         this.renderDispatchModelUI();
         if (input && typeof input.focus === 'function') input.focus();
@@ -3201,8 +3277,10 @@
         const node = $('#' + id);
         if (node) node.value = value;
       };
-      set('agents-agent', AGENTS.includes(profile.agent) ? profile.agent : 'custom');
-      set('agents-model', profile.model || '');
+      const agent = AGENTS.includes(profile.agent) ? profile.agent : 'custom';
+      set('agents-agent', agent);
+      set('agents-model', this.modelValueForDisplay(
+        this.dispatchModelHost(), agent, profile.model || ''));
       set('agents-cwd', profile.cwd || '');
       // A profile without a timeout keeps the dialog's own default (300), the
       // same value the form pre-fills without a profile.
@@ -3390,7 +3468,7 @@
         const values = Array.from(hostSelect.children || [], (option) => option && option.value).filter(Boolean);
         if (values.includes(targetHost)) hostSelect.value = targetHost;
       }
-      set('agents-agent', row.kind && AGENTS.includes(row.kind) ? row.kind : 'custom');
+        set('agents-agent', row.kind && AGENTS.includes(row.kind) ? row.kind : 'custom');
       this.renderAgentFields();
       set('agents-prompt', '');
       set('agents-cwd', row.cwd || '');
@@ -3402,9 +3480,9 @@
       // the prompt file placeholder in its command line. The placeholder is
       // shell-quoted as one word: a remote home with a space would otherwise be
       // split by the remote shell. The POSIX default is what this form exposes.
-      set('agents-custom-command', row.kind === 'custom'
-        ? [row.command, ...(row.args || []), '"${SRS_AGENT_PROMPT_FILE}"'].filter(Boolean).join(' ')
-        : '');
+        set('agents-custom-command', row.kind === 'custom'
+          ? [row.command, ...(row.args || []), '"${SRS_AGENT_PROMPT_FILE}"'].filter(Boolean).join(' ')
+          : '');
       // The profile (when the row came from one) overrides the row defaults;
       // the Prompt stays empty for the user.
       this._dispatchProfile = profile && profile.id ? profile : null;
@@ -3484,7 +3562,11 @@
             : t('agents.err.promptBytes', { bytes, max: PROMPT_MAX_BYTES }),
         };
       }
-      const escaped = JSON.stringify(combined).length - 2;
+      // The bridge counts UTF-8 bytes of the JSON-escaped prompt (quotes,
+      // backslashes and control characters included); `.length` would count
+      // UTF-16 code units and let non-ASCII prompts pass here only to fail
+      // after the request reaches the bridge.
+      const escaped = utf8Length(JSON.stringify(combined).slice(1, -1));
       if (escaped > PROMPT_MAX_ESCAPED_BYTES) {
         return {
           error: profile
@@ -3509,7 +3591,10 @@
       if (custom && !customCommand) return { error: t('agents.err.custom') };
       // A custom command does not take a model. For the rest, the same limit
       // the backend applies to a profile model is checked before the request.
-      const model = custom ? '' : String($('#agents-model') ? $('#agents-model').value : '').trim();
+      // Normalize against this host/agent's snapshot so a legacy Pi
+      // `provider/model` value is never sent with its provider prefix.
+      const model = custom ? '' : this.modelValueForDisplay(host, agent,
+        String($('#agents-model') ? $('#agents-model').value : ''));
       if (model && (model.startsWith('-') || utf8Length(model) > PROFILE_MODEL_MAX_BYTES)) {
         return { error: t('agents.err.model') };
       }

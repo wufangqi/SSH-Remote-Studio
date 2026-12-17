@@ -615,8 +615,11 @@
   document.addEventListener('keydown', (e) => {
     // A focused terminal owns every key, including Ctrl+C; only the app-wide
     // shortcuts are withheld while xterm has focus.
+    // The task composer is part of the terminal workspace: typing in its
+    // textarea must keep normal editing shortcuts (Ctrl+N/M, Ctrl+Shift+F)
+    // instead of firing the app-wide ones.
     const inTerminal = e.target && typeof e.target.closest === 'function'
-      && e.target.closest('#terminal-host');
+      && e.target.closest('#terminal-host, #terminal-composer');
     // The image/diagram viewers are modal: they own the keyboard while they
     // are up, so the three app-wide shortcuts must not fire behind them.
     // Escape still reaches their capture handler; other keys pass through.
