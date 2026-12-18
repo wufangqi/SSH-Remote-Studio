@@ -201,7 +201,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
   --expected-exe-sha256 <canonical EXE sha256> --evidence <evidence dir>
 ```
 
-`accept:startup` and `accept:installed` target Windows x64: the data root must be a **not-yet-existing** `startup-data` next to the EXE; acceptance cleans it up afterwards. `accept:installed` installs/uninstalls in an isolated directory and restores existing registry entries and shortcuts. macOS/Linux still have no equivalent automated install acceptance script; their 0.6.0 / 0.6.1 install acceptance and the remote detached/retention records are described under "Current evidence" below.
+`accept:startup` and `accept:installed` target Windows x64: the data root must be a **not-yet-existing** `startup-data` next to the EXE; acceptance cleans it up afterwards. `accept:installed` installs/uninstalls in an isolated directory and restores existing registry entries and shortcuts. macOS/Linux still have no equivalent automated install acceptance script; their 0.6.0 / 0.6.1 / 0.6.5 install acceptance and the remote detached/retention records are described under "Current evidence" below.
 
 ## Data directories and platforms
 
@@ -218,8 +218,8 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | Contract tests | 4/4 |
 | Renderer unit tests | 520/520 (new terminal `@` task dispatch, result-first/collapsible task detail, bare Pi model names, and regressions for composer/shortcut/UTF-8 fixes) |
 | Rust tests | lib 599 passed + 1 ignored; bridge host 8 and srsd 8 passed, 615 in total |
-| 0.6.5 release artifacts | Built natively on all three platforms by the `tauri-v0.6.5` tag CI job and uploaded as a prerelease; artifact and `SHA256SUMS` verification results will be recorded in the release notes (to be filled in) |
-| 0.6.5 tri-platform install acceptance (CI artifacts) | All three machines uninstall the old build first, install 0.6.5 per-user without sudo; results to be filled in |
+| 0.6.5 release artifacts | Built natively on all three platforms by the `tauri-v0.6.5` tag CI job (run `50238285424` all green) and uploaded as a prerelease; all six assets plus the merged `SHA256SUMS` were downloaded and passed `sha256sum -c` (6/6 OK): `x64-setup.exe` `9c0b730734c2b0acc49e55b9048a476af43d406f5e3917eeb4bfda235c89fbb4`, `aarch64.dmg` `91f596b0202d037d2c2775853470c5f2db9f13e35e6a23dcbe04ff4242f30764`, `arm64.app.zip` `51e7edbd5578419475ebd67eaef3111d28b34621bfeadc72bb910962c2dca011`, `amd64.AppImage` `747106deb4e738a33da56f667891fffb5b39bf08e12a599e0d204a4efa56b033`, `amd64.deb` `6770d59e00eb256547910f76ecbdbccd8bf7a3d4f8b514c8fd616c45484e6ab5`, `x86_64.rpm` `1a689d3b9b2af01209c8a0a14319c6ea913dba64db6919524bd58fbeecae600d` |
+| 0.6.5 tri-platform install acceptance (CI artifacts) | Completed 2026-12-18: all three machines uninstalled the old 0.6.1 build first, then installed 0.6.5 per-user without sudo. Windows: silent install after removing 0.6.1; uninstall registry `DisplayVersion` 0.6.5 with `InstallLocation` in the default per-user directory, EXE and `srs` / `srsd` / `srs-mcp` all report 0.6.5 (a host-held old `srs-mcp` process was stopped and replaced by the installer sidecar before re-verification), and shortcuts target the default install; installed-binary WebView2 CDP smoke passed (title, App object, four nav entries, terminal task composer visible). Linux: old 0.6.1 AppImage removed and symlink rebuilt, checksum matched, extracted sidecars all 0.6.5, xvfb launch stayed alive for 12 s (EXIT=124). macOS: old app replaced and `xattr -cr` applied; Info.plist 0.6.5, arm64 Mach-O, sidecars 0.6.5, process running |
 
 **Historical evidence (0.6.1 release, 2026-12-14, kept for reference)**
 
@@ -257,7 +257,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | Transfer Station focused acceptance | Main flow 60/60; degraded startup 16/16; hardening regression 41/42 (only failure was a harness picking the wrong job; focused rerun 2/2) |
 | Build | release + NSIS; 7z payload verification passed; `tauri-v0.5.0` CI verify/package succeeded on all three platforms |
 
-> Evidence lives under `tauri/evidence/` (gitignored; regenerate with the commands above). The 0.6.0 / 0.6.1 tri-platform install acceptance covers UI automation on Windows and packaged-sidecar E2E on Linux/macOS; macOS/Linux still have not completed the Windows-equivalent UI automation acceptance and should not be described as feature-equivalent.
+> Evidence lives under `tauri/evidence/` (gitignored; regenerate with the commands above). The 0.6.0 / 0.6.1 / 0.6.5 tri-platform install acceptance covers UI automation on Windows and packaged-sidecar E2E on Linux/macOS; macOS/Linux still have not completed the Windows-equivalent UI automation acceptance and should not be described as feature-equivalent.
 
 ## Milestones
 
@@ -275,6 +275,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | File-preview and terminal experience release gate 0.5.2 | Released: `tauri-v0.5.2` prerelease (2026-12-08; six assets plus merged `SHA256SUMS` verified) |
 | Agent profiles, local execution host and serial delegation release gate 0.6.0 | Released: `tauri-v0.6.0` prerelease (2026-12-14; tri-platform CI build and formal artifact install acceptance all passed) |
 | Real runtime model lists and refreshed agent/runtime management release gate 0.6.1 | Released: `tauri-v0.6.1` prerelease (2026-12-14; six assets plus merged `SHA256SUMS` verified, and tri-platform uninstall-old/install-0.6.1 acceptance passed) |
+| Terminal task dispatch, result-first task details and audit-fix release gate 0.6.5 | Released: `tauri-v0.6.5` prerelease (2026-12-18; six assets plus merged `SHA256SUMS` verified, and tri-platform uninstall-old/install-0.6.5 acceptance passed) |
 | B6 macOS/Linux adaptation, signing and release gate | Beta / partial (CI native builds pass dmg/deb install-launch smoke; unsigned; no equivalent manual Windows UI acceptance) |
 
 Multi-tab terminals (8 per host, reconnect rebuild, rejection handling and zero-tab semantics) were merged and released as `tauri-v0.4.0` prerelease. The multi-host Transfer Station was merged and released as `tauri-v0.5.0` prerelease; AI-native M0–M1b-7 is merged but not yet released on its own, and 0.5.1 is its first prerelease.

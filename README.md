@@ -205,7 +205,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
   --expected-exe-sha256 <canonical EXE sha256> --evidence <证据目录>
 ```
 
-`accept:startup` 与 `accept:installed` 面向 Windows x64：要求数据根为 EXE 同目录下**预先不存在**的 `startup-data`，验收结束会清理；`accept:installed` 在隔离目录安装/卸载并恢复既有注册表与快捷方式。macOS / Linux 仍没有等价的自动化安装验收脚本；0.6.0 / 0.6.1 的三平台安装验收与远端 detached / 留存验收记录见下方“当前证据”。
+`accept:startup` 与 `accept:installed` 面向 Windows x64：要求数据根为 EXE 同目录下**预先不存在**的 `startup-data`，验收结束会清理；`accept:installed` 在隔离目录安装/卸载并恢复既有注册表与快捷方式。macOS / Linux 仍没有等价的自动化安装验收脚本；0.6.0 / 0.6.1 / 0.6.5 的三平台安装验收与远端 detached / 留存验收记录见下方“当前证据”。
 
 ## 数据目录与平台
 
@@ -222,8 +222,8 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 契约测试 | 4/4 |
 | renderer 单元测试 | 520/520（新增终端 `@` 任务派发、任务详情结果优先/折叠、Pi 模型裸名归一化，以及本轮派发/快捷键/UTF-8 边界修复的回归用例） |
 | Rust 单元测试 | lib 599 passed + 1 ignored；bridge host 8、srsd 8 通过，合计 615 |
-| 0.6.5 发布产物 | 由 `tauri-v0.6.5` 标签 CI 在三平台原生构建并上传，产物与 `SHA256SUMS` 校验结果随后补记 |
-| 0.6.5 三平台安装验收（正式 CI 产物） | 三台机器均先卸载旧版、用户级安装 0.6.5、无 sudo；结果随后补记 |
+| 0.6.5 发布产物 | 由 `tauri-v0.6.5` 标签 CI 在三平台原生构建并上传（run `50238285424` 全绿）；六项产物 + 合并 `SHA256SUMS` 全部下载并通过 `sha256sum -c`（6/6 OK）：`x64-setup.exe` `9c0b730734c2b0acc49e55b9048a476af43d406f5e3917eeb4bfda235c89fbb4`、`aarch64.dmg` `91f596b0202d037d2c2775853470c5f2db9f13e35e6a23dcbe04ff4242f30764`、`arm64.app.zip` `51e7edbd5578419475ebd67eaef3111d28b34621bfeadc72bb910962c2dca011`、`amd64.AppImage` `747106deb4e738a33da56f667891fffb5b39bf08e12a599e0d204a4efa56b033`、`amd64.deb` `6770d59e00eb256547910f76ecbdbccd8bf7a3d4f8b514c8fd616c45484e6ab5`、`x86_64.rpm` `1a689d3b9b2af01209c8a0a14319c6ea913dba64db6919524bd58fbeecae600d` |
+| 0.6.5 三平台安装验收（正式 CI 产物） | 2026-12-18 完成：三台机器均先卸载旧版 0.6.1、用户级安装 0.6.5、无 sudo。Windows：卸载 0.6.1 后静默安装；卸载注册表 `DisplayVersion` 0.6.5、`InstallLocation` 为默认用户目录，EXE 与 `srs` / `srsd` / `srs-mcp` 均为 0.6.5（宿主进程占用的旧 `srs-mcp` 已停止并替换为安装包内 sidecar 后复核），快捷方式指向默认安装目录；安装版 WebView2 CDP 冒烟通过（标题、App 对象、4 个导航入口、终端任务派发输入区可见）。Linux：移除 0.6.1 AppImage 并重建软链，AppImage 校验和匹配，解包 sidecar 0.6.5，xvfb 启动存活 12 秒（EXIT=124）。macOS：旧 app 替换并 `xattr -cr`，Info.plist 0.6.5、arm64 Mach-O、sidecar 0.6.5、进程运行 |
 
 **历史证据（0.6.1 发布，2026-12-14，保留备查）**
 
@@ -259,7 +259,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 中转站专项 | 主流程 60/60；降级 16/16；硬化回归 41/42（唯一失败为 harness 取错 job，专项 2/2） |
 | 构建 | release + NSIS；7z payload 校验通过；`tauri-v0.5.0` 三平台 CI 验证/打包成功 |
 
-> 证据目录位于 `tauri/evidence/`（gitignored，需按上述命令重新生成）。0.6.0 / 0.6.1 的三平台安装验收覆盖 CI 产物在 Windows 的 UI 自动化和 Linux/macOS 安装包内 sidecar 的 E2E；macOS / Linux 仍未做 Windows 等价的 UI 自动化验收，不能据此声称跨平台对等。
+> 证据目录位于 `tauri/evidence/`（gitignored，需按上述命令重新生成）。0.6.0 / 0.6.1 / 0.6.5 的三平台安装验收覆盖 CI 产物在 Windows 的 UI 自动化和 Linux/macOS 安装包内 sidecar 的 E2E；macOS / Linux 仍未做 Windows 等价的 UI 自动化验收，不能据此声称跨平台对等。
 
 ## 里程碑
 
@@ -277,6 +277,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | 文件预览与终端体验发布门 0.5.2 | 已发布：`tauri-v0.5.2` prerelease（2026-12-08；六项产物与合并 `SHA256SUMS` 校验通过） |
 | Agent Profile、本机执行主机与串行委派发布门 0.6.0 | 已发布：`tauri-v0.6.0` prerelease（2026-12-14；三平台 CI 构建与正式产物安装验收全部通过） |
 | 运行时真实模型列表与智能体/运行时管理页发布门 0.6.1 | 已发布：`tauri-v0.6.1` prerelease（2026-12-14；六项产物与合并 `SHA256SUMS` 校验通过，三平台卸载旧版安装 0.6.1 验收通过） |
+| 终端任务派发、任务详情结果优先与审查修复发布门 0.6.5 | 已发布：`tauri-v0.6.5` prerelease（2026-12-18；六项产物与合并 `SHA256SUMS` 校验通过，三平台卸载旧版安装 0.6.5 验收通过） |
 | B6 macOS / Linux 适配、签名与发布门 | beta / 部分完成（CI 原生构建并通过 dmg/deb 安装启动冒烟；未签名、未做 Windows 等价人工 UI 验收） |
 
 多标签终端（每主机 8 个、重连恢复、拒绝处理与 0 标签语义）已合并并以 `tauri-v0.4.0` prerelease 发布。多主机文件中转站已合并并以 `tauri-v0.5.0` prerelease 发布；AI-native M0–M1b-7 已合并但尚未单独发版，0.5.1 是它们的第一个 prerelease。
