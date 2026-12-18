@@ -6,17 +6,17 @@
 
 Cross-platform desktop app (**Windows first; macOS / Linux beta**). Built on **Tauri 2** (Rust backend + WebView2 / WKWebView / WebKitGTK frontend), with native HTML/CSS/JS (no bundler) and a locally bundled `xterm.js`. The local terminal uses Windows ConPTY, so **Windows 10 1809 or newer is required** (older systems receive a clear error when opening a local terminal).
 
-> **Current release (0.6.1)**: [`tauri-v0.6.1` unsigned prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.1) (real runtime model lists with model dropdowns, refreshed agent/runtime management pages; the previous release is [`tauri-v0.6.0`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.0)). Electron v0.3.1 is discontinued and kept only as a historical release (see [History and migration](#history-and-migration)).
+> **Current release (0.6.5)**: [`tauri-v0.6.5` unsigned prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.5) (terminal `@` task dispatch, result-first/collapsible task details, bare Pi model names, plus terminal-composer and shortcut fixes; the previous release is [`tauri-v0.6.1`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.1)). Electron v0.3.1 is discontinued and kept only as a historical release (see [History and migration](#history-and-migration)).
 
 ## Download
 
 | Platform | Artifact |
 |---|---|
-| Windows | `SSH.Remote.Studio_0.6.1_x64-setup.exe` (NSIS installer) |
-| macOS | `SSH.Remote.Studio_0.6.1_aarch64.dmg`, `.app.zip` (unsigned beta) |
-| Linux | `SSH.Remote.Studio_0.6.1_amd64.AppImage`, `.deb`, `.rpm` (unsigned beta) |
+| Windows | `SSH.Remote.Studio_0.6.5_x64-setup.exe` (NSIS installer) |
+| macOS | `SSH.Remote.Studio_0.6.5_aarch64.dmg`, `.app.zip` (unsigned beta) |
+| Linux | `SSH.Remote.Studio_0.6.5_amd64.AppImage`, `.deb`, `.rpm` (unsigned beta) |
 
-All artifacts and `SHA256SUMS` are available on the [tauri-v0.6.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.1). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
+All artifacts and `SHA256SUMS` are available on the [tauri-v0.6.5 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.5). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
 
 ## Who it is for
 
@@ -211,7 +211,17 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 
 ## Verification status (all three platforms)
 
-**Current evidence (0.6.1 release, 2026-12-14)**
+**Current evidence (0.6.5 release, 2026-12-18)**
+
+| Check | Result |
+|---|---|
+| Contract tests | 4/4 |
+| Renderer unit tests | 520/520 (new terminal `@` task dispatch, result-first/collapsible task detail, bare Pi model names, and regressions for composer/shortcut/UTF-8 fixes) |
+| Rust tests | lib 599 passed + 1 ignored; bridge host 8 and srsd 8 passed, 615 in total |
+| 0.6.5 release artifacts | Built natively on all three platforms by the `tauri-v0.6.5` tag CI job and uploaded as a prerelease; artifact and `SHA256SUMS` verification results will be recorded in the release notes (to be filled in) |
+| 0.6.5 tri-platform install acceptance (CI artifacts) | All three machines uninstall the old build first, install 0.6.5 per-user without sudo; results to be filled in |
+
+**Historical evidence (0.6.1 release, 2026-12-14, kept for reference)**
 
 | Check | Result |
 |---|---|

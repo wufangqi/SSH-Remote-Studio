@@ -6,17 +6,17 @@
 
 跨平台桌面应用（**Windows 优先；macOS / Linux 为 beta**）。当前产品线基于 **Tauri 2（Rust 后端 + WebView2 / WKWebView / WebKitGTK 前端）**，前端为原生 HTML/CSS/JS（无打包器），终端使用本地打包的 `xterm.js`。本机终端依赖 Windows ConPTY，因此 **Windows 最低版本为 10 1809**（更早系统会在打开本机终端时返回明确错误）。
 
-> **当前发布（0.6.1）**：[`tauri-v0.6.1` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.1)（运行时真实模型列表与模型下拉框、智能体与运行时管理页重构；上一版为 [`tauri-v0.6.0`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.0)）。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
+> **当前发布（0.6.5）**：[`tauri-v0.6.5` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.5)（终端页 `@` 任务派发、任务详情结果优先与折叠、Pi 裸模型名归一化，以及终端派发与快捷键修复；上一版为 [`tauri-v0.6.1`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.1)）。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
 
 ## 下载
 
 | 平台 | 产物 |
 |---|---|
-| Windows | `SSH.Remote.Studio_0.6.1_x64-setup.exe`（NSIS 安装包） |
-| macOS | `SSH.Remote.Studio_0.6.1_aarch64.dmg`、`.app.zip`（未签名 beta） |
-| Linux | `SSH.Remote.Studio_0.6.1_amd64.AppImage`、`.deb`、`.rpm`（未签名 beta） |
+| Windows | `SSH.Remote.Studio_0.6.5_x64-setup.exe`（NSIS 安装包） |
+| macOS | `SSH.Remote.Studio_0.6.5_aarch64.dmg`、`.app.zip`（未签名 beta） |
+| Linux | `SSH.Remote.Studio_0.6.5_amd64.AppImage`、`.deb`、`.rpm`（未签名 beta） |
 
-所有产物与 `SHA256SUMS` 见 [tauri-v0.6.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.1)。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
+所有产物与 `SHA256SUMS` 见 [tauri-v0.6.5 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.5)。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
 
 ## 产品定位
 
@@ -215,7 +215,17 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 
 ## 验证状态（三平台）
 
-**当前证据（0.6.1 发布，2026-12-14）**
+**当前证据（0.6.5 发布，2026-12-18）**
+
+| 检查 | 结果 |
+|---|---|
+| 契约测试 | 4/4 |
+| renderer 单元测试 | 520/520（新增终端 `@` 任务派发、任务详情结果优先/折叠、Pi 模型裸名归一化，以及本轮派发/快捷键/UTF-8 边界修复的回归用例） |
+| Rust 单元测试 | lib 599 passed + 1 ignored；bridge host 8、srsd 8 通过，合计 615 |
+| 0.6.5 发布产物 | 由 `tauri-v0.6.5` 标签 CI 在三平台原生构建并上传，产物与 `SHA256SUMS` 校验结果随后补记 |
+| 0.6.5 三平台安装验收（正式 CI 产物） | 三台机器均先卸载旧版、用户级安装 0.6.5、无 sudo；结果随后补记 |
+
+**历史证据（0.6.1 发布，2026-12-14，保留备查）**
 
 | 检查 | 结果 |
 |---|---|
