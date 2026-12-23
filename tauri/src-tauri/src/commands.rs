@@ -489,6 +489,8 @@ pub struct AppState {
     // Connections explicitly disconnected by the user; transport reap will not
     // schedule automatic reconnect for these until the user connects again.
     pub user_disconnected: StdMutex<HashSet<String>>,
+    // Active AI streaming request cancellation registry (zero threads when idle).
+    pub ai_cancel: crate::ai::provider::CancelRegistry,
 }
 
 #[derive(Debug, Clone)]

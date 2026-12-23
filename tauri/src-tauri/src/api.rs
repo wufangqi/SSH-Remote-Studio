@@ -457,6 +457,235 @@ pub fn hostkey_reset(host: String, port: u16) -> Result<bool, AppError> {
     commands::hostkey_reset(host, port).map_err(ssh_error)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSaveProviderInput {
+    pub id: String,
+    pub display_name: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDiagnoseRequest {
+    pub request_id: String,
+    pub provider_id: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub terminal_excerpt: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_content: Option<String>,
+    #[serde(default)]
+    pub forwards_summary: Option<String>,
+    #[serde(default = "default_ai_redact")]
+    pub redact: bool,
+}
+
+fn default_ai_redact() -> bool {
+    true
+}
+
+fn load_ai_providers(state: &AppState) -> Vec<crate::ai::AiProviderConfig> {
+    let raw = commands::settings_get(state, "ai.providers".to_string(), serde_json::json!([]))
+        .unwrap_or_else(|_| serde_json::json!([]));
+    serde_json::from_value(raw).unwrap_or_default()
+}
+
+fn load_host_ai_policy(state: &AppState, host_id: Option<&str>) -> crate::ai::HostAiPolicy {
+    let Some(id) = host_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return crate::ai::HostAiPolicy::AllowCloud;
+    };
+    let raw = commands::settings_get(state, "ai.hostPolicies".to_string(), serde_json::json!({}))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    raw.get(id)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or(crate::ai::HostAiPolicy::AllowCloud)
+}
+
+#[tauri::command]
+pub fn ai_save_provider(
+    state: State<'_, std::sync::Arc<AppState>>,
+    input: AiSaveProviderInput,
+) -> Result<crate::ai::AiProviderConfig, AppError> {
+    let id = input.id.trim().to_string();
+    if id.is_empty() {
+        return Err(AppError::new("validation", "AI provider id must not be empty"));
+    }
+    let _ = crate::ai::validate_endpoint_scheme(&input.base_url)
+        .map_err(|msg| AppError::new("validation", msg))?;
+    if input.model.trim().is_empty() {
+        return Err(AppError::new("validation", "AI model name must not be empty"));
+    }
+    if let Some(key) = input.api_key.as_deref() {
+        crate::ai::store_provider_key(&id, key)
+            .map_err(|msg| AppError::new("credential", msg))?;
+    }
+    let has_api_key = crate::ai::has_provider_key(&id)
+        .map_err(|msg| AppError::new("credential", msg))?;
+    let saved = crate::ai::AiProviderConfig {
+        id: id.clone(),
+        display_name: if input.display_name.trim().is_empty() {
+            id.clone()
+        } else {
+            input.display_name.trim().to_string()
+        },
+        base_url: input.base_url.trim().to_string(),
+        model: input.model.trim().to_string(),
+        timeout_ms: input.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000),
+        has_api_key,
+    };
+    let mut providers = load_ai_providers(state.inner());
+    if let Some(existing) = providers.iter_mut().find(|p| p.id == id) {
+        *existing = saved.clone();
+    } else {
+        providers.push(saved.clone());
+    }
+    let value = serde_json::to_value(&providers)
+        .map_err(|e| AppError::new("internal", e.to_string()))?;
+    commands::settings_set(state.inner(), "ai.providers".into(), value)
+        .map_err(|msg| AppError::new("internal", msg))?;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn ai_set_host_policy(
+    state: State<'_, std::sync::Arc<AppState>>,
+    host_id: String,
+    policy: crate::ai::HostAiPolicy,
+) -> Result<crate::ai::HostAiPolicy, AppError> {
+    let id = host_id.trim().to_string();
+    if id.is_empty() {
+        return Err(AppError::new("validation", "Host id must not be empty"));
+    }
+    let mut map = commands::settings_get(
+        state.inner(),
+        "ai.hostPolicies".to_string(),
+        serde_json::json!({}),
+    )
+    .unwrap_or_else(|_| serde_json::json!({}));
+    if !map.is_object() {
+        map = serde_json::json!({});
+    }
+    let policy_val = serde_json::to_value(policy)
+        .map_err(|e| AppError::new("internal", e.to_string()))?;
+    map.as_object_mut().unwrap().insert(id, policy_val);
+    commands::settings_set(state.inner(), "ai.hostPolicies".into(), map)
+        .map_err(|msg| AppError::new("internal", msg))?;
+    Ok(policy)
+}
+
+#[tauri::command]
+pub fn ai_cancel(
+    state: State<'_, std::sync::Arc<AppState>>,
+    request_id: String,
+) -> Result<bool, AppError> {
+    Ok(state.ai_cancel.cancel(request_id.trim()))
+}
+
+#[tauri::command]
+pub fn ai_check_command_risk(command: String) -> crate::ai::risk::CommandRisk {
+    crate::ai::risk::classify_command(&command)
+}
+
+#[tauri::command]
+pub async fn ai_diagnose(
+    state: State<'_, std::sync::Arc<AppState>>,
+    request: AiDiagnoseRequest,
+    on_event: Channel<crate::ai::AiStreamEvent>,
+) -> Result<(), AppError> {
+    let request_id = request.request_id.trim().to_string();
+    if request_id.is_empty() {
+        return Err(AppError::new("validation", "AI requestId must not be empty"));
+    }
+    let providers = load_ai_providers(state.inner());
+    let provider = providers
+        .into_iter()
+        .find(|p| p.id == request.provider_id.trim())
+        .ok_or_else(|| AppError::new("not_found", "AI provider not found"))?;
+
+    let policy = load_host_ai_policy(state.inner(), request.host_id.as_deref());
+    crate::ai::check_host_policy(policy, &provider.base_url)
+        .map_err(|msg| AppError::new("validation", msg))?;
+
+    let api_key = crate::ai::load_provider_key(&provider.id)
+        .map_err(|msg| AppError::new("credential", msg))?;
+
+    let mut total_redacted = 0usize;
+    let sanitize = |raw: &str, count: &mut usize| -> String {
+        let stripped = crate::ai::strip_ansi(raw);
+        if request.redact {
+            let res = crate::ai::redact::redact_text(&stripped);
+            *count += res.redacted_count;
+            res.text
+        } else {
+            stripped
+        }
+    };
+
+    let question = sanitize(&request.question, &mut total_redacted);
+    let terminal_clean = request
+        .terminal_excerpt
+        .as_deref()
+        .map(|s| sanitize(s, &mut total_redacted));
+    let file_clean = request
+        .file_content
+        .as_deref()
+        .map(|s| sanitize(s, &mut total_redacted));
+    let forwards_clean = request
+        .forwards_summary
+        .as_deref()
+        .map(|s| sanitize(s, &mut total_redacted));
+
+    let file_tuple = match (request.file_path.as_deref(), file_clean.as_deref()) {
+        (Some(path), Some(content)) => Some((path, content)),
+        _ => None,
+    };
+
+    let messages = crate::ai::prompts::build_diagnose_messages(
+        &question,
+        terminal_clean.as_deref(),
+        file_tuple,
+        forwards_clean.as_deref(),
+        crate::ai::prompts::DEFAULT_CONTEXT_CHAR_BUDGET,
+    );
+
+    let app_state = state.inner().clone();
+    let cancel_rx = app_state.ai_cancel.register(&request_id);
+    tauri::async_runtime::spawn(async move {
+        let channel = on_event;
+        let result = crate::ai::provider::stream_chat_completion(
+            &provider.base_url,
+            &provider.model,
+            api_key.as_deref(),
+            messages,
+            provider.timeout_ms,
+            cancel_rx,
+            total_redacted,
+            |evt| {
+                let _ = channel.send(evt);
+            },
+        )
+        .await;
+        app_state.ai_cancel.finish(&request_id);
+        if let Err(err) = result {
+            let _ = channel.send(crate::ai::AiStreamEvent::Error {
+                code: "internal".into(),
+                message: err,
+            });
+        }
+    });
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn sftp_list(
     state: State<'_, std::sync::Arc<AppState>>,

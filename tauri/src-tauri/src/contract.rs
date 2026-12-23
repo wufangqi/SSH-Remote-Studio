@@ -235,6 +235,11 @@ mod tests {
                 "credential_delete",
                 "credential_exists",
                 "hostkey_reset",
+                "ai_save_provider",
+                "ai_diagnose",
+                "ai_cancel",
+                "ai_set_host_policy",
+                "ai_check_command_risk",
             ]
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));

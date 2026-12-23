@@ -610,6 +610,27 @@
       setMini: (mini, pinned) => invoke('window_set_mini', { mini, pinned }),
       state: () => invoke('window_state'),
     },
+    ai: {
+      saveProvider: (input) => invoke('ai_save_provider', { input }),
+      setHostPolicy: (hostId, policy) => invoke('ai_set_host_policy', { hostId, policy }),
+      checkCommandRisk: (command) => invoke('ai_check_command_risk', { command }),
+      cancel: (requestId) => invoke('ai_cancel', { requestId }),
+      diagnose: (request, onEvent) => {
+        const channel = new IpcChannel(onEvent);
+        return invoke('ai_diagnose', { request, onEvent: channel })
+          .then(
+            () => ({
+              requestId: request.requestId,
+              channel,
+              cancel: () => invoke('ai_cancel', { requestId: request.requestId }),
+            }),
+            (error) => {
+              channel.cleanup();
+              throw error;
+            },
+          );
+      },
+    },
     on: (event, handler) => listenEvent(event, handler),
   };
   window.api = Object.freeze(api);

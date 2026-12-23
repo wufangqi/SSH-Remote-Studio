@@ -50,6 +50,13 @@ interface SrsApi {
   hostkey: {
     reset(host: string, port: number): Promise<boolean>;
   };
+  ai: {
+    saveProvider(input: Record<string, any>): Promise<Record<string, any>>;
+    setHostPolicy(hostId: string, policy: string): Promise<string>;
+    checkCommandRisk(command: string): Promise<{ level: string; reasons: string[] }>;
+    cancel(requestId: string): Promise<boolean>;
+    diagnose(request: Record<string, any>, onEvent: (evt: any) => void): Promise<{ requestId: string; channel: any; cancel(): Promise<boolean> }>;
+  };
   fs: Record<string, any>;
   transfer: Record<string, any>;
   exec(id: string, command: string, opts?: Record<string, any>): Promise<any>;

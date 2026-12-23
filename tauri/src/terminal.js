@@ -638,6 +638,7 @@ App.terminal = {
     this.bindOsc7(pane);
     this.bindFileLinks(pane);
     this.bindIntegrationRetry(pane);
+    this.bindContextMenu(pane);
     if (this.isLocal(pane.hostId)) {
       const platform = (App.state.appInfo && App.state.appInfo.platform) || '';
       if (platform && /^win/i.test(platform)) {
@@ -1228,6 +1229,74 @@ App.terminal = {
   focus(pane) {
     if (!pane || !pane.term || pane.el.hidden) return;
     try { pane.term.focus(); } catch { /* hidden terminal */ }
+  },
+
+  // Read up to the last `maxLines` lines from the active xterm buffer for AI
+  // troubleshooting context. Never executes anything on the remote host.
+  getRecentLines(pane, maxLines = 80) {
+    if (!pane || !pane.term || !pane.term.buffer || !pane.term.buffer.active) return '';
+    const buf = pane.term.buffer.active;
+    const end = Math.max(0, (buf.baseY || 0) + (buf.cursorY || 0) + 1);
+    const total = Math.max(end, buf.length || 0);
+    const start = Math.max(0, total - maxLines);
+    const lines = [];
+    for (let i = start; i < total; i += 1) {
+      const line = buf.getLine(i);
+      if (line && typeof line.translateToString === 'function') {
+        lines.push(line.translateToString(true));
+      }
+    }
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    return lines.join('\n');
+  },
+
+  // Safely insert text into the active terminal input buffer WITHOUT CR/LF.
+  // The user MUST review the command and press Enter manually.
+  insertSafe(text) {
+    const pane = this.activePane();
+    if (!pane || pane.status !== 'ready' || !pane.backendId) {
+      App.toast(t('ai.emptyTerminal'), { type: 'warn', title: t('ai.title') });
+      return false;
+    }
+    const safe = String(text == null ? '' : text).replace(/[\r\n]+/g, ' ').trim();
+    if (!safe) return false;
+    this.write(pane, safe);
+    this.focus(pane);
+    App.toast(t('ai.insertedSafe'), { type: 'info', title: t('ai.title'), timeout: 1800 });
+    return true;
+  },
+
+  bindContextMenu(pane) {
+    if (!pane || !pane.el || typeof pane.el.addEventListener !== 'function') return;
+    pane.el.addEventListener('contextmenu', (e) => {
+      if (!App.ai) return;
+      const menu = $('#terminal-context-menu');
+      if (!menu) return;
+      e.preventDefault();
+      const sel = (pane.term && typeof pane.term.getSelection === 'function')
+        ? String(pane.term.getSelection() || '').trim()
+        : '';
+      menu.innerHTML = '';
+      const close = () => { menu.hidden = true; };
+      const explainBtn = el('button', {
+        type: 'button',
+        disabled: sel ? null : 'disabled',
+        onclick: () => { close(); App.ai.explainSelection(sel); },
+      }, t('ai.explainSelection'));
+      const recentBtn = el('button', {
+        type: 'button',
+        onclick: () => { close(); App.ai.diagnoseRecent(this.getRecentLines(pane, 80)); },
+      }, t('ai.diagnoseRecent'));
+      menu.append(explainBtn, recentBtn);
+      menu.hidden = false;
+      const onOutside = (ev) => {
+        if (!menu.contains(ev.target)) {
+          close();
+          document.removeEventListener('pointerdown', onOutside);
+        }
+      };
+      setTimeout(() => document.addEventListener('pointerdown', onOutside), 0);
+    });
   },
 
   // ---------- sizing ----------

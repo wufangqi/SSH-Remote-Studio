@@ -635,6 +635,9 @@
           App.toast(App.errMsg(error), { type: 'error', title: t('transfer.init.failed'), timeout: 6000 });
         }
       }
+      if (App.ai && typeof App.ai.init === 'function') {
+        App.ai.init();
+      }
 
       // Restore mini state if the window was reloaded while compact.
       try {

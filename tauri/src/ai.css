@@ -1,0 +1,212 @@
+/* AI Copilot right-side drawer & terminal context menu styles */
+.ai-drawer {
+  width: 340px;
+  min-width: 280px;
+  max-width: 520px;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel, #11161f);
+  border-left: 1px solid var(--border, #222b38);
+  color: var(--text, #e6edf3);
+  font-size: 13px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.ai-drawer[hidden] { display: none; }
+
+.ai-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border, #222b38);
+}
+.ai-title {
+  font-weight: 600;
+  font-size: 13px;
+  flex: 1;
+}
+.ai-badge {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(94, 156, 255, 0.14);
+  color: var(--accent, #5e9cff);
+}
+
+.ai-settings {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border, #222b38);
+  background: rgba(0, 0, 0, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ai-settings[hidden] { display: none; }
+.ai-settings label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted, #8b949e);
+}
+.ai-settings input,
+.ai-settings select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, #222b38);
+  background: var(--bg, #0b0f16);
+  color: var(--text, #e6edf3);
+  font-size: 12px;
+}
+
+.ai-messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ai-empty {
+  color: var(--muted, #8b949e);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 16px 4px;
+}
+.ai-msg {
+  padding: 8px 10px;
+  border-radius: 8px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+.ai-msg-user {
+  background: rgba(94, 156, 255, 0.14);
+  border: 1px solid rgba(94, 156, 255, 0.28);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.ai-msg-assistant {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border, #222b38);
+  font-size: 12.5px;
+}
+.ai-msg-meta {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--muted, #8b949e);
+}
+
+.ai-code-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ai-insert-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border, #222b38);
+  background: rgba(94, 156, 255, 0.12);
+  color: var(--accent, #5e9cff);
+  cursor: pointer;
+}
+.ai-insert-btn:hover { background: rgba(94, 156, 255, 0.22); }
+.ai-insert-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ai-risk-high {
+  border: 1px solid rgba(248, 81, 73, 0.6) !important;
+}
+.ai-risk-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(248, 81, 73, 0.18);
+  color: #f85149;
+  font-weight: 600;
+}
+
+.ai-composer {
+  border-top: 1px solid var(--border, #222b38);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ai-composer textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 62px;
+  max-height: 160px;
+  resize: vertical;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, #222b38);
+  background: var(--bg, #0b0f16);
+  color: var(--text, #e6edf3);
+  font-size: 12.5px;
+  font-family: inherit;
+}
+.ai-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ai-redact-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted, #8b949e);
+  cursor: pointer;
+}
+.ai-composer-btns {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.term-ctx-menu {
+  position: fixed;
+  right: 24px;
+  bottom: 48px;
+  z-index: 1200;
+  min-width: 170px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--panel, #161b22);
+  border: 1px solid var(--border, #30363d);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.term-ctx-menu[hidden] { display: none; }
+.term-ctx-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text, #e6edf3);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.term-ctx-menu button:hover:not(:disabled) {
+  background: rgba(94, 156, 255, 0.16);
+}
+.term-ctx-menu button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}

@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="vendor/xterm/xterm.css" />
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="transfer.css" />
+  <link rel="stylesheet" href="ai.css" />
 </head>
 <body>
   <!-- Icon sprite: crisp inline SVG, themed via currentColor -->
@@ -153,6 +154,10 @@
           <button class="tab" data-tab="ports"><svg class="ic"><use href="#i-plug"/></svg><span data-i18n="tab.ports">端口转发</span><span id="port-count" class="badge" hidden>0</span></button>
           <button class="tab" data-tab="agents"><svg class="ic"><use href="#i-activity"/></svg><span data-i18n="tab.agents">Agents</span></button>
           <div class="tabbar-right">
+            <button id="btn-ai-toggle" class="ghost small" aria-controls="ai-drawer" aria-expanded="false" data-i18n-title="ai.title" data-i18n-aria="ai.title">
+              <svg class="ic"><use href="#i-info"/></svg>
+              <span data-i18n="ai.title">AI 副驾驶</span>
+            </button>
             <button id="btn-transfer-toggle" class="ghost small transfer-toggle" aria-controls="transfer-panel" aria-expanded="true" data-i18n-title="transfer.toggleTitle" data-i18n-aria="transfer.toggleTitle">
               <svg class="ic"><use href="#i-inbox"/></svg>
               <span data-i18n="transfer.title">中转站</span>
@@ -447,7 +452,54 @@
       </footer>
       <input id="transfer-file-input" type="file" multiple hidden aria-hidden="true" tabindex="-1" />
     </aside>
+
+    <aside id="ai-drawer" class="ai-drawer" hidden aria-label="AI 副驾驶" data-i18n-aria="ai.title">
+      <header class="ai-head">
+        <span class="ai-title" data-i18n="ai.title">AI 副驾驶</span>
+        <span class="ai-badge" data-i18n="ai.readonly">只读 · 人工确认</span>
+        <button id="ai-settings-btn" class="icon-btn" type="button" data-i18n-title="ai.settings" data-i18n-aria="ai.settings"><svg class="ic"><use href="#i-settings"/></svg></button>
+        <button id="ai-close" class="icon-btn" type="button" data-i18n-title="editor.close" data-i18n-aria="editor.close"><svg class="ic"><use href="#i-x"/></svg></button>
+      </header>
+      <div id="ai-settings" class="ai-settings" hidden>
+        <label>
+          <span data-i18n="ai.baseUrl">OpenAI 兼容端点 URL</span>
+          <input id="ai-base-url" type="text" spellcheck="false" placeholder="localhost:11434/v1" />
+        </label>
+        <label>
+          <span data-i18n="ai.model">模型名称</span>
+          <input id="ai-model" type="text" spellcheck="false" placeholder="qwen2.5-coder:7b" />
+        </label>
+        <label>
+          <span data-i18n="ai.apiKey">API Key（留空则保持系统凭据库现有值）</span>
+          <input id="ai-api-key" type="password" spellcheck="false" autocomplete="off" />
+        </label>
+        <label>
+          <span data-i18n="ai.hostPolicy">当前主机 AI 策略</span>
+          <select id="ai-host-policy">
+            <option value="allow_cloud" data-i18n="ai.policy.allowCloud">允许云端 AI</option>
+            <option value="local_only" data-i18n="ai.policy.localOnly">仅本地回环模型</option>
+            <option value="disabled" data-i18n="ai.policy.disabled">彻底禁用 AI</option>
+          </select>
+        </label>
+        <button id="ai-save-provider" class="primary small" type="button" data-i18n="ai.save">保存配置</button>
+      </div>
+      <div id="ai-messages" class="ai-messages"></div>
+      <div class="ai-composer">
+        <textarea id="ai-input" data-i18n-placeholder="ai.placeholder" placeholder="输入排障问题（Ctrl+Enter 发送）…"></textarea>
+        <div class="ai-composer-foot">
+          <label class="ai-redact-label">
+            <input id="ai-redact" type="checkbox" checked />
+            <span data-i18n="ai.redact">发送前本地脱敏</span>
+          </label>
+          <div class="ai-composer-btns">
+            <button id="ai-stop" class="ghost small danger" type="button" hidden data-i18n="ai.stop">停止</button>
+            <button id="ai-send" class="primary small" type="button" data-i18n="ai.send">发送</button>
+          </div>
+        </div>
+      </div>
+    </aside>
   </div>
+  <div id="terminal-context-menu" class="term-ctx-menu" role="menu" hidden></div>
 
   <div id="transfer-scrim" hidden></div>
   <div id="transfer-drag-ghost" class="transfer-drag-ghost" hidden aria-hidden="true">
@@ -592,6 +644,7 @@
   <script src="transfer-drag.js"></script>
   <script src="ports.js"></script>
   <script src="terminal.js"></script>
+  <script src="ai.js"></script>
   <script src="mini.js"></script>
   <script src="approvals.js"></script>
   <script src="agents.js"></script>

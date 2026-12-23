@@ -246,8 +246,14 @@
   }
 
   // Public entry: one id registry per rendered document.
-  function render(text) {
-    return renderBlocks(text, new Set());
+  // Passing `{ allowImages: false }` strips rendered <img> elements for
+  // untrusted/AI output while preserving alt text.
+  function render(text, opts) {
+    const html = renderBlocks(text, new Set());
+    if (opts && opts.allowImages === false) {
+      return html.replace(/<img\b[^>]*>/gi, '');
+    }
+    return html;
   }
 
   return { render, escapeHtml };
