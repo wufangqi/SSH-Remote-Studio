@@ -1,6 +1,5 @@
 mod api;
 pub mod agent;
-mod approvals;
 pub mod commands;
 mod contract;
 mod credential_store;
@@ -8,6 +7,7 @@ mod hostkeys;
 mod local_fs;
 mod local_terminal;
 mod model;
+mod reconnect;
 pub mod secrets;
 mod sshconfig;
 mod store;
@@ -118,6 +118,10 @@ pub fn run() {
                 .lock()
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Store lock poisoned"))?
                 .replace(store);
+            *state
+                .app_handle
+                .lock()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "App handle lock poisoned"))? = Some(app.handle().clone());
             app.manage(state.clone());
             // Local agent bridge: loopback-only, token authenticated. The app
             // adopts or starts the headless `srsd` so tasks outlive the UI, and
@@ -212,12 +216,7 @@ pub fn run() {
             api::credential_set,
             api::credential_delete,
             api::credential_exists,
-            api::approvals_list,
-            api::approvals_decide,
-            api::agent_start,
-            api::agent_tasks_list,
-            api::agent_task_log,
-            api::agent_task_cancel,
+            api::hostkey_reset,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build SSH Remote Studio")

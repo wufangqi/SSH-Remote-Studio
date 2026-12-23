@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as StdRead, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ use crate::local_fs::LocalUploadHandle;
 use crate::local_terminal::LocalTerminalEntry;
 use crate::store::Store;
 use crate::terminal::{self, TerminalEntry};
-use crate::{hostkeys, secrets};
+use crate::{hostkeys, reconnect, secrets};
 
 // Absolute SFTP read ceiling. Markdown image previews explicitly request
 // IMAGE_READ_BYTES (20 MiB, matching the README); ordinary editor reads keep
@@ -479,6 +479,16 @@ pub struct AppState {
     // Local transfer station. Optional so unit tests/smoke helpers that build
     // a bare AppState still work; commands report an error when it is absent.
     pub transfer: StdMutex<Option<Arc<crate::transfer::TransferManager>>>,
+    // Optional Tauri AppHandle for pushing lifecycle/reconnect events to the UI.
+    // Absent in unit tests and headless `srsd`.
+    pub app_handle: StdMutex<Option<tauri::AppHandle>>,
+    // Active automatic reconnect loops keyed by connection id -> generation.
+    // User disconnect or a manual connect bumps/removes the entry to cancel.
+    pub reconnect_tasks: StdMutex<HashMap<String, u64>>,
+    pub reconnect_generation: AtomicU64,
+    // Connections explicitly disconnected by the user; transport reap will not
+    // schedule automatic reconnect for these until the user connects again.
+    pub user_disconnected: StdMutex<HashSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -968,6 +978,178 @@ async fn session_transport_closed(state: &AppState, id: &str) -> bool {
     }
 }
 
+fn emit_ui_event<S: Serialize + Clone>(state: &AppState, event: &str, payload: S) {
+    use tauri::Emitter;
+    let handle = state
+        .app_handle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(app) = handle {
+        let _ = app.emit(event, payload);
+    }
+}
+
+fn cancel_auto_reconnect(state: &AppState, connection_id: &str) {
+    state
+        .reconnect_tasks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(connection_id);
+}
+
+fn schedule_auto_reconnect(state: Arc<AppState>, connection_id: String) {
+    let user_closed = state
+        .user_disconnected
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&connection_id);
+    if user_closed {
+        return;
+    }
+    let has_profile = store(&state)
+        .and_then(|s| s.connect_request(&connection_id))
+        .is_ok();
+    if !has_profile {
+        return;
+    }
+    let generation = state.reconnect_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    {
+        let mut tasks = state
+            .reconnect_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if tasks.contains_key(&connection_id) {
+            return;
+        }
+        tasks.insert(connection_id.clone(), generation);
+    }
+
+    emit_ui_event(&state, "close", serde_json::json!({ "id": connection_id }));
+
+    tokio::spawn(async move {
+        let mut attempt: u32 = 1;
+        loop {
+            let still_owned = {
+                let tasks = state
+                    .reconnect_tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                tasks.get(&connection_id).copied() == Some(generation)
+            };
+            if !still_owned {
+                return;
+            }
+            let delay_ms = reconnect::backoff_delay_ms(attempt);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            emit_ui_event(
+                &state,
+                "reconnect",
+                reconnect::ReconnectEvent {
+                    id: connection_id.clone(),
+                    state: Some("waiting".into()),
+                    attempt,
+                    delay_ms,
+                    next_retry_at: now_ms.saturating_add(delay_ms),
+                    last_error: None,
+                },
+            );
+
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+
+            let still_owned = {
+                let tasks = state
+                    .reconnect_tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                tasks.get(&connection_id).copied() == Some(generation)
+            };
+            if !still_owned {
+                return;
+            }
+
+            emit_ui_event(
+                &state,
+                "reconnect",
+                reconnect::ReconnectEvent {
+                    id: connection_id.clone(),
+                    state: Some("connecting".into()),
+                    attempt,
+                    delay_ms: 0,
+                    next_retry_at: 0,
+                    last_error: None,
+                },
+            );
+
+            let request = match store(&state).and_then(|s| s.connect_request(&connection_id)) {
+                Ok(req) => req,
+                Err(error) => {
+                    cancel_auto_reconnect(&state, &connection_id);
+                    emit_ui_event(
+                        &state,
+                        "reconnect",
+                        reconnect::ReconnectEvent {
+                            id: connection_id.clone(),
+                            state: Some("failed".into()),
+                            attempt,
+                            delay_ms: 0,
+                            next_retry_at: 0,
+                            last_error: Some(reconnect::ReconnectError {
+                                code: reconnect::classify_error_code(&error).into(),
+                                message: error,
+                            }),
+                        },
+                    );
+                    return;
+                }
+            };
+
+            match session_connect_restore(Arc::clone(&state), request).await {
+                Ok(_) => {
+                    cancel_auto_reconnect(&state, &connection_id);
+                    emit_ui_event(
+                        &state,
+                        "reconnect",
+                        reconnect::ReconnectEvent {
+                            id: connection_id.clone(),
+                            state: None,
+                            attempt,
+                            delay_ms: 0,
+                            next_retry_at: 0,
+                            last_error: None,
+                        },
+                    );
+                    emit_ui_event(&state, "ready", serde_json::json!({ "id": connection_id }));
+                    return;
+                }
+                Err(error) => {
+                    let code = reconnect::classify_error_code(&error).to_string();
+                    if !reconnect::is_retryable_error(&error) || attempt >= reconnect::MAX_RECONNECT_ATTEMPTS {
+                        cancel_auto_reconnect(&state, &connection_id);
+                        emit_ui_event(
+                            &state,
+                            "reconnect",
+                            reconnect::ReconnectEvent {
+                                id: connection_id.clone(),
+                                state: Some("failed".into()),
+                                attempt,
+                                delay_ms: 0,
+                                next_retry_at: 0,
+                                last_error: Some(reconnect::ReconnectError { code, message: error }),
+                            },
+                        );
+                        return;
+                    }
+                    attempt += 1;
+                }
+            }
+        }
+    });
+}
+
 /// Tear down a session whose transport closed through the normal disconnect
 /// path, so its tunnels stop, the registry entry disappears and activeSessions
 /// stops advertising it. Returns true when a stale session was reaped.
@@ -979,6 +1161,11 @@ async fn reap_closed_session(state: &AppState, id: &str) -> bool {
     // removed the entry; the session is gone either way.
     let _ = ssh_disconnect(state, id.to_string()).await;
     true
+}
+
+pub fn hostkey_reset(host: String, port: u16) -> Result<bool, String> {
+    validate_port(port)?;
+    hostkeys::reset_host_key(&host, port)
 }
 
 fn validate_port(port: u16) -> Result<(), String> {
@@ -1563,6 +1750,14 @@ async fn session_connect_inner(
             remote_router,
         },
     );
+    // A successful connect cancels any lingering user-disconnect flag or
+    // auto-reconnect loop for this connection id.
+    state
+        .user_disconnected
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&id);
+    cancel_auto_reconnect(state, &id);
     // An agent-driven (transient) session is deliberately not persisted: only
     // the UI connect path may schedule a restart-time reconnect.
     if persist_active {
@@ -2222,6 +2417,57 @@ pub async fn session_status(state: &AppState) -> Result<Vec<SessionStatus>, Stri
         });
     }
     Ok(statuses)
+}
+
+/// Same as `session_status`, but when an unexpected transport drop is reaped,
+/// kicks off the exponential-backoff auto-reconnect state machine and emits
+/// `close` / `reconnect` / `ready` events to the renderer.
+pub async fn session_status_with_reconnect(
+    state: Arc<AppState>,
+) -> Result<Vec<SessionStatus>, String> {
+    let profiles = store(&state)?.list_connections()?;
+    let mut statuses = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        let reaped = reap_closed_session(&state, &profile.id).await;
+        if reaped {
+            schedule_auto_reconnect(Arc::clone(&state), profile.id.clone());
+        }
+        let connected = state.connections.lock().await.contains_key(&profile.id);
+        statuses.push(SessionStatus {
+            state: if connected {
+                "connected".into()
+            } else {
+                "disconnected".into()
+            },
+            id: profile.id,
+        });
+    }
+    Ok(statuses)
+}
+
+/// Explicit user-initiated disconnect: cancels any active auto-reconnect loop
+/// and prevents the closed-session reaper from restarting the session.
+pub async fn ssh_disconnect_user(state: &AppState, connection_id: String) -> Result<(), String> {
+    state
+        .user_disconnected
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(connection_id.clone());
+    cancel_auto_reconnect(state, &connection_id);
+    let result = ssh_disconnect(state, connection_id.clone()).await;
+    emit_ui_event(
+        state,
+        "reconnect",
+        reconnect::ReconnectEvent {
+            id: connection_id,
+            state: None,
+            attempt: 0,
+            delay_ms: 0,
+            next_retry_at: 0,
+            last_error: None,
+        },
+    );
+    result
 }
 
 pub async fn ssh_disconnect(state: &AppState, connection_id: String) -> Result<(), String> {

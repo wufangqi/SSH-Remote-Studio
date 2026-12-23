@@ -234,12 +234,7 @@ mod tests {
                 "credential_set",
                 "credential_delete",
                 "credential_exists",
-                "approvals_list",
-                "approvals_decide",
-                "agent_start",
-                "agent_tasks_list",
-                "agent_task_log",
-                "agent_task_cancel",
+                "hostkey_reset",
             ]
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));
@@ -265,9 +260,6 @@ mod tests {
         ] {
             assert!(info.error_codes.contains(&code.to_owned()), "{code}");
         }
-        // M1b-5b: bridge call failures (unreachable endpoint, precheck refusal,
-        // policy denial) reach the renderer under their own code.
-        assert!(info.error_codes.contains(&"agent".to_owned()));
     }
 
     #[test]

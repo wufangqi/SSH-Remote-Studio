@@ -13,18 +13,12 @@
 
   // ---------- tabs ----------
   function switchTab(name) {
-    // Local has a terminal, a file page and the Agents page; port forwards
-    // need an SSH host.
-    if (App.state.localActive && name !== 'terminal' && name !== 'files' && name !== 'agents') return;
-    const agentsView = $('#view-agents');
-    const wasAgents = !!(agentsView && !agentsView.hidden);
+    // Local has a terminal and a file page; port forwards need an SSH host.
+    if (App.state.localActive && name !== 'terminal' && name !== 'files') return;
     $all('.tab').forEach((tb) => tb.classList.toggle('active', tb.dataset.tab === name));
     $('#view-files').hidden = name !== 'files';
     $('#view-ports').hidden = name !== 'ports';
     $('#view-terminal').hidden = name !== 'terminal';
-    // The Agents page is optional markup: an older harness may not load it.
-    if (agentsView) agentsView.hidden = name !== 'agents';
-    if (wasAgents && name !== 'agents') callAgents('onHide');
     if (name === 'ports') App.ports.refresh();
     if (name === 'files' && App.files) {
       if (App.state.localActive && typeof App.files.ensureLocal === 'function') {
@@ -37,18 +31,6 @@
       }
     }
     if (name === 'terminal' && App.terminal) App.terminal.onShow();
-    // Polling belongs to the visible page only: onShow starts it and onHide
-    // clears the interval again.
-    if (name === 'agents') callAgents('onShow');
-  }
-  // agents.js loads before this file, but a browser test harness may not load
-  // it at all: every call is optional and must never break tab switching.
-  function callAgents(method) {
-    if (!App.agents || typeof App.agents[method] !== 'function') return;
-    try {
-      const result = App.agents[method]();
-      if (result && typeof result.catch === 'function') result.catch(() => {});
-    } catch { /* the page must not break on an agents error */ }
   }
   // The terminal link provider needs a reliable entry point; simulating a tab
   // click would re-enter this closure from a different call stack.
@@ -453,8 +435,6 @@
     setLang(l);
     applyI18n();
     if (App.transfer && App.transfer.onLocaleChanged) App.transfer.onLocaleChanged();
-    if (App.approvals && App.approvals.onLocaleChanged) App.approvals.onLocaleChanged();
-    if (App.agents && App.agents.onLocaleChanged) App.agents.onLocaleChanged();
     if (App.files && App.files.syncTargetChrome) App.files.syncTargetChrome();
     renderLangSeg();
     renderThemeButton();
@@ -570,8 +550,12 @@
   api.on('hostkey-new', ({ host, port, fingerprint }) => {
     App.toast(t('toast.hostkeyNew', { host: `${host}:${port}`, fp: fingerprint }), { type: 'info', title: t('toast.hostkeyNew.title'), timeout: 6000 });
   });
-  api.on('hostkey-mismatch', ({ host, port }) => {
-    App.toast(t('toast.hostkeyMismatch', { host: `${host}:${port}` }), { type: 'error', title: t('toast.hostkeyMismatch.title'), timeout: 12000 });
+  api.on('hostkey-mismatch', ({ id, host, port }) => {
+    if (App.connections && App.connections.promptHostkeyReset && host && port) {
+      App.connections.promptHostkeyReset({ id, host, port: Number(port) || 22 });
+    } else {
+      App.toast(t('toast.hostkeyMismatch', { host: `${host}:${port}` }), { type: 'error', title: t('toast.hostkeyMismatch.title'), timeout: 12000 });
+    }
   });
   api.on('forward-added', () => App.ports.refresh());
   api.on('forward-removed', () => App.ports.refresh());
@@ -667,10 +651,6 @@
       } catch { /* window API unavailable — stay full */ }
 
       App.monitor.start();
-
-      // M1b-4b: poll the bridge's pending approvals once a second. No-op when
-      // the bridge exposes no approvals API (older backend / browser harness).
-      if (App.approvals) App.approvals.start();
 
       // Restore the SSH workspace first. Only when no SSH session claims the
       // workspace do we open the local shell, so recovery cannot steal focus

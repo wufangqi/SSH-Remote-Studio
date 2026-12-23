@@ -486,38 +486,8 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
-      "name": "approvals_list",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "approvals_decide",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_start",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_tasks_list",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_task_log",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_task_cancel",
-      "domain": "agent",
+      "name": "hostkey_reset",
+      "domain": "session",
       "status": "implemented",
       "sensitiveInputs": []
     }
@@ -612,8 +582,7 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "localfs",
       "EQUOTA",
       "EBUSY",
-      "interrupted",
-      "agent"
+      "interrupted"
     ],
     "details": "optional JSON object; must not contain passwords, private keys or credential values"
   },

@@ -26,7 +26,7 @@ App.terminal = {
       const script = document.createElement('script');
       script.src = src;
       script.async = false;
-      script.onload = () => resolve();
+      script.onload = () => resolve(undefined);
       script.onerror = () => reject(new Error(src));
       (document.head || document.body).append(script);
     });

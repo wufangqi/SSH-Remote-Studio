@@ -330,7 +330,33 @@ App.connections = {
     } catch (e) {
       this.setState(id, 'error');
       App.setStatus(t('status.connectFailed'));
+      const errMsg = String(App.errFrom(e).message || '');
+      const conn = App.state.connections.find((c) => c.id === id);
+      if (App.errCode(e) === 'host_key' && /changed|mismatch/i.test(errMsg) && conn && window.api.hostkey) {
+        await this.promptHostkeyReset({ id, host: conn.host, port: Number(conn.port) || 22 });
+        return;
+      }
       App.toast(App.errMsg(e), { type: 'error', title: t('status.connectFailed'), timeout: 7000 });
+    }
+  },
+
+  async promptHostkeyReset({ id, host, port }) {
+    const label = `${host}:${port}`;
+    const ok = await App.confirm({
+      title: t('hostkey.reset.title'),
+      message: t('hostkey.reset.msg', { host: label }),
+      danger: true,
+      okLabel: t('hostkey.reset.ok'),
+    });
+    if (!ok) return false;
+    try {
+      await window.api.hostkey.reset(host, Number(port) || 22);
+      App.toast(t('hostkey.reset.done', { host: label }), { type: 'info', title: t('hostkey.reset.title') });
+      if (id) await this.connect(id);
+      return true;
+    } catch (err) {
+      App.toast(App.errMsg(err), { type: 'error', title: t('hostkey.reset.title'), timeout: 7000 });
+      return false;
     }
   },
 

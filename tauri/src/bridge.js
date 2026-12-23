@@ -414,6 +414,9 @@
       },
       status: () => invoke('session_status'),
     },
+    hostkey: {
+      reset: (host, port) => invoke('hostkey_reset', { host, port }),
+    },
     fs: {
       home: (id) => (isLocal(id)
         ? invoke('local_fs_home')
@@ -521,31 +524,6 @@
       clear: (cancelRunning) => invoke('transfer_clear', { cancelRunning: !!cancelRunning }),
     },
     exec: (id, command, opts = {}) => invoke('exec', { connectionId: id, command, timeoutMs: opts.timeoutMs, maxBytes: opts.maxBytes }),
-    // M1b-4b: the bridge/CLI owns the approval files; the renderer only lists
-    // what is pending and answers one. A decision never deletes the pending
-    // request — the bridge does that after it observes the decision.
-    approvals: {
-      list: () => invoke('approvals_list'),
-      decide: (id, allow, reason) => invoke('approvals_decide', {
-        id,
-        allow: !!allow,
-        reason: reason == null ? null : String(reason),
-      }),
-    },
-    // M1b-5b/M1b-6: agent tasks run on the bridge host, which keeps the policy
-    // gate and the approval queue. Starting a task is mutating, and so is
-    // cancelling one, but a cancel is not an approval decision: the bridge
-    // applies the policy itself (read-only refuses, ask does not park it).
-    // The page never decides an approval and never opens its own SSH channel.
-    agents: {
-      start: (request) => invoke('agent_start', { request }),
-      cancel: (taskId) => invoke('agent_task_cancel', { taskId: String(taskId) }),
-      tasks: (limit) => invoke('agent_tasks_list', { limit: limit ?? 50 }),
-      log: (taskId, maxBytes) => invoke('agent_task_log', {
-        taskId,
-        maxBytes: maxBytes ?? 65536,
-      }),
-    },
     terminal: {
       open: openTerminal,
       write: (terminalId, data) => invoke('terminal_write', { terminalId, data }),
