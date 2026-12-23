@@ -43,7 +43,7 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.1 release](https
 - **Port forwarding**: local `-L`, remote `-R` and dynamic SOCKS5 `-D`, with status, traffic, batch start/stop and persisted definitions.
 - **Transfer Station**: remote/local → local cache → any remote host; batch drag-and-drop, skip-by-default conflicts, rollback-safe overwrite.
 - **Markdown preview**: safe subset, tables, code blocks, Mermaid and local/remote image preview.
-- **AI agent tasks (optional)**: a local agent bridge (`srs` CLI, `srs-mcp` stdio MCP, `srsd` headless), optional remote adapters `pi` / `codex` / a custom command, `read-only` / `ask` policy with an approval queue and audit log, and an Agents page with cancel, retry and log follow. The base SSH workspace needs **no remote component**; the optional adapters require `codex` / `pi` or a custom command on the target host.
+- **AI agent tasks (optional, CLI/MCP/srsd)**: a local agent bridge (`srs` CLI, `srs-mcp` stdio MCP, `srsd` headless), optional remote adapters `pi` / `codex` / a custom command, `read-only` / `ask` policy with an approval queue (`srs approvals list/approve/deny`) and audit log; cancel, retry and log follow are all driven through the CLI/MCP (the desktop app no longer ships an Agents page or approval UI). The base SSH workspace needs **no remote component**; the optional adapters require `codex` / `pi` or a custom command on the target host.
 
 ## Features
 
@@ -110,7 +110,7 @@ All artifacts and `SHA256SUMS` are available on the [tauri-v0.5.1 release](https
 - **Policy, approval and audit**: `agent-policy.json` supports `read-only` (refuses `ssh exec` / forwarding / task writes) and `ask` (host/command/network rules first, then the request parks in the approval queue until a human answers, 300 s default timeout); every decision is appended to `logs/agent-audit.jsonl`. Approval guards against mistakes and leaves a trail; it is not a security sandbox.
 - **Cancel and retry**: `task.cancel` closes the task's SSH channel and marks the record cancelled (`read-only` refuses it, `ask` never parks it); `task.retry` on an ordinary task creates a new task whose record carries `retryOf` pointing at the original, which is left unchanged, and the retry re-applies the host/command rules, `ask` approval and audit trail.
 - **Logs**: `task.logs` is a one-shot snapshot by default (exit 0 whether the task succeeded or failed); only `srs task logs --follow` keeps streaming and then returns the task's own exit status (124 timeout / 130 cancelled). The MCP `srs_task_logs` call always stays a snapshot.
-- **Agents page**: task list and detail, cancel and re-run; after a reload it restores the task selected by id (no prompt is stored), and a finished task offers “Run again”, which refills host, agent, cwd and the optional parameters into the form without starting anything.
+- **Desktop scope**: the desktop app no longer includes an Agents page or approval UI (trimmed); submitting tasks, reading status/logs, cancelling/retrying and deciding approvals are done through the `srs` CLI, `srs-mcp` or the `srsd` local bridge.
 
 ### UI and personalization
 
@@ -129,8 +129,6 @@ tauri/
   src/              # Native HTML/CSS/JS frontend (xterm.js bundled locally)
     transfer.js     # Transfer Station panel/events/conflicts/settings
     transfer-drag.js# Pointer-based internal drag + OS file drop
-    agents.js       # Agents page: task list/detail, cancel, re-run
-    approvals.js    # Approval bar: approve/deny the pending queue
   test/             # Renderer/contract tests + in-process SSH/SFTP/PTY fixtures
   smoke-server.js   # Real SSH fixture launcher (smoke and startup acceptance)
   accept-startup.cjs / accept-installed-startup.cjs
@@ -148,8 +146,8 @@ The repository root contains only the Tauri app, README, LICENSE and CI; the roo
 npm --prefix tauri ci                    # Install Tauri CLI/API and ssh2 test deps only
 npm --prefix tauri run contract:check    # Contract snapshot check
 npm --prefix tauri run test:contract     # 4 contract tests
-npm --prefix tauri run test:renderer     # 145 renderer tests (Agents/approvals/Transfer Station)
-npm --prefix tauri test                  # 145 renderer + 4 contract (149 total) + 362 Rust tests (1 ignored)
+npm --prefix tauri run test:renderer     # 102 renderer tests (Transfer Station included)
+npm --prefix tauri test                  # 102 renderer + 4 contract (106 total) + Rust tests (counts follow the run output)
 npm --prefix tauri run smoke             # Real SSH/SFTP/PTY smoke (76 checks as of v0.5.0; use the run output on this branch)
 npm --prefix tauri run smoke:transfer    # Transfer station fetch/send/conflict/cancel/disconnect/clear (12 checks as of v0.5.0)
 # Real local PTY smoke (ignored by default; run manually before Windows releases):
@@ -200,7 +198,21 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 
 ## Verification status (Windows x64)
 
-**Current evidence (AI-native M1b-7, 2026-12-07)**
+**Current evidence (`feature/ssh-base` trimmed branch, 2026-12-21, Windows x64 local)**
+
+| Check | Result |
+|---|---|
+| Contract sync / check | `contract:sync` regenerated the snapshot; `contract:check` passed |
+| Contract tests | 4/4 |
+| Renderer unit tests | 102/102 (Transfer Station included); `node --test tauri/test/*.test.js` totals 106/106 |
+| Rust tests (MSVC, `--test-threads=1`) | lib 350 passed + 1 ignored (the ignored one is the real PTY smoke); bridge host tests 8; srsd tests 8; 0 failed |
+| `cargo check --all-targets` | Passed (exit 0, no warnings or errors) |
+| CLI artifacts | Local debug build: `srs --help` exit 0; `srs-mcp --version` → `srs-mcp 0.5.1`; `srsd --version` → `srsd 0.5.1` |
+| Not run | Desktop installer build / tri-platform CI / real-device install acceptance are outside this trim |
+
+> This branch trims the desktop Agents page, approval UI and the 6 corresponding Tauri commands; the numbers above come from actual post-trim runs. CLI/MCP help text and error messages inside the retained `agent/` directory still contain historical wording (e.g. “Approvals panel”, “Agents page”) because that backend layer was kept unchanged.
+
+**Historical evidence (AI-native M1b-7, 2026-12-07, pre-trim)**
 
 | Check | Result |
 |---|---|
@@ -208,7 +220,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | Renderer unit tests | 145/145 (Agents/approvals/Transfer Station panels); `node --test tauri/test/*.test.js` totals 149/149 |
 | Rust tests | lib 362 passed + 1 ignored (the ignored one is the real PTY smoke); bridge host tests 8; srsd tests 8 |
 | CI (M1b-7) | run `47759720689`: all verify / package jobs succeeded |
-| Tri-platform install and acceptance | 2026-12-07: Windows real retry / log follow / Agents UI; macOS and Linux launch plus sidecar `--help` |
+| Tri-platform install and acceptance | 2026-12-07: Windows real retry / log follow / Agents UI (pre-trim); macOS and Linux launch plus sidecar `--help` |
 
 **Historical evidence (v0.5.0 release cycle, kept for reference and not the current branch)**
 
@@ -233,7 +245,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe absolute path>
 | B4 persistence, connections and restart recovery | Done (Windows) |
 | B5 workspace UI, themes/bilingual/mini/Markdown | Done (Windows) |
 | Transfer Station (remote/local → cache → any remote) | Done (Windows), `tauri-v0.5.0` prerelease |
-| AI-native M0–M1b-7 (`srs`/`srs-mcp`/`srsd`, policy/approval/audit, Agents page, cancel/retry, live log follow) | Done, merged into `main` (`48fe0f5`) |
+| AI-native M0–M1b-7 (`srs`/`srs-mcp`/`srsd`, policy/approval/audit, cancel/retry, live log follow) | Done, merged into `main` (`48fe0f5`); desktop Agents page and approval UI trimmed on `feature/ssh-base` |
 | AI-native release gate 0.5.1 | `tauri-v0.5.1` prerelease pending (tag created after the merge) |
 | B6 macOS/Linux adaptation, signing and release gate | Beta / partial (CI native builds pass dmg/deb install-launch smoke; unsigned; no equivalent manual Windows UI acceptance) |
 

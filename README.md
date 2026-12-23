@@ -43,7 +43,7 @@
 - **端口转发**：本地 `-L`、远程 `-R`、动态 SOCKS5 `-D`，带状态、流量、批量启停和定义持久化。
 - **文件中转站**：远端/本机 → 本地缓存 → 任意远端；批量拖拽，冲突默认跳过，覆盖失败可回滚。
 - **Markdown 预览**：安全子集、表格、代码块、Mermaid，以及本机/远端图片预览。
-- **AI Agent 任务（可选）**：本地 agent bridge（`srs` CLI、`srs-mcp` stdio MCP、`srsd` 常驻）；可选远端适配器 `pi` / `codex` / 自定义命令；`read-only` / `ask` 策略、审批队列与审计日志；Agents 页支持取消、重试与日志跟随。基础 SSH 工作区**不需要任何远端组件**；可选适配器要求目标主机上已装 `codex` / `pi` 或提供自定义命令。
+- **AI Agent 任务（可选，CLI/MCP/srsd）**：本地 agent bridge（`srs` CLI、`srs-mcp` stdio MCP、`srsd` 常驻）；可选远端适配器 `pi` / `codex` / 自定义命令；`read-only` / `ask` 策略、审批队列（`srs approvals list/approve/deny`）与审计日志；取消、重试与日志跟随均通过 CLI/MCP 完成（桌面端不提供 Agents 页与审批 UI）。基础 SSH 工作区**不需要任何远端组件**；可选适配器要求目标主机上已装 `codex` / `pi` 或提供自定义命令。
 
 ## 功能
 
@@ -110,7 +110,7 @@
 - **策略、审批与审计**：`agent-policy.json` 支持 `read-only`（拒绝 `ssh exec` / 转发 / 任务类写操作）与 `ask`（按主机/命令/网络规则放行后进入审批队列，等人批准，默认 300 秒超时）；每次决定追加到 `logs/agent-audit.jsonl`。审批用于防误操作与留痕，不是安全沙箱。
 - **取消与重试**：`task.cancel` 关闭任务 SSH 通道并把记录标记为 cancelled（`read-only` 拒绝，`ask` 不排队等待）；普通任务的 `task.retry` 生成新任务并在记录里带 `retryOf` 指向原任务，原记录不变，重试重新走策略规则、`ask` 审批与审计。
 - **日志**：`task.logs` 默认是一次性快照（成功或失败都退出 0）；`srs task logs --follow` 才持续跟随输出，并在任务结束时返回任务自身的退出码（124 超时 / 130 取消）。MCP 的 `srs_task_logs` 始终是快照。
-- **Agents 页**：任务列表与详情、取消与重跑；刷新后按任务 id 恢复上次选中项（不保存 prompt），终态任务可「再次运行」，把主机、agent、cwd 与可选参数填回表单但不自动启动。
+- **桌面端范围**：桌面端不包含 Agents 页与审批 UI（已裁剪）；任务提交、状态/日志查询、取消/重试与审批分别通过 `srs`、`srs-mcp` 或 `srsd` 提供的 CLI/MCP/本地 bridge 完成。
 
 ### 界面与个性化
 
@@ -129,8 +129,6 @@ tauri/
   src/              # 原生 HTML/CSS/JS 前端（xterm.js 本地 vendor）
     transfer.js     # 中转站面板/事件/冲突/设置
     transfer-drag.js# Pointer 内部拖拽 + 系统文件拖入
-    agents.js       # Agents 页：任务列表/详情/取消/重跑
-    approvals.js    # 审批条：pending 队列批准/拒绝
   test/             # renderer/contract 测试 + 进程内 SSH/SFTP/PTY 夹具
   smoke-server.js   # 真实 SSH 夹具启动器（供 smoke 与启动验收）
   accept-startup.cjs / accept-installed-startup.cjs
@@ -148,8 +146,8 @@ tauri/
 npm --prefix tauri ci                    # 只安装 Tauri CLI/API 与 ssh2 测试依赖
 npm --prefix tauri run contract:check    # 契约快照校验
 npm --prefix tauri run test:contract     # 契约测试 4 项
-npm --prefix tauri run test:renderer     # renderer 145 项（含 Agents/审批/中转站）
-npm --prefix tauri test                  # renderer 145 + 契约 4（共 149）+ Rust 362 项（1 ignored）
+npm --prefix tauri run test:renderer     # renderer 102 项（含中转站）
+npm --prefix tauri test                  # renderer 102 + 契约 4（共 106）+ Rust 测试（数量以运行输出为准）
 npm --prefix tauri run smoke             # 真实 SSH/SFTP/PTY smoke（v0.5.0 期 76 项，当前分支以运行输出为准）
 npm --prefix tauri run smoke:transfer    # 中转站 fetch/send/冲突/取消/断线/清空（v0.5.0 期 12 项）
 # 本机 PTY 真实 smoke（ignored，默认不跑；Windows 发布前手动执行）：
@@ -200,7 +198,21 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 
 ## 验证状态（Windows x64）
 
-**当前证据（AI-native M1b-7，2026-12-07）**
+**当前证据（`feature/ssh-base` 裁剪分支，2026-12-21，Windows x64 本地）**
+
+| 检查 | 结果 |
+|---|---|
+| 契约同步 / 校验 | `contract:sync` 重新生成快照；`contract:check` 通过 |
+| 契约测试 | 4/4 |
+| renderer 单元测试 | 102/102（含中转站）；`node --test tauri/test/*.test.js` 合计 106/106 |
+| Rust 测试（MSVC，`--test-threads=1`） | lib 350 passed + 1 ignored（ignored 为真实 PTY smoke）；bridge host 测试 8；srsd 测试 8；0 failed |
+| `cargo check --all-targets` | 通过（exit 0，无 warning/error） |
+| CLI 产物 | 本地 debug 构建 `srs --help` 退出 0；`srs-mcp --version` → `srs-mcp 0.5.1`；`srsd --version` → `srsd 0.5.1` |
+| 未运行 | 桌面安装包构建 / 三平台 CI / 真机安装验收不在本次裁剪范围 |
+
+> 本分支裁剪了桌面端 Agents 页、审批 UI 及对应 6 个 Tauri 命令；上述数量为裁剪后实际运行结果。旧 `agent/` 目录中的 CLI/MCP 帮助文本与错误提示仍保留历史措辞（如 “Approvals panel”、“Agents page”），属于保留的后端能力层，未随 UI 一起修改。
+
+**历史证据（AI-native M1b-7，2026-12-07，裁剪前）**
 
 | 检查 | 结果 |
 |---|---|
@@ -208,7 +220,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | renderer 单元测试 | 145/145（含 Agents/审批/中转站面板）；`node --test tauri/test/*.test.js` 合计 149/149 |
 | Rust 单元测试 | lib 362 passed + 1 ignored（ignored 为真实 PTY smoke）；bridge host 测试 8；srsd 测试 8 |
 | CI（M1b-7） | run `47759720689`：全部 verify / package job 成功 |
-| 三平台安装与验收 | 2026-12-07：Windows 实机验证重试 / 日志跟随 / Agents UI；macOS 与 Linux 验证启动与 sidecar `--help` |
+| 三平台安装与验收 | 2026-12-07：Windows 实机验证重试 / 日志跟随 / Agents UI（裁剪前）；macOS 与 Linux 验证启动与 sidecar `--help` |
 
 **历史证据（v0.5.0 发布期，保留备查，不代表当前分支）**
 
@@ -233,7 +245,7 @@ npm --prefix tauri run accept:installed -- --installer <setup.exe 绝对路径> 
 | B4 持久化、连接与重启恢复 | 已完成（Windows） |
 | B5 工作台 UI、主题/双语/mini/Markdown | 已完成（Windows） |
 | 文件中转站（远端/本机 → 缓存 → 任意远端） | 已完成（Windows），`tauri-v0.5.0` prerelease |
-| AI-native M0–M1b-7（`srs`/`srs-mcp`/`srsd`、策略/审批/审计、Agents 页、取消/重试、日志跟随） | 已完成，合并入 `main`（`48fe0f5`） |
+| AI-native M0–M1b-7（`srs`/`srs-mcp`/`srsd`、策略/审批/审计、取消/重试、日志跟随） | 已完成，合并入 `main`（`48fe0f5`）；桌面端 Agents 页与审批 UI 已在 `feature/ssh-base` 裁剪 |
 | AI-native 发布门 0.5.1 | `tauri-v0.5.1` prerelease 待发布（合并后创建 Tag） |
 | B6 macOS / Linux 适配、签名与发布门 | beta / 部分完成（CI 原生构建并通过 dmg/deb 安装启动冒烟；未签名、未做 Windows 等价人工 UI 验收） |
 
