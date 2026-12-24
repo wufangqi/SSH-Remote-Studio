@@ -798,6 +798,77 @@ pub async fn ai_test_provider(
     .map_err(|msg| AppError::new("internal", msg))
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPreviewRedactInput {
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub terminal_excerpt: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_content: Option<String>,
+    #[serde(default)]
+    pub forwards_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPreviewRedactResult {
+    pub redacted_count: usize,
+    pub text: String,
+}
+
+/// Purely local, read-only preview of the exact sanitized prompt context that
+/// `ai_diagnose` would send when local redaction is enabled.
+#[tauri::command]
+pub fn ai_preview_redact(input: AiPreviewRedactInput) -> AiPreviewRedactResult {
+    let mut count = 0usize;
+    let max_ctx = crate::ai::prompts::DEFAULT_CONTEXT_CHAR_BUDGET;
+    let per_section = (max_ctx / 2).max(1_000);
+    let mut sanitize = |raw: &str| -> String {
+        let stripped = crate::ai::strip_ansi(raw);
+        let res = crate::ai::redact::redact_text(&stripped);
+        count += res.redacted_count;
+        res.text
+    };
+
+    let mut sections = Vec::new();
+    if let Some(term) = input.terminal_excerpt.as_deref().filter(|s| !s.trim().is_empty()) {
+        let clean = sanitize(term);
+        sections.push(format!(
+            "### Terminal Context\n{}",
+            crate::ai::prompts::truncate_utf8_tail(&clean, per_section)
+        ));
+    }
+    if let Some(content) = input.file_content.as_deref().filter(|s| !s.trim().is_empty()) {
+        let clean = sanitize(content);
+        let path = input.file_path.as_deref().unwrap_or("open-file");
+        sections.push(format!(
+            "### Open File: {path}\n{}",
+            crate::ai::prompts::truncate_utf8_tail(&clean, per_section)
+        ));
+    }
+    if let Some(fwds) = input.forwards_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        let clean = sanitize(fwds);
+        sections.push(format!(
+            "### Active Port Forwards\n{}",
+            crate::ai::prompts::truncate_utf8_tail(&clean, 2_000)
+        ));
+    }
+    let q = input.question.trim();
+    if !q.is_empty() {
+        let clean = sanitize(q);
+        sections.push(format!("### Question\n{clean}"));
+    }
+
+    AiPreviewRedactResult {
+        redacted_count: count,
+        text: sections.join("\n\n"),
+    }
+}
+
 #[tauri::command]
 pub async fn sftp_list(
     state: State<'_, std::sync::Arc<AppState>>,

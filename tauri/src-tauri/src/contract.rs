@@ -243,6 +243,7 @@ mod tests {
                 "ai_generate_forward",
                 "ai_delete_provider",
                 "ai_test_provider",
+                "ai_preview_redact",
             ]
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));

@@ -27,6 +27,7 @@ App.ai = {
     const providerSel = $('#ai-provider-select');
     const sendBtn = $('#ai-send');
     const stopBtn = $('#ai-stop');
+    const previewRedactBtn = $('#ai-preview-redact');
     const input = $('#ai-input');
     const policySel = $('#ai-host-policy');
     const ctxFileBtn = $('#ai-ctx-file');
@@ -46,6 +47,7 @@ App.ai = {
     }
     if (sendBtn) sendBtn.addEventListener('click', () => this.sendFromComposer());
     if (stopBtn) stopBtn.addEventListener('click', () => this.stop());
+    if (previewRedactBtn) previewRedactBtn.addEventListener('click', () => this.previewRedact());
     if (ctxFileBtn) {
       ctxFileBtn.addEventListener('click', () => {
         if (!this.getOpenFileContext()) return;
@@ -465,13 +467,43 @@ App.ai = {
     if (stopBtn) stopBtn.hidden = !busy;
   },
 
+  async previewRedact() {
+    if (!window.api.ai || typeof window.api.ai.previewRedact !== 'function') return;
+    this.syncContextChips();
+    const input = $('#ai-input');
+    const question = input ? String(input.value).trim() : '';
+    const fileCtx = this.includeFile ? this.getOpenFileContext() : null;
+    const activeFwds = this.includeForwards ? this.getActiveForwards() : [];
+    if (!question && !fileCtx && !activeFwds.length) {
+      App.toast(t('ai.previewRedact.empty'), { type: 'warn', title: t('ai.title') });
+      return;
+    }
+    try {
+      const res = await window.api.ai.previewRedact({
+        question,
+        terminalExcerpt: null,
+        filePath: fileCtx ? fileCtx.path : null,
+        fileContent: fileCtx ? fileCtx.content : null,
+        forwardsSummary: activeFwds.length ? this.formatForwardsSummary(activeFwds) : null,
+      });
+      this.getMessages().push({
+        role: 'redactPreview',
+        count: res.redactedCount || 0,
+        text: res.text || '',
+      });
+      this.renderMessages();
+    } catch (err) {
+      App.toast(App.errMsg(err) || t('ai.error'), { type: 'error', title: t('ai.title') });
+    }
+  },
+
   computeLineDiff(beforeText, afterText) {
     const a = String(beforeText || '').replace(/\r\n/g, '\n').split('\n');
     const b = String(afterText || '').replace(/\r\n/g, '\n').split('\n');
     if (a.length * b.length > 160000) {
       return [
-        ...a.slice(0, 60).map((line) => ({ kind: 'del', line })),
-        ...b.slice(0, 60).map((line) => ({ kind: 'add', line })),
+        ...a.slice(0, 60).map((line, idx) => ({ kind: 'del', line, oldLine: idx + 1, newLine: null })),
+        ...b.slice(0, 60).map((line, idx) => ({ kind: 'add', line, oldLine: null, newLine: idx + 1 })),
       ];
     }
     const n = a.length;
@@ -487,20 +519,47 @@ App.ai = {
     let j = 0;
     while (i < n && j < m) {
       if (a[i] === b[j]) {
-        out.push({ kind: 'ctx', line: a[i] });
+        out.push({ kind: 'ctx', line: a[i], oldLine: i + 1, newLine: j + 1 });
         i += 1;
         j += 1;
       } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-        out.push({ kind: 'del', line: a[i] });
+        out.push({ kind: 'del', line: a[i], oldLine: i + 1, newLine: null });
         i += 1;
       } else {
-        out.push({ kind: 'add', line: b[j] });
+        out.push({ kind: 'add', line: b[j], oldLine: null, newLine: j + 1 });
         j += 1;
       }
     }
-    while (i < n) { out.push({ kind: 'del', line: a[i] }); i += 1; }
-    while (j < m) { out.push({ kind: 'add', line: b[j] }); j += 1; }
+    while (i < n) { out.push({ kind: 'del', line: a[i], oldLine: i + 1, newLine: null }); i += 1; }
+    while (j < m) { out.push({ kind: 'add', line: b[j], oldLine: null, newLine: j + 1 }); j += 1; }
     return out;
+  },
+
+  foldDiffRows(rows, context = 3) {
+    if (!Array.isArray(rows) || !rows.length) return [];
+    const keep = new Uint8Array(rows.length);
+    for (let idx = 0; idx < rows.length; idx += 1) {
+      if (rows[idx].kind !== 'ctx') {
+        const start = Math.max(0, idx - context);
+        const end = Math.min(rows.length - 1, idx + context);
+        for (let k = start; k <= end; k += 1) keep[k] = 1;
+      }
+    }
+    const folded = [];
+    let hiddenCount = 0;
+    for (let idx = 0; idx < rows.length; idx += 1) {
+      if (keep[idx]) {
+        if (hiddenCount > 0) {
+          folded.push({ kind: 'fold', count: hiddenCount });
+          hiddenCount = 0;
+        }
+        folded.push(rows[idx]);
+      } else {
+        hiddenCount += 1;
+      }
+    }
+    if (hiddenCount > 0) folded.push({ kind: 'fold', count: hiddenCount });
+    return folded;
   },
 
   renderDraftCard(msg) {
@@ -543,6 +602,12 @@ App.ai = {
     for (const msg of msgs) {
       if (msg.role === 'draft') {
         wrap.append(this.renderDraftCard(msg));
+        continue;
+      }
+      if (msg.role === 'redactPreview') {
+        wrap.append(el('div', { class: 'ai-msg ai-redact-preview' },
+          el('div', { class: 'ai-msg-meta' }, t('ai.previewRedact.meta', { count: msg.count || 0 })),
+          el('pre', {}, msg.text || '')));
         continue;
       }
       const node = el('div', { class: `ai-msg ai-msg-${msg.role}` });
@@ -600,9 +665,16 @@ App.ai = {
             if (!hasDiff) {
               panel.append(el('div', { class: 'ai-diff-line ai-diff-ctx' }, t('ai.diff.same')));
             } else {
-              for (const r of rows) {
+              for (const r of this.foldDiffRows(rows, 3)) {
+                if (r.kind === 'fold') {
+                  panel.append(el('div', { class: 'ai-diff-fold' }, t('ai.diff.folded', { count: r.count })));
+                  continue;
+                }
                 const prefix = r.kind === 'add' ? '+ ' : (r.kind === 'del' ? '- ' : '  ');
-                panel.append(el('div', { class: `ai-diff-line ai-diff-${r.kind}` }, prefix + r.line));
+                panel.append(el('div', { class: `ai-diff-line ai-diff-${r.kind}` },
+                  el('span', { class: 'ai-diff-ln' }, r.oldLine == null ? '' : String(r.oldLine)),
+                  el('span', { class: 'ai-diff-ln' }, r.newLine == null ? '' : String(r.newLine)),
+                  el('span', {}, prefix + r.line)));
               }
             }
             block.append(panel);

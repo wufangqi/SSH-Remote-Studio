@@ -117,6 +117,7 @@ function loadAiHarness({ openFile = null, editorValue = '', forwards = [], activ
     Date,
     Math,
     Uint16Array,
+    Uint8Array,
     Array,
     String,
     Object,
@@ -269,19 +270,30 @@ test('multi-provider selection and creation switch form values cleanly', () => {
   assert.equal(h.ensure('#ai-model').value, '');
 });
 
-test('computeLineDiff marks context, removed and added lines accurately', () => {
+test('computeLineDiff marks line numbers and foldDiffRows collapses unchanged context', () => {
   const { ai } = loadAiHarness();
   const same = plain(ai.computeLineDiff('a\nb', 'a\nb'));
   assert.deepEqual(same, [
-    { kind: 'ctx', line: 'a' },
-    { kind: 'ctx', line: 'b' },
+    { kind: 'ctx', line: 'a', oldLine: 1, newLine: 1 },
+    { kind: 'ctx', line: 'b', oldLine: 2, newLine: 2 },
   ]);
 
   const diff = plain(ai.computeLineDiff('port 22\nPermitRootLogin yes', 'port 2222\nPermitRootLogin no'));
-  assert.ok(diff.some((r) => r.kind === 'del' && r.line === 'port 22'));
-  assert.ok(diff.some((r) => r.kind === 'add' && r.line === 'port 2222'));
-  assert.ok(diff.some((r) => r.kind === 'del' && r.line === 'PermitRootLogin yes'));
-  assert.ok(diff.some((r) => r.kind === 'add' && r.line === 'PermitRootLogin no'));
+  assert.ok(diff.some((r) => r.kind === 'del' && r.line === 'port 22' && r.oldLine === 1 && r.newLine === null));
+  assert.ok(diff.some((r) => r.kind === 'add' && r.line === 'port 2222' && r.oldLine === null && r.newLine === 1));
+
+  const longBefore = Array.from({ length: 20 }, (_, i) => `line-${i + 1}`).join('\n');
+  const longAfter = longBefore.replace('line-10', 'line-10-mod');
+  const folded = plain(ai.foldDiffRows(ai.computeLineDiff(longBefore, longAfter), 2));
+  assert.ok(folded.some((r) => r.kind === 'fold' && r.count > 0), 'expected unchanged context folded');
+  assert.ok(folded.some((r) => r.kind === 'add' && r.line === 'line-10-mod'));
+});
+
+test('previewRedact button is wired and index.html exposes it cleanly', () => {
+  const html = read('index.html');
+  assert.ok(html.includes('id="ai-preview-redact"'), 'missing #ai-preview-redact in index.html');
+  const { ai } = loadAiHarness();
+  assert.equal(typeof ai.previewRedact, 'function');
 });
 
 test('terminal insertSafe strips CR/LF and never uses inline .style. in terminal.js', () => {

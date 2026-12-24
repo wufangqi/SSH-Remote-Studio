@@ -384,6 +384,11 @@
       'ai.provider.probeOk': '连接正常（{ms}ms）',
       'ai.provider.probeOkModels': '连接正常（{ms}ms，共 {count} 个模型）',
       'ai.provider.saveFirst': '请先保存该 Provider 再测试连接',
+      'ai.previewRedact': '预览脱敏',
+      'ai.previewRedact.title': '纯本地预览即将发送的脱敏上下文（不发出任何网络请求）',
+      'ai.previewRedact.empty': '当前没有可预览的问题或上下文',
+      'ai.previewRedact.meta': '脱敏预览 · 已替换 {count} 处敏感信息（未发送）',
+      'ai.diff.folded': '⋯ 已折叠 {count} 行未变更上下文 ⋯',
 
       // forward form
       'fwd.title': '转发端口',
@@ -1069,6 +1074,11 @@
       'ai.provider.probeOk': 'Connected ({ms}ms)',
       'ai.provider.probeOkModels': 'Connected ({ms}ms, {count} models)',
       'ai.provider.saveFirst': 'Save this provider before testing connectivity',
+      'ai.previewRedact': 'Preview redaction',
+      'ai.previewRedact.title': 'Preview the exact sanitized context locally without sending any network request',
+      'ai.previewRedact.empty': 'Enter a question or attach context to preview redaction',
+      'ai.previewRedact.meta': 'Redaction preview · {count} sensitive item(s) masked (not sent)',
+      'ai.diff.folded': '⋯ {count} unchanged line(s) folded ⋯',
 
       'fwd.title': 'Forward port',
       'fwd.type': 'Forward type',

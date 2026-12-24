@@ -64,6 +64,7 @@ interface SrsApi {
     }>;
     deleteProvider(providerId: string): Promise<boolean>;
     testProvider(providerId: string): Promise<{ ok: boolean; latencyMs: number; modelCount?: number | null }>;
+    previewRedact(input: Record<string, any>): Promise<{ redactedCount: number; text: string }>;
     cancel(requestId: string): Promise<boolean>;
     diagnose(request: Record<string, any>, onEvent: (evt: any) => void): Promise<{ requestId: string; channel: any; cancel(): Promise<boolean> }>;
   };

@@ -90,7 +90,8 @@
     { "name": "ai_check_command_risk", "domain": "ai", "status": "implemented", "sensitiveInputs": [] },
     { "name": "ai_generate_forward", "domain": "ai", "status": "implemented", "sensitiveInputs": [] },
     { "name": "ai_delete_provider", "domain": "ai", "status": "implemented", "sensitiveInputs": [] },
-    { "name": "ai_test_provider", "domain": "ai", "status": "implemented", "sensitiveInputs": [] }
+    { "name": "ai_test_provider", "domain": "ai", "status": "implemented", "sensitiveInputs": [] },
+    { "name": "ai_preview_redact", "domain": "ai", "status": "implemented", "sensitiveInputs": [] }
   ],
   "events": [
     { "name": "session:state", "status": "reserved" },

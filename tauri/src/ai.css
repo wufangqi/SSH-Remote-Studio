@@ -291,8 +291,26 @@
   background: rgba(255, 255, 255, 0.02);
 }
 .ai-diff-line {
+  display: flex;
+  gap: 6px;
   padding: 0 8px;
   white-space: pre;
+}
+.ai-diff-ln {
+  flex: 0 0 28px;
+  text-align: right;
+  color: var(--muted, #6e7681);
+  opacity: 0.72;
+  user-select: none;
+}
+.ai-diff-fold {
+  padding: 2px 8px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--muted, #8b949e);
+  background: rgba(94, 156, 255, 0.06);
+  border-top: 1px dashed var(--border, #222b38);
+  border-bottom: 1px dashed var(--border, #222b38);
 }
 .ai-diff-add {
   background: rgba(46, 160, 67, 0.16);
@@ -304,6 +322,24 @@
 }
 .ai-diff-ctx {
   color: var(--muted, #8b949e);
+}
+.ai-redact-preview {
+  border: 1px solid var(--border, #30363d);
+  background: var(--bg, #0b0f16);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ai-redact-preview pre {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .ai-provider-row {
