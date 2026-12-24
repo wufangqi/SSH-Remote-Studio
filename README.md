@@ -6,17 +6,17 @@
 
 跨平台桌面应用（**Windows 优先；macOS / Linux 为 beta**）。当前产品线基于 **Tauri 2（Rust 后端 + WebView2 / WKWebView / WebKitGTK 前端）**，前端为原生 HTML/CSS/JS（无打包器），终端使用本地打包的 `xterm.js`。本机终端依赖 Windows ConPTY，因此 **Windows 最低版本为 10 1809**（更早系统会在打开本机终端时返回明确错误）。
 
-> **当前发布（0.7.1）**：[`tauri-v0.7.1` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.1)（基于 `feature/ssh-base`：基础 SSH 工作区 + AI 助手面板，上一版为 [`tauri-v0.6.5`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.6.5)）。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
+> **当前发布（0.7.2）**：[`tauri-v0.7.2` 未签名 prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.2)（AI 副驾 UI 重设计与主题适配、图片预览、中文终端路径与端口徽标修复，上一版为 [`tauri-v0.7.1`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.1)）。Electron v0.3.1 已停止开发，仅作为历史版本保留（见 [历史版本与迁移](#历史版本与迁移)）。
 
 ## 下载
 
 | 平台 | 产物 |
 |---|---|
-| Windows | `SSH.Remote.Studio_0.7.1_x64-setup.exe`（NSIS 安装包） |
-| macOS | `SSH.Remote.Studio_0.7.1_aarch64.dmg`、`.app.zip`（未签名 beta） |
-| Linux | `SSH.Remote.Studio_0.7.1_amd64.AppImage`、`.deb`、`.rpm`（未签名 beta） |
+| Windows | `SSH.Remote.Studio_0.7.2_x64-setup.exe`（NSIS 安装包） |
+| macOS | `SSH.Remote.Studio_0.7.2_aarch64.dmg`、`.app.zip`（未签名 beta） |
+| Linux | `SSH.Remote.Studio_0.7.2_amd64.AppImage`、`.deb`、`.rpm`（未签名 beta） |
 
-所有产物与 `SHA256SUMS` 见 [tauri-v0.7.1 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.1)。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
+所有产物与 `SHA256SUMS` 见 [tauri-v0.7.2 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.2)。macOS 未签名产物受 Gatekeeper 限制；Windows 暂未配置代码签名。
 
 ## 产品定位
 
