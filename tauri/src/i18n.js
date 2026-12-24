@@ -108,6 +108,10 @@
       'terminal.exit.signal': '信号 {signal}',
       'terminal.reopen': '重新打开',
       'terminal.copyFailed': '复制终端内容失败',
+      'terminal.pasteFailed': '无法读取剪贴板，请尝试右键粘贴',
+      'terminal.pasteImageFailed': '图片粘贴失败：{error}',
+      'terminal.pasteImageTooLarge': '剪贴板图片超过 {max} MB，无法粘贴',
+      'terminal.imagePasted': '已上传剪贴板图片并填入远端路径',
 
       // files toolbar
       'files.home': '主目录',
@@ -826,6 +830,10 @@
       'terminal.exit.signal': 'signal {signal}',
       'terminal.reopen': 'Reopen',
       'terminal.copyFailed': 'Could not copy the terminal selection',
+      'terminal.pasteFailed': 'Could not read the clipboard — try right-click paste',
+      'terminal.pasteImageFailed': 'Could not paste the image: {error}',
+      'terminal.pasteImageTooLarge': 'The clipboard image is over {max} MB and cannot be pasted',
+      'terminal.imagePasted': 'Uploaded the clipboard image and pasted its remote path',
 
       'files.home': 'Home directory',
       'files.toggleTree': 'Show/hide file tree',

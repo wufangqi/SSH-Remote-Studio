@@ -17,6 +17,16 @@ App.terminal = {
   _resizeTimer: null,
   _homeCache: new Map(),
   SCROLLBACK: 5000,
+  // Clipboard image formats that coding CLIs (Claude Code, Codex, Antigravity
+  // CLI) attach when a path is pasted as media. Chromium exposes screenshots
+  // as PNG; the rest cover copied image files on other WebViews.
+  PASTE_IMAGE_EXTENSIONS: {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/gif': '.gif',
+    'image/webp': '.webp',
+  },
+  PASTE_IMAGE_MAX: 20 * 1024 * 1024,
 
   // ---------- library / theme ----------
   ensureLibrary() {
@@ -593,6 +603,10 @@ App.terminal = {
       linkDisposable: null,
       writeParsedDisposable: null,
       bufferDisposable: null,
+      // Remote temp files uploaded for pasted clipboard images; removed when
+      // the pane closes.
+      clipboardFiles: [],
+      pastePending: false,
     };
     const root = el('div', { class: 'terminal-pane', 'data-terminal-id': localId });
     root.hidden = true;
@@ -627,7 +641,7 @@ App.terminal = {
       window.api.terminal.resize(pane.backendId, cols, rows).catch(() => {});
     });
     if (typeof term.attachCustomKeyEventHandler === 'function') {
-      term.attachCustomKeyEventHandler((event) => this.handleTerminalCopyKey(pane, event));
+      term.attachCustomKeyEventHandler((event) => this.handleTerminalKey(pane, event));
     }
     pane.term = term;
     pane.fit = fit;
@@ -651,8 +665,27 @@ App.terminal = {
     this.observe();
   },
 
-  // ---------- copy selection ----------
+  // ---------- copy selection / paste clipboard ----------
   // Returns false to stop xterm from sending the key to the shell.
+  handleTerminalKey(pane, event) {
+    if (!pane || !pane.term || !event) return true;
+    // xterm calls this for keydown, keyup and keypress; acting on all three
+    // would copy or paste twice for one keystroke.
+    if (event.type && event.type !== 'keydown') return true;
+    if (this.handleTerminalCopyKey(pane, event) === false) return false;
+    const key = String(event.key || '').toLowerCase();
+    // Ctrl+V / Ctrl+Shift+V / Cmd+V / Shift+Insert paste from the local
+    // clipboard. xterm would otherwise encode Ctrl+V as ^V (0x16) and the
+    // remote shell would print it instead of pasting. AltGr arrives as
+    // Ctrl+Alt on Windows layouts, so keep Alt out.
+    const pasteShortcut = (key === 'v' && (event.ctrlKey || event.metaKey) && !event.altKey)
+      || (key === 'insert' && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey);
+    if (!pasteShortcut) return true;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    this.pasteFromClipboard(pane).catch(() => {});
+    return false;
+  },
+
   handleTerminalCopyKey(pane, event) {
     if (!pane || !pane.term || !event) return true;
     const key = String(event.key || '').toLowerCase();
@@ -718,6 +751,134 @@ App.terminal = {
       }
     } catch { /* fall through to execCommand */ }
     fallback();
+  },
+
+  pasteTarget(pane) {
+    return !!pane && this.panes.get(pane.localId) === pane && !!pane.term
+      && (pane.status === 'ready' || pane.status === 'opening');
+  },
+
+  pasteText(pane, text) {
+    if (!pane || !pane.term || typeof pane.term.paste !== 'function') return;
+    try { pane.term.paste(text); } catch { /* xterm refused the text */ }
+  },
+
+  async pasteFromClipboard(pane) {
+    if (!pane || !pane.term || pane.pastePending) return;
+    pane.pastePending = true;
+    try {
+      await this.pasteClipboardToPane(pane);
+    } catch {
+      if (this.panes.get(pane.localId) === pane && App.toast) {
+        App.toast(t('terminal.pasteFailed'), { type: 'error', timeout: 3200 });
+      }
+    } finally {
+      pane.pastePending = false;
+    }
+  },
+
+  async pasteClipboardToPane(pane) {
+    if (!this.pasteTarget(pane)) return;
+    const clipboard = typeof navigator !== 'undefined' && navigator ? navigator.clipboard : null;
+    if (!clipboard) throw new Error('clipboard unavailable');
+    let text = '';
+    let textReadable = false;
+    if (typeof clipboard.readText === 'function') {
+      try {
+        const value = await clipboard.readText();
+        if (typeof value === 'string') { text = value; textReadable = true; }
+      } catch { /* read() may still expose an image */ }
+    }
+    if (!this.pasteTarget(pane)) return;
+    // Text wins when a clipboard carries both, matching native copy/paste.
+    if (text) {
+      this.pasteText(pane, text);
+      return;
+    }
+    if (typeof clipboard.read !== 'function') {
+      if (!textReadable) throw new Error('clipboard unavailable');
+      return;
+    }
+    let items;
+    try {
+      items = await clipboard.read();
+    } catch {
+      throw new Error('clipboard read failed');
+    }
+    if (!this.pasteTarget(pane)) return;
+    const image = await this.clipboardImage(items);
+    if (!image || !this.pasteTarget(pane)) return;
+    if (image.tooLarge) {
+      if (App.toast) {
+        const max = Math.round(this.PASTE_IMAGE_MAX / (1024 * 1024));
+        App.toast(t('terminal.pasteImageTooLarge', { max }), { type: 'error', timeout: 3600 });
+      }
+      return;
+    }
+    if (this.isLocal(pane.hostId)) {
+      // A local CLI reads this machine's clipboard itself on Ctrl+V (0x16);
+      // keep that native path instead of uploading a file it does not need.
+      if (this.pasteTarget(pane)) this.write(pane, '\u0016');
+      return;
+    }
+    await this.pasteRemoteImage(pane, image);
+  },
+
+  async clipboardImage(items) {
+    const extensions = this.PASTE_IMAGE_EXTENSIONS;
+    for (const item of items || []) {
+      if (!item || typeof item.getType !== 'function') continue;
+      const types = Array.from(item.types || []);
+      const type = Object.keys(extensions).find((candidate) => types.includes(candidate));
+      if (!type) continue;
+      let blob = null;
+      try { blob = await item.getType(type); } catch { continue; }
+      if (!blob || !(blob.size > 0)) continue;
+      if (blob.size > this.PASTE_IMAGE_MAX) return { tooLarge: true };
+      return { blob, type, ext: extensions[type] };
+    }
+    return null;
+  },
+
+  clipboardRemotePath(ext) {
+    let id = '';
+    try {
+      if (typeof crypto !== 'undefined' && crypto && typeof crypto.getRandomValues === 'function') {
+        const bytes = new Uint8Array(8);
+        crypto.getRandomValues(bytes);
+        id = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+      }
+    } catch { id = ''; }
+    if (!id) id = Math.random().toString(16).slice(2, 10) + Date.now().toString(16);
+    return `/tmp/srs-clip-${Date.now().toString(36)}-${id}${ext}`;
+  },
+
+  async pasteRemoteImage(pane, image) {
+    // The remote CLI cannot read this machine's clipboard, so upload the
+    // image through SFTP and paste its absolute path inside bracketed paste
+    // (xterm adds the brackets when the program enabled bracketed paste).
+    // Antigravity CLI, Claude Code and Codex attach the file as media.
+    const connectionId = pane.hostId;
+    const path = this.clipboardRemotePath(image.ext);
+    try {
+      await window.api.fs.upload(connectionId, path, image.blob, { overwrite: false });
+    } catch (error) {
+      if (this.panes.get(pane.localId) === pane && App.toast) {
+        const detail = App.errMsg ? App.errMsg(error) : String(error || '');
+        App.toast(t('terminal.pasteImageFailed', { error: detail }), { type: 'error', timeout: 4200 });
+      }
+      return;
+    }
+    // The pane may have closed while the upload was in flight; never leave
+    // the temporary file behind or paste into a disposed terminal.
+    if (!this.pasteTarget(pane)) {
+      try { window.api.fs.remove(connectionId, path).catch(() => {}); } catch { /* best-effort cleanup */ }
+      return;
+    }
+    if (!Array.isArray(pane.clipboardFiles)) pane.clipboardFiles = [];
+    pane.clipboardFiles.push(path);
+    this.pasteText(pane, path);
+    if (App.toast) App.toast(t('terminal.imagePasted'), { type: 'info', timeout: 1800 });
   },
 
   // ---------- M0: shell integration / OSC 7 ----------
@@ -1183,6 +1344,17 @@ App.terminal = {
   removePane(pane, closeBackend) {
     pane.token += 1;
     this.panes.delete(pane.localId);
+    if (Array.isArray(pane.clipboardFiles) && pane.clipboardFiles.length) {
+      const hostId = pane.hostId;
+      for (const path of pane.clipboardFiles) {
+        try {
+          if (window.api && window.api.fs && typeof window.api.fs.remove === 'function') {
+            window.api.fs.remove(hostId, path).catch(() => {});
+          }
+        } catch { /* ignore */ }
+      }
+      pane.clipboardFiles = [];
+    }
     if (pane.channels) {
       try { pane.channels.onData.cleanup(); } catch { /* ignore */ }
       try { pane.channels.onControl.cleanup(); } catch { /* ignore */ }

@@ -792,6 +792,7 @@ function installTerminalLibrary(r) {
     attachCustomKeyEventHandler(handler) { this.customKeyHandler = handler; }
     hasSelection() { return !!this.selection; }
     getSelection() { return this.selectionText || ''; }
+    paste(data) { this.pasted = this.pasted || []; this.pasted.push(data); }
     write(data) { this.writes.push(data); }
     reset() { this.resetCount = (this.resetCount || 0) + 1; }
     focus() {}
@@ -4049,6 +4050,287 @@ test('terminal copy shortcuts copy selections without writing to the PTY', async
   assert.equal(term.customKeyHandler(ev({ ctrlKey: true, shiftKey: true })), false);
   await flush();
   assert.deepEqual(toasts, [r.text('terminal.copyFailed')]);
+});
+
+test('terminal paste shortcuts read clipboard text instead of sending ^V', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  const writes = [];
+  r.api.terminal = {
+    open: async (cols, rows) => ({
+      terminalId: 'term-paste', cols, rows,
+      onData: { cleanup() {} }, onControl: { cleanup() {} },
+    }),
+    write: async (...args) => { writes.push(args); },
+    resize: async () => {},
+    close: async () => {},
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+  r.App.terminal.createActive();
+  await flush();
+  const term = instances[0];
+
+  let text = 'echo hi';
+  const reads = [];
+  r.context.navigator = { clipboard: {
+    readText: async () => { reads.push('readText'); return text; },
+    read: async () => { reads.push('read'); return []; },
+  } };
+  const toasts = [];
+  r.App.toast = (message) => toasts.push(message);
+  let prevented = 0;
+  const ev = (over = {}) => ({
+    type: 'keydown', key: 'v', ctrlKey: false, shiftKey: false, metaKey: false, altKey: false,
+    preventDefault() { prevented += 1; }, ...over,
+  });
+
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true })), false);
+  await flush();
+  assert.deepEqual(term.pasted, ['echo hi']);
+  assert.deepEqual(writes, [], 'paste must not write the shortcut byte to the PTY');
+  assert.deepEqual(reads, ['readText'], 'text paste needs no ClipboardItem read');
+  assert.equal(prevented, 1);
+
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true, shiftKey: true })), false);
+  await flush();
+  assert.equal(term.customKeyHandler(ev({ metaKey: true })), false);
+  await flush();
+  assert.equal(term.customKeyHandler(ev({ key: 'insert', shiftKey: true })), false);
+  await flush();
+  assert.deepEqual(term.pasted, ['echo hi', 'echo hi', 'echo hi', 'echo hi']);
+  assert.equal(prevented, 4);
+
+  // Keyup and AltGr (Ctrl+Alt) must stay with xterm.
+  const before = reads.length;
+  assert.equal(term.customKeyHandler(ev({ type: 'keyup', ctrlKey: true })), true);
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true, altKey: true })), true);
+  await flush();
+  assert.equal(reads.length, before);
+  assert.equal(term.pasted.length, 4);
+
+  // An empty clipboard is a no-op, not an error.
+  text = '';
+  assert.equal(term.customKeyHandler(ev({ ctrlKey: true })), false);
+  await flush();
+  assert.equal(term.pasted.length, 4);
+  assert.deepEqual(toasts, []);
+  assert.equal(reads[reads.length - 1], 'read');
+});
+
+test('terminal Ctrl+V uploads a clipboard image to the SSH host and pastes its remote path', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  const writes = [];
+  r.api.terminal = {
+    open: async (cols, rows) => ({
+      terminalId: 'term-image', cols, rows,
+      onData: { cleanup() {} }, onControl: { cleanup() {} },
+    }),
+    write: async (...args) => { writes.push(args); },
+    resize: async () => {},
+    close: async () => {},
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+  const pane = r.App.terminal.createActive();
+  await flush();
+  const term = instances[0];
+
+  const uploads = [];
+  const removes = [];
+  r.api.fs = {
+    upload: async (...args) => { uploads.push(args); return {}; },
+    remove: async (...args) => { removes.push(args); return {}; },
+  };
+  const blob = { size: 148, type: 'image/png' };
+  const requested = [];
+  r.context.navigator = { clipboard: {
+    readText: async () => '',
+    read: async () => [{
+      types: ['text/html', 'image/png'],
+      getType: async (type) => { requested.push(type); return blob; },
+    }],
+  } };
+  const toasts = [];
+  r.App.toast = (message, options) => toasts.push([message, options && options.type]);
+  let prevented = 0;
+  const event = {
+    type: 'keydown', key: 'v', ctrlKey: true, shiftKey: false, metaKey: false, altKey: false,
+    preventDefault() { prevented += 1; },
+  };
+
+  assert.equal(term.customKeyHandler(event), false);
+  await flush();
+  assert.equal(prevented, 1);
+  assert.equal(uploads.length, 1);
+  const [connectionId, remotePath, uploaded, options] = uploads[0];
+  assert.equal(connectionId, 'conn-1');
+  assert.match(remotePath, /^\/tmp\/srs-clip-[0-9a-z]+-[0-9a-f]+\.png$/);
+  assert.equal(uploaded, blob);
+  assert.deepEqual(plain(options), { overwrite: false });
+  assert.deepEqual(requested, ['image/png']);
+  // xterm.paste adds bracketed paste when the remote CLI enabled it; the
+  // renderer passes only the absolute path and no trailing newline.
+  assert.deepEqual(term.pasted, [remotePath]);
+  assert.deepEqual(writes, [], 'the path is pasted through xterm, not written raw');
+  assert.deepEqual(toasts, [[r.text('terminal.imagePasted'), 'info']]);
+
+  // Closing the pane removes the remote temporary image (best effort).
+  r.App.terminal.removePane(pane, false);
+  await flush();
+  assert.deepEqual(removes, [['conn-1', remotePath]]);
+});
+
+test('terminal image paste reports upload failures without pasting a path', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  r.api.terminal = {
+    open: async (cols, rows) => ({
+      terminalId: 'term-fail', cols, rows,
+      onData: { cleanup() {} }, onControl: { cleanup() {} },
+    }),
+    write: async () => {},
+    resize: async () => {},
+    close: async () => {},
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+  r.App.terminal.createActive();
+  await flush();
+  const term = instances[0];
+
+  let uploads = 0;
+  r.api.fs = {
+    upload: async () => { uploads += 1; throw new Error('sftp write denied'); },
+    remove: async () => {},
+  };
+  const blob = { size: 10, type: 'image/png' };
+  r.context.navigator = { clipboard: {
+    readText: async () => '',
+    read: async () => [{ types: ['image/png'], getType: async () => blob }],
+  } };
+  const toasts = [];
+  r.App.toast = (message, options) => toasts.push([message, options && options.type]);
+
+  assert.equal(term.customKeyHandler({
+    type: 'keydown', key: 'v', ctrlKey: true, altKey: false, preventDefault() {},
+  }), false);
+  await flush();
+  assert.equal(uploads, 1);
+  assert.equal(term.pasted, undefined, 'a failed upload must not paste a path');
+  assert.deepEqual(toasts, [[
+    r.text('terminal.pasteImageFailed', { error: 'sftp write denied' }),
+    'error',
+  ]]);
+});
+
+test('terminal image paste enforces its size limit and reports unreadable clipboards', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  r.api.terminal = {
+    open: async (cols, rows) => ({
+      terminalId: 'term-edge', cols, rows,
+      onData: { cleanup() {} }, onControl: { cleanup() {} },
+    }),
+    write: async () => {},
+    resize: async () => {},
+    close: async () => {},
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+  r.App.terminal.createActive();
+  await flush();
+  const term = instances[0];
+
+  let uploads = 0;
+  r.api.fs = {
+    upload: async () => { uploads += 1; return {}; },
+    remove: async () => {},
+  };
+  const toasts = [];
+  r.App.toast = (message, options) => toasts.push([message, options && options.type]);
+  const press = () => term.customKeyHandler({
+    type: 'keydown', key: 'v', ctrlKey: true, altKey: false, preventDefault() {},
+  });
+
+  const huge = { size: 20 * 1024 * 1024 + 1, type: 'image/png' };
+  r.context.navigator = { clipboard: {
+    readText: async () => '',
+    read: async () => [{ types: ['image/png'], getType: async () => huge }],
+  } };
+  assert.equal(press(), false);
+  await flush();
+  assert.equal(uploads, 0);
+  assert.equal(term.pasted, undefined);
+  assert.deepEqual(toasts.pop(), [
+    r.text('terminal.pasteImageTooLarge', { max: 20 }),
+    'error',
+  ]);
+
+  r.context.navigator = { clipboard: {
+    readText: async () => '',
+    read: async () => { throw new Error('permission denied'); },
+  } };
+  assert.equal(press(), false);
+  await flush();
+  assert.equal(uploads, 0);
+  assert.deepEqual(toasts.pop(), [r.text('terminal.pasteFailed'), 'error']);
+
+  r.context.navigator = {};
+  assert.equal(press(), false);
+  await flush();
+  assert.deepEqual(toasts.pop(), [r.text('terminal.pasteFailed'), 'error']);
+  assert.equal(term.pasted, undefined);
+});
+
+test('terminal image paste keeps native Ctrl+V for local panes', async () => {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  const writes = [];
+  r.api.localTerminal = {
+    open: async (cols, rows) => ({
+      terminalId: 'local-1', cols, rows, shell: 'bash',
+      onData: { cleanup() {} }, onControl: { cleanup() {} },
+    }),
+  };
+  r.api.terminal = {
+    write: async (...args) => { writes.push(args); },
+    resize: async () => {},
+    close: async () => {},
+  };
+  r.api.fs = {
+    upload: async () => { throw new Error('local panes must not upload'); },
+    remove: async () => {},
+  };
+  r.App.state.localActive = true;
+  r.App.state.activeId = null;
+  r.App.state.sessions = {};
+  r.node('view-terminal').hidden = false;
+  r.App.terminal.createActive();
+  await flush();
+  const term = instances[0];
+  const blob = { size: 10, type: 'image/png' };
+  r.context.navigator = { clipboard: {
+    readText: async () => '',
+    read: async () => [{ types: ['image/png'], getType: async () => blob }],
+  } };
+
+  assert.equal(term.customKeyHandler({
+    type: 'keydown', key: 'v', ctrlKey: true, altKey: false, preventDefault() {},
+  }), false);
+  await flush();
+  assert.equal(term.pasted, undefined, 'local image paste is left to the local CLI');
+  assert.deepEqual(writes, [['local-1', '\u0016']]);
 });
 
 test('link provider uses local Windows extraction without changing SSH providers', () => {
