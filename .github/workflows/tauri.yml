@@ -236,8 +236,46 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="${GITHUB_REF_NAME}"
+          # `create prerelease` waits for verify, while package runs in
+          # parallel, so the release may not exist yet when a fast platform
+          # finishes building. Wait for it instead of failing with
+          # "release not found" (tauri-v0.5.1).
+          for attempt in $(seq 1 120); do
+            gh release view "$tag" >/dev/null 2>&1 && break
+            sleep 10
+          done
+          gh release view "$tag" >/dev/null 2>&1 || {
+            echo "release $tag was not created; refusing to upload loose assets"
+            exit 1
+          }
           find tauri/src-tauri/target -path '*/release/bundle/*' -type f \
             \( -name '*.exe' -o -name '*.dmg' -o -name '*.zip' \
                -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
             -print0 | xargs -0 -r gh release upload "$tag" --clobber
-          gh release upload "$tag" --clobber SHA256SUMS
+
+  checksums:
+    name: merge SHA256SUMS
+    if: startsWith(github.ref, 'refs/tags/tauri-v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Each package job only knows its own bundles, and their per-platform
+      # SHA256SUMS files clobbered each other on the release (tauri-v0.5.1
+      # ended up listing Windows only). Hash the published assets instead so
+      # the release gets one complete file.
+      - name: Merge checksums from the published assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          mkdir -p assets
+          cd assets
+          gh release download "$tag" --pattern 'SSH.Remote.Studio*' --clobber
+          sha256sum SSH.Remote.Studio* | sort -k2 > SHA256SUMS
+          test -s SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$tag" SHA256SUMS --clobber
