@@ -305,3 +305,19 @@
 .ai-diff-ctx {
   color: var(--muted, #8b949e);
 }
+
+.ai-provider-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ai-provider-row select {
+  flex: 1;
+  min-width: 0;
+}
+.ai-settings-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}

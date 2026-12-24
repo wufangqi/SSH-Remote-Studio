@@ -38,6 +38,67 @@ pub fn chat_completions_url(base_url: &str) -> Result<String, String> {
     }
 }
 
+/// Normalize a user-supplied base URL into the read-only `/v1/models` endpoint
+/// used by `ai_test_provider`.
+pub fn models_url(base_url: &str) -> Result<String, String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let _ = super::validate_endpoint_scheme(trimmed)?;
+    if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+        Ok(format!("{prefix}/models"))
+    } else if trimmed.ends_with("/models") {
+        Ok(trimmed.to_string())
+    } else if trimmed.ends_with("/v1") {
+        Ok(format!("{trimmed}/models"))
+    } else {
+        Ok(format!("{trimmed}/v1/models"))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderProbeResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub model_count: Option<usize>,
+}
+
+/// Perform a lightweight read-only `GET /v1/models` probe to verify endpoint
+/// reachability and API key validity.
+pub async fn test_provider_connection(
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout_ms: u64,
+) -> Result<ProviderProbeResult, String> {
+    let url = models_url(base_url)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(timeout_ms.clamp(1_000, 10_000)))
+        .build()
+        .map_err(|e| format!("Failed to build AI HTTP client: {e}"))?;
+    let mut req = client.get(&url);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let started = std::time::Instant::now();
+    let response = req
+        .send()
+        .await
+        .map_err(|e| format!("AI probe failed: {e}"))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    if !response.status().is_success() {
+        return Err(format!("AI endpoint returned HTTP {}", response.status()));
+    }
+    let model_count = response
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| a.len()));
+    Ok(ProviderProbeResult {
+        ok: true,
+        latency_ms,
+        model_count,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseEvent {
     Delta(String),
@@ -297,6 +358,17 @@ mod tests {
         );
         assert_eq!(chat_completions_url(&full).unwrap(), full);
         assert!(chat_completions_url(&bad).is_err());
+    }
+
+    #[test]
+    fn normalizes_models_probe_urls() {
+        let local = format!("{}://{}:11434", "http", "127.0.0.1");
+        let full = format!("{}://{}/v1/chat/completions", "https", "proxy.invalid");
+        assert_eq!(models_url(&local).unwrap(), format!("{local}/v1/models"));
+        assert_eq!(
+            models_url(&full).unwrap(),
+            format!("{}://{}/v1/models", "https", "proxy.invalid")
+        );
     }
 
     #[test]

@@ -224,7 +224,7 @@ test('generateForwardDraft renders a draft card and only prefills modal form on 
   assert.equal(h.calls.generateForward[0].request, 'forward remote 5432 to local 15432');
   assert.equal(h.calls.openForm.length, 0, 'must never auto-open or auto-start a forward');
 
-  const draftMsg = h.ai.messages.find((m) => m.role === 'draft');
+  const draftMsg = h.ai.getMessages().find((m) => m.role === 'draft');
   assert.ok(draftMsg && draftMsg.draft);
   const card = h.ai.renderDraftCard(draftMsg);
   const actionsWrap = card.children.find((c) => c.classList && c.classList.contains('ai-draft-actions'));
@@ -233,6 +233,40 @@ test('generateForwardDraft renders a draft card and only prefills modal form on 
   assert.equal(h.calls.openForm.length, 1);
   assert.equal(h.calls.openForm[0].bindPort, 15432);
   assert.equal(h.calls.openForm[0].destPort, 5432);
+});
+
+test('in-memory conversation history isolates hosts and passes prior turns only', async () => {
+  const h = loadAiHarness({ activeId: 'host-a' });
+  await h.ai.diagnose({ question: 'q1 on A', terminalExcerpt: null });
+  assert.equal(h.calls.diagnose[0].history.length, 0);
+
+  await h.ai.diagnose({ question: 'q2 on A', terminalExcerpt: null });
+  assert.equal(h.calls.diagnose[1].history.length, 2);
+  assert.equal(h.calls.diagnose[1].history[0].content, 'q1 on A');
+
+  h.App.state.activeId = 'host-b';
+  assert.equal(h.ai.getMessages().length, 0);
+  await h.ai.diagnose({ question: 'q1 on B', terminalExcerpt: null });
+  assert.equal(h.calls.diagnose[2].history.length, 0);
+
+  h.ai.clearHistory();
+  assert.equal(h.ai.getMessages().length, 0);
+  h.App.state.activeId = 'host-a';
+  assert.equal(h.ai.getMessages().length, 4);
+});
+
+test('multi-provider selection and creation switch form values cleanly', () => {
+  const h = loadAiHarness();
+  h.ai.providers = [
+    { id: 'p1', displayName: 'Local Ollama', baseUrl: 'localhost:11434/v1', model: 'qwen2.5-coder:7b' },
+    { id: 'p2', displayName: 'Cloud API', baseUrl: 'api.example.invalid/v1', model: 'gpt-4o-mini' },
+  ];
+  h.ai.selectProvider('p2');
+  assert.equal(h.ai.providerId, 'p2');
+  assert.equal(h.ensure('#ai-model').value, 'gpt-4o-mini');
+  h.ai.newProvider();
+  assert.ok(h.ai.providerId.startsWith('provider-'));
+  assert.equal(h.ensure('#ai-model').value, '');
 });
 
 test('computeLineDiff marks context, removed and added lines accurately', () => {

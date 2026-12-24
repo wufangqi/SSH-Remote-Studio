@@ -2,21 +2,29 @@
 // Human-controlled AI troubleshooting copilot drawer.
 // Red lines: read-only by default, zero outbound HTTP in renderer, reuse
 // AppMarkdown with allowImages=false, safe terminal insert NEVER appends CR/LF,
-// forward drafts only prefill the modal form, and diff preview never writes files.
+// forward drafts only prefill the modal form, diff preview never writes files,
+// and conversation history is kept strictly in memory per host (never persisted).
 App.ai = {
   open: false,
   settingsOpen: false,
   activeRequest: null,
+  providers: [],
   providerId: 'default',
-  messages: [],
+  histories: new Map(),
   includeFile: false,
   includeForwards: false,
+  MAX_HISTORY_TURNS: 12,
 
   init() {
     const toggleBtn = $('#btn-ai-toggle');
     const closeBtn = $('#ai-close');
+    const clearBtn = $('#ai-clear-chat');
     const settingsBtn = $('#ai-settings-btn');
     const saveProviderBtn = $('#ai-save-provider');
+    const newProviderBtn = $('#ai-provider-new');
+    const deleteProviderBtn = $('#ai-delete-provider');
+    const testProviderBtn = $('#ai-test-provider');
+    const providerSel = $('#ai-provider-select');
     const sendBtn = $('#ai-send');
     const stopBtn = $('#ai-stop');
     const input = $('#ai-input');
@@ -27,8 +35,15 @@ App.ai = {
 
     if (toggleBtn) toggleBtn.addEventListener('click', () => this.toggle());
     if (closeBtn) closeBtn.addEventListener('click', () => this.setOpen(false));
+    if (clearBtn) clearBtn.addEventListener('click', () => this.clearHistory());
     if (settingsBtn) settingsBtn.addEventListener('click', () => this.toggleSettings());
     if (saveProviderBtn) saveProviderBtn.addEventListener('click', () => this.saveProvider());
+    if (newProviderBtn) newProviderBtn.addEventListener('click', () => this.newProvider());
+    if (deleteProviderBtn) deleteProviderBtn.addEventListener('click', () => this.deleteProvider());
+    if (testProviderBtn) testProviderBtn.addEventListener('click', () => this.testProvider());
+    if (providerSel) {
+      providerSel.addEventListener('change', () => this.selectProvider(providerSel.value));
+    }
     if (sendBtn) sendBtn.addEventListener('click', () => this.sendFromComposer());
     if (stopBtn) stopBtn.addEventListener('click', () => this.stop());
     if (ctxFileBtn) {
@@ -70,19 +85,86 @@ App.ai = {
     this.syncContextChips();
   },
 
+  historyKey() {
+    return (App.state && App.state.activeId) ? String(App.state.activeId) : '__global__';
+  },
+
+  getMessages() {
+    const key = this.historyKey();
+    if (!this.histories.has(key)) this.histories.set(key, []);
+    return this.histories.get(key);
+  },
+
+  clearHistory() {
+    if (this.activeRequest) this.stop();
+    this.histories.set(this.historyKey(), []);
+    this.renderMessages();
+  },
+
+  buildHistoryPayload(messages) {
+    const clean = [];
+    for (const m of messages) {
+      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+      const content = String(m.text || '').trim();
+      if (!content) continue;
+      clean.push({ role: m.role, content });
+    }
+    return clean.slice(-this.MAX_HISTORY_TURNS);
+  },
+
   async loadSavedMeta() {
     if (!window.api || !window.api.settings) return;
     try {
       const providers = await window.api.settings.get('ai.providers', []);
-      if (Array.isArray(providers) && providers.length > 0) {
-        const p = providers[0];
-        this.providerId = p.id || 'default';
-        const urlEl = $('#ai-base-url');
-        const modelEl = $('#ai-model');
-        if (urlEl && p.baseUrl) urlEl.value = p.baseUrl;
-        if (modelEl && p.model) modelEl.value = p.model;
+      this.providers = Array.isArray(providers) ? providers : [];
+      if (this.providers.length > 0) {
+        if (!this.providers.some((p) => p.id === this.providerId)) {
+          this.providerId = this.providers[0].id || 'default';
+        }
+        this.renderProviderSelect();
+        this.fillProviderForm(this.providers.find((p) => p.id === this.providerId));
+      } else {
+        this.renderProviderSelect();
       }
     } catch { /* ignore when unconfigured */ }
+  },
+
+  renderProviderSelect() {
+    const sel = $('#ai-provider-select');
+    if (!sel) return;
+    sel.innerHTML = '';
+    for (const p of this.providers) {
+      const opt = el('option', { value: p.id }, `${p.displayName || p.id} (${p.model || ''})`);
+      sel.append(opt);
+    }
+    if (!this.providers.some((p) => p.id === this.providerId)) {
+      sel.append(el('option', { value: this.providerId }, this.providerId));
+    }
+    sel.value = this.providerId;
+  },
+
+  fillProviderForm(p) {
+    const nameEl = $('#ai-provider-name');
+    const urlEl = $('#ai-base-url');
+    const modelEl = $('#ai-model');
+    const keyEl = $('#ai-api-key');
+    if (nameEl) nameEl.value = p ? (p.displayName || p.id || '') : '';
+    if (urlEl) urlEl.value = p ? (p.baseUrl || '') : '';
+    if (modelEl) modelEl.value = p ? (p.model || '') : '';
+    if (keyEl) keyEl.value = '';
+  },
+
+  selectProvider(id) {
+    if (!id) return;
+    this.providerId = String(id);
+    const found = this.providers.find((p) => p.id === this.providerId) || null;
+    this.fillProviderForm(found);
+  },
+
+  newProvider() {
+    this.providerId = `provider-${Date.now().toString(36)}`;
+    this.renderProviderSelect();
+    this.fillProviderForm(null);
   },
 
   toggle() {
@@ -101,6 +183,7 @@ App.ai = {
     if (this.open) {
       this.syncHostPolicyUi();
       this.syncContextChips();
+      this.renderMessages();
     }
   },
 
@@ -172,6 +255,7 @@ App.ai = {
 
   async saveProvider() {
     if (!window.api.ai) return;
+    const displayName = String($('#ai-provider-name') ? $('#ai-provider-name').value : '').trim();
     const baseUrl = String($('#ai-base-url') ? $('#ai-base-url').value : '').trim();
     const model = String($('#ai-model') ? $('#ai-model').value : '').trim();
     const apiKeyInput = $('#ai-api-key');
@@ -179,17 +263,51 @@ App.ai = {
     try {
       const saved = await window.api.ai.saveProvider({
         id: this.providerId,
-        displayName: model || this.providerId,
+        displayName: displayName || model || this.providerId,
         baseUrl,
         model,
         apiKey: apiKey || null,
       });
       this.providerId = saved.id;
+      const idx = this.providers.findIndex((p) => p.id === saved.id);
+      if (idx >= 0) this.providers[idx] = saved;
+      else this.providers.push(saved);
+      this.renderProviderSelect();
       if (apiKeyInput) apiKeyInput.value = '';
       App.toast(t('ai.providerSaved'), { type: 'success', title: t('ai.title') });
-      this.settingsOpen = false;
-      const panel = $('#ai-settings');
-      if (panel) panel.hidden = true;
+    } catch (err) {
+      App.toast(App.errMsg(err), { type: 'error', title: t('ai.title') });
+    }
+  },
+
+  async deleteProvider() {
+    if (!window.api.ai || typeof window.api.ai.deleteProvider !== 'function') return;
+    const id = this.providerId;
+    if (!id) return;
+    try {
+      await window.api.ai.deleteProvider(id);
+      this.providers = this.providers.filter((p) => p.id !== id);
+      this.providerId = this.providers.length ? this.providers[0].id : 'default';
+      this.renderProviderSelect();
+      this.fillProviderForm(this.providers.find((p) => p.id === this.providerId) || null);
+      App.toast(t('ai.provider.deleted'), { type: 'success', title: t('ai.title') });
+    } catch (err) {
+      App.toast(App.errMsg(err), { type: 'error', title: t('ai.title') });
+    }
+  },
+
+  async testProvider() {
+    if (!window.api.ai || typeof window.api.ai.testProvider !== 'function') return;
+    if (!this.providers.some((p) => p.id === this.providerId)) {
+      App.toast(t('ai.provider.saveFirst'), { type: 'warn', title: t('ai.title') });
+      return;
+    }
+    try {
+      const res = await window.api.ai.testProvider(this.providerId);
+      const msg = typeof res.modelCount === 'number'
+        ? t('ai.provider.probeOkModels', { ms: res.latencyMs, count: res.modelCount })
+        : t('ai.provider.probeOk', { ms: res.latencyMs });
+      App.toast(msg, { type: 'success', title: t('ai.title') });
     } catch (err) {
       App.toast(App.errMsg(err), { type: 'error', title: t('ai.title') });
     }
@@ -237,10 +355,11 @@ App.ai = {
     if (input) input.value = '';
     const redactEl = $('#ai-redact');
     const redact = redactEl ? !!redactEl.checked : true;
+    const msgs = this.getMessages();
 
-    this.messages.push({ role: 'user', text });
+    msgs.push({ role: 'user', text });
     const draftMsg = { role: 'draft', draft: null, meta: '…' };
-    this.messages.push(draftMsg);
+    msgs.push(draftMsg);
     this.renderMessages();
     this.setBusy(true);
 
@@ -270,13 +389,15 @@ App.ai = {
     const redact = redactEl ? !!redactEl.checked : true;
     const fileCtx = this.includeFile ? this.getOpenFileContext() : null;
     const activeFwds = this.includeForwards ? this.getActiveForwards() : [];
+    const msgs = this.getMessages();
+    const history = this.buildHistoryPayload(msgs);
 
     const userMsg = {
       role: 'user',
       text: terminalExcerpt ? `${question}\n\n${terminalExcerpt.slice(0, 240)}${terminalExcerpt.length > 240 ? '…' : ''}` : question,
     };
     const assistantMsg = { role: 'assistant', text: '', meta: '' };
-    this.messages.push(userMsg, assistantMsg);
+    msgs.push(userMsg, assistantMsg);
     this.renderMessages();
     this.setBusy(true);
 
@@ -289,6 +410,7 @@ App.ai = {
       filePath: fileCtx ? fileCtx.path : null,
       fileContent: fileCtx ? fileCtx.content : null,
       forwardsSummary: activeFwds.length ? this.formatForwardsSummary(activeFwds) : null,
+      history,
       redact,
     };
 
@@ -346,7 +468,6 @@ App.ai = {
   computeLineDiff(beforeText, afterText) {
     const a = String(beforeText || '').replace(/\r\n/g, '\n').split('\n');
     const b = String(afterText || '').replace(/\r\n/g, '\n').split('\n');
-    // Bound LCS matrix size for huge files to keep the UI responsive.
     if (a.length * b.length > 160000) {
       return [
         ...a.slice(0, 60).map((line) => ({ kind: 'del', line })),
@@ -413,12 +534,13 @@ App.ai = {
   renderMessages() {
     const wrap = $('#ai-messages');
     if (!wrap) return;
+    const msgs = this.getMessages();
     wrap.innerHTML = '';
-    if (!this.messages.length) {
+    if (!msgs.length) {
       wrap.append(el('div', { class: 'ai-empty' }, t('ai.empty')));
       return;
     }
-    for (const msg of this.messages) {
+    for (const msg of msgs) {
       if (msg.role === 'draft') {
         wrap.append(this.renderDraftCard(msg));
         continue;

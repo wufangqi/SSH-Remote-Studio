@@ -42,6 +42,26 @@ pub fn build_diagnose_messages(
     forwards_summary: Option<&str>,
     max_context_chars: usize,
 ) -> Vec<ChatMessage> {
+    build_diagnose_messages_with_history(
+        user_question,
+        &[],
+        terminal_excerpt,
+        file_excerpt,
+        forwards_summary,
+        max_context_chars,
+    )
+}
+
+/// Build diagnose messages including recent prior `user`/`assistant` turns,
+/// bounded within half of `max_context_chars` so fresh context is never crowded out.
+pub fn build_diagnose_messages_with_history(
+    user_question: &str,
+    history: &[ChatMessage],
+    terminal_excerpt: Option<&str>,
+    file_excerpt: Option<(&str, &str)>,
+    forwards_summary: Option<&str>,
+    max_context_chars: usize,
+) -> Vec<ChatMessage> {
     let mut sections = Vec::new();
     let per_section = (max_context_chars / 2).max(1_000);
     if let Some(term) = terminal_excerpt.filter(|s| !s.trim().is_empty()) {
@@ -75,16 +95,42 @@ pub fn build_diagnose_messages(
         )
     };
 
-    vec![
-        ChatMessage {
-            role: "system".into(),
-            content: DIAGNOSE_SYSTEM_PROMPT.into(),
-        },
-        ChatMessage {
-            role: "user".into(),
-            content: user_content,
-        },
-    ]
+    let mut messages = vec![ChatMessage {
+        role: "system".into(),
+        content: DIAGNOSE_SYSTEM_PROMPT.into(),
+    }];
+
+    // Walk backward keeping only valid user/assistant turns within budget.
+    let history_budget = (max_context_chars / 2).max(1_000);
+    let mut used = 0usize;
+    let mut kept = Vec::new();
+    for msg in history.iter().rev() {
+        let role = msg.role.trim();
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let text = msg.content.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let chars = text.chars().count();
+        if used + chars > history_budget {
+            break;
+        }
+        used += chars;
+        kept.push(ChatMessage {
+            role: role.to_string(),
+            content: text.to_string(),
+        });
+    }
+    kept.reverse();
+    messages.extend(kept);
+
+    messages.push(ChatMessage {
+        role: "user".into(),
+        content: user_content,
+    });
+    messages
 }
 
 /// Structured port-forwarding draft returned by `ai_generate_forward`.
@@ -218,5 +264,29 @@ mod tests {
 
         assert!(parse_forward_draft(r#"{"type":"bogus","bindPort":80}"#).is_err());
         assert!(parse_forward_draft(r#"{"type":"local","bindPort":8080,"destPort":0}"#).is_err());
+    }
+
+    #[test]
+    fn diagnose_messages_with_history_keeps_recent_valid_turns_within_budget() {
+        let history = vec![
+            ChatMessage { role: "system".into(), content: "ignored".into() },
+            ChatMessage { role: "user".into(), content: "first question".into() },
+            ChatMessage { role: "assistant".into(), content: "first answer".into() },
+        ];
+        let msgs = build_diagnose_messages_with_history(
+            "follow up?",
+            &history,
+            None,
+            None,
+            None,
+            DEFAULT_CONTEXT_CHAR_BUDGET,
+        );
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[1].content, "first question");
+        assert_eq!(msgs[2].role, "assistant");
+        assert_eq!(msgs[2].content, "first answer");
+        assert_eq!(msgs[3].content, "follow up?");
     }
 }

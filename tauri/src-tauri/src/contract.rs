@@ -241,6 +241,8 @@ mod tests {
                 "ai_set_host_policy",
                 "ai_check_command_risk",
                 "ai_generate_forward",
+                "ai_delete_provider",
+                "ai_test_provider",
             ]
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));

@@ -334,10 +334,19 @@
       <header class="ai-head">
         <span class="ai-title" data-i18n="ai.title">AI 副驾驶</span>
         <span class="ai-badge" data-i18n="ai.readonly">只读 · 人工确认</span>
+        <button id="ai-clear-chat" class="icon-btn" type="button" data-i18n-title="ai.clearChat" data-i18n-aria="ai.clearChat"><svg class="ic"><use href="#i-trash"/></svg></button>
         <button id="ai-settings-btn" class="icon-btn" type="button" data-i18n-title="ai.settings" data-i18n-aria="ai.settings"><svg class="ic"><use href="#i-settings"/></svg></button>
         <button id="ai-close" class="icon-btn" type="button" data-i18n-title="editor.close" data-i18n-aria="editor.close"><svg class="ic"><use href="#i-x"/></svg></button>
       </header>
       <div id="ai-settings" class="ai-settings" hidden>
+        <div class="ai-provider-row">
+          <select id="ai-provider-select" aria-label="AI Provider"></select>
+          <button id="ai-provider-new" class="ghost small" type="button" data-i18n="ai.provider.new">新建</button>
+        </div>
+        <label>
+          <span data-i18n="ai.provider.name">名称</span>
+          <input id="ai-provider-name" type="text" spellcheck="false" placeholder="Ollama / Cloud" />
+        </label>
         <label>
           <span data-i18n="ai.baseUrl">OpenAI 兼容端点 URL</span>
           <input id="ai-base-url" type="text" spellcheck="false" placeholder="localhost:11434/v1" />
@@ -358,7 +367,11 @@
             <option value="disabled" data-i18n="ai.policy.disabled">彻底禁用 AI</option>
           </select>
         </label>
-        <button id="ai-save-provider" class="primary small" type="button" data-i18n="ai.save">保存配置</button>
+        <div class="ai-settings-actions">
+          <button id="ai-test-provider" class="ghost small" type="button" data-i18n="ai.provider.test">测试连接</button>
+          <button id="ai-delete-provider" class="ghost small danger" type="button" data-i18n="ai.provider.delete">删除</button>
+          <button id="ai-save-provider" class="primary small" type="button" data-i18n="ai.save">保存配置</button>
+        </div>
       </div>
       <div id="ai-messages" class="ai-messages"></div>
       <div class="ai-context-bar" role="group" aria-label="AI context">

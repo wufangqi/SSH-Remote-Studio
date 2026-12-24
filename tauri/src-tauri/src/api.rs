@@ -486,6 +486,8 @@ pub struct AiDiagnoseRequest {
     pub file_content: Option<String>,
     #[serde(default)]
     pub forwards_summary: Option<String>,
+    #[serde(default)]
+    pub history: Vec<crate::ai::provider::ChatMessage>,
     #[serde(default = "default_ai_redact")]
     pub redact: bool,
 }
@@ -650,8 +652,18 @@ pub async fn ai_diagnose(
         _ => None,
     };
 
-    let messages = crate::ai::prompts::build_diagnose_messages(
+    let history_clean: Vec<crate::ai::provider::ChatMessage> = request
+        .history
+        .iter()
+        .map(|m| crate::ai::provider::ChatMessage {
+            role: m.role.clone(),
+            content: sanitize(&m.content, &mut total_redacted),
+        })
+        .collect();
+
+    let messages = crate::ai::prompts::build_diagnose_messages_with_history(
         &question,
+        &history_clean,
         terminal_clean.as_deref(),
         file_tuple,
         forwards_clean.as_deref(),
@@ -740,6 +752,50 @@ pub async fn ai_generate_forward(
 
     crate::ai::prompts::parse_forward_draft(&reply)
         .map_err(|msg| AppError::new("validation", msg))
+}
+
+#[tauri::command]
+pub fn ai_delete_provider(
+    state: State<'_, std::sync::Arc<AppState>>,
+    provider_id: String,
+) -> Result<bool, AppError> {
+    let id = provider_id.trim();
+    if id.is_empty() {
+        return Err(AppError::new("validation", "AI provider id must not be empty"));
+    }
+    let mut providers = load_ai_providers(state.inner());
+    let before = providers.len();
+    providers.retain(|p| p.id != id);
+    let removed = providers.len() < before;
+    let value = serde_json::to_value(&providers)
+        .map_err(|e| AppError::new("internal", e.to_string()))?;
+    commands::settings_set(state.inner(), "ai.providers".into(), value)
+        .map_err(|msg| AppError::new("internal", msg))?;
+    // Always attempt OS credential store cleanup even if settings entry was absent.
+    let _ = crate::ai::delete_provider_key(id);
+    Ok(removed)
+}
+
+#[tauri::command]
+pub async fn ai_test_provider(
+    state: State<'_, std::sync::Arc<AppState>>,
+    provider_id: String,
+) -> Result<crate::ai::provider::ProviderProbeResult, AppError> {
+    let id = provider_id.trim();
+    let providers = load_ai_providers(state.inner());
+    let provider = providers
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| AppError::new("not_found", "AI provider not found"))?;
+    let api_key = crate::ai::load_provider_key(&provider.id)
+        .map_err(|msg| AppError::new("credential", msg))?;
+    crate::ai::provider::test_provider_connection(
+        &provider.base_url,
+        api_key.as_deref(),
+        provider.timeout_ms,
+    )
+    .await
+    .map_err(|msg| AppError::new("internal", msg))
 }
 
 #[tauri::command]

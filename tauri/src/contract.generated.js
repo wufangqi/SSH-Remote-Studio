@@ -528,6 +528,18 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "domain": "ai",
       "status": "implemented",
       "sensitiveInputs": []
+    },
+    {
+      "name": "ai_delete_provider",
+      "domain": "ai",
+      "status": "implemented",
+      "sensitiveInputs": []
+    },
+    {
+      "name": "ai_test_provider",
+      "domain": "ai",
+      "status": "implemented",
+      "sensitiveInputs": []
     }
   ],
   "events": [
