@@ -1115,10 +1115,18 @@ App.terminal = {
     const connId = pane && pane.hostId;
     if (!App.files || !this.hostActive(pane)) return;
     let abs;
-    try { abs = await this.resolveRemotePath(pane, raw); } catch { return; }
+    try { abs = await this.resolveRemotePath(pane, raw); }
+    catch (e) {
+      if (App.toast) App.toast(`${raw}: ${App.errMsg(e)}`, { type: 'error', timeout: 3200 });
+      return;
+    }
     if (!abs || !this.hostActive(pane)) return;
     let info;
-    try { info = await this.statCached(pane, abs); } catch { return; }
+    try { info = await this.statCached(pane, abs); }
+    catch (e) {
+      if (App.toast) App.toast(`${abs}: ${App.errMsg(e)}`, { type: 'error', timeout: 3200 });
+      return;
+    }
     if (!info || !this.hostActive(pane)) return;
     if (this.isLocal(pane.hostId) && App.files.ensureLocal) {
       await App.files.ensureLocal();

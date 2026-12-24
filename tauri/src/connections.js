@@ -6,6 +6,12 @@ App.connections = {
   // started itself until the bridge answers.
   pending: new Set(),
 
+  notifyAiContext(reason) {
+    if (App.ai && typeof App.ai.refreshContext === 'function') {
+      try { Promise.resolve(App.ai.refreshContext({ reason })).catch(() => {}); } catch { /* AI drawer not ready */ }
+    }
+  },
+
   async refresh() {
     App.state.connections = await window.api.connections.list();
     this.render();
@@ -119,6 +125,7 @@ App.connections = {
     App.state.selectedEntry = null;
     App.state.localActive = true;
     App.state.activeId = null;
+    this.notifyAiContext('activateLocal');
     $('#welcome').hidden = true;
     $('#workspace').hidden = false;
     if (App.switchTab) App.switchTab('terminal');
@@ -138,6 +145,7 @@ App.connections = {
     if (!App.state.localActive) return;
     if (!(await this.confirmDiscard())) return;
     App.state.localActive = false;
+    this.notifyAiContext('closeLocal');
     if (App.terminal) App.terminal.closeAllLocal();
     $('#workspace').hidden = true;
     $('#welcome').hidden = false;
@@ -202,7 +210,7 @@ App.connections = {
             Array.isArray(c.jump) && c.jump.length
               ? ` · ${t('conn.via', { host: c.jump.map((hop) => hop.host).join(' → ') })}`
               : '')),
-        nFwd > 0 ? el('span', { class: 'conn-fwd-chip', title: t('mini.forwards') }, `${nFwd} ⇄`) : null,
+        nFwd > 0 ? el('span', { class: 'conn-fwd-chip', title: `${nFwd} ${t('mini.forwards')}` }, `${nFwd}`, el('span', { class: 'conn-fwd-arrow' }, ' ⇄')) : null,
         el('div', { class: 'conn-actions' },
           el('button', { class: 'icon-btn', title: t('sidebar.edit'), onclick: (e) => { e.stopPropagation(); this.openForm(c); } }, icon('edit')),
           el('button', { class: 'icon-btn danger', title: t('sidebar.delete'), onclick: (e) => { e.stopPropagation(); this.remove(c.id); } }, icon('trash'))));
@@ -269,6 +277,7 @@ App.connections = {
     const ws = $('#workspace');
     if (ws) ws.classList.remove('local');
     App.state.activeId = id;
+    this.notifyAiContext('setActive');
     const c = App.state.connections.find((x) => x.id === id);
     $('#welcome').hidden = true;
     $('#workspace').hidden = false;
@@ -283,6 +292,7 @@ App.connections = {
     if (st === 'connected') {
       try { await App.files.init(id); } catch (e) { App.toast(App.errMsg(e), { type: 'error', title: t('files.listFailed') }); }
       await App.ports.refresh(id);
+      if (App.state.activeId === id && !App.state.localActive) this.notifyAiContext('setActive:loaded');
     }
     App.syncRestoreForwards();
     if (App.renderReconnect) App.renderReconnect();
@@ -383,6 +393,7 @@ App.connections = {
     }
     // A background SSH disconnect must not overwrite the local shell status.
     if (!App.state.localActive) App.setStatus(t('status.disconnected'));
+    this.notifyAiContext('disconnect');
     if (App.transfer && App.transfer.onWorkspaceChanged) App.transfer.onWorkspaceChanged();
   },
 
@@ -402,6 +413,7 @@ App.connections = {
         if (App.syncRestoreForwards) App.syncRestoreForwards();
       }
       await this.refresh();
+      this.notifyAiContext('remove');
       App.toast(t('toast.connDeleted'), { type: 'success' });
     } catch (e) {
       App.toast(App.errMsg(e), { type: 'error', title: t('conn.delete.title') });

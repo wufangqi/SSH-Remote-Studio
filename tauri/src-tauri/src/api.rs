@@ -496,21 +496,55 @@ fn default_ai_redact() -> bool {
     true
 }
 
-fn load_ai_providers(state: &AppState) -> Vec<crate::ai::AiProviderConfig> {
+fn parse_ai_providers_value(
+    raw: serde_json::Value,
+) -> Result<Vec<crate::ai::AiProviderConfig>, AppError> {
+    if raw.is_null() || raw.is_object() && raw.as_object().is_some_and(|m| m.is_empty()) {
+        return Ok(Vec::new());
+    }
+    if raw.as_array().is_some_and(|list| list.is_empty()) {
+        return Ok(Vec::new());
+    }
+    serde_json::from_value(raw)
+        .map_err(|e| AppError::new("ai_config", format!("AI provider settings are invalid: {e}")))
+}
+
+fn load_ai_providers(state: &AppState) -> Result<Vec<crate::ai::AiProviderConfig>, AppError> {
     let raw = commands::settings_get(state, "ai.providers".to_string(), serde_json::json!([]))
-        .unwrap_or_else(|_| serde_json::json!([]));
-    serde_json::from_value(raw).unwrap_or_default()
+        .map_err(|msg| AppError::new("ai_config", format!("Failed to read AI provider settings: {msg}")))?;
+    parse_ai_providers_value(raw)
+}
+
+fn policy_from_map_value(
+    raw: Result<serde_json::Value, String>,
+    id: &str,
+) -> crate::ai::HostAiPolicy {
+    use crate::ai::HostAiPolicy;
+    let value = match raw {
+        Ok(v) => v,
+        Err(_) => return HostAiPolicy::Disabled,
+    };
+    if value.is_null() {
+        return HostAiPolicy::AllowCloud;
+    }
+    let Some(map) = value.as_object() else {
+        return HostAiPolicy::Disabled;
+    };
+    match map.get(id) {
+        None | Some(serde_json::Value::Null) => HostAiPolicy::AllowCloud,
+        Some(entry) => serde_json::from_value::<HostAiPolicy>(entry.clone())
+            .unwrap_or(HostAiPolicy::Disabled),
+    }
 }
 
 fn load_host_ai_policy(state: &AppState, host_id: Option<&str>) -> crate::ai::HostAiPolicy {
     let Some(id) = host_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return crate::ai::HostAiPolicy::AllowCloud;
     };
-    let raw = commands::settings_get(state, "ai.hostPolicies".to_string(), serde_json::json!({}))
-        .unwrap_or_else(|_| serde_json::json!({}));
-    raw.get(id)
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or(crate::ai::HostAiPolicy::AllowCloud)
+    policy_from_map_value(
+        commands::settings_get(state, "ai.hostPolicies".to_string(), serde_json::json!({})),
+        id,
+    )
 }
 
 #[tauri::command]
@@ -527,6 +561,9 @@ pub fn ai_save_provider(
     if input.model.trim().is_empty() {
         return Err(AppError::new("validation", "AI model name must not be empty"));
     }
+    // Validate provider settings before writing any credential so a broken
+    // config read cannot leave an orphaned OS credential behind.
+    let mut providers = load_ai_providers(state.inner())?;
     if let Some(key) = input.api_key.as_deref() {
         crate::ai::store_provider_key(&id, key)
             .map_err(|msg| AppError::new("credential", msg))?;
@@ -545,7 +582,6 @@ pub fn ai_save_provider(
         timeout_ms: input.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000),
         has_api_key,
     };
-    let mut providers = load_ai_providers(state.inner());
     if let Some(existing) = providers.iter_mut().find(|p| p.id == id) {
         *existing = saved.clone();
     } else {
@@ -558,6 +594,28 @@ pub fn ai_save_provider(
     Ok(saved)
 }
 
+fn merge_host_policy_map(
+    raw: serde_json::Value,
+    id: String,
+    policy: crate::ai::HostAiPolicy,
+) -> Result<serde_json::Value, AppError> {
+    let mut map = if raw.is_null() {
+        serde_json::json!({})
+    } else {
+        raw
+    };
+    if !map.is_object() {
+        return Err(AppError::new(
+            "ai_config",
+            "AI host policy settings are invalid; refusing to overwrite them",
+        ));
+    }
+    let policy_val = serde_json::to_value(policy)
+        .map_err(|e| AppError::new("internal", e.to_string()))?;
+    map.as_object_mut().unwrap().insert(id, policy_val);
+    Ok(map)
+}
+
 #[tauri::command]
 pub fn ai_set_host_policy(
     state: State<'_, std::sync::Arc<AppState>>,
@@ -568,18 +626,13 @@ pub fn ai_set_host_policy(
     if id.is_empty() {
         return Err(AppError::new("validation", "Host id must not be empty"));
     }
-    let mut map = commands::settings_get(
+    let raw = commands::settings_get(
         state.inner(),
         "ai.hostPolicies".to_string(),
         serde_json::json!({}),
     )
-    .unwrap_or_else(|_| serde_json::json!({}));
-    if !map.is_object() {
-        map = serde_json::json!({});
-    }
-    let policy_val = serde_json::to_value(policy)
-        .map_err(|e| AppError::new("internal", e.to_string()))?;
-    map.as_object_mut().unwrap().insert(id, policy_val);
+    .map_err(|msg| AppError::new("ai_config", format!("Failed to read AI host policies: {msg}")))?;
+    let map = merge_host_policy_map(raw, id, policy)?;
     commands::settings_set(state.inner(), "ai.hostPolicies".into(), map)
         .map_err(|msg| AppError::new("internal", msg))?;
     Ok(policy)
@@ -608,7 +661,7 @@ pub async fn ai_diagnose(
     if request_id.is_empty() {
         return Err(AppError::new("validation", "AI requestId must not be empty"));
     }
-    let providers = load_ai_providers(state.inner());
+    let providers = load_ai_providers(state.inner())?;
     let provider = providers
         .into_iter()
         .find(|p| p.id == request.provider_id.trim())
@@ -721,7 +774,7 @@ pub async fn ai_generate_forward(
             "Forward draft request must not be empty",
         ));
     }
-    let providers = load_ai_providers(state.inner());
+    let providers = load_ai_providers(state.inner())?;
     let provider = providers
         .into_iter()
         .find(|p| p.id == input.provider_id.trim())
@@ -763,7 +816,7 @@ pub fn ai_delete_provider(
     if id.is_empty() {
         return Err(AppError::new("validation", "AI provider id must not be empty"));
     }
-    let mut providers = load_ai_providers(state.inner());
+    let mut providers = load_ai_providers(state.inner())?;
     let before = providers.len();
     providers.retain(|p| p.id != id);
     let removed = providers.len() < before;
@@ -782,7 +835,7 @@ pub async fn ai_test_provider(
     provider_id: String,
 ) -> Result<crate::ai::provider::ProviderProbeResult, AppError> {
     let id = provider_id.trim();
-    let providers = load_ai_providers(state.inner());
+    let providers = load_ai_providers(state.inner())?;
     let provider = providers
         .into_iter()
         .find(|p| p.id == id)
@@ -1408,6 +1461,119 @@ pub fn credential_exists(name: String) -> Result<bool, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::HostAiPolicy;
+    use crate::store::Store;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    fn ai_test_state(label: &str) -> (std::path::PathBuf, AppState) {
+        let dir = std::env::temp_dir().join(format!(
+            "srs-ai-api-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let store = Store::new(&dir).expect("store must initialize");
+        let state = AppState {
+            store: StdMutex::new(Some(Arc::new(store))),
+            ..Default::default()
+        };
+        (dir, state)
+    }
+
+    fn ai_test_cleanup(label: &str, dir: std::path::PathBuf) {
+        let _ = label;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ai_providers_missing_or_empty_keeps_default_but_corruption_errors() {
+        let (dir, state) = ai_test_state("providers-parse");
+        assert!(load_ai_providers(&state).unwrap().is_empty());
+        for raw in [serde_json::Value::Null, serde_json::json!([]), serde_json::json!({})] {
+            assert!(parse_ai_providers_value(raw).unwrap().is_empty());
+        }
+        for bad in [serde_json::json!("bad"), serde_json::json!([{ "id": 42 }]), serde_json::json!(["x"])] {
+            let err = parse_ai_providers_value(bad).unwrap_err();
+            assert_eq!(err.code, "ai_config");
+        }
+        // Corrupted on-disk value must propagate through load_ai_providers.
+        commands::settings_set(
+            &state,
+            "ai.providers".into(),
+            serde_json::json!("not-an-array"),
+        )
+        .unwrap();
+        assert_eq!(load_ai_providers(&state).unwrap_err().code, "ai_config");
+        ai_test_cleanup("providers-parse", dir);
+    }
+
+    #[test]
+    fn ai_providers_read_failure_propagates_instead_of_empty_list() {
+        let state = AppState {
+            store: StdMutex::new(None),
+            ..Default::default()
+        };
+        let err = load_ai_providers(&state).unwrap_err();
+        assert_eq!(err.code, "ai_config");
+    }
+
+    #[test]
+    fn host_ai_policy_fails_closed_on_read_error_or_corruption() {
+        assert_eq!(
+            policy_from_map_value(Err("poisoned".into()), "host-a"),
+            HostAiPolicy::Disabled
+        );
+        assert_eq!(
+            policy_from_map_value(Ok(serde_json::json!("broken")), "host-a"),
+            HostAiPolicy::Disabled
+        );
+        assert_eq!(
+            policy_from_map_value(Ok(serde_json::json!({ "host-a": "future-mode" })), "host-a"),
+            HostAiPolicy::Disabled
+        );
+        assert_eq!(
+            policy_from_map_value(Ok(serde_json::json!({ "host-a": "local_only" })), "host-a"),
+            HostAiPolicy::LocalOnly
+        );
+        assert_eq!(
+            policy_from_map_value(Ok(serde_json::json!({})), "host-a"),
+            HostAiPolicy::AllowCloud
+        );
+
+        let (dir, state) = ai_test_state("policy-closed");
+        assert_eq!(load_host_ai_policy(&state, Some("host-a")), HostAiPolicy::AllowCloud);
+        commands::settings_set(
+            &state,
+            "ai.hostPolicies".into(),
+            serde_json::json!({ "host-a": "bogus-value" }),
+        )
+        .unwrap();
+        assert_eq!(load_host_ai_policy(&state, Some("host-a")), HostAiPolicy::Disabled);
+        commands::settings_set(&state, "ai.hostPolicies".into(), serde_json::json!(42)).unwrap();
+        assert_eq!(load_host_ai_policy(&state, Some("host-a")), HostAiPolicy::Disabled);
+
+        let broken_store_state = AppState {
+            store: StdMutex::new(None),
+            ..Default::default()
+        };
+        assert_eq!(
+            load_host_ai_policy(&broken_store_state, Some("host-a")),
+            HostAiPolicy::Disabled
+        );
+        // set_host_policy must never overwrite an existing policy map with {} on failure.
+        assert!(merge_host_policy_map(serde_json::json!([1]), "host-a".into(), HostAiPolicy::Disabled).is_err());
+        let merged = merge_host_policy_map(
+            serde_json::json!({ "host-b": "local_only" }),
+            "host-a".into(),
+            HostAiPolicy::Disabled,
+        )
+        .unwrap();
+        assert_eq!(merged["host-b"], serde_json::json!("local_only"));
+        assert_eq!(merged["host-a"], serde_json::json!("disabled"));
+        ai_test_cleanup("policy-closed", dir);
+    }
 
     #[test]
     fn conflict_messages_surface_as_econflict_code() {

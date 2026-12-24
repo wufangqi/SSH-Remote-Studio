@@ -22,9 +22,9 @@
     'pdf', 'zip', 'gz', 'tgz', 'bz2', 'xz', 'tar', '7z',
   ]);
 
-  const CANDIDATE = /(^|[\s"'`(\[{<])((?:~\/|\.{1,2}\/|\/)[^\s"'`<>|]+|[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?)/g;
-  const LEADING = /^[(\[{<"'`]+/;
-  const TRAILING = /[.,;:!?)\]}>"'`]+$/;
+  const CANDIDATE = /(^|[\s"'`(\[{<“‘（【《〈「『])((?:~\/|\.{1,2}\/|\/)[^\s"'`<>|“”‘’（）【】《》〈〉「」『』，。；：！？、]+|[^\s"'`<>|/\\“”‘’（）【】《》〈〉「」『』，。；：！？、]+(?:\/[^\s"'`<>|/\\“”‘’（）【】《》〈〉「」『』，。；：！？、]+)*\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?)/g;
+  const LEADING = /^[(\[{<"'`“‘（【《〈「『]+/;
+  const TRAILING = /[.,;:!?)\]}>"'`”’）】》〉」』，。；：！？、]+$/;
   const LINE_SUFFIX = /:(\d+)(?::(\d+))?$/;
   const CONTROL = /[\u0000-\u001f\u007f]/;
 
@@ -99,12 +99,15 @@
     CANDIDATE.lastIndex = 0;
     while ((match = CANDIDATE.exec(input)) !== null) {
       const prefix = match[1] || '';
-      const start = match.index + prefix.length;
-      const prev = start > 0 ? input.charAt(start - 1) : '';
+      const rawToken = match[2];
+      const tokenStart = match.index + prefix.length;
+      const leadLen = rawToken.length - rawToken.replace(LEADING, '').length;
+      const start = tokenStart + leadLen;
+      const prev = tokenStart > 0 ? input.charAt(tokenStart - 1) : '';
       // A token glued to a Windows separator or the second slash of a URL is
       // not a remote POSIX path.
       if (prev === '\\' || prev === '/') continue;
-      const cleaned = cleanToken(match[2]);
+      const cleaned = cleanToken(rawToken);
       if (!isCandidate(cleaned.text)) continue;
       hits.push({
         text: cleaned.text,
@@ -122,7 +125,7 @@
   // extract(): SSH terminals must keep ignoring Windows drive paths, while a
   // local PowerShell pane needs them. POSIX/relative tokens reuse the remote
   // scanner; Windows drive tokens are added on top.
-  const WINDOWS_CANDIDATE = /(^|[\s"'`(\[{<])((?:[A-Za-z]:[\\/]|\.{1,2}[\\/])[^\s"'`<>|]*)/g;
+  const WINDOWS_CANDIDATE = /(^|[\s"'`(\[{<“‘（【《〈「『])((?:[A-Za-z]:[\\/]|\.{1,2}[\\/])[^\s"'`<>|“”‘’（）【】《》〈〉「」『』，。；：！？、]*)/g;
 
   function extractLocal(text) {
     const input = String(text == null ? '' : text);
@@ -132,8 +135,10 @@
     WINDOWS_CANDIDATE.lastIndex = 0;
     while ((match = WINDOWS_CANDIDATE.exec(input)) !== null) {
       const prefix = match[1] || '';
-      const start = match.index + prefix.length;
-      const cleaned = cleanToken(match[2]);
+      const rawToken = match[2];
+      const leadLen = rawToken.length - rawToken.replace(LEADING, '').length;
+      const start = match.index + prefix.length + leadLen;
+      const cleaned = cleanToken(rawToken);
       if (!cleaned.text || seen.has(start)) continue;
       // A second slash/backslash is a UNC or device path, not a local file.
       if (/^[\\/]{2}/.test(cleaned.text)) continue;

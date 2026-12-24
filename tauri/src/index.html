@@ -139,7 +139,7 @@
           <button class="tab" data-tab="ports"><svg class="ic"><use href="#i-plug"/></svg><span data-i18n="tab.ports">端口转发</span><span id="port-count" class="badge" hidden>0</span></button>
           <div class="tabbar-right">
             <button id="btn-ai-toggle" class="ghost small" aria-controls="ai-drawer" aria-expanded="false" data-i18n-title="ai.title" data-i18n-aria="ai.title">
-              <svg class="ic"><use href="#i-info"/></svg>
+              <svg class="ic"><use href="#i-shield"/></svg>
               <span data-i18n="ai.title">AI 副驾驶</span>
             </button>
             <button id="btn-transfer-toggle" class="ghost small transfer-toggle" aria-controls="transfer-panel" aria-expanded="true" data-i18n-title="transfer.toggleTitle" data-i18n-aria="transfer.toggleTitle">
@@ -211,6 +211,22 @@
                 <textarea id="editor" spellcheck="false" wrap="off"></textarea>
               </div>
               <div id="markdown-preview" tabindex="-1" hidden></div>
+              <div id="image-preview" data-scale="fit" hidden>
+                <div id="image-preview-toolbar">
+                  <button type="button" id="btn-img-fit" class="ghost small active" data-i18n="files.imgFit" data-i18n-title="files.imgFit">适应窗口</button>
+                  <button type="button" id="btn-img-1x" class="ghost small" data-i18n="files.imgActual" data-i18n-title="files.imgActual">原始尺寸</button>
+                  <button type="button" id="btn-img-zoom-out" class="ghost small" data-i18n-title="files.imgZoomOut" data-i18n-aria="files.imgZoomOut" aria-label="缩小">−</button>
+                  <button type="button" id="btn-img-zoom-in" class="ghost small" data-i18n-title="files.imgZoomIn" data-i18n-aria="files.imgZoomIn" aria-label="放大">+</button>
+                  <span id="image-info" class="image-info"></span>
+                </div>
+                <div class="image-preview-stage">
+                  <img id="image-preview-img" alt="" />
+                  <div id="image-preview-status" hidden>
+                    <p id="image-preview-status-text"></p>
+                    <button type="button" id="btn-img-retry" class="ghost small" data-i18n="files.imgRetry" hidden>重试</button>
+                  </div>
+                </div>
+              </div>
               <div id="editor-empty">
                 <div id="recent-files">
                   <div class="recent-head">
@@ -332,45 +348,59 @@
 
     <aside id="ai-drawer" class="ai-drawer" hidden aria-label="AI 副驾驶" data-i18n-aria="ai.title">
       <header class="ai-head">
+        <span class="ai-logo" aria-hidden="true"><svg class="ic"><use href="#i-shield"/></svg></span>
         <span class="ai-title" data-i18n="ai.title">AI 副驾驶</span>
         <span class="ai-badge" data-i18n="ai.readonly">只读 · 人工确认</span>
-        <button id="ai-clear-chat" class="icon-btn" type="button" data-i18n-title="ai.clearChat" data-i18n-aria="ai.clearChat"><svg class="ic"><use href="#i-trash"/></svg></button>
-        <button id="ai-settings-btn" class="icon-btn" type="button" data-i18n-title="ai.settings" data-i18n-aria="ai.settings"><svg class="ic"><use href="#i-settings"/></svg></button>
-        <button id="ai-close" class="icon-btn" type="button" data-i18n-title="editor.close" data-i18n-aria="editor.close"><svg class="ic"><use href="#i-x"/></svg></button>
-      </header>
-      <div id="ai-settings" class="ai-settings" hidden>
-        <div class="ai-provider-row">
-          <select id="ai-provider-select" aria-label="AI Provider"></select>
-          <button id="ai-provider-new" class="ghost small" type="button" data-i18n="ai.provider.new">新建</button>
+        <div class="ai-head-actions">
+          <button id="ai-clear-chat" class="icon-btn" type="button" data-i18n-title="ai.clearChat" data-i18n-aria="ai.clearChat"><svg class="ic"><use href="#i-plus"/></svg></button>
+          <button id="ai-settings-btn" class="icon-btn" type="button" data-i18n-title="ai.settings" data-i18n-aria="ai.settings" aria-expanded="false" aria-controls="ai-settings"><svg class="ic"><use href="#i-settings"/></svg></button>
+          <button id="ai-close" class="icon-btn" type="button" data-i18n-title="editor.close" data-i18n-aria="editor.close"><svg class="ic"><use href="#i-x"/></svg></button>
         </div>
-        <label>
-          <span data-i18n="ai.provider.name">名称</span>
-          <input id="ai-provider-name" type="text" spellcheck="false" placeholder="Ollama / Cloud" />
-        </label>
-        <label>
-          <span data-i18n="ai.baseUrl">OpenAI 兼容端点 URL</span>
-          <input id="ai-base-url" type="text" spellcheck="false" placeholder="localhost:11434/v1" />
-        </label>
-        <label>
-          <span data-i18n="ai.model">模型名称</span>
-          <input id="ai-model" type="text" spellcheck="false" placeholder="qwen2.5-coder:7b" />
-        </label>
-        <label>
-          <span data-i18n="ai.apiKey">API Key（留空则保持系统凭据库现有值）</span>
-          <input id="ai-api-key" type="password" spellcheck="false" autocomplete="off" />
-        </label>
-        <label>
-          <span data-i18n="ai.hostPolicy">当前主机 AI 策略</span>
-          <select id="ai-host-policy">
+      </header>
+      <div class="ai-subbar">
+        <div class="ai-subbar-model">
+          <svg class="ic" aria-hidden="true"><use href="#i-terminal"/></svg>
+          <select id="ai-provider-select" aria-label="AI Provider"></select>
+        </div>
+        <label class="ai-policy-wrap" data-i18n-title="ai.hostPolicy">
+          <span class="ai-policy-label" data-i18n="ai.hostPolicyShort">策略</span>
+          <select id="ai-host-policy" aria-label="AI policy" data-i18n-aria="ai.hostPolicy">
             <option value="allow_cloud" data-i18n="ai.policy.allowCloud">允许云端 AI</option>
             <option value="local_only" data-i18n="ai.policy.localOnly">仅本地回环模型</option>
             <option value="disabled" data-i18n="ai.policy.disabled">彻底禁用 AI</option>
           </select>
         </label>
+      </div>
+      <div id="ai-session-bar" class="ai-session-bar">
+        <span class="ai-dot" aria-hidden="true"></span>
+        <span id="ai-session-info" class="ai-session-text" data-i18n="ai.sessionGlobal">未绑定主机 · 内存会话不落盘</span>
+      </div>
+      <div id="ai-settings" class="ai-settings" hidden>
+        <div class="ai-settings-bar">
+          <span class="ai-settings-title" data-i18n="ai.settings">AI 配置</span>
+          <button id="ai-provider-new" class="ai-btn ai-btn-sm" type="button" data-i18n="ai.provider.new">新建</button>
+        </div>
+        <p class="ai-settings-hint" data-i18n="ai.settingsHint">模型在上方副栏切换，此处编辑所选服务商配置；策略针对当前连接主机生效。</p>
+        <label class="ai-field">
+          <span data-i18n="ai.provider.name">名称</span>
+          <input id="ai-provider-name" type="text" spellcheck="false" placeholder="Ollama / Cloud" />
+        </label>
+        <label class="ai-field">
+          <span data-i18n="ai.baseUrl">OpenAI 兼容端点 URL</span>
+          <input id="ai-base-url" type="text" spellcheck="false" placeholder="localhost:11434/v1" />
+        </label>
+        <label class="ai-field">
+          <span data-i18n="ai.model">模型名称</span>
+          <input id="ai-model" type="text" spellcheck="false" placeholder="qwen2.5-coder:7b" />
+        </label>
+        <label class="ai-field">
+          <span data-i18n="ai.apiKey">API Key（留空则保持系统凭据库现有值）</span>
+          <input id="ai-api-key" type="password" spellcheck="false" autocomplete="off" />
+        </label>
         <div class="ai-settings-actions">
-          <button id="ai-test-provider" class="ghost small" type="button" data-i18n="ai.provider.test">测试连接</button>
-          <button id="ai-delete-provider" class="ghost small danger" type="button" data-i18n="ai.provider.delete">删除</button>
-          <button id="ai-save-provider" class="primary small" type="button" data-i18n="ai.save">保存配置</button>
+          <button id="ai-test-provider" class="ai-btn ai-btn-sm" type="button" data-i18n="ai.provider.test">测试连接</button>
+          <button id="ai-delete-provider" class="ai-btn ai-btn-sm ai-btn-danger" type="button" data-i18n="ai.provider.delete">删除</button>
+          <button id="ai-save-provider" class="ai-btn ai-btn-sm ai-btn-primary" type="button" data-i18n="ai.save">保存配置</button>
         </div>
       </div>
       <div id="ai-messages" class="ai-messages"></div>
@@ -380,16 +410,18 @@
         <button id="ai-draft-forward" class="ai-ctx-chip ai-ctx-action" type="button" data-i18n-title="ai.draftForward.title" data-i18n="ai.draftForward">生成转发草稿</button>
       </div>
       <div class="ai-composer">
-        <textarea id="ai-input" data-i18n-placeholder="ai.placeholder" placeholder="输入排障问题（Ctrl+Enter 发送）…"></textarea>
+        <textarea id="ai-input" rows="3" data-i18n-placeholder="ai.placeholder" placeholder="输入排障问题（Ctrl+Enter 发送）…"></textarea>
         <div class="ai-composer-foot">
-          <label class="ai-redact-label">
-            <input id="ai-redact" type="checkbox" checked />
-            <span data-i18n="ai.redact">发送前本地脱敏</span>
-          </label>
+          <div class="ai-redact-group">
+            <label class="ai-redact-label">
+              <input id="ai-redact" type="checkbox" checked />
+              <span data-i18n="ai.redact">发送前本地脱敏</span>
+            </label>
+            <button id="ai-preview-redact" class="ai-link-btn" type="button" data-i18n-title="ai.previewRedact.title" data-i18n="ai.previewRedact">预览脱敏</button>
+          </div>
           <div class="ai-composer-btns">
-            <button id="ai-preview-redact" class="ghost small" type="button" data-i18n-title="ai.previewRedact.title" data-i18n="ai.previewRedact">预览脱敏</button>
-            <button id="ai-stop" class="ghost small danger" type="button" hidden data-i18n="ai.stop">停止</button>
-            <button id="ai-send" class="primary small" type="button" data-i18n="ai.send">发送</button>
+            <button id="ai-stop" class="ai-btn ai-btn-sm ai-btn-stop" type="button" hidden data-i18n="ai.stop">停止</button>
+            <button id="ai-send" class="ai-btn ai-btn-sm ai-btn-primary" type="button"><svg class="ic" aria-hidden="true"><use href="#i-chev-r"/></svg><span data-i18n="ai.send">发送</span></button>
           </div>
         </div>
       </div>

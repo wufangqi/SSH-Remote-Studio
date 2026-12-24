@@ -5,6 +5,11 @@ App.files = {
   _recent: [],
   _recentLoaded: false,
   _revealToken: 0,
+  _imageScales: ['fit', '50', '100', '150', '200', '400'],
+  _imageScale: 'fit',
+  _imageStatus: null,
+  _imageError: null,
+  IMAGE_MAX_BYTES: 20 * 1024 * 1024,
   RECENT_LIMIT: 40,
   // M0: persisted in the store under the followTerminal key. Manual tree or
   // path-box navigation suspends syncing; only a different OSC 7 path,
@@ -975,6 +980,8 @@ App.files = {
     const id = this.targetId();
     if (!entry || (entry.__target && entry.__target !== id) || !this.isTargetAlive(id)) return;
     entry.__target = id;
+    const mime = this.mimeFor(entry.path);
+    if (mime) return this.openImageFile(entry, mime);
     try {
       App.setStatus(t('status.opening'));
       const data = await window.api.fs.read(id, entry.path);
@@ -993,6 +1000,7 @@ App.files = {
       // Done after the read succeeds so a failed open never blanks the view.
       this._mdToken++;
       this.closeImagePreview();
+      this.resetImageFilePreview();
       $('#markdown-preview').innerHTML = '';
       App.state.openFile = {
         __target: id,
@@ -1021,6 +1029,225 @@ App.files = {
       App.setStatus();
       App.toast(App.errMsg(e), { type: 'error', title: t('files.openFailed') });
     }
+  },
+
+  async openImageFile(entry, mime) {
+    const id = this.targetId();
+    if (!entry || (entry.__target && entry.__target !== id) || !this.isTargetAlive(id)) return;
+    entry.__target = id;
+    const token = ++this._mdToken;
+    this.closeImagePreview();
+    this.resetImageFilePreview();
+
+    const fileState = {
+      __target: id,
+      path: entry.path,
+      binary: true,
+      image: true,
+      size: 0,
+      mtime: 0,
+      mode: 0,
+      dirty: false,
+      markdown: false,
+    };
+    App.state.openFile = fileState;
+
+    $('#editor-empty').hidden = true;
+    $('#editor-header').hidden = false;
+    $('#editor-wrap').hidden = true;
+    $('#markdown-preview').hidden = true;
+    $('#markdown-preview').innerHTML = '';
+    $('#image-preview').hidden = false;
+    $('#btn-md-mode').hidden = true;
+    $('#btn-save').hidden = true;
+    $('#editor-path').textContent = this.displayPath(entry.path);
+    $('#editor-path').title = t('files.reveal.title');
+    $('#editor-info').textContent = '';
+    $('#editor-modified').hidden = true;
+
+    const img = $('#image-preview-img');
+    this.setImageScale('fit');
+    img.hidden = true;
+    img.alt = entry.name || this.basename(entry.path);
+    this._imageStatus = 'loading';
+    this._imageError = null;
+    this.setImageStatusText(t('files.imgLoading'), false);
+
+    try {
+      App.setStatus(t('files.imgLoading'));
+      const data = await window.api.fs.read(id, entry.path, {
+        encoding: 'base64',
+        maxBytes: this.IMAGE_MAX_BYTES,
+      });
+      App.setStatus();
+      if (token !== this._mdToken || App.state.openFile !== fileState || !this.isTargetAlive(id)) return;
+      fileState.size = data.size || 0;
+      fileState.mtime = data.mtime || 0;
+      fileState.mode = data.mode || 0;
+
+      img.onload = () => {
+        if (token !== this._mdToken || App.state.openFile !== fileState) return;
+        this._imageStatus = null;
+        this._imageError = null;
+        const status = $('#image-preview-status');
+        if (status) status.hidden = true;
+        img.hidden = false;
+        this.updateImageInfo();
+      };
+      img.onerror = () => {
+        if (token !== this._mdToken || App.state.openFile !== fileState) return;
+        this._imageStatus = 'decodeError';
+        this._imageError = null;
+        img.onload = null;
+        img.onerror = null;
+        img.removeAttribute('src');
+        img.hidden = true;
+        this.setImageStatusText(t('files.imgLoadFailed'), true);
+      };
+      img.src = `data:${mime};base64,${data.content || ''}`;
+      await this.rememberRecent(entry);
+    } catch (e) {
+      App.setStatus();
+      if (token !== this._mdToken || App.state.openFile !== fileState || !this.isTargetAlive(id)) return;
+      this._imageStatus = 'readError';
+      this._imageError = e;
+      img.onload = null;
+      img.onerror = null;
+      img.removeAttribute('src');
+      img.hidden = true;
+      this.setImageStatusText(App.errMsg(e), true);
+    }
+  },
+
+  setImageStatusText(text, showRetry = false) {
+    const status = $('#image-preview-status');
+    if (status) status.hidden = false;
+    const label = $('#image-preview-status-text');
+    if (label) label.textContent = String(text || '');
+    const retry = $('#btn-img-retry');
+    if (retry) retry.hidden = !showRetry;
+  },
+
+  syncImageScaleButtons(scale = this._imageScale || 'fit') {
+    const fit = $('#btn-img-fit');
+    if (fit) fit.classList.toggle('active', scale === 'fit');
+    const actual = $('#btn-img-1x');
+    if (actual) actual.classList.toggle('active', scale === '100');
+  },
+
+  setImageScale(scale) {
+    const next = this._imageScales.includes(String(scale)) ? String(scale) : 'fit';
+    this._imageScale = next;
+    const box = $('#image-preview');
+    if (box) box.setAttribute('data-scale', next);
+    this.syncImageScaleButtons(next);
+    const stage = typeof document !== 'undefined' && document.querySelector
+      ? document.querySelector('.image-preview-stage')
+      : null;
+    if (stage) { stage.scrollTop = 0; stage.scrollLeft = 0; }
+  },
+
+  fitImagePreview() {
+    this.setImageScale('fit');
+  },
+
+  actualImagePreview() {
+    this.setImageScale('100');
+  },
+
+  stepImageZoom(direction) {
+    const current = this._imageScales.includes(this._imageScale) ? this._imageScale : 'fit';
+    if (current === 'fit') {
+      this.setImageScale(direction > 0 ? '100' : '50');
+      return;
+    }
+    const order = this._imageScales.filter((scale) => scale !== 'fit');
+    const index = order.indexOf(current);
+    const next = Math.max(0, Math.min(order.length - 1, index + (direction > 0 ? 1 : -1)));
+    this.setImageScale(order[next]);
+  },
+
+  updateImageInfo() {
+    const f = App.state.openFile;
+    const info = $('#image-info');
+    if (!info) return;
+    if (!f || !f.image) { info.textContent = ''; return; }
+    const img = $('#image-preview-img');
+    const dims = img && img.naturalWidth > 0 && img.naturalHeight > 0
+      ? `${img.naturalWidth} × ${img.naturalHeight} · `
+      : '';
+    info.textContent = `${dims}${fmtBytes(f.size || 0)}`;
+  },
+
+  refreshImagePreviewLocale() {
+    const box = $('#image-preview');
+    if (!box || box.hidden) return;
+    if (this._imageStatus === 'loading') this.setImageStatusText(t('files.imgLoading'), false);
+    else if (this._imageStatus === 'decodeError') this.setImageStatusText(t('files.imgLoadFailed'), true);
+    else if (this._imageStatus === 'readError') this.setImageStatusText(App.errMsg(this._imageError), true);
+    this.updateImageInfo();
+  },
+
+  retryImagePreview() {
+    const f = App.state.openFile;
+    if (!f || !f.image || !f.path) return;
+    const id = f.__target || this.targetId();
+    if (id !== this.targetId() || !this.isTargetAlive(id)) return;
+    const mime = this.mimeFor(f.path);
+    if (!mime) return;
+    this.openImageFile({
+      __target: id,
+      path: f.path,
+      name: this.basename(f.path),
+      type: 'file',
+    }, mime);
+  },
+
+  resetImageFilePreview() {
+    const img = $('#image-preview-img');
+    if (img) {
+      img.onload = null;
+      img.onerror = null;
+      img.removeAttribute('src');
+      img.alt = '';
+      img.hidden = true;
+    }
+    const box = $('#image-preview');
+    if (box) {
+      box.hidden = true;
+      box.setAttribute('data-scale', 'fit');
+    }
+    const status = $('#image-preview-status');
+    if (status) status.hidden = true;
+    const statusText = $('#image-preview-status-text');
+    if (statusText) statusText.textContent = '';
+    const retry = $('#btn-img-retry');
+    if (retry) retry.hidden = true;
+    const info = $('#image-info');
+    if (info) info.textContent = '';
+    this._imageScale = 'fit';
+    this._imageStatus = null;
+    this._imageError = null;
+    this.syncImageScaleButtons('fit');
+  },
+
+  onImagePreviewKey(e) {
+    if (!e || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+    const box = $('#image-preview');
+    if (!box || box.hidden) return;
+    const lightbox = $('#md-lightbox');
+    if (lightbox && !lightbox.hidden) return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName || '')) return;
+    const key = e.key;
+    if (key === '+' || key === '=') this.stepImageZoom(1);
+    else if (key === '-' || key === '_') this.stepImageZoom(-1);
+    else if (key === '0') this.fitImagePreview();
+    else if (key === '1') this.actualImagePreview();
+    else if (key === 'Escape') this.closeEditor();
+    else return;
+    if (e.preventDefault) e.preventDefault();
+    if (e.stopPropagation) e.stopPropagation();
   },
 
   setMdMode(mode) {
@@ -1420,6 +1647,7 @@ App.files = {
     this._gutterLines = 0;
     this._mdToken = (this._mdToken || 0) + 1;
     this.closeImagePreview();
+    this.resetImageFilePreview();
     $('#editor-header').hidden = true;
     $('#editor-wrap').hidden = true;
     $('#markdown-preview').hidden = true;

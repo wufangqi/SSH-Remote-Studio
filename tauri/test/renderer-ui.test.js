@@ -2395,6 +2395,46 @@ test('remote-path extracts absolute, home and relative candidates without URLs',
   assert.equal(RemotePath.extract('C:\\\\tmp\\\\a.md').length, 0);
 });
 
+test('remote-path links Chinese filenames, folders and full-width wrappers with exact offsets', () => {
+  const hit = (line) => RemotePath.extract(line);
+  const texts = (line) => hit(line).map((item) => item.text);
+
+  assert.deepEqual(texts('报告.txt 报告.pdf 中文日志.log'), ['报告.txt', '报告.pdf', '中文日志.log']);
+  assert.deepEqual(texts('目录/报告.txt 文档目录/report.txt'), ['目录/报告.txt', '文档目录/report.txt']);
+  const withLine = hit('报告.md:12')[0];
+  assert.equal(withLine.text, '报告.md');
+  assert.equal(withLine.line, 12);
+  assert.equal(withLine.column, null);
+
+  for (const line of [
+    '“/tmp/报告.txt”',
+    '（./报告.txt）',
+    '“报告.txt”',
+    '“ /tmp/报告.txt”',
+    'error at src/app.js:42:7 and /tmp/a.md:12,',
+    'open 目录/说明.md and 报告.pdf',
+  ]) {
+    for (const item of hit(line)) {
+      assert.equal(line.slice(item.index, item.end), item.text, `offsets for ${line}`);
+    }
+  }
+  assert.deepEqual(texts('“/tmp/报告.txt”'), ['/tmp/报告.txt']);
+  assert.deepEqual(texts('（./报告.txt）'), ['./报告.txt']);
+  assert.deepEqual(texts('“报告.txt”'), ['报告.txt']);
+  assert.deepEqual(texts('“ /tmp/报告.txt”'), ['/tmp/报告.txt']);
+  assert.equal(hit('“/tmp/报告.txt”')[0].index, 1);
+
+  assert.ok(texts('See report.txt and notes.md').includes('report.txt'));
+  assert.deepEqual(texts('git@github.com:org/repo.git'), []);
+  assert.deepEqual(texts('C:\\\\Users\\\\测试\\\\报告.txt'), []);
+
+  const local = RemotePath.extractLocal('type C:\\\\Users\\\\测试\\\\报告.txt');
+  assert.ok(local.some((item) => item.text === 'C:\\\\Users\\\\测试\\\\报告.txt'));
+  for (const item of local) {
+    assert.equal(item.text.length, item.end - item.index);
+  }
+});
+
 test('local path extraction accepts Windows drives without changing SSH extraction', () => {
   assert.equal(RemotePath.extract('C:\\tmp\\a.md').length, 0, 'SSH extract still ignores Windows paths');
   const hits = RemotePath.extractLocal(
@@ -2711,17 +2751,45 @@ test('directory link only changes cwd, focuses the files page and aborts on host
   assert.deepEqual(calls, []);
 });
 
+test('openRemotePath reports resolve and stat failures instead of failing silently', async () => {
+  const sandbox = terminalSandbox();
+  const terminal = sandbox.App.terminal;
+  const toasts = [];
+  sandbox.App.toast = (message, options) => toasts.push([message, options]);
+  sandbox.App.errMsg = (error) => `ERR:${error && error.message ? error.message : error}`;
+  sandbox.App.state = { activeId: 'conn-a' };
+  sandbox.window.RemotePath = { resolve: (raw) => raw };
+  sandbox.api = { fs: { stat: async () => { throw new Error('ENOENT'); } } };
+  sandbox.App.files = {};
+  const pane = { hostId: 'conn-a', localId: 'p11', statCache: null };
+  terminal.panes = new Map([['p11', pane]]);
+
+  await terminal.openRemotePath(pane, '/tmp/missing.txt');
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0][0], '/tmp/missing.txt: ERR:ENOENT');
+  assert.equal(toasts[0][1].type, 'error');
+
+  toasts.length = 0;
+  terminal.resolveRemotePath = async () => { throw new Error('EHOME'); };
+  await terminal.openRemotePath(pane, '“/tmp/报告.txt”');
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0][0], '“/tmp/报告.txt”: ERR:EHOME');
+});
+
 // ---------- files.js cwd guards ----------
 function filesSandbox() {
   const toasts = [];
   const nodes = new Map();
   const makeNode = () => {
     const created = {
-      value: '', hidden: false, textContent: '', children: [], focused: false, _html: '',
+      value: '', hidden: false, textContent: '', children: [], focused: false, _html: '', attributes: {},
       append(...items) { this.children.push(...items); },
-      setAttribute() { this.attributes = true; },
-      getAttribute() { return null; },
-      removeAttribute() {},
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+      removeAttribute(k) {
+        delete this.attributes[k];
+        if (k === 'src') delete this.src;
+      },
       classList: { add() {}, remove() {}, toggle() {} },
       addEventListener() {}, remove() {}, querySelector() { return null; },
       click() { this.clicked = (this.clicked || 0) + 1; },
@@ -2766,6 +2834,8 @@ function filesSandbox() {
   sandbox.el = (tag) => Object.assign(makeNode(), { tagName: String(tag || '').toUpperCase() });
   sandbox.icon = () => ({});
   sandbox.t = (key) => key;
+  sandbox.fmtBytes = (n) => `${Number(n) || 0} B`;
+  sandbox.fmtTime = () => 'time';
   sandbox.CSS = { escape: (value) => value };
   sandbox.getComputedStyle = () => ({ lineHeight: '20px' });
   const context = vm.createContext(sandbox);
@@ -2844,6 +2914,148 @@ test('markdown preview receives focus after switching to preview mode', () => {
   files.setMdMode('preview');
   assert.equal(node('markdown-preview').focused, true);
   assert.equal(node('markdown-preview').hidden, false);
+});
+
+test('image files open through base64 read with preview state and release on close', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const reads = [];
+  api.fs.read = async (id, path, options) => {
+    reads.push([id, path, options]);
+    return { content: 'iVBORw0KGgo=', size: 1234, mtime: 42, mode: 420 };
+  };
+  await files.openFile({ __target: 'conn-a', path: '/tmp/照片.png', name: '照片.png', type: 'file' });
+  assert.deepEqual(JSON.parse(JSON.stringify(reads)), [
+    ['conn-a', '/tmp/照片.png', { encoding: 'base64', maxBytes: 20 * 1024 * 1024 }],
+  ]);
+  assert.equal(App.state.openFile.image, true);
+  assert.equal(App.state.openFile.binary, true);
+  assert.equal(App.state.openFile.markdown, false);
+  assert.equal(App.state.openFile.dirty, false);
+  assert.equal(App.state.openFile.path, '/tmp/照片.png');
+  assert.equal(node('image-preview').hidden, false);
+  assert.equal(node('editor-wrap').hidden, true);
+  assert.equal(node('markdown-preview').hidden, true);
+  assert.equal(node('editor-empty').hidden, true);
+  assert.equal(node('editor-header').hidden, false);
+  assert.equal(node('btn-save').hidden, true);
+  assert.equal(node('btn-md-mode').hidden, true);
+  const img = node('image-preview-img');
+  assert.equal(img.src, 'data:image/png;base64,iVBORw0KGgo=');
+  assert.equal(img.hidden, true, 'image stays hidden until onload proves it decodes');
+  assert.equal(node('image-preview-status').hidden, false);
+  assert.equal(node('image-preview-status-text').textContent, 'files.imgLoading');
+  img.naturalWidth = 800;
+  img.naturalHeight = 600;
+  img.onload();
+  assert.equal(img.hidden, false);
+  assert.equal(node('image-preview-status').hidden, true);
+  assert.equal(node('image-info').textContent, '800 × 600 · 1234 B');
+  assert.equal(files._recent[0].path, '/tmp/照片.png');
+
+  files.closeEditor();
+  assert.equal(node('image-preview').hidden, true);
+  assert.equal(img.src, undefined);
+  assert.equal(node('image-preview-status').hidden, true);
+});
+
+test('image preview maps all supported extensions and keeps text files on the text path', async () => {
+  const { files, api, calls } = filesSandbox();
+  const expected = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+    webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon', avif: 'image/avif',
+  };
+  for (const [ext, mime] of Object.entries(expected)) {
+    assert.equal(files.mimeFor(`/tmp/a.${ext.toUpperCase()}`), mime);
+  }
+  const reads = [];
+  api.fs.read = async (id, path, options) => {
+    reads.push([path, options]);
+    return { content: 'hello', size: 5, mtime: 1, mode: 420 };
+  };
+  await files.openFile({ __target: 'conn-a', path: '/tmp/notes.txt', name: 'notes.txt', type: 'file' });
+  assert.deepEqual(reads, [['/tmp/notes.txt', undefined]]);
+  assert.equal(files.mimeFor('/tmp/notes.txt'), null);
+  assert.equal(calls.some((entry) => entry[0] === 'list'), false);
+});
+
+test('image preview surfaces read/decode failures and retries on demand', async () => {
+  const { files, api, node } = filesSandbox();
+  let fail = true;
+  api.fs.read = async () => {
+    if (fail) throw new Error('ETOOLARGE: size=999 maxBytes=20');
+    return { content: 'AAAA', size: 10, mtime: 2, mode: 420 };
+  };
+  await files.openFile({ __target: 'conn-a', path: '/tmp/big.gif', name: 'big.gif', type: 'file' });
+  assert.equal(node('image-preview-status').hidden, false);
+  assert.equal(node('image-preview-status-text').textContent, 'ETOOLARGE: size=999 maxBytes=20');
+  assert.equal(node('btn-img-retry').hidden, false);
+  assert.equal(node('image-preview-img').src, undefined);
+  assert.equal(node('image-preview-img').hidden, true);
+
+  fail = false;
+  files.retryImagePreview();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const img = node('image-preview-img');
+  assert.equal(img.src, 'data:image/gif;base64,AAAA');
+  img.onerror();
+  assert.equal(node('image-preview-status-text').textContent, 'files.imgLoadFailed');
+  assert.equal(node('btn-img-retry').hidden, false);
+  assert.equal(img.src, undefined);
+  assert.equal(img.hidden, true);
+});
+
+test('image preview zoom shortcuts update data-scale and Escape closes the preview', async () => {
+  const { files, App, api, node } = filesSandbox();
+  api.fs.read = async () => ({ content: 'AAAA', size: 4, mtime: 1, mode: 420 });
+  await files.openFile({ __target: 'conn-a', path: '/tmp/pic.webp', name: 'pic.webp', type: 'file' });
+  const img = node('image-preview-img');
+  img.naturalWidth = 100;
+  img.naturalHeight = 50;
+  img.onload();
+  const box = node('image-preview');
+  const key = (value) => ({ key: value, preventDefault() {}, stopPropagation() {} });
+  assert.equal(box.getAttribute('data-scale'), 'fit');
+  files.actualImagePreview();
+  assert.equal(box.getAttribute('data-scale'), '100');
+  files.stepImageZoom(1);
+  assert.equal(box.getAttribute('data-scale'), '150');
+  files.stepImageZoom(-1);
+  assert.equal(box.getAttribute('data-scale'), '100');
+  files.onImagePreviewKey(key('0'));
+  assert.equal(box.getAttribute('data-scale'), 'fit');
+  files.onImagePreviewKey(key('+'));
+  assert.equal(box.getAttribute('data-scale'), '100');
+  files.onImagePreviewKey(key('-'));
+  assert.equal(box.getAttribute('data-scale'), '50');
+  files.onImagePreviewKey(key('Escape'));
+  assert.equal(box.hidden, true);
+  assert.equal(App.state.openFile, null);
+  assert.equal(img.src, undefined);
+});
+
+test('late image read cannot replace a newer opened image', async () => {
+  const { files, App, api, node } = filesSandbox();
+  const pending = new Map();
+  api.fs.read = (id, path) => new Promise((resolve) => pending.set(path, resolve));
+  const first = files.openFile({ __target: 'conn-a', path: '/tmp/a.png', name: 'a.png', type: 'file' });
+  const second = files.openFile({ __target: 'conn-a', path: '/tmp/b.png', name: 'b.png', type: 'file' });
+  pending.get('/tmp/b.png')({ content: 'Qg==', size: 1, mtime: 1, mode: 420 });
+  await second;
+  const img = node('image-preview-img');
+  assert.equal(img.src, 'data:image/png;base64,Qg==');
+  pending.get('/tmp/a.png')({ content: 'QQ==', size: 1, mtime: 1, mode: 420 });
+  await first;
+  assert.equal(img.src, 'data:image/png;base64,Qg==');
+  assert.equal(App.state.openFile.path, '/tmp/b.png');
+});
+
+test('svg image preview only assigns img.src and never injects markup', async () => {
+  const { files, api, node } = filesSandbox();
+  api.fs.read = async () => ({ content: 'PHN2Zz48c2NyaXB0PmFsZXJ0KDEpPC9zY3JpcHQ+PC9zdmc+', size: 30, mtime: 1, mode: 420 });
+  await files.openFile({ __target: 'conn-a', path: '/tmp/x.svg', name: 'x.svg', type: 'file' });
+  const img = node('image-preview-img');
+  assert.equal(img.src, 'data:image/svg+xml;base64,PHN2Zz48c2NyaXB0PmFsZXJ0KDEpPC9zY3JpcHQ+PC9zdmc+');
+  assert.equal(node('markdown-preview')._html, '');
 });
 
 test('link columns count NULL cells (TAB gaps / erased cells) as one column', () => {
@@ -4105,4 +4317,81 @@ test('local Unix bash/zsh follow injects OSC7 without exec; other shells stay un
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(writes.length, 3);
   assert.equal(execs, 0);
+});
+
+test('rail forward-count badge renders an inside-item pill with count, arrow and localized title', () => {
+  const r = createRenderer();
+  r.App.state.connections = [
+    { id: 'conn-a', name: 'Alpha', username: 'u', host: 'a.example', port: 22 },
+    { id: 'conn-b', name: 'Beta', username: 'u', host: 'b.example', port: 22 },
+  ];
+  r.App.state.sessions = { 'conn-a': { state: 'connected' }, 'conn-b': { state: 'connected' } };
+  r.App.monitor.counts = { 'conn-a': 3, 'conn-b': 0 };
+  r.App.connections.render();
+
+  const [rowA, rowB] = r.node('conn-list').children;
+  const chipsA = within(rowA, 'conn-fwd-chip');
+  assert.equal(chipsA.length, 1);
+  const chip = chipsA[0];
+  assert.equal(chip.title, `3 ${r.text('mini.forwards')}`);
+  assert.equal(chip.children[0], '3');
+  const arrows = within(chip, 'conn-fwd-arrow');
+  assert.equal(arrows.length, 1);
+  assert.match(arrows[0].textContent, /⇄/);
+  assert.equal(within(rowB, 'conn-fwd-chip').length, 0, 'no badge when the host has no active forwards');
+
+  const css = read('styles.css');
+  const railRule = css.match(/#sidebar\.rail \.conn-fwd-chip\s*\{([^}]*)\}/);
+  assert.ok(railRule, 'missing rail badge rule');
+  assert.match(railRule[1], /position:\s*absolute/);
+  assert.match(railRule[1], /top:\s*1px/);
+  assert.match(railRule[1], /right:\s*1px/);
+  assert.match(railRule[1], /min-width:\s*14px/);
+  assert.match(railRule[1], /height:\s*14px/);
+  assert.match(railRule[1], /z-index:\s*2/);
+  assert.doesNotMatch(railRule[1], /top:\s*-|right:\s*-/, 'badge must sit inside the rail item, not bleed over neighbours');
+  const arrowRule = css.match(/#sidebar\.rail \.conn-fwd-chip \.conn-fwd-arrow\s*\{([^}]*)\}/);
+  assert.ok(arrowRule && /display:\s*none/.test(arrowRule[1]), 'arrow must be hidden in the narrow rail pill');
+  const baseRule = css.match(/(?:^|\n)\.conn-fwd-chip\s*\{([^}]*)\}/);
+  assert.ok(baseRule, 'missing expanded sidebar chip base rule');
+  assert.match(baseRule[1], /var\(--accent\)/);
+  assert.match(baseRule[1], /var\(--accent-soft\)/);
+  assert.doesNotMatch(baseRule[1], /position:\s*absolute/, 'expanded chip stays inline in the row');
+});
+
+test('narrow workspace tabbar wraps controls instead of clipping them and keeps labels single-line', () => {
+  const css = read('styles.css');
+  const workspaceRule = css.match(/#workspace\s*\{([^}]*)\}/);
+  assert.ok(workspaceRule && /container:\s*workspace\s*\/\s*inline-size/.test(workspaceRule[1]), '#workspace must establish an inline-size container');
+
+  const baseTabbar = css.match(/#tabbar\s*\{([^}]*)\}/);
+  assert.ok(baseTabbar);
+  assert.match(baseTabbar[1], /flex-wrap:\s*nowrap/);
+  assert.match(baseTabbar[1], /overflow-x:\s*auto/);
+  const baseTab = css.match(/(?:^|\n)\.tab\s*\{([^}]*)\}/);
+  assert.ok(baseTab);
+  assert.match(baseTab[1], /white-space:\s*nowrap/, 'tab labels must never break into vertical characters');
+
+  const narrowStart = css.indexOf('@container workspace (max-width: 760px)');
+  assert.ok(narrowStart > 0, 'missing narrow workspace container query');
+  const narrow = css.slice(narrowStart, narrowStart + 700);
+  assert.match(narrow, /#tabbar\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(narrow, /#tabbar\s*\{[^}]*overflow:\s*visible/);
+  assert.match(narrow, /#tabbar \.tabbar-right\s*\{[^}]*flex:\s*1 1 100%/);
+  assert.match(narrow, /#tabbar \.conn-label\s*\{[^}]*max-width:\s*96px/);
+});
+
+test('narrow workspace keeps file preview/editor usable and toolbars wrap whole buttons', () => {
+  const css = read('styles.css');
+  const start = css.indexOf('@container workspace (max-width: 520px)');
+  assert.ok(start > 0, 'missing narrow-workspace files container query');
+  const narrow = css.slice(start, start + 1400);
+  assert.match(narrow, /#tree-pane\s*\{[^}]*width:\s*132px/);
+  assert.match(narrow, /#tree-pane \.tsize\s*\{[^}]*display:\s*none/);
+  assert.match(narrow, /#tree-resizer\s*\{[^}]*display:\s*none/);
+  assert.match(narrow, /#files-toolbar\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(narrow, /#files-toolbar button\s*\{[^}]*flex:\s*0 0 auto[^}]*white-space:\s*nowrap/);
+  assert.match(narrow, /#files-toolbar \.follow-label\s*\{[^}]*position:\s*static/);
+  assert.match(narrow, /#image-preview-toolbar button\s*\{[^}]*white-space:\s*nowrap/);
+  assert.match(narrow, /#image-preview-toolbar \.image-info\s*\{[^}]*flex:\s*1 1 100%/);
 });

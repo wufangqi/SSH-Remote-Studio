@@ -135,6 +135,23 @@
     }
     App.files.closeEditor();
   });
+  const onImgCmd = (fn) => () => {
+    if (App.files && typeof App.files[fn] === 'function') App.files[fn]();
+  };
+  $('#btn-img-fit').addEventListener('click', onImgCmd('fitImagePreview'));
+  $('#btn-img-1x').addEventListener('click', onImgCmd('actualImagePreview'));
+  $('#btn-img-zoom-out').addEventListener('click', () => {
+    if (App.files && App.files.stepImageZoom) App.files.stepImageZoom(-1);
+  });
+  $('#btn-img-zoom-in').addEventListener('click', () => {
+    if (App.files && App.files.stepImageZoom) App.files.stepImageZoom(1);
+  });
+  $('#btn-img-retry').addEventListener('click', () => {
+    if (App.files && typeof App.files.retryImagePreview === 'function') App.files.retryImagePreview();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (App.files && typeof App.files.onImagePreviewKey === 'function') App.files.onImagePreviewKey(e);
+  });
 
   // ---------- ports ----------
   $('#btn-add-forward').addEventListener('click', () => App.ports.openForm());
@@ -436,6 +453,10 @@
     applyI18n();
     if (App.transfer && App.transfer.onLocaleChanged) App.transfer.onLocaleChanged();
     if (App.files && App.files.syncTargetChrome) App.files.syncTargetChrome();
+    if (App.files && typeof App.files.refreshImagePreviewLocale === 'function') App.files.refreshImagePreviewLocale();
+    if (App.ai && typeof App.ai.refreshLocale === 'function') {
+      try { await App.ai.refreshLocale(); } catch { /* locale switch must still complete */ }
+    }
     renderLangSeg();
     renderThemeButton();
     buildThemeMenu();

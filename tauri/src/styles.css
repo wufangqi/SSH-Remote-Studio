@@ -302,12 +302,17 @@ kbd {
 #sidebar.rail .conn-item.active::before { display: none; }
 #sidebar.rail .conn-item .dot {
   position: absolute; right: 4px; bottom: 4px; width: 9px; height: 9px;
-  box-shadow: 0 0 0 2px var(--bg-soft);
+  box-shadow: 0 0 0 2px var(--bg-soft); z-index: 1;
 }
 #sidebar.rail .conn-fwd-chip {
-  position: absolute; top: -3px; right: -3px; padding: 0 4px;
-  font-size: 9px; line-height: 14px;
+  position: absolute; top: 1px; right: 1px; min-width: 14px; height: 14px;
+  max-width: 26px; padding: 0 3px; border-radius: 999px;
+  font-size: 9px; font-weight: 600; line-height: 12px; text-align: center;
+  overflow: hidden; z-index: 2;
+  background: var(--surface-3); color: var(--fg);
+  border: 1px solid var(--accent); box-shadow: 0 0 0 1px var(--bg-soft);
 }
+#sidebar.rail .conn-fwd-chip .conn-fwd-arrow { display: none; }
 #sidebar.rail .sidebar-empty { display: none; }
 .conn-avatar {
   display: none; width: 34px; height: 34px; border-radius: 10px;
@@ -529,21 +534,24 @@ kbd {
 @keyframes rise-in { from { opacity: 0; transform: translateY(14px); } }
 @keyframes pop-in { from { opacity: 0; transform: translateY(-5px) scale(.97); } }
 
-#workspace { flex: 1; display: flex; flex-direction: column; min-height: 0; animation: fade-in .2s ease; }
+#workspace { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; container: workspace / inline-size; animation: fade-in .2s ease; }
 @keyframes fade-in { from { opacity: 0; } }
 
 /* ---------- Tabs ---------- */
 #tabbar {
-  display: flex; align-items: center; gap: 4px;
+  display: flex; align-items: center; flex-wrap: nowrap; gap: 4px;
   background: var(--bg-soft); border-bottom: 1px solid var(--border);
-  padding: 0 10px; height: 42px;
+  padding: 0 10px; height: 42px; min-width: 0;
+  overflow-x: auto; overflow-y: hidden; white-space: nowrap; scrollbar-width: none;
 }
+#tabbar::-webkit-scrollbar { display: none; }
 .tab {
-  display: inline-flex; align-items: center; gap: 7px;
+  display: inline-flex; align-items: center; flex: 0 0 auto; white-space: nowrap; gap: 7px;
   background: transparent; border: none; color: var(--fg-muted);
   padding: 8px 14px; border-radius: 8px 8px 0 0; font-size: 12.5px; font-weight: 600;
   border-bottom: 2px solid transparent; transition: color .13s, background .13s;
 }
+.tab > span { white-space: nowrap; flex-shrink: 0; }
 .tab .ic { width: 15px; height: 15px; }
 .tab:hover { color: var(--fg); background: var(--hover); }
 .tab.active { color: var(--fg); border-bottom-color: var(--accent); background: var(--surface); }
@@ -554,8 +562,21 @@ kbd {
 }
 /* Local workspace: the file page mirrors the local disk; forwards stay SSH-only. */
 #workspace.local .tab[data-tab="ports"] { display: none; }
-.tabbar-right { margin-left: auto; display: flex; align-items: center; gap: 9px; }
-.conn-label { font-family: var(--mono); color: var(--fg-muted); font-size: 11.5px; }
+.tabbar-right { margin-left: auto; display: flex; align-items: center; flex-wrap: nowrap; flex: 0 0 auto; gap: 9px; white-space: nowrap; }
+.tabbar-right > button { flex: 0 0 auto; white-space: nowrap; }
+.conn-label { font-family: var(--mono); color: var(--fg-muted); font-size: 11.5px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* When the 480px AI drawer (or the transfer panel) leaves the workspace narrow,
+   keep every tab label on one line and let the toolbar wrap into two rows
+   instead of pushing buttons off-screen behind a neighbouring panel. */
+@container workspace (max-width: 760px) {
+  #tabbar {
+    flex: 0 0 auto; flex-wrap: wrap; height: auto; min-height: 42px;
+    padding: 4px 8px; row-gap: 2px; overflow: visible;
+  }
+  #tabbar .tab { padding: 6px 9px; gap: 5px; font-size: 12px; }
+  #tabbar .tabbar-right { flex: 1 1 100%; margin-left: 0; flex-wrap: wrap; gap: 6px; }
+  #tabbar .conn-label { max-width: 96px; }
+}
 .state-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--fg-dim); transition: background .2s; }
 .state-dot.connected { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
 .state-dot.connecting { background: var(--warn); animation: pulse 1s infinite; }
@@ -826,6 +847,42 @@ body.mini #md-lightbox { display: none; }
   #markdown-preview .md-anchor { transition: none; }
 }
 
+/* ---------- Image file preview ---------- */
+#image-preview {
+  flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0;
+  background: var(--bg-soft); color: var(--fg);
+}
+#image-preview[hidden] { display: none; }
+#image-preview-toolbar {
+  display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+  background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+}
+#image-preview-toolbar .active { border-color: var(--accent); color: var(--fg); background: var(--surface-3); }
+.image-info { margin-left: auto; font-size: 11.5px; color: var(--fg-muted); font-family: var(--mono); }
+.image-preview-stage {
+  flex: 1; min-height: 0; min-width: 0; overflow: auto; display: flex; position: relative;
+}
+#image-preview-img {
+  margin: auto; flex: 0 0 auto; display: block;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+}
+#image-preview-img[hidden] { display: none; }
+#image-preview[data-scale="fit"] #image-preview-img {
+  max-width: calc(100% - 24px); max-height: calc(100% - 24px); object-fit: contain; flex: 0 1 auto;
+}
+#image-preview[data-scale="50"] #image-preview-img { max-width: none; max-height: none; zoom: 0.5; }
+#image-preview[data-scale="100"] #image-preview-img { max-width: none; max-height: none; zoom: 1; }
+#image-preview[data-scale="150"] #image-preview-img { max-width: none; max-height: none; zoom: 1.5; }
+#image-preview[data-scale="200"] #image-preview-img { max-width: none; max-height: none; zoom: 2; }
+#image-preview[data-scale="400"] #image-preview-img { max-width: none; max-height: none; zoom: 4; }
+#image-preview-status {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 10px;
+  background: color-mix(in srgb, var(--bg-soft) 88%, transparent); color: var(--fg-muted);
+}
+#image-preview-status[hidden] { display: none; }
+#image-preview-status p { margin: 0; padding: 0 18px; text-align: center; font-size: 13px; color: var(--fg); line-height: 1.5; word-break: break-word; }
+
 #editor-empty {
   flex: 1; display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start;
   min-height: 0; overflow: auto; padding: 28px 36px 48px; color: var(--fg);
@@ -1013,6 +1070,25 @@ tr:hover .copy-btn { opacity: 1; }
     position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
     border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
   }
+}
+/* Narrow workspace (e.g. 1100px window with the 480px AI drawer): keep the file
+   tree navigable and leave usable width for the editor/preview instead of
+   squeezing it to a few pixels, and let the files/image toolbars wrap as whole
+   buttons so labels never stack vertically. */
+@container workspace (max-width: 520px) {
+  #tree-pane { width: 132px; min-width: 120px; }
+  #tree-pane .tsize { display: none; }
+  #tree-resizer { display: none; }
+  #files-toolbar { flex-wrap: wrap; row-gap: 6px; }
+  #files-toolbar button { flex: 0 0 auto; white-space: nowrap; }
+  #files-toolbar .ghost.small { padding: 4px 7px; }
+  #files-toolbar .follow-group { margin-left: 0; }
+  #files-toolbar .follow-label {
+    position: static; width: auto; height: auto; margin: 0; padding: 0;
+    border: 0; overflow: visible; clip-path: none; white-space: nowrap;
+  }
+  #image-preview-toolbar button { flex: 0 0 auto; white-space: nowrap; }
+  #image-preview-toolbar .image-info { flex: 1 1 100%; margin-left: 0; text-align: right; }
 }
 .terminal-new { flex: 0 0 auto; }
 .terminal-new:disabled { opacity: .4; cursor: not-allowed; }
