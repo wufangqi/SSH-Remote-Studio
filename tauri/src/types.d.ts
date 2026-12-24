@@ -54,6 +54,14 @@ interface SrsApi {
     saveProvider(input: Record<string, any>): Promise<Record<string, any>>;
     setHostPolicy(hostId: string, policy: string): Promise<string>;
     checkCommandRisk(command: string): Promise<{ level: string; reasons: string[] }>;
+    generateForward(input: Record<string, any>): Promise<{
+      type: 'local' | 'remote' | 'dynamic';
+      bindHost: string;
+      bindPort: number;
+      destHost?: string | null;
+      destPort?: number | null;
+      label: string;
+    }>;
     cancel(requestId: string): Promise<boolean>;
     diagnose(request: Record<string, any>, onEvent: (evt: any) => void): Promise<{ requestId: string; channel: any; cancel(): Promise<boolean> }>;
   };

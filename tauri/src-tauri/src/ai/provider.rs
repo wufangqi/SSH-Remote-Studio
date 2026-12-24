@@ -220,6 +220,62 @@ where
     Ok(())
 }
 
+/// Non-streaming OpenAI-compatible chat completion used for structured JSON
+/// drafts (such as `ai_generate_forward`).
+pub async fn complete_chat_text(
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    messages: Vec<ChatMessage>,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let url = chat_completions_url(base_url)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(timeout_ms.max(1_000)))
+        .build()
+        .map_err(|e| format!("Failed to build AI HTTP client: {e}"))?;
+
+    let body = ChatCompletionRequest {
+        model: model.to_string(),
+        messages,
+        stream: false,
+        temperature: Some(0.0),
+    };
+
+    let mut req = client.post(&url).json(&body);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+
+    let response = req
+        .send()
+        .await
+        .map_err(|e| format!("AI request failed: {e}"))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = response.text().await.unwrap_or_default();
+        return Err(if detail.trim().is_empty() {
+            format!("AI endpoint returned HTTP {status}")
+        } else {
+            format!(
+                "AI endpoint returned HTTP {status}: {}",
+                detail.chars().take(240).collect::<String>()
+            )
+        });
+    }
+
+    let payload: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Invalid AI response JSON: {e}"))?;
+    payload
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "AI response missing choices[0].message.content".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

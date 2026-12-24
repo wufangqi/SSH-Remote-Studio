@@ -240,6 +240,7 @@ mod tests {
                 "ai_cancel",
                 "ai_set_host_policy",
                 "ai_check_command_risk",
+                "ai_generate_forward",
             ]
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));

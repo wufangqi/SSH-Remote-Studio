@@ -686,6 +686,62 @@ pub async fn ai_diagnose(
     Ok(())
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiForwardDraftRequest {
+    pub provider_id: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub request: String,
+    #[serde(default = "default_ai_redact")]
+    pub redact: bool,
+}
+
+#[tauri::command]
+pub async fn ai_generate_forward(
+    state: State<'_, std::sync::Arc<AppState>>,
+    input: AiForwardDraftRequest,
+) -> Result<crate::ai::prompts::ForwardDraft, AppError> {
+    let user_req = input.request.trim();
+    if user_req.is_empty() {
+        return Err(AppError::new(
+            "validation",
+            "Forward draft request must not be empty",
+        ));
+    }
+    let providers = load_ai_providers(state.inner());
+    let provider = providers
+        .into_iter()
+        .find(|p| p.id == input.provider_id.trim())
+        .ok_or_else(|| AppError::new("not_found", "AI provider not found"))?;
+
+    let policy = load_host_ai_policy(state.inner(), input.host_id.as_deref());
+    crate::ai::check_host_policy(policy, &provider.base_url)
+        .map_err(|msg| AppError::new("validation", msg))?;
+
+    let api_key = crate::ai::load_provider_key(&provider.id)
+        .map_err(|msg| AppError::new("credential", msg))?;
+
+    let cleaned = if input.redact {
+        crate::ai::redact::redact_text(&crate::ai::strip_ansi(user_req)).text
+    } else {
+        crate::ai::strip_ansi(user_req)
+    };
+    let messages = crate::ai::prompts::build_forward_draft_messages(&cleaned);
+    let reply = crate::ai::provider::complete_chat_text(
+        &provider.base_url,
+        &provider.model,
+        api_key.as_deref(),
+        messages,
+        provider.timeout_ms,
+    )
+    .await
+    .map_err(|msg| AppError::new("internal", msg))?;
+
+    crate::ai::prompts::parse_forward_draft(&reply)
+        .map_err(|msg| AppError::new("validation", msg))
+}
+
 #[tauri::command]
 pub async fn sftp_list(
     state: State<'_, std::sync::Arc<AppState>>,

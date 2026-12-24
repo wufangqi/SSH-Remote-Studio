@@ -223,6 +223,7 @@ pub fn run() {
             api::ai_cancel,
             api::ai_set_host_policy,
             api::ai_check_command_risk,
+            api::ai_generate_forward,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build SSH Remote Studio")

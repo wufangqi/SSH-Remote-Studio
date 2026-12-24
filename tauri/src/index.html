@@ -361,6 +361,11 @@
         <button id="ai-save-provider" class="primary small" type="button" data-i18n="ai.save">保存配置</button>
       </div>
       <div id="ai-messages" class="ai-messages"></div>
+      <div class="ai-context-bar" role="group" aria-label="AI context">
+        <button id="ai-ctx-file" class="ai-ctx-chip" type="button" aria-pressed="false" disabled data-i18n="ai.ctx.file">附带当前文件</button>
+        <button id="ai-ctx-forwards" class="ai-ctx-chip" type="button" aria-pressed="false" disabled data-i18n="ai.ctx.forwardsNone">无活跃转发</button>
+        <button id="ai-draft-forward" class="ai-ctx-chip ai-ctx-action" type="button" data-i18n-title="ai.draftForward.title" data-i18n="ai.draftForward">生成转发草稿</button>
+      </div>
       <div class="ai-composer">
         <textarea id="ai-input" data-i18n-placeholder="ai.placeholder" placeholder="输入排障问题（Ctrl+Enter 发送）…"></textarea>
         <div class="ai-composer-foot">

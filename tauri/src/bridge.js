@@ -614,6 +614,7 @@
       saveProvider: (input) => invoke('ai_save_provider', { input }),
       setHostPolicy: (hostId, policy) => invoke('ai_set_host_policy', { hostId, policy }),
       checkCommandRisk: (command) => invoke('ai_check_command_risk', { command }),
+      generateForward: (input) => invoke('ai_generate_forward', { input }),
       cancel: (requestId) => invoke('ai_cancel', { requestId }),
       diagnose: (request, onEvent) => {
         const channel = new IpcChannel(onEvent);

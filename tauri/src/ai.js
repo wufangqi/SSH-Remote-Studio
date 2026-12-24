@@ -1,13 +1,16 @@
 'use strict';
 // Human-controlled AI troubleshooting copilot drawer.
 // Red lines: read-only by default, zero outbound HTTP in renderer, reuse
-// AppMarkdown with allowImages=false, and safe terminal insert NEVER appends CR/LF.
+// AppMarkdown with allowImages=false, safe terminal insert NEVER appends CR/LF,
+// forward drafts only prefill the modal form, and diff preview never writes files.
 App.ai = {
   open: false,
   settingsOpen: false,
   activeRequest: null,
   providerId: 'default',
   messages: [],
+  includeFile: false,
+  includeForwards: false,
 
   init() {
     const toggleBtn = $('#btn-ai-toggle');
@@ -18,6 +21,9 @@ App.ai = {
     const stopBtn = $('#ai-stop');
     const input = $('#ai-input');
     const policySel = $('#ai-host-policy');
+    const ctxFileBtn = $('#ai-ctx-file');
+    const ctxForwardsBtn = $('#ai-ctx-forwards');
+    const draftFwdBtn = $('#ai-draft-forward');
 
     if (toggleBtn) toggleBtn.addEventListener('click', () => this.toggle());
     if (closeBtn) closeBtn.addEventListener('click', () => this.setOpen(false));
@@ -25,6 +31,21 @@ App.ai = {
     if (saveProviderBtn) saveProviderBtn.addEventListener('click', () => this.saveProvider());
     if (sendBtn) sendBtn.addEventListener('click', () => this.sendFromComposer());
     if (stopBtn) stopBtn.addEventListener('click', () => this.stop());
+    if (ctxFileBtn) {
+      ctxFileBtn.addEventListener('click', () => {
+        if (!this.getOpenFileContext()) return;
+        this.includeFile = !this.includeFile;
+        this.syncContextChips();
+      });
+    }
+    if (ctxForwardsBtn) {
+      ctxForwardsBtn.addEventListener('click', () => {
+        if (!this.getActiveForwards().length) return;
+        this.includeForwards = !this.includeForwards;
+        this.syncContextChips();
+      });
+    }
+    if (draftFwdBtn) draftFwdBtn.addEventListener('click', () => this.generateForwardDraft());
     if (policySel) {
       policySel.addEventListener('change', async () => {
         const hostId = App.state.activeId;
@@ -46,6 +67,7 @@ App.ai = {
       });
     }
     this.loadSavedMeta();
+    this.syncContextChips();
   },
 
   async loadSavedMeta() {
@@ -76,7 +98,58 @@ App.ai = {
       toggleBtn.classList.toggle('active', this.open);
       toggleBtn.setAttribute('aria-expanded', String(this.open));
     }
-    if (this.open) this.syncHostPolicyUi();
+    if (this.open) {
+      this.syncHostPolicyUi();
+      this.syncContextChips();
+    }
+  },
+
+  getOpenFileContext() {
+    const path = App.state && App.state.openFile ? String(App.state.openFile) : '';
+    const editor = $('#editor-text');
+    if (!path || !editor) return null;
+    const content = String(editor.value || '');
+    const name = path.split('/').pop() || path;
+    return { path, name, content };
+  },
+
+  getActiveForwards() {
+    const list = (App.state && Array.isArray(App.state.forwards)) ? App.state.forwards : [];
+    return list.filter((f) => f && f.status === 'active');
+  },
+
+  formatForwardsSummary(forwards) {
+    return forwards.map((f) => {
+      const flag = f.type === 'remote' ? '-R' : (f.type === 'dynamic' ? '-D' : '-L');
+      const dst = f.type === 'dynamic' ? 'SOCKS5' : `${f.destHost || '127.0.0.1'}:${f.destPort || ''}`;
+      return `${flag} ${f.bindHost || '127.0.0.1'}:${f.bindPort} -> ${dst} (${f.status})`;
+    }).join('\n');
+  },
+
+  syncContextChips() {
+    const fileBtn = $('#ai-ctx-file');
+    const fwdBtn = $('#ai-ctx-forwards');
+    const fileCtx = this.getOpenFileContext();
+    const activeFwds = this.getActiveForwards();
+
+    if (!fileCtx) this.includeFile = false;
+    if (!activeFwds.length) this.includeForwards = false;
+
+    if (fileBtn) {
+      fileBtn.disabled = !fileCtx;
+      fileBtn.classList.toggle('active', !!fileCtx && this.includeFile);
+      fileBtn.setAttribute('aria-pressed', String(!!fileCtx && this.includeFile));
+      fileBtn.textContent = fileCtx ? t('ai.ctx.fileNamed', { name: fileCtx.name }) : t('ai.ctx.file');
+      fileBtn.title = fileCtx ? fileCtx.path : '';
+    }
+    if (fwdBtn) {
+      fwdBtn.disabled = !activeFwds.length;
+      fwdBtn.classList.toggle('active', activeFwds.length > 0 && this.includeForwards);
+      fwdBtn.setAttribute('aria-pressed', String(activeFwds.length > 0 && this.includeForwards));
+      fwdBtn.textContent = activeFwds.length
+        ? t('ai.ctx.forwards', { count: activeFwds.length })
+        : t('ai.ctx.forwardsNone');
+    }
   },
 
   async syncHostPolicyUi() {
@@ -153,12 +226,50 @@ App.ai = {
     });
   },
 
+  async generateForwardDraft() {
+    if (!window.api.ai || typeof window.api.ai.generateForward !== 'function') return;
+    const input = $('#ai-input');
+    const text = input ? String(input.value).trim() : '';
+    if (!text) {
+      App.toast(t('ai.draftForward.empty'), { type: 'warn', title: t('ai.title') });
+      return;
+    }
+    if (input) input.value = '';
+    const redactEl = $('#ai-redact');
+    const redact = redactEl ? !!redactEl.checked : true;
+
+    this.messages.push({ role: 'user', text });
+    const draftMsg = { role: 'draft', draft: null, meta: '…' };
+    this.messages.push(draftMsg);
+    this.renderMessages();
+    this.setBusy(true);
+
+    try {
+      const draft = await window.api.ai.generateForward({
+        providerId: this.providerId,
+        hostId: App.state.activeId || null,
+        request: text,
+        redact,
+      });
+      draftMsg.draft = draft;
+      draftMsg.meta = '';
+    } catch (err) {
+      draftMsg.meta = App.errMsg(err) || t('ai.error');
+    } finally {
+      this.setBusy(false);
+      this.renderMessages();
+    }
+  },
+
   async diagnose({ question, terminalExcerpt }) {
     if (!window.api.ai) return;
     if (this.activeRequest) await this.stop();
+    this.syncContextChips();
     const requestId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const redactEl = $('#ai-redact');
     const redact = redactEl ? !!redactEl.checked : true;
+    const fileCtx = this.includeFile ? this.getOpenFileContext() : null;
+    const activeFwds = this.includeForwards ? this.getActiveForwards() : [];
 
     const userMsg = {
       role: 'user',
@@ -175,6 +286,9 @@ App.ai = {
       hostId: App.state.activeId || null,
       question,
       terminalExcerpt: terminalExcerpt || null,
+      filePath: fileCtx ? fileCtx.path : null,
+      fileContent: fileCtx ? fileCtx.content : null,
+      forwardsSummary: activeFwds.length ? this.formatForwardsSummary(activeFwds) : null,
       redact,
     };
 
@@ -223,8 +337,77 @@ App.ai = {
   setBusy(busy) {
     const sendBtn = $('#ai-send');
     const stopBtn = $('#ai-stop');
+    const draftBtn = $('#ai-draft-forward');
     if (sendBtn) sendBtn.disabled = !!busy;
+    if (draftBtn) draftBtn.disabled = !!busy;
     if (stopBtn) stopBtn.hidden = !busy;
+  },
+
+  computeLineDiff(beforeText, afterText) {
+    const a = String(beforeText || '').replace(/\r\n/g, '\n').split('\n');
+    const b = String(afterText || '').replace(/\r\n/g, '\n').split('\n');
+    // Bound LCS matrix size for huge files to keep the UI responsive.
+    if (a.length * b.length > 160000) {
+      return [
+        ...a.slice(0, 60).map((line) => ({ kind: 'del', line })),
+        ...b.slice(0, 60).map((line) => ({ kind: 'add', line })),
+      ];
+    }
+    const n = a.length;
+    const m = b.length;
+    const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i -= 1) {
+      for (let j = m - 1; j >= 0; j -= 1) {
+        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const out = [];
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (a[i] === b[j]) {
+        out.push({ kind: 'ctx', line: a[i] });
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        out.push({ kind: 'del', line: a[i] });
+        i += 1;
+      } else {
+        out.push({ kind: 'add', line: b[j] });
+        j += 1;
+      }
+    }
+    while (i < n) { out.push({ kind: 'del', line: a[i] }); i += 1; }
+    while (j < m) { out.push({ kind: 'add', line: b[j] }); j += 1; }
+    return out;
+  },
+
+  renderDraftCard(msg) {
+    if (!msg.draft) {
+      return el('div', { class: 'ai-msg ai-msg-assistant' },
+        el('div', { class: 'ai-msg-meta' }, msg.meta || '…'));
+    }
+    const d = msg.draft;
+    const flag = d.type === 'remote' ? '-R' : (d.type === 'dynamic' ? '-D' : '-L');
+    const dst = d.type === 'dynamic' ? 'SOCKS5' : `${d.destHost || '127.0.0.1'}:${d.destPort || ''}`;
+    const spec = `${flag} ${d.bindHost || '127.0.0.1'}:${d.bindPort} → ${dst}${d.label ? ` (${d.label})` : ''}`;
+    const applyBtn = el('button', {
+      type: 'button',
+      class: 'primary small',
+      onclick: () => {
+        if (!App.state.activeId) {
+          App.toast(t('ai.draftForward.needConn'), { type: 'warn', title: t('ai.title') });
+          return;
+        }
+        if (App.ports && typeof App.ports.openForm === 'function') {
+          App.ports.openForm(d);
+        }
+      },
+    }, t('ai.draftForward.apply'));
+    return el('div', { class: 'ai-msg ai-draft-card' },
+      el('div', { class: 'ai-draft-spec' }, spec),
+      el('div', { class: 'ai-draft-note' }, t('ai.draftForward.note')),
+      el('div', { class: 'ai-draft-actions' }, applyBtn));
   },
 
   renderMessages() {
@@ -236,6 +419,10 @@ App.ai = {
       return;
     }
     for (const msg of this.messages) {
+      if (msg.role === 'draft') {
+        wrap.append(this.renderDraftCard(msg));
+        continue;
+      }
       const node = el('div', { class: `ai-msg ai-msg-${msg.role}` });
       if (msg.role === 'assistant' && window.AppMarkdown) {
         node.innerHTML = window.AppMarkdown.render(msg.text || '…', { allowImages: false });
@@ -252,6 +439,7 @@ App.ai = {
     const wrap = $('#ai-messages');
     if (!wrap || !window.api.ai) return;
     const blocks = wrap.querySelectorAll('.md-code');
+    const fileCtx = this.getOpenFileContext();
     for (const block of blocks) {
       if (block.dataset.aiEnhanced === '1') continue;
       block.dataset.aiEnhanced = '1';
@@ -272,6 +460,36 @@ App.ai = {
       }
 
       const actions = el('span', { class: 'ai-code-actions' });
+      if (fileCtx) {
+        const diffBtn = el('button', {
+          type: 'button',
+          class: 'ai-insert-btn',
+          onclick: () => {
+            const existing = block.querySelector('.ai-diff-view');
+            if (existing) {
+              existing.remove();
+              diffBtn.textContent = t('ai.diff.preview');
+              return;
+            }
+            const rows = this.computeLineDiff(fileCtx.content, command);
+            const hasDiff = rows.some((r) => r.kind !== 'ctx');
+            const panel = el('div', { class: 'ai-diff-view' },
+              el('div', { class: 'ai-diff-head' }, t('ai.diff.title', { name: fileCtx.name })));
+            if (!hasDiff) {
+              panel.append(el('div', { class: 'ai-diff-line ai-diff-ctx' }, t('ai.diff.same')));
+            } else {
+              for (const r of rows) {
+                const prefix = r.kind === 'add' ? '+ ' : (r.kind === 'del' ? '- ' : '  ');
+                panel.append(el('div', { class: `ai-diff-line ai-diff-${r.kind}` }, prefix + r.line));
+              }
+            }
+            block.append(panel);
+            diffBtn.textContent = t('ai.diff.hide');
+          },
+        }, t('ai.diff.preview'));
+        actions.append(diffBtn);
+      }
+
       const insertBtn = el('button', {
         type: 'button',
         class: 'ai-insert-btn',
