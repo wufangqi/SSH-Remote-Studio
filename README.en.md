@@ -6,17 +6,17 @@
 
 Cross-platform desktop app (**Windows first; macOS / Linux beta**). Built on **Tauri 2** (Rust backend + WebView2 / WKWebView / WebKitGTK frontend), with native HTML/CSS/JS (no bundler) and a locally bundled `xterm.js`. The local terminal uses Windows ConPTY, so **Windows 10 1809 or newer is required** (older systems receive a clear error when opening a local terminal).
 
-> **Current release (0.7.2)**: [`tauri-v0.7.2` unsigned prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.2) (AI copilot UI redesign and theme fixes, image preview, Chinese terminal path and forward-badge fixes; the previous release is [`tauri-v0.7.1`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.1)). Electron v0.3.1 is discontinued and kept only as a historical release (see [History and migration](#history-and-migration)).
+> **Current release (0.7.3)**: [`tauri-v0.7.3` unsigned prerelease](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.3) (clipboard image paste in SSH terminals: uploads to a remote temp file and inserts its path; the previous release is [`tauri-v0.7.2`](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.2)). Electron v0.3.1 is discontinued and kept only as a historical release (see [History and migration](#history-and-migration)).
 
 ## Download
 
 | Platform | Artifact |
 |---|---|
-| Windows | `SSH.Remote.Studio_0.7.2_x64-setup.exe` (NSIS installer) |
-| macOS | `SSH.Remote.Studio_0.7.2_aarch64.dmg`, `.app.zip` (unsigned beta) |
-| Linux | `SSH.Remote.Studio_0.7.2_amd64.AppImage`, `.deb`, `.rpm` (unsigned beta) |
+| Windows | `SSH.Remote.Studio_0.7.3_x64-setup.exe` (NSIS installer) |
+| macOS | `SSH.Remote.Studio_0.7.3_aarch64.dmg`, `.app.zip` (unsigned beta) |
+| Linux | `SSH.Remote.Studio_0.7.3_amd64.AppImage`, `.deb`, `.rpm` (unsigned beta) |
 
-All artifacts and `SHA256SUMS` are available on the [tauri-v0.7.2 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.2). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
+All artifacts and `SHA256SUMS` are available on the [tauri-v0.7.3 release](https://github.com/wufangqi/SSH-Remote-Studio/releases/tag/tauri-v0.7.3). Unsigned macOS builds are subject to Gatekeeper; Windows builds are not code-signed yet.
 
 ## Who it is for
 
