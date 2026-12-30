@@ -1222,3 +1222,8 @@ html[data-theme="nebula"] .ai-drawer {
 }
 .term-ctx-menu button:hover:not(:disabled) { background: var(--hover); }
 .term-ctx-menu button:disabled { opacity: 0.5; cursor: not-allowed; }
+.term-ctx-menu .term-ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border-soft);
+}

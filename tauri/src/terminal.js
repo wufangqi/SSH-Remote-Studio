@@ -732,10 +732,16 @@ App.terminal = {
     }
   },
 
-  copyTerminalSelection(pane) {
+  copyTerminalSelection(pane, textOverride) {
+    // The context menu passes the selection captured when it opened, so a
+    // click on the menu cannot lose the text to a focus/selection change.
     let text = '';
-    try { text = pane.term && pane.term.getSelection ? pane.term.getSelection() : ''; }
-    catch { text = ''; }
+    if (typeof textOverride === 'string') {
+      text = textOverride;
+    } else {
+      try { text = pane && pane.term && pane.term.getSelection ? pane.term.getSelection() : ''; }
+      catch { text = ''; }
+    }
     if (!text) return;
     const failed = () => {
       if (App.toast) App.toast(t('terminal.copyFailed'), { type: 'error', timeout: 3200 });
@@ -1449,33 +1455,80 @@ App.terminal = {
   bindContextMenu(pane) {
     if (!pane || !pane.el || typeof pane.el.addEventListener !== 'function') return;
     pane.el.addEventListener('contextmenu', (e) => {
-      if (!App.ai) return;
+      if (typeof e.preventDefault === 'function') e.preventDefault();
       const menu = $('#terminal-context-menu');
       if (!menu) return;
-      e.preventDefault();
-      const sel = (pane.term && typeof pane.term.getSelection === 'function')
-        ? String(pane.term.getSelection() || '').trim()
+      // Reopening replaces the previous menu and releases its listener instead
+      // of stacking a second document pointerdown handler.
+      if (typeof pane._closeContextMenu === 'function') pane._closeContextMenu();
+      const rawSel = (pane.term && typeof pane.term.getSelection === 'function')
+        ? String(pane.term.getSelection() || '')
         : '';
+      const sel = rawSel.trim();
       menu.innerHTML = '';
-      const close = () => { menu.hidden = true; };
-      const explainBtn = el('button', {
-        type: 'button',
-        disabled: sel ? null : 'disabled',
-        onclick: () => { close(); App.ai.explainSelection(sel); },
-      }, t('ai.explainSelection'));
-      const recentBtn = el('button', {
-        type: 'button',
-        onclick: () => { close(); App.ai.diagnoseRecent(this.getRecentLines(pane, 80)); },
-      }, t('ai.diagnoseRecent'));
-      menu.append(explainBtn, recentBtn);
-      menu.hidden = false;
+      let closed = false;
+      let timer = null;
       const onOutside = (ev) => {
-        if (!menu.contains(ev.target)) {
-          close();
+        if (!ev || typeof menu.contains !== 'function' || !menu.contains(ev.target)) close();
+      };
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        if (typeof document.removeEventListener === 'function') {
           document.removeEventListener('pointerdown', onOutside);
         }
+        menu.hidden = true;
+        if (pane._closeContextMenu === close) pane._closeContextMenu = null;
       };
-      setTimeout(() => document.addEventListener('pointerdown', onOutside), 0);
+      pane._closeContextMenu = close;
+      const copyBtn = el('button', {
+        type: 'button',
+        role: 'menuitem',
+        disabled: rawSel ? null : 'disabled',
+        onclick: () => {
+          close();
+          this.copyTerminalSelection(pane, rawSel);
+          this.focus(pane);
+        },
+      }, t('terminal.copy'));
+      const pasteBtn = el('button', {
+        type: 'button',
+        role: 'menuitem',
+        disabled: this.pasteTarget(pane) ? null : 'disabled',
+        onclick: () => {
+          close();
+          this.pasteFromClipboard(pane).catch(() => {});
+          this.focus(pane);
+        },
+      }, t('terminal.paste'));
+      menu.append(copyBtn, pasteBtn);
+      const hasExplain = !!(App.ai && typeof App.ai.explainSelection === 'function');
+      const hasDiagnose = !!(App.ai && typeof App.ai.diagnoseRecent === 'function');
+      if (hasExplain || hasDiagnose) {
+        menu.append(el('div', { class: 'term-ctx-sep', role: 'separator' }));
+      }
+      if (hasExplain) {
+        menu.append(el('button', {
+          type: 'button',
+          role: 'menuitem',
+          disabled: sel ? null : 'disabled',
+          onclick: () => { close(); App.ai.explainSelection(sel); },
+        }, t('ai.explainSelection')));
+      }
+      if (hasDiagnose) {
+        menu.append(el('button', {
+          type: 'button',
+          role: 'menuitem',
+          onclick: () => { close(); App.ai.diagnoseRecent(this.getRecentLines(pane, 80)); },
+        }, t('ai.diagnoseRecent')));
+      }
+      menu.hidden = false;
+      timer = setTimeout(() => {
+        timer = null;
+        if (closed || typeof document.addEventListener !== 'function') return;
+        document.addEventListener('pointerdown', onOutside);
+      }, 0);
     });
   },
 

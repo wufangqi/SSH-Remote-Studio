@@ -4376,6 +4376,237 @@ test('terminal copy fallback uses the CSP-safe offscreen class', () => {
   assert.doesNotMatch(js, /\.style\./);
 });
 
+async function terminalContextMenuScene() {
+  const r = createRenderer();
+  vm.runInContext(read('terminal.js'), r.context);
+  const instances = installTerminalLibrary(r);
+  const writes = [];
+  r.api.terminal = {
+    open: async (cols, rows) => ({
+      terminalId: 'term-menu', cols, rows,
+      onData: { cleanup() {} }, onControl: { cleanup() {} },
+    }),
+    write: async (...args) => { writes.push(args); },
+    resize: async () => {},
+    close: async () => {},
+  };
+  r.App.state.activeId = 'conn-1';
+  r.App.state.sessions = { 'conn-1': { state: 'connected' } };
+  r.node('view-terminal').hidden = false;
+  const pane = r.App.terminal.createActive();
+  await flush();
+  const term = instances[0];
+  const menu = r.node('terminal-context-menu');
+  const openMenu = () => {
+    const event = { prevented: 0, preventDefault() { this.prevented += 1; } };
+    pane.el.listeners.contextmenu[0](event);
+    return event;
+  };
+  return { r, pane, term, menu, writes, openMenu };
+}
+
+test('terminal context menu lists copy and paste before AI actions', async () => {
+  const { r, term, menu, writes, openMenu } = await terminalContextMenuScene();
+  const explained = [];
+  const diagnosed = [];
+  r.App.ai = {
+    explainSelection: (value) => explained.push(value),
+    diagnoseRecent: (value) => diagnosed.push(value),
+  };
+  const copied = [];
+  r.context.navigator = { clipboard: { writeText: async (text) => { copied.push(text); } } };
+  let focused = 0;
+  term.focus = () => { focused += 1; };
+  term.selection = true;
+  term.selectionText = '  first line\nsecond line  ';
+
+  const event = openMenu();
+  assert.equal(event.prevented, 1, 'native context menu stays intercepted');
+  assert.equal(menu.hidden, false);
+  assert.equal(menu.children.length, 5, 'copy, paste, separator, explain, diagnose');
+  const [copyBtn, pasteBtn, sep, explainBtn, diagnoseBtn] = menu.children;
+  assert.equal(copyBtn.tagName, 'BUTTON');
+  assert.equal(copyBtn.role, 'menuitem');
+  assert.equal(copyBtn.textContent, r.text('terminal.copy'));
+  assert.equal(pasteBtn.tagName, 'BUTTON');
+  assert.equal(pasteBtn.role, 'menuitem');
+  assert.equal(pasteBtn.textContent, r.text('terminal.paste'));
+  assert.ok(hasClass(sep, 'term-ctx-sep'));
+  assert.equal(sep.role, 'separator');
+  assert.equal(explainBtn.textContent, r.text('ai.explainSelection'));
+  assert.equal(diagnoseBtn.textContent, r.text('ai.diagnoseRecent'));
+  assert.ok(!copyBtn.disabled, 'copy is enabled with a selection');
+  assert.ok(!pasteBtn.disabled, 'paste is enabled on a ready pane');
+  assert.ok(!explainBtn.disabled, 'AI explain is enabled with a selection');
+  assert.deepEqual(copied, [], 'opening the menu never copies by itself');
+  assert.deepEqual(explained, []);
+  assert.deepEqual(diagnosed, []);
+
+  copyBtn.listeners.click[0]();
+  await flush();
+  assert.deepEqual(copied, ['  first line\nsecond line  '], 'raw selection, whitespace and newlines kept');
+  assert.deepEqual(writes, [], 'copy never writes to the PTY');
+  assert.equal(menu.hidden, true);
+  assert.equal(term.selection, true, 'selection stays after copying');
+  assert.equal(term.selectionText, '  first line\nsecond line  ');
+  assert.equal(focused, 1, 'focus returns to the terminal');
+});
+
+test('terminal context menu copy is disabled without a selection and never copies empty text', async () => {
+  const { r, pane, term, menu, openMenu } = await terminalContextMenuScene();
+  const copied = [];
+  const toasts = [];
+  r.context.navigator = { clipboard: { writeText: async (text) => { copied.push(text); } } };
+  r.App.toast = (message) => toasts.push(message);
+  term.selection = false;
+  term.selectionText = '';
+
+  openMenu();
+  let [copyBtn, pasteBtn] = menu.children;
+  assert.ok(copyBtn.disabled, 'copy disabled without a selection');
+  assert.ok(!pasteBtn.disabled, 'paste enabled on a ready pane');
+
+  copyBtn.listeners.click[0]();
+  await flush();
+  assert.deepEqual(copied, [], 'an empty selection never writes to the clipboard');
+  assert.deepEqual(toasts, [], 'an empty selection reports no error');
+
+  r.App.terminal.copyTerminalSelection(pane, '');
+  await flush();
+  assert.deepEqual(copied, [], 'empty override writes nothing');
+  assert.deepEqual(toasts, [], 'empty override reports no error');
+
+  pane.status = 'closed';
+  openMenu();
+  [copyBtn, pasteBtn] = menu.children;
+  assert.ok(copyBtn.disabled);
+  assert.ok(pasteBtn.disabled, 'paste disabled when the pane cannot accept input');
+  pane.status = 'ready';
+});
+
+test('terminal context menu paste reuses the clipboard paste path without extra input', async () => {
+  const { r, term, menu, writes, openMenu } = await terminalContextMenuScene();
+  const reads = [];
+  r.context.navigator = { clipboard: {
+    readText: async () => { reads.push('readText'); return 'echo hi'; },
+    read: async () => { reads.push('read'); return []; },
+  } };
+  let focused = 0;
+  term.focus = () => { focused += 1; };
+  term.selection = false;
+  term.selectionText = '';
+
+  openMenu();
+  const pasteBtn = menu.children[1];
+  assert.equal(pasteBtn.textContent, r.text('terminal.paste'));
+  pasteBtn.listeners.click[0]();
+  await flush();
+  assert.deepEqual(reads, ['readText']);
+  assert.deepEqual(term.pasted, ['echo hi'], 'text is pasted as-is with no Enter or ^V');
+  assert.deepEqual(writes, [], 'paste does not write raw bytes to the PTY');
+  assert.equal(menu.hidden, true);
+  assert.equal(focused, 1, 'focus returns to the terminal');
+});
+
+test('terminal context menu keeps copy/paste without AI and appends AI items only when available', async () => {
+  const { r, term, menu, openMenu } = await terminalContextMenuScene();
+  r.context.navigator = { clipboard: { writeText: async () => {} } };
+  term.selection = true;
+  term.selectionText = 'hello';
+
+  openMenu();
+  assert.equal(menu.children.length, 2, 'copy and paste show without App.ai');
+  assert.ok(menu.children.every((child) => child.tagName === 'BUTTON'));
+
+  r.App.ai = {};
+  openMenu();
+  assert.equal(menu.children.length, 2, 'App.ai without callable methods adds no items or separator');
+
+  const diagnosed = [];
+  r.App.ai = { diagnoseRecent: (lines) => diagnosed.push(lines) };
+  openMenu();
+  assert.equal(menu.children.length, 4, 'separator plus the single available AI item');
+  assert.ok(hasClass(menu.children[2], 'term-ctx-sep'));
+  assert.equal(menu.children[3].textContent, r.text('ai.diagnoseRecent'));
+  menu.children[3].listeners.click[0]();
+  assert.equal(menu.hidden, true);
+  assert.deepEqual(diagnosed, ['']);
+});
+
+test('terminal context menu AI explain and diagnose keep their existing inputs', async () => {
+  const { r, term, menu, writes, openMenu } = await terminalContextMenuScene();
+  r.context.navigator = { clipboard: { writeText: async () => {} } };
+  const explained = [];
+  const diagnosed = [];
+  r.App.ai = {
+    explainSelection: (value) => explained.push(value),
+    diagnoseRecent: (value) => diagnosed.push(value),
+  };
+  const lines = ['line-a', 'line-b'];
+  term.buffer = {
+    active: {
+      baseY: 0, cursorX: 0, cursorY: 1, length: 2,
+      getLine: (i) => (i >= 0 && i < lines.length ? { translateToString: () => lines[i] } : null),
+    },
+  };
+  term.selection = true;
+  term.selectionText = '  explain me  ';
+
+  openMenu();
+  assert.ok(hasClass(menu.children[2], 'term-ctx-sep'));
+  menu.children[3].listeners.click[0]();
+  assert.equal(menu.hidden, true);
+  assert.deepEqual(explained, ['explain me'], 'AI explain receives the trimmed selection');
+
+  openMenu();
+  menu.children[4].listeners.click[0]();
+  assert.equal(menu.hidden, true);
+  assert.deepEqual(diagnosed, ['line-a\nline-b'], 'AI diagnose receives the recent lines');
+  assert.deepEqual(writes, [], 'AI menu actions never write to the PTY');
+});
+
+test('terminal context menu releases its outside listener across reopen and close', async () => {
+  const { r, term, menu, openMenu } = await terminalContextMenuScene();
+  r.context.navigator = { clipboard: { writeText: async () => {} } };
+  const active = new Set();
+  const added = [];
+  const removed = [];
+  r.context.document.addEventListener = (type, handler) => { added.push(type); active.add(handler); };
+  r.context.document.removeEventListener = (type, handler) => { removed.push(type); active.delete(handler); };
+
+  openMenu();
+  await flush();
+  assert.equal(active.size, 1, 'one pointerdown listener after opening');
+
+  // Reopening before the pending registration runs must not stack listeners.
+  openMenu();
+  openMenu();
+  await flush();
+  assert.equal(active.size, 1, 'only the newest menu keeps a listener');
+
+  const outside = [...active][0];
+  outside({ target: {} });
+  assert.equal(menu.hidden, true);
+  assert.equal(active.size, 0, 'outside pointerdown removes the listener');
+
+  term.selection = true;
+  term.selectionText = 'selected';
+  openMenu();
+  await flush();
+  assert.equal(active.size, 1);
+  menu.children[0].listeners.click[0]();
+  assert.equal(menu.hidden, true);
+  assert.equal(active.size, 0, 'clicking a menu item removes the listener');
+
+  assert.ok(added.length >= 2 && added.every((type) => type === 'pointerdown'));
+  assert.ok(removed.length >= 2 && removed.every((type) => type === 'pointerdown'));
+});
+
+test('terminal context menu separator uses theme tokens', () => {
+  const css = read('ai.css');
+  assert.match(css, /\.term-ctx-menu\s+\.term-ctx-sep\s*\{[^}]*height:\s*1px[^}]*background:\s*var\(--border-soft\)/);
+});
+
 test('markdown code copy fallback uses Range without inline styles', async () => {
   const r = filesSandbox();
   const appended = [];
