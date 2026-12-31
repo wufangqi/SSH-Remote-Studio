@@ -265,7 +265,7 @@ App.ports = {
     }
   },
 
-  openForm() {
+  openForm(prefill) {
     if (!App.state.activeId) { App.toast(t('fwd.needConn'), { type: 'warn' }); return; }
     const types = {
       local: { name: t('fwd.local'), hint: t('fwd.local.hint') },
@@ -360,6 +360,22 @@ App.ports = {
         el('div', { class: 'field-hint' }, t('ports.group.hint'))),
       errLine);
     selectType('local');
+    if (prefill && typeof prefill === 'object') {
+      const tp = ['local', 'remote', 'dynamic'].includes(prefill.type) ? prefill.type : 'local';
+      selectType(tp);
+      if (prefill.bindHost) bindHost.value = String(prefill.bindHost);
+      if (Number.isInteger(prefill.bindPort) && prefill.bindPort >= 0 && prefill.bindPort <= 65535) {
+        bindPort.value = String(prefill.bindPort);
+      }
+      if (tp !== 'dynamic') {
+        if (prefill.destHost) destHost.value = String(prefill.destHost);
+        if (Number.isInteger(prefill.destPort) && prefill.destPort >= 1 && prefill.destPort <= 65535) {
+          destPort.value = String(prefill.destPort);
+        }
+      }
+      if (prefill.label || prefill.group) group.value = String(prefill.group || prefill.label).slice(0, 80);
+      updateBindWarn();
+    }
 
     const submit = async (close) => {
       const def = {

@@ -32,24 +32,6 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
-      "name": "window_minimize",
-      "domain": "window",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "window_toggle_maximize",
-      "domain": "window",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "window_close",
-      "domain": "window",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
       "name": "ssh_connect",
       "domain": "session",
       "status": "implemented",
@@ -504,128 +486,64 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "sensitiveInputs": []
     },
     {
-      "name": "approvals_list",
-      "domain": "agent",
+      "name": "hostkey_reset",
+      "domain": "session",
       "status": "implemented",
       "sensitiveInputs": []
     },
     {
-      "name": "approvals_decide",
-      "domain": "agent",
+      "name": "ai_save_provider",
+      "domain": "ai",
+      "status": "implemented",
+      "sensitiveInputs": [
+        "apiKey"
+      ]
+    },
+    {
+      "name": "ai_diagnose",
+      "domain": "ai",
       "status": "implemented",
       "sensitiveInputs": []
     },
     {
-      "name": "agent_start",
-      "domain": "agent",
+      "name": "ai_cancel",
+      "domain": "ai",
       "status": "implemented",
       "sensitiveInputs": []
     },
     {
-      "name": "agent_service_status",
-      "domain": "agent",
+      "name": "ai_set_host_policy",
+      "domain": "ai",
       "status": "implemented",
       "sensitiveInputs": []
     },
     {
-      "name": "agent_service_start",
-      "domain": "agent",
+      "name": "ai_check_command_risk",
+      "domain": "ai",
       "status": "implemented",
       "sensitiveInputs": []
     },
     {
-      "name": "agent_service_stop",
-      "domain": "agent",
+      "name": "ai_generate_forward",
+      "domain": "ai",
       "status": "implemented",
       "sensitiveInputs": []
     },
     {
-      "name": "agent_tasks_list",
-      "domain": "agent",
+      "name": "ai_delete_provider",
+      "domain": "ai",
       "status": "implemented",
       "sensitiveInputs": []
     },
     {
-      "name": "agent_task_log",
-      "domain": "agent",
+      "name": "ai_test_provider",
+      "domain": "ai",
       "status": "implemented",
       "sensitiveInputs": []
     },
     {
-      "name": "agent_task_events",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_task_cancel",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_task_delete",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_runtimes_list",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_runtimes_inventory",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_runtimes_probe",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_runtimes_probe_local",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_runtime_models",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_runtime_save",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_runtime_delete",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_profiles_list",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_profile_save",
-      "domain": "agent",
-      "status": "implemented",
-      "sensitiveInputs": []
-    },
-    {
-      "name": "agent_profile_delete",
-      "domain": "agent",
+      "name": "ai_preview_redact",
+      "domain": "ai",
       "status": "implemented",
       "sensitiveInputs": []
     }
@@ -720,8 +638,7 @@ globalThis.SRS_TAURI_CONTRACT = Object.freeze({
       "localfs",
       "EQUOTA",
       "EBUSY",
-      "interrupted",
-      "agent"
+      "interrupted"
     ],
     "details": "optional JSON object; must not contain passwords, private keys or credential values"
   },

@@ -1,6 +1,6 @@
 mod api;
 pub mod agent;
-mod approvals;
+pub mod ai;
 pub mod commands;
 mod contract;
 mod credential_store;
@@ -8,6 +8,7 @@ mod hostkeys;
 mod local_fs;
 mod local_terminal;
 mod model;
+mod reconnect;
 pub mod secrets;
 mod sshconfig;
 mod store;
@@ -110,13 +111,6 @@ pub fn run() {
                 .get_setting("miniPinned", serde_json::Value::Bool(true))?
                 .as_bool()
                 .unwrap_or(true);
-            // Settings → Agent service can keep the bridge off at launch; the
-            // user can still start it from that panel (or with `srsd`). Read
-            // before the store moves into AppState.
-            let auto_start = store
-                .get_setting("agentAutoStart", serde_json::Value::Bool(true))?
-                .as_bool()
-                .unwrap_or(true);
             state
                 .mini_pinned
                 .store(mini_pinned, std::sync::atomic::Ordering::Release);
@@ -125,6 +119,10 @@ pub fn run() {
                 .lock()
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Store lock poisoned"))?
                 .replace(store);
+            *state
+                .app_handle
+                .lock()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "App handle lock poisoned"))? = Some(app.handle().clone());
             app.manage(state.clone());
             // Local agent bridge: loopback-only, token authenticated. The app
             // adopts or starts the headless `srsd` so tasks outlive the UI, and
@@ -136,14 +134,8 @@ pub fn run() {
             // (`cargo run`, `tauri dev`) only with `SRSD_SPAWN_IN_DEV=1`, so a
             // `target/debug/srsd` left by an earlier build is not adopted and
             // does not keep serving the real data directory.
-            if auto_start {
-                let spawn = agent::host::spawn_allowed_in_this_build();
-                let _launch = agent::host::start_with_spawn(state.clone(), &data_dir, spawn);
-            } else {
-                // Still adopt a bridge left running by an earlier session so
-                // the status panel and the stop action see the truth.
-                agent::host::adopt_existing(&data_dir);
-            }
+            let spawn = agent::host::spawn_allowed_in_this_build();
+            let _launch = agent::host::start_with_spawn(state.clone(), &data_dir, spawn);
             tauri::async_runtime::spawn(async move { commands::restore_sessions(state).await });
             Ok(())
         })
@@ -152,9 +144,6 @@ pub fn run() {
             api::contract_info,
             api::window_state,
             api::window_set_mini,
-            api::window_minimize,
-            api::window_toggle_maximize,
-            api::window_close,
             api::ssh_connect,
             api::session_connect,
             api::session_status,
@@ -228,27 +217,16 @@ pub fn run() {
             api::credential_set,
             api::credential_delete,
             api::credential_exists,
-            api::approvals_list,
-            api::approvals_decide,
-            api::agent_start,
-            api::agent_service_status,
-            api::agent_service_start,
-            api::agent_service_stop,
-            api::agent_tasks_list,
-            api::agent_task_log,
-            api::agent_task_events,
-            api::agent_task_cancel,
-            api::agent_task_delete,
-            api::agent_runtimes_list,
-            api::agent_runtimes_inventory,
-            api::agent_runtimes_probe,
-            api::agent_runtimes_probe_local,
-            api::agent_runtime_models,
-            api::agent_runtime_save,
-            api::agent_runtime_delete,
-            api::agent_profiles_list,
-            api::agent_profile_save,
-            api::agent_profile_delete,
+            api::hostkey_reset,
+            api::ai_save_provider,
+            api::ai_diagnose,
+            api::ai_cancel,
+            api::ai_set_host_policy,
+            api::ai_check_command_risk,
+            api::ai_generate_forward,
+            api::ai_delete_provider,
+            api::ai_test_provider,
+            api::ai_preview_redact,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build SSH Remote Studio")

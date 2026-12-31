@@ -1,16 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 
-use crate::agent::cli;
-use crate::agent::client::AgentClient;
-use crate::agent::protocol::{self, Event, TaskRecord};
-use crate::agent::runtime_models;
-use crate::agent::runtime_registry;
-use crate::agent::profiles;
-use crate::agent::runtimes;
-use crate::agent::tasks;
-use crate::approvals::{ApprovalDecision, PendingApproval};
 use crate::commands::{
     self, AppState, DownloadDir, ExecResult, SftpContent, SftpDownload, SftpEntry, SftpMetadata,
     SftpPathResult, SftpRemoveResult, SftpRenameResult, SftpUploadAbort, SftpUploadBegin,
@@ -121,49 +112,6 @@ pub fn window_set_mini(
     )
     .map_err(|message| AppError::new("internal", message))?;
     Ok(WindowMode { mini, pinned })
-}
-
-/// Custom-titlebar controls. Kept as app commands instead of exposing the
-/// window plugin to the renderer: the UI only needs these four verbs, and the
-/// close path must stay the same one the native titlebar used.
-#[tauri::command]
-pub fn window_minimize(app: AppHandle) -> Result<(), AppError> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| AppError::new("internal", "Main window is unavailable".to_string()))?;
-    window
-        .minimize()
-        .map_err(|error| AppError::new("internal", error.to_string()))
-}
-
-#[tauri::command]
-pub fn window_toggle_maximize(app: AppHandle) -> Result<bool, AppError> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| AppError::new("internal", "Main window is unavailable".to_string()))?;
-    let maximized = window
-        .is_maximized()
-        .map_err(|error| AppError::new("internal", error.to_string()))?;
-    if maximized {
-        window
-            .unmaximize()
-            .map_err(|error| AppError::new("internal", error.to_string()))?;
-    } else {
-        window
-            .maximize()
-            .map_err(|error| AppError::new("internal", error.to_string()))?;
-    }
-    Ok(!maximized)
-}
-
-#[tauri::command]
-pub fn window_close(app: AppHandle) -> Result<(), AppError> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| AppError::new("internal", "Main window is unavailable".to_string()))?;
-    window
-        .close()
-        .map_err(|error| AppError::new("internal", error.to_string()))
 }
 
 #[tauri::command]
@@ -483,7 +431,7 @@ pub fn ssh_config_import(
 pub async fn session_status(
     state: State<'_, std::sync::Arc<AppState>>,
 ) -> Result<Vec<SessionStatus>, AppError> {
-    commands::session_status(state.inner())
+    commands::session_status_with_reconnect(state.inner().clone())
         .await
         .map_err(ssh_error)
 }
@@ -493,7 +441,7 @@ pub async fn ssh_disconnect(
     state: State<'_, std::sync::Arc<AppState>>,
     connection_id: String,
 ) -> Result<(), AppError> {
-    commands::ssh_disconnect(state.inner(), connection_id)
+    commands::ssh_disconnect_user(state.inner(), connection_id)
         .await
         .map_err(|message| {
             if message.contains("not found") {
@@ -502,6 +450,476 @@ pub async fn ssh_disconnect(
                 AppError::new("internal", message)
             }
         })
+}
+
+#[tauri::command]
+pub fn hostkey_reset(host: String, port: u16) -> Result<bool, AppError> {
+    commands::hostkey_reset(host, port).map_err(ssh_error)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSaveProviderInput {
+    pub id: String,
+    pub display_name: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDiagnoseRequest {
+    pub request_id: String,
+    pub provider_id: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub terminal_excerpt: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_content: Option<String>,
+    #[serde(default)]
+    pub forwards_summary: Option<String>,
+    #[serde(default)]
+    pub history: Vec<crate::ai::provider::ChatMessage>,
+    #[serde(default = "default_ai_redact")]
+    pub redact: bool,
+}
+
+fn default_ai_redact() -> bool {
+    true
+}
+
+fn parse_ai_providers_value(
+    raw: serde_json::Value,
+) -> Result<Vec<crate::ai::AiProviderConfig>, AppError> {
+    if raw.is_null() || raw.is_object() && raw.as_object().is_some_and(|m| m.is_empty()) {
+        return Ok(Vec::new());
+    }
+    if raw.as_array().is_some_and(|list| list.is_empty()) {
+        return Ok(Vec::new());
+    }
+    serde_json::from_value(raw)
+        .map_err(|e| AppError::new("ai_config", format!("AI provider settings are invalid: {e}")))
+}
+
+fn load_ai_providers(state: &AppState) -> Result<Vec<crate::ai::AiProviderConfig>, AppError> {
+    let raw = commands::settings_get(state, "ai.providers".to_string(), serde_json::json!([]))
+        .map_err(|msg| AppError::new("ai_config", format!("Failed to read AI provider settings: {msg}")))?;
+    parse_ai_providers_value(raw)
+}
+
+fn policy_from_map_value(
+    raw: Result<serde_json::Value, String>,
+    id: &str,
+) -> crate::ai::HostAiPolicy {
+    use crate::ai::HostAiPolicy;
+    let value = match raw {
+        Ok(v) => v,
+        Err(_) => return HostAiPolicy::Disabled,
+    };
+    if value.is_null() {
+        return HostAiPolicy::AllowCloud;
+    }
+    let Some(map) = value.as_object() else {
+        return HostAiPolicy::Disabled;
+    };
+    match map.get(id) {
+        None | Some(serde_json::Value::Null) => HostAiPolicy::AllowCloud,
+        Some(entry) => serde_json::from_value::<HostAiPolicy>(entry.clone())
+            .unwrap_or(HostAiPolicy::Disabled),
+    }
+}
+
+fn load_host_ai_policy(state: &AppState, host_id: Option<&str>) -> crate::ai::HostAiPolicy {
+    let Some(id) = host_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return crate::ai::HostAiPolicy::AllowCloud;
+    };
+    policy_from_map_value(
+        commands::settings_get(state, "ai.hostPolicies".to_string(), serde_json::json!({})),
+        id,
+    )
+}
+
+#[tauri::command]
+pub fn ai_save_provider(
+    state: State<'_, std::sync::Arc<AppState>>,
+    input: AiSaveProviderInput,
+) -> Result<crate::ai::AiProviderConfig, AppError> {
+    let id = input.id.trim().to_string();
+    if id.is_empty() {
+        return Err(AppError::new("validation", "AI provider id must not be empty"));
+    }
+    let _ = crate::ai::validate_endpoint_scheme(&input.base_url)
+        .map_err(|msg| AppError::new("validation", msg))?;
+    if input.model.trim().is_empty() {
+        return Err(AppError::new("validation", "AI model name must not be empty"));
+    }
+    // Validate provider settings before writing any credential so a broken
+    // config read cannot leave an orphaned OS credential behind.
+    let mut providers = load_ai_providers(state.inner())?;
+    if let Some(key) = input.api_key.as_deref() {
+        crate::ai::store_provider_key(&id, key)
+            .map_err(|msg| AppError::new("credential", msg))?;
+    }
+    let has_api_key = crate::ai::has_provider_key(&id)
+        .map_err(|msg| AppError::new("credential", msg))?;
+    let saved = crate::ai::AiProviderConfig {
+        id: id.clone(),
+        display_name: if input.display_name.trim().is_empty() {
+            id.clone()
+        } else {
+            input.display_name.trim().to_string()
+        },
+        base_url: input.base_url.trim().to_string(),
+        model: input.model.trim().to_string(),
+        timeout_ms: input.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000),
+        has_api_key,
+    };
+    if let Some(existing) = providers.iter_mut().find(|p| p.id == id) {
+        *existing = saved.clone();
+    } else {
+        providers.push(saved.clone());
+    }
+    let value = serde_json::to_value(&providers)
+        .map_err(|e| AppError::new("internal", e.to_string()))?;
+    commands::settings_set(state.inner(), "ai.providers".into(), value)
+        .map_err(|msg| AppError::new("internal", msg))?;
+    Ok(saved)
+}
+
+fn merge_host_policy_map(
+    raw: serde_json::Value,
+    id: String,
+    policy: crate::ai::HostAiPolicy,
+) -> Result<serde_json::Value, AppError> {
+    let mut map = if raw.is_null() {
+        serde_json::json!({})
+    } else {
+        raw
+    };
+    if !map.is_object() {
+        return Err(AppError::new(
+            "ai_config",
+            "AI host policy settings are invalid; refusing to overwrite them",
+        ));
+    }
+    let policy_val = serde_json::to_value(policy)
+        .map_err(|e| AppError::new("internal", e.to_string()))?;
+    map.as_object_mut().unwrap().insert(id, policy_val);
+    Ok(map)
+}
+
+#[tauri::command]
+pub fn ai_set_host_policy(
+    state: State<'_, std::sync::Arc<AppState>>,
+    host_id: String,
+    policy: crate::ai::HostAiPolicy,
+) -> Result<crate::ai::HostAiPolicy, AppError> {
+    let id = host_id.trim().to_string();
+    if id.is_empty() {
+        return Err(AppError::new("validation", "Host id must not be empty"));
+    }
+    let raw = commands::settings_get(
+        state.inner(),
+        "ai.hostPolicies".to_string(),
+        serde_json::json!({}),
+    )
+    .map_err(|msg| AppError::new("ai_config", format!("Failed to read AI host policies: {msg}")))?;
+    let map = merge_host_policy_map(raw, id, policy)?;
+    commands::settings_set(state.inner(), "ai.hostPolicies".into(), map)
+        .map_err(|msg| AppError::new("internal", msg))?;
+    Ok(policy)
+}
+
+#[tauri::command]
+pub fn ai_cancel(
+    state: State<'_, std::sync::Arc<AppState>>,
+    request_id: String,
+) -> Result<bool, AppError> {
+    Ok(state.ai_cancel.cancel(request_id.trim()))
+}
+
+#[tauri::command]
+pub fn ai_check_command_risk(command: String) -> crate::ai::risk::CommandRisk {
+    crate::ai::risk::classify_command(&command)
+}
+
+#[tauri::command]
+pub async fn ai_diagnose(
+    state: State<'_, std::sync::Arc<AppState>>,
+    request: AiDiagnoseRequest,
+    on_event: Channel<crate::ai::AiStreamEvent>,
+) -> Result<(), AppError> {
+    let request_id = request.request_id.trim().to_string();
+    if request_id.is_empty() {
+        return Err(AppError::new("validation", "AI requestId must not be empty"));
+    }
+    let providers = load_ai_providers(state.inner())?;
+    let provider = providers
+        .into_iter()
+        .find(|p| p.id == request.provider_id.trim())
+        .ok_or_else(|| AppError::new("not_found", "AI provider not found"))?;
+
+    let policy = load_host_ai_policy(state.inner(), request.host_id.as_deref());
+    crate::ai::check_host_policy(policy, &provider.base_url)
+        .map_err(|msg| AppError::new("validation", msg))?;
+
+    let api_key = crate::ai::load_provider_key(&provider.id)
+        .map_err(|msg| AppError::new("credential", msg))?;
+
+    let mut total_redacted = 0usize;
+    let sanitize = |raw: &str, count: &mut usize| -> String {
+        let stripped = crate::ai::strip_ansi(raw);
+        if request.redact {
+            let res = crate::ai::redact::redact_text(&stripped);
+            *count += res.redacted_count;
+            res.text
+        } else {
+            stripped
+        }
+    };
+
+    let question = sanitize(&request.question, &mut total_redacted);
+    let terminal_clean = request
+        .terminal_excerpt
+        .as_deref()
+        .map(|s| sanitize(s, &mut total_redacted));
+    let file_clean = request
+        .file_content
+        .as_deref()
+        .map(|s| sanitize(s, &mut total_redacted));
+    let forwards_clean = request
+        .forwards_summary
+        .as_deref()
+        .map(|s| sanitize(s, &mut total_redacted));
+
+    let file_tuple = match (request.file_path.as_deref(), file_clean.as_deref()) {
+        (Some(path), Some(content)) => Some((path, content)),
+        _ => None,
+    };
+
+    let history_clean: Vec<crate::ai::provider::ChatMessage> = request
+        .history
+        .iter()
+        .map(|m| crate::ai::provider::ChatMessage {
+            role: m.role.clone(),
+            content: sanitize(&m.content, &mut total_redacted),
+        })
+        .collect();
+
+    let messages = crate::ai::prompts::build_diagnose_messages_with_history(
+        &question,
+        &history_clean,
+        terminal_clean.as_deref(),
+        file_tuple,
+        forwards_clean.as_deref(),
+        crate::ai::prompts::DEFAULT_CONTEXT_CHAR_BUDGET,
+    );
+
+    let app_state = state.inner().clone();
+    let cancel_rx = app_state.ai_cancel.register(&request_id);
+    tauri::async_runtime::spawn(async move {
+        let channel = on_event;
+        let result = crate::ai::provider::stream_chat_completion(
+            &provider.base_url,
+            &provider.model,
+            api_key.as_deref(),
+            messages,
+            provider.timeout_ms,
+            cancel_rx,
+            total_redacted,
+            |evt| {
+                let _ = channel.send(evt);
+            },
+        )
+        .await;
+        app_state.ai_cancel.finish(&request_id);
+        if let Err(err) = result {
+            let _ = channel.send(crate::ai::AiStreamEvent::Error {
+                code: "internal".into(),
+                message: err,
+            });
+        }
+    });
+    Ok(())
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiForwardDraftRequest {
+    pub provider_id: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub request: String,
+    #[serde(default = "default_ai_redact")]
+    pub redact: bool,
+}
+
+#[tauri::command]
+pub async fn ai_generate_forward(
+    state: State<'_, std::sync::Arc<AppState>>,
+    input: AiForwardDraftRequest,
+) -> Result<crate::ai::prompts::ForwardDraft, AppError> {
+    let user_req = input.request.trim();
+    if user_req.is_empty() {
+        return Err(AppError::new(
+            "validation",
+            "Forward draft request must not be empty",
+        ));
+    }
+    let providers = load_ai_providers(state.inner())?;
+    let provider = providers
+        .into_iter()
+        .find(|p| p.id == input.provider_id.trim())
+        .ok_or_else(|| AppError::new("not_found", "AI provider not found"))?;
+
+    let policy = load_host_ai_policy(state.inner(), input.host_id.as_deref());
+    crate::ai::check_host_policy(policy, &provider.base_url)
+        .map_err(|msg| AppError::new("validation", msg))?;
+
+    let api_key = crate::ai::load_provider_key(&provider.id)
+        .map_err(|msg| AppError::new("credential", msg))?;
+
+    let cleaned = if input.redact {
+        crate::ai::redact::redact_text(&crate::ai::strip_ansi(user_req)).text
+    } else {
+        crate::ai::strip_ansi(user_req)
+    };
+    let messages = crate::ai::prompts::build_forward_draft_messages(&cleaned);
+    let reply = crate::ai::provider::complete_chat_text(
+        &provider.base_url,
+        &provider.model,
+        api_key.as_deref(),
+        messages,
+        provider.timeout_ms,
+    )
+    .await
+    .map_err(|msg| AppError::new("internal", msg))?;
+
+    crate::ai::prompts::parse_forward_draft(&reply)
+        .map_err(|msg| AppError::new("validation", msg))
+}
+
+#[tauri::command]
+pub fn ai_delete_provider(
+    state: State<'_, std::sync::Arc<AppState>>,
+    provider_id: String,
+) -> Result<bool, AppError> {
+    let id = provider_id.trim();
+    if id.is_empty() {
+        return Err(AppError::new("validation", "AI provider id must not be empty"));
+    }
+    let mut providers = load_ai_providers(state.inner())?;
+    let before = providers.len();
+    providers.retain(|p| p.id != id);
+    let removed = providers.len() < before;
+    let value = serde_json::to_value(&providers)
+        .map_err(|e| AppError::new("internal", e.to_string()))?;
+    commands::settings_set(state.inner(), "ai.providers".into(), value)
+        .map_err(|msg| AppError::new("internal", msg))?;
+    // Always attempt OS credential store cleanup even if settings entry was absent.
+    let _ = crate::ai::delete_provider_key(id);
+    Ok(removed)
+}
+
+#[tauri::command]
+pub async fn ai_test_provider(
+    state: State<'_, std::sync::Arc<AppState>>,
+    provider_id: String,
+) -> Result<crate::ai::provider::ProviderProbeResult, AppError> {
+    let id = provider_id.trim();
+    let providers = load_ai_providers(state.inner())?;
+    let provider = providers
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| AppError::new("not_found", "AI provider not found"))?;
+    let api_key = crate::ai::load_provider_key(&provider.id)
+        .map_err(|msg| AppError::new("credential", msg))?;
+    crate::ai::provider::test_provider_connection(
+        &provider.base_url,
+        api_key.as_deref(),
+        provider.timeout_ms,
+    )
+    .await
+    .map_err(|msg| AppError::new("internal", msg))
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPreviewRedactInput {
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub terminal_excerpt: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_content: Option<String>,
+    #[serde(default)]
+    pub forwards_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPreviewRedactResult {
+    pub redacted_count: usize,
+    pub text: String,
+}
+
+/// Purely local, read-only preview of the exact sanitized prompt context that
+/// `ai_diagnose` would send when local redaction is enabled.
+#[tauri::command]
+pub fn ai_preview_redact(input: AiPreviewRedactInput) -> AiPreviewRedactResult {
+    let mut count = 0usize;
+    let max_ctx = crate::ai::prompts::DEFAULT_CONTEXT_CHAR_BUDGET;
+    let per_section = (max_ctx / 2).max(1_000);
+    let mut sanitize = |raw: &str| -> String {
+        let stripped = crate::ai::strip_ansi(raw);
+        let res = crate::ai::redact::redact_text(&stripped);
+        count += res.redacted_count;
+        res.text
+    };
+
+    let mut sections = Vec::new();
+    if let Some(term) = input.terminal_excerpt.as_deref().filter(|s| !s.trim().is_empty()) {
+        let clean = sanitize(term);
+        sections.push(format!(
+            "### Terminal Context\n{}",
+            crate::ai::prompts::truncate_utf8_tail(&clean, per_section)
+        ));
+    }
+    if let Some(content) = input.file_content.as_deref().filter(|s| !s.trim().is_empty()) {
+        let clean = sanitize(content);
+        let path = input.file_path.as_deref().unwrap_or("open-file");
+        sections.push(format!(
+            "### Open File: {path}\n{}",
+            crate::ai::prompts::truncate_utf8_tail(&clean, per_section)
+        ));
+    }
+    if let Some(fwds) = input.forwards_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        let clean = sanitize(fwds);
+        sections.push(format!(
+            "### Active Port Forwards\n{}",
+            crate::ai::prompts::truncate_utf8_tail(&clean, 2_000)
+        ));
+    }
+    let q = input.question.trim();
+    if !q.is_empty() {
+        let clean = sanitize(q);
+        sections.push(format!("### Question\n{clean}"));
+    }
+
+    AiPreviewRedactResult {
+        redacted_count: count,
+        text: sections.join("\n\n"),
+    }
 }
 
 #[tauri::command]
@@ -692,17 +1110,10 @@ pub async fn sftp_read(
     connection_id: String,
     path: String,
     max_bytes: Option<usize>,
-    truncate: Option<bool>,
 ) -> Result<SftpContent, AppError> {
-    commands::sftp_read_with(
-        state.inner(),
-        connection_id,
-        path,
-        max_bytes,
-        truncate.unwrap_or(false),
-    )
-    .await
-    .map_err(file_error)
+    commands::sftp_read(state.inner(), connection_id, path, max_bytes)
+        .await
+        .map_err(file_error)
 }
 
 #[tauri::command]
@@ -816,10 +1227,8 @@ pub async fn local_fs_realpath(path: String) -> Result<String, AppError> {
 pub async fn local_fs_read(
     path: String,
     max_bytes: Option<usize>,
-    truncate: Option<bool>,
 ) -> Result<SftpContent, AppError> {
-    run_local_fs(move || local_fs::local_fs_read_with(&path, max_bytes, truncate.unwrap_or(false)))
-        .await
+    run_local_fs(move || local_fs::local_fs_read(&path, max_bytes)).await
 }
 
 #[tauri::command]
@@ -1049,1199 +1458,121 @@ pub fn credential_exists(name: String) -> Result<bool, AppError> {
     commands::credential_exists(&name).map_err(|message| AppError::new("credential", message))
 }
 
-// ---------------------------------------------------------------------------
-// Agent approvals (M1b-4b)
-// ---------------------------------------------------------------------------
-
-/// Resolve the same data directory the bridge/CLI use: the app data directory
-/// from `lib.rs` setup, honouring the `SRS_DATA_DIR` override.
-fn agent_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, AppError> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| AppError::new("internal", error.to_string()))?;
-    Ok(crate::agent::apply_data_dir_override(data_dir))
-}
-
-/// The approval files live outside the renderer's reach; failures are either a
-/// malformed/missing request (validation/not_found) or an I/O problem.
-fn approvals_error(message: String) -> AppError {
-    if let Some((code, detail)) = commands::split_coded_error(&message) {
-        match code {
-            commands::INVALID_INPUT_ERROR_CODE | "validation" => {
-                return AppError::new("validation", detail.to_string());
-            }
-            commands::NOT_FOUND_ERROR_CODE | "not_found" => {
-                return AppError::new("not_found", detail.to_string());
-            }
-            _ => {}
-        }
-    }
-    if message.contains("ENOENT") {
-        AppError::new("not_found", message)
-    } else {
-        AppError::new("internal", message)
-    }
-}
-
-/// Pending approvals the bridge wrote, oldest first. The bridge owns the
-/// request lifecycle: this never mutates a pending file.
-#[tauri::command]
-pub fn approvals_list(app: AppHandle) -> Result<Vec<PendingApproval>, AppError> {
-    let data_dir = agent_data_dir(&app)?;
-    crate::approvals::list_pending(&data_dir).map_err(approvals_error)
-}
-
-/// Write one decision. The pending file stays in place for the bridge to
-/// remove, and the decision is committed atomically.
-#[tauri::command]
-pub fn approvals_decide(
-    app: AppHandle,
-    id: String,
-    allow: bool,
-    reason: Option<String>,
-) -> Result<ApprovalDecision, AppError> {
-    let data_dir = agent_data_dir(&app)?;
-    crate::approvals::decide(&data_dir, &id, allow, reason.as_deref()).map_err(approvals_error)
-}
-
-// ---------------------------------------------------------------------------
-// Agent runs and task views (M1b-5b)
-//
-// The App never opens the task repository: in a release build `srsd` is the
-// only task writer, and `JsonTaskRepository::new` closes every `running` record
-// it finds, which would turn a live `srsd` task into `interrupted`. Every write
-// goes through the bridge (`agent.run`), and the list/log views are read-only
-// functions over `<data dir>/tasks`.
-// ---------------------------------------------------------------------------
-
-/// One `agent.start` request. The shape mirrors the bridge's `agent.run`
-/// params, so a caller of the page and a caller of the CLI describe the same
-/// run. Everything but `host`/`agent`/`prompt` is optional; the bridge owns the
-/// validation (adapter names, prompt size, sandbox values).
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentStartInput {
-    pub host: String,
-    pub agent: String,
-    pub prompt: String,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub sandbox: Option<String>,
-    #[serde(default)]
-    pub shell: Option<String>,
-    #[serde(default)]
-    pub custom_command: Option<String>,
-    #[serde(default)]
-    pub timeout_sec: Option<u64>,
-    /// Stored Agent Profile the dispatch names. The bridge resolves it into
-    /// the fields this input left out, prepends its instructions and records
-    /// the id/revision/name on the task; forwarding it is mandatory, because
-    /// the page never merges the instructions itself.
-    #[serde(default)]
-    pub profile_id: Option<String>,
-    /// Explicit member Profile ids the local leader may delegate subtasks to
-    /// (P1 Squad-lite). Empty for ordinary dispatches; never emitted for a
-    /// remote host, which the bridge would reject with `validation`.
-    #[serde(default)]
-    pub delegates: Vec<String>,
-}
-
-/// The tail of a task log plus whether anything was cut off.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskLogView {
-    pub text: String,
-    pub truncated: bool,
-}
-
-/// The bridge's immediate answer to `task.cancel` (M1b-6). It is the admission
-/// of the stop, not the task's end: the task stream closes its SSH channel
-/// afterwards, so the page re-reads the record/list to see `cancelled`.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskCancelView {
-    pub id: String,
-    pub status: String,
-}
-
-/// Bridge failures are not local filesystem, SFTP or SSH errors, so they get
-/// their own contract code. The message is the bridge's own (already redacted)
-/// explanation: it never contains the endpoint token, credentials or the prompt
-/// text.
-fn agent_error(message: String) -> AppError {
-    AppError::new("agent", message)
-}
-
-/// `<data dir>/agent/endpoint.json`, the descriptor the bridge of *this* data
-/// directory wrote (`SRS_DATA_DIR` / startup-data included).
-fn agent_endpoint_path(app: &AppHandle) -> Result<std::path::PathBuf, AppError> {
-    Ok(agent_data_dir(app)?
-        .join(crate::agent::AGENT_DIR)
-        .join(crate::agent::ENDPOINT_FILE))
-}
-
-/// Settings key for "start the local agent bridge with the app". Absent or
-/// non-boolean means enabled, matching the behaviour before the setting
-/// existed.
-const AGENT_AUTO_START_KEY: &str = "agentAutoStart";
-
-/// Serializes start/stop so two clicks (or a start while a slow stop is still
-/// waiting for `srsd`) cannot interleave into "stop won, start lost".
-static AGENT_SERVICE_OP: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentServiceStatus {
-    /// `running` | `stopped` | `unavailable`
-    pub state: String,
-    /// `srsd` | `app` | `none`
-    pub owner: String,
-    pub address: Option<String>,
-    pub pid: Option<u32>,
-    pub auto_start: bool,
-    /// Ready-to-paste `mcpServers` snippet while the bridge is running. It
-    /// points at the bundled `srs-mcp` and the app's data directory, and never
-    /// contains the endpoint token (srs-mcp reads that itself).
-    pub mcp_config: Option<serde_json::Value>,
-}
-
-/// Copy the sidecar to a stable path under the app data directory. Linux
-/// AppImages run from a temporary `/.mount_*` directory that disappears when
-/// the app exits, so a pasted MCP snippet must not point there.
-fn stable_mcp_copy(
-    data_dir: &std::path::Path,
-    source: &std::path::Path,
-) -> Option<std::path::PathBuf> {
-    let bin = data_dir.join("bin");
-    let name = if cfg!(windows) { "srs-mcp.exe" } else { "srs-mcp" };
-    let destination = bin.join(name);
-    let up_to_date = std::fs::metadata(&destination)
-        .ok()
-        .zip(std::fs::metadata(source).ok())
-        .map(|(copied, original)| {
-            copied.len() == original.len()
-                && copied.modified().ok() >= original.modified().ok()
-        })
-        .unwrap_or(false);
-    if !up_to_date {
-        std::fs::create_dir_all(&bin).ok()?;
-        let temporary = bin.join(format!(".srs-mcp-{}.tmp", std::process::id()));
-        std::fs::copy(source, &temporary).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755));
-        }
-        if std::fs::rename(&temporary, &destination).is_err() {
-            let _ = std::fs::remove_file(&temporary);
-            return None;
-        }
-    }
-    destination.is_file().then_some(destination)
-}
-
-/// The `srs-mcp` binary installed next to the app. Falls back to the bare
-/// command so a copied snippet still names the right executable in a dev tree
-/// or an unusual layout; the user can fix the path if the sidecar is absent.
-fn mcp_sidecar_command(data_dir: &std::path::Path) -> std::path::PathBuf {
-    let name = if cfg!(windows) { "srs-mcp.exe" } else { "srs-mcp" };
-    let source = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
-    let Some(source) = source.filter(|path| path.is_file()) else {
-        return std::path::PathBuf::from(name);
-    };
-    let temporary_mount = cfg!(target_os = "linux")
-        && (std::env::var_os("APPIMAGE").is_some()
-            || source.to_string_lossy().contains("/.mount_"));
-    if temporary_mount {
-        if let Some(stable) = stable_mcp_copy(data_dir, &source) {
-            return stable;
-        }
-    }
-    source
-}
-
-fn agent_mcp_config(
-    data_dir: &std::path::Path,
-    command: &std::path::Path,
-) -> serde_json::Value {
-    serde_json::json!({
-        "mcpServers": {
-            "srs": {
-                "command": command.to_string_lossy(),
-                "args": ["--allow-exec"],
-                "env": {
-                    "SRS_DATA_DIR": data_dir.to_string_lossy()
-                }
-            }
-        }
-    })
-}
-
-fn agent_service_status_for(
-    app: &AppHandle,
-    state: &AppState,
-) -> Result<AgentServiceStatus, AppError> {
-    let owner = crate::agent::host::owner();
-    let data_dir = agent_data_dir(app)?;
-    let endpoint = std::fs::read(
-        data_dir
-            .join(crate::agent::AGENT_DIR)
-            .join(crate::agent::ENDPOINT_FILE),
-    )
-    .ok()
-    .and_then(|bytes| serde_json::from_slice::<protocol::EndpointFile>(&bytes).ok());
-    let running = matches!(
-        owner,
-        crate::agent::host::BridgeOwner::External | crate::agent::host::BridgeOwner::InProcess
-    );
-    let auto_start = commands::settings_get(
-        state,
-        AGENT_AUTO_START_KEY.into(),
-        serde_json::Value::Bool(true),
-    )
-    .ok()
-    .and_then(|value| value.as_bool())
-    .unwrap_or(true);
-    let mcp_config = running.then(|| agent_mcp_config(&data_dir, &mcp_sidecar_command(&data_dir)));
-    Ok(AgentServiceStatus {
-        state: match owner {
-            crate::agent::host::BridgeOwner::External
-            | crate::agent::host::BridgeOwner::InProcess => "running",
-            crate::agent::host::BridgeOwner::Unavailable => "unavailable",
-            crate::agent::host::BridgeOwner::None => "stopped",
-        }
-        .into(),
-        owner: match owner {
-            crate::agent::host::BridgeOwner::External => "srsd",
-            crate::agent::host::BridgeOwner::InProcess => "app",
-            _ => "none",
-        }
-        .into(),
-        address: if running {
-            endpoint
-                .as_ref()
-                .map(|endpoint| endpoint.address.clone())
-                .or_else(|| {
-                    crate::agent::host::address().map(|address| address.to_string())
-                })
-        } else {
-            None
-        },
-        pid: if running {
-            endpoint
-                .as_ref()
-                .map(|endpoint| endpoint.pid)
-                .filter(|pid| *pid != 0)
-        } else {
-            None
-        },
-        auto_start,
-        mcp_config,
-    })
-}
-
-/// Current bridge ownership, endpoint and the persisted auto-start preference.
-#[tauri::command]
-pub fn agent_service_status(
-    app: AppHandle,
-    state: State<'_, std::sync::Arc<AppState>>,
-) -> Result<AgentServiceStatus, AppError> {
-    agent_service_status_for(&app, state.inner())
-}
-
-/// Stop the local agent bridge now. In-process bridges are torn down through
-/// the same path as app exit; a spawned/operator `srsd` is asked to stop and
-/// the call returns only after its descriptor and token are withdrawn.
-#[tauri::command]
-pub async fn agent_service_stop(
-    app: AppHandle,
-    state: State<'_, std::sync::Arc<AppState>>,
-) -> Result<AgentServiceStatus, AppError> {
-    let data_dir = agent_data_dir(&app)?;
-    let app = app.clone();
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = AGENT_SERVICE_OP
-            .lock()
-            .map_err(|_| agent_error("Agent service operation lock is poisoned".into()))?;
-        match crate::agent::host::owner() {
-            crate::agent::host::BridgeOwner::InProcess => crate::agent::host::shutdown(),
-            crate::agent::host::BridgeOwner::External => {
-                crate::agent::daemon::stop(&data_dir).map_err(|error| {
-                    agent_error(format!("Could not stop the agent service: {error}"))
-                })?;
-                crate::agent::host::mark_stopped();
-            }
-            // Already stopped, or the daemon left earlier: normalise the
-            // recorded authority so the UI can offer a clean start.
-            _ => crate::agent::host::mark_stopped(),
-        }
-        agent_service_status_for(&app, &state)
-    })
-    .await
-    .map_err(|error| agent_error(format!("The stop request ended unexpectedly: {error}")))?
-}
-
-/// Start (or adopt) the local agent bridge without changing the auto-start
-/// preference. Returns an error when neither `srsd` nor the in-process bridge
-/// could be started.
-#[tauri::command]
-pub async fn agent_service_start(
-    app: AppHandle,
-    state: State<'_, std::sync::Arc<AppState>>,
-) -> Result<AgentServiceStatus, AppError> {
-    let data_dir = agent_data_dir(&app)?;
-    let app = app.clone();
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = AGENT_SERVICE_OP
-            .lock()
-            .map_err(|_| agent_error("Agent service operation lock is poisoned".into()))?;
-        if !matches!(
-            crate::agent::host::owner(),
-            crate::agent::host::BridgeOwner::External | crate::agent::host::BridgeOwner::InProcess
-        ) {
-            let launch = crate::agent::host::start_with_spawn(
-                state.clone(),
-                &data_dir,
-                crate::agent::host::spawn_allowed_in_this_build(),
-            );
-            if !matches!(
-                launch.owner,
-                crate::agent::host::BridgeOwner::External
-                    | crate::agent::host::BridgeOwner::InProcess
-            ) {
-                return Err(agent_error(format!(
-                    "Could not start the agent service: {}",
-                    launch.detail
-                )));
-            }
-        }
-        agent_service_status_for(&app, &state)
-    })
-    .await
-    .map_err(|error| agent_error(format!("The start request ended unexpectedly: {error}")))?
-}
-
-/// Start one agent run through the bridge and return its `running` record.
-///
-/// Returns on the first `task` event: the task is a persistent job owned by the
-/// bridge, so it keeps running (and keeps writing its log) after this viewer
-/// disconnects. In `ask` policy mode the bridge parks the request until the
-/// approval bar is answered, so this call resolves only after the human
-/// decision; a denial or precheck failure arrives as an `error` event instead.
-#[tauri::command]
-pub async fn agent_start(
-    app: AppHandle,
-    request: AgentStartInput,
-) -> Result<TaskRecord, AppError> {
-    // Refuse an oversized prompt here: the bridge's request line is capped at
-    // 64 KiB and its adapters cap the prompt at 48 KiB raw and escaped, so an
-    // over-limit prompt would otherwise fail after the approval wait (or close
-    // the line). The message carries sizes only, never prompt text.
-    validate_agent_prompt(&request.prompt)?;
-    let endpoint_path = agent_endpoint_path(&app)?;
-    let params = agent_run_params(&request);
-    tauri::async_runtime::spawn_blocking(move || start_bridged_agent(&endpoint_path, params))
-        .await
-        .map_err(|error| agent_error(format!("The agent run stopped unexpectedly: {error}")))?
-        .map_err(agent_error)
-}
-
-/// `agent.run` parameters for one start request. Every optional field travels
-/// through unchanged, including `profileId`: the bridge is the only place that
-/// resolves the profile and merges its instructions, so dropping the id here
-/// would silently run the bare form values. `delegates` is added only when the
-/// request names at least one member, so a plain dispatch stays byte-for-byte
-/// the request it always was (the bridge defaults the list to empty).
-fn agent_run_params(request: &AgentStartInput) -> serde_json::Value {
-    let mut params = serde_json::json!({
-        "host": &request.host,
-        "agent": &request.agent,
-        "prompt": &request.prompt,
-        "cwd": &request.cwd,
-        "model": &request.model,
-        "sandbox": &request.sandbox,
-        "shell": &request.shell,
-        "customCommand": &request.custom_command,
-        "timeoutSec": request.timeout_sec,
-        "profileId": &request.profile_id,
-    });
-    if !request.delegates.is_empty() {
-        if let Some(object) = params.as_object_mut() {
-            object.insert("delegates".into(), serde_json::json!(&request.delegates));
-        }
-    }
-    params
-}
-
-/// Refuse a prompt the bridge would reject after encoding. Mirrors the bridge's
-/// own precheck (`cli::read_prompt_file` / `agent::adapters`) so the caller gets
-/// a local `validation` error instead of a failed request line. Sizes only: the
-/// prompt text itself is never part of the message.
-fn validate_agent_prompt(prompt: &str) -> Result<(), AppError> {
-    let raw = prompt.len();
-    if raw > cli::MAX_AGENT_PROMPT_BYTES {
-        return Err(AppError::new(
-            "validation",
-            format!(
-                "The prompt is {raw} bytes; an agent prompt accepts at most {} bytes (48 KiB)",
-                cli::MAX_AGENT_PROMPT_BYTES
-            ),
-        ));
-    }
-    // The request line carries the escaped form, so quotes, backslashes and
-    // control characters can blow past the line cap even when `raw` fits.
-    let escaped = cli::json_escaped_len(prompt).unwrap_or(usize::MAX);
-    if escaped > cli::MAX_AGENT_PROMPT_ESCAPED_BYTES {
-        return Err(AppError::new(
-            "validation",
-            format!(
-                "The prompt needs {escaped} bytes once JSON-escaped; an agent prompt accepts at most {} bytes (48 KiB) after escaping",
-                cli::MAX_AGENT_PROMPT_ESCAPED_BYTES
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// The blocking half of [`agent_start`]: one short-lived connection that sends
-/// `agent.run` and reads until the task record or a terminal event.
-fn start_bridged_agent(
-    endpoint_path: &std::path::Path,
-    params: serde_json::Value,
-) -> Result<TaskRecord, String> {
-    let mut client = AgentClient::connect_at(endpoint_path)?;
-    let id = client.request(protocol::METHOD_AGENT_RUN, params)?;
-    loop {
-        let envelope = client.read_for(&id)?;
-        match envelope.event {
-            Event::Task { task } => return Ok(task),
-            // `ask` mode explains itself before the wait, not an outcome.
-            Event::Notice { .. } => continue,
-            Event::Error { code, message } => {
-                // Precheck messages already name their code; the policy and
-                // validation ones only carry it in the event, so keep it
-                // visible for the renderer's error text.
-                return Err(if message.contains(&code) {
-                    message
-                } else {
-                    format!("{message} ({code})")
-                });
-            }
-            Event::Closed { reason } => {
-                return Err(format!("The agent bridge closed the request: {reason}"))
-            }
-            // stdout/stderr/exit/result belong to other methods' streams; an
-            // unrecognised event must not end the wait early.
-            _ => continue,
-        }
-    }
-}
-
-/// Stop one agent task that is still running in the bridge (M1b-6).
-///
-/// The bridge owns the task and its SSH channel: this command only sends
-/// `task.cancel` and returns its admission. Only a task actively running in the
-/// bridge process can be stopped — a finished task, or a `running` record left
-/// by a crashed bridge, comes back as the bridge's `task_not_running` error
-/// under the `agent` code, like every other bridge failure here. The stop is
-/// best effort (the channel is closed, no process tree is killed).
-#[tauri::command]
-pub async fn agent_task_cancel(
-    app: AppHandle,
-    task_id: String,
-) -> Result<TaskCancelView, AppError> {
-    let endpoint_path = agent_endpoint_path(&app)?;
-    tauri::async_runtime::spawn_blocking(move || cancel_bridged_task(&endpoint_path, &task_id))
-        .await
-        .map_err(|error| {
-            agent_error(format!("The agent task cancel request stopped unexpectedly: {error}"))
-        })?
-        .map_err(agent_error)
-}
-
-/// Map a bridge error from `task.cancel` to the message the page shows.
-///
-/// An adopted bridge left over from an older app build answers `invalid_method`
-/// because it predates this method. That is not a transient failure: the user
-/// has to stop the old host before the new app can replace it, so say that
-/// instead of echoing `Unknown method: task.cancel`.
-fn cancel_bridge_error(code: &str, message: &str) -> String {
-    if code == protocol::CODE_INVALID_METHOD {
-        return "The running agent host is from an older app version and cannot cancel tasks. Stop it with `srsd --stop`, then restart SSH Remote Studio.".to_string();
-    }
-    if message.contains(code) {
-        message.to_string()
-    } else {
-        format!("{message} ({code})")
-    }
-}
-
-/// The blocking half of [`agent_task_cancel`]: one short-lived connection that
-/// sends `task.cancel` and reads the result (or the bridge's error).
-fn cancel_bridged_task(
-    endpoint_path: &std::path::Path,
-    task_id: &str,
-) -> Result<TaskCancelView, String> {
-    let mut client = AgentClient::connect_at(endpoint_path)?;
-    let id = client.request(
-        protocol::METHOD_TASK_CANCEL,
-        serde_json::json!({ "id": task_id }),
-    )?;
-    loop {
-        let envelope = client.read_for(&id)?;
-        match envelope.event {
-            Event::Result { data } => {
-                let id = data["id"]
-                    .as_str()
-                    .ok_or_else(|| "The agent did not report which task it stopped".to_string())?;
-                let status = data["status"].as_str().ok_or_else(|| {
-                    "The agent did not report the cancel status".to_string()
-                })?;
-                return Ok(TaskCancelView {
-                    id: id.to_string(),
-                    status: status.to_string(),
-                });
-            }
-            // Nothing about a cancel is informational; a notice cannot end it.
-            Event::Notice { .. } => continue,
-            Event::Error { code, message } => {
-                // Same spelling as `agent_start`: precheck-style messages
-                // already name their code, and the policy/validation ones leave
-                // it to the event, so keep it visible for the renderer.
-                return Err(cancel_bridge_error(&code, &message));
-            }
-            Event::Closed { reason } => {
-                return Err(format!("The agent bridge closed the request: {reason}"))
-            }
-            // Other events belong to other methods' streams; an unrecognised
-            // one must not end the wait early.
-            _ => continue,
-        }
-    }
-}
-
-/// The bridge's answer to `task.delete`. `deleted` is `false` when nothing was
-/// stored under that id any more, which is not an error: deleting twice is
-/// harmless.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskDeleteView {
-    pub id: String,
-    pub deleted: bool,
-}
-
-/// Delete one task's local record and logs (task center, local only).
-///
-/// The bridge owns the task directory, so the delete goes through `task.delete`
-/// like every other task write: the App never opens the repository, which would
-/// close a live `srsd` task as `interrupted`. Only a terminal record can be
-/// deleted; a `running` one answers `task_not_deletable` under the `agent` code
-/// and must be cancelled first. The remote host is never contacted, so a
-/// detached task's remote directory keeps its own retention policy.
-#[tauri::command]
-pub async fn agent_task_delete(
-    app: AppHandle,
-    task_id: String,
-) -> Result<TaskDeleteView, AppError> {
-    let endpoint_path = agent_endpoint_path(&app)?;
-    tauri::async_runtime::spawn_blocking(move || delete_bridged_task(&endpoint_path, &task_id))
-        .await
-        .map_err(|error| {
-            agent_error(format!("The agent task delete request stopped unexpectedly: {error}"))
-        })?
-        .map_err(agent_error)
-}
-
-/// Map a bridge error from `task.delete` to the message the page shows. An
-/// adopted bridge from an older app build does not know the method at all, so
-/// say what to do about it instead of echoing `Unknown method: task.delete`.
-fn delete_bridge_error(code: &str, message: &str) -> String {
-    if code == protocol::CODE_INVALID_METHOD {
-        return "The running agent host is from an older app version and cannot delete tasks. Stop it with `srsd --stop`, then restart SSH Remote Studio.".to_string();
-    }
-    bridge_error_message(code, message)
-}
-
-/// The blocking half of [`agent_task_delete`]: one short-lived connection that
-/// sends `task.delete` and reads the result (or the bridge's error).
-fn delete_bridged_task(
-    endpoint_path: &std::path::Path,
-    task_id: &str,
-) -> Result<TaskDeleteView, String> {
-    let mut client = AgentClient::connect_at(endpoint_path)?;
-    let id = client.request(
-        protocol::METHOD_TASK_DELETE,
-        serde_json::json!({ "id": task_id }),
-    )?;
-    loop {
-        let envelope = client.read_for(&id)?;
-        match envelope.event {
-            Event::Result { data } => {
-                let id = data["id"]
-                    .as_str()
-                    .ok_or_else(|| "The agent did not report which task it deleted".to_string())?;
-                let deleted = data["deleted"].as_bool().ok_or_else(|| {
-                    "The agent did not report whether the task was deleted".to_string()
-                })?;
-                return Ok(TaskDeleteView {
-                    id: id.to_string(),
-                    deleted,
-                });
-            }
-            // Nothing about a delete is informational; a notice cannot end it.
-            Event::Notice { .. } => continue,
-            Event::Error { code, message } => return Err(delete_bridge_error(&code, &message)),
-            Event::Closed { reason } => {
-                return Err(format!("The agent bridge closed the request: {reason}"))
-            }
-            // Other events belong to other methods' streams; an unrecognised
-            // one must not end the wait early.
-            _ => continue,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Custom agent runtimes (P0 runtimes page)
-//
-// `agent-runtimes.json` is configuration, not task state, so it is read and
-// written directly by the App (no bridge round trip): the bridge never needs it
-// to serve a request, and the file must stay editable while `srsd` runs.
-// ---------------------------------------------------------------------------
-
-fn runtime_error(error: runtimes::RuntimeError) -> AppError {
-    AppError::new(error.app_code(), error.message())
-}
-
-/// Every stored custom runtime, in file order. A file that cannot be used is
-/// answered as an empty list plus `error`, so the page still renders and can
-/// offer to fix it; this command never fails on a broken file.
-#[tauri::command]
-pub fn agent_runtimes_list(app: AppHandle) -> Result<runtimes::RuntimeList, AppError> {
-    Ok(runtimes::list(&agent_data_dir(&app)?))
-}
-
-/// Create (`runtime.id` absent) or replace (`runtime.id` present) one runtime.
-/// The stored definition comes back with its generated id.
-#[tauri::command]
-pub fn agent_runtime_save(
-    app: AppHandle,
-    runtime: runtimes::RuntimeInput,
-) -> Result<runtimes::RuntimeConfig, AppError> {
-    runtimes::save(&agent_data_dir(&app)?, runtime).map_err(runtime_error)
-}
-
-/// Remove one runtime by id; `false` means it was not stored any more, which is
-/// not an error.
-#[tauri::command]
-pub fn agent_runtime_delete(app: AppHandle, runtime_id: String) -> Result<bool, AppError> {
-    runtimes::delete(&agent_data_dir(&app)?, &runtime_id).map_err(runtime_error)
-}
-
-// ---------------------------------------------------------------------------
-// Agent Profiles (P0 profiles page)
-//
-// `agent-profiles.json` is configuration, not task state, so it is read and
-// written by the App directly (no bridge round trip), exactly like
-// `agent-runtimes.json`: the bridge reads it when a dispatch names a profile,
-// and the file must stay editable while `srsd` runs.
-// ---------------------------------------------------------------------------
-
-fn profile_error(error: profiles::ProfileError) -> AppError {
-    AppError::new(error.app_code(), error.message())
-}
-
-/// Every stored profile, in file order. A file that cannot be used is answered
-/// as an empty list plus `error`, so the page still renders and can offer to fix
-/// it; this command never fails on a broken file.
-#[tauri::command]
-pub fn agent_profiles_list(app: AppHandle) -> Result<profiles::ProfileList, AppError> {
-    Ok(profiles::list(&agent_data_dir(&app)?))
-}
-
-/// Create (`profile.id` absent) or replace (`profile.id` present) one profile.
-/// The stored profile comes back with its generated id and its new revision;
-/// any revision in the input is ignored.
-#[tauri::command]
-pub fn agent_profile_save(
-    app: AppHandle,
-    profile: profiles::ProfileInput,
-) -> Result<profiles::AgentProfile, AppError> {
-    profiles::save(&agent_data_dir(&app)?, profile).map_err(profile_error)
-}
-
-/// Remove one profile by id; `false` means it was not stored any more, which is
-/// not an error. Tasks that ran with it keep its id, name and revision.
-#[tauri::command]
-pub fn agent_profile_delete(app: AppHandle, profile_id: String) -> Result<bool, AppError> {
-    profiles::delete(&agent_data_dir(&app)?, &profile_id).map_err(profile_error)
-}
-
-/// Detect the agent CLIs installed on this machine (`codex`, `pi`, …).
-///
-/// The candidate list is the backend's fixed descriptor table: the caller
-/// passes nothing and there is no general local exec behind this command.
-/// Windows uses `Get-Command -CommandType Application` through PowerShell;
-/// macOS/Linux reuse the login-shell script through the user's `$SHELL`. The
-/// answer has the same shape as the remote `probe` member (`hostId` is
-/// `local`), and every entry carries the `source` that found it.
-/// The probe goes through the same shared gates and audit trail as the bridge:
-/// the policy is loaded (fail closed), `localHost` must be enabled, the host
-/// rules may hide `local`, and the `localMode` gate runs before any process.
-/// The audit row is identified as `tauri-<millis>`; the caller passes no text.
-#[tauri::command]
-pub async fn agent_runtimes_probe_local(
-    app: AppHandle,
-    state: State<'_, std::sync::Arc<AppState>>,
-) -> Result<runtime_registry::RuntimeProbe, AppError> {
-    let data_dir = agent_data_dir(&app)?;
-    let audit_id = format!("tauri-{}", tasks::now_millis());
-    crate::agent::runtime_probe_local_checked(state.inner(), &data_dir, &audit_id)
-        .await
-        .map_err(probe_error)
-}
-
-/// The runtime inventory the page renders: the legacy `builtins` inventory and
-/// the descriptor table behind it.
-///
-/// Both members come from [`runtime_registry`], so the page no longer keeps its
-/// own copy of the known CLIs and their order. Nothing is probed here; the
-/// answer is static and needs no arguments.
-#[tauri::command]
-pub fn agent_runtimes_inventory() -> serde_json::Value {
-    serde_json::json!({
-        "builtins": runtime_registry::builtin_runtimes(),
-        "runtimes": runtime_registry::runtimes_json(),
-    })
-}
-
-/// Detect the agent CLIs on one host (`codex`, `pi`, …).
-///
-/// `host_id` may be a saved host id or a unique saved host name; the answer's
-/// `hostId` is always the resolved saved connection id. The shared helper loads
-/// the policy (fail closed) and runs the host rules before anything connects,
-/// then ensures the session through [`commands::session_connect_transient`] and
-/// runs the fixed probe scripts. Denials are audited as `tauri-<millis>`. The
-/// local machine is not a host id here; it has its own command
-/// ([`agent_runtimes_probe_local`]).
-#[tauri::command]
-pub async fn agent_runtimes_probe(
-    app: AppHandle,
-    state: State<'_, std::sync::Arc<AppState>>,
-    host_id: String,
-) -> Result<runtime_registry::RuntimeProbe, AppError> {
-    let host_id = host_id.trim().to_string();
-    if host_id.is_empty() {
-        return Err(AppError::new("validation", "Host id must not be empty"));
-    }
-    if host_id == runtime_registry::LOCAL_HOST_ID {
-        return Err(AppError::new(
-            "validation",
-            "Local runtime probing uses agent_runtimes_probe_local",
-        ));
-    }
-    let data_dir = agent_data_dir(&app)?;
-    let audit_id = format!("tauri-{}", tasks::now_millis());
-    crate::agent::runtime_probe_remote_checked(state.inner(), &data_dir, &audit_id, &host_id)
-        .await
-        .map_err(probe_error)
-}
-
-/// The real model list one runtime reports on one host (`runtimes.models`).
-///
-/// `host_id` is a saved host id, a unique saved host name or `local`; the
-/// answer's `hostId` is the resolved saved connection id (or `local`), never
-/// the raw lookup text. `agent` is a built-in runtime whose descriptor has
-/// `models: true` (`codex`, `pi`, `cursor-agent`, `qoderclicn`). The backend
-/// runs the one fixed command of [`runtime_models`] — on this machine for
-/// `local`, through a transient SSH session for a saved host — and caches
-/// nothing. `claude`, `gemini` and custom definitions are refused with
-/// `validation` before any process or session is touched.
-///
-/// The call goes through the same shared helper as the bridge: the policy is
-/// loaded (fail closed), the host rules decide before any process or session,
-/// and the audit trail records the host, the runtime, the fixed command's
-/// digest and the reason as `tauri-<millis>`. Errors are fixed descriptions and
-/// never carry CLI output.
-#[tauri::command]
-pub async fn agent_runtime_models(
-    app: AppHandle,
-    state: State<'_, std::sync::Arc<AppState>>,
-    host_id: String,
-    agent: String,
-) -> Result<runtime_models::RuntimeModels, AppError> {
-    let host_id = host_id.trim().to_string();
-    if host_id.is_empty() {
-        return Err(AppError::new("validation", "Host id must not be empty"));
-    }
-    let data_dir = agent_data_dir(&app)?;
-    let audit_id = format!("tauri-{}", tasks::now_millis());
-    crate::agent::runtime_models_checked(state.inner(), &data_dir, &audit_id, &host_id, &agent)
-        .await
-        .map_err(model_error)
-}
-
-/// Map a shared runtime failure onto the Tauri error vocabulary.
-///
-/// Both `runtimes.models` and the two runtime probes answer the same protocol
-/// codes, so they map through one table: the codes the contract names keep their
-/// meaning (`validation`, `not_found`, `authentication`, `ETIMEDOUT`,
-/// `internal`), and the rest (`policy_denied`, `policy_error`, `not_ready`,
-/// `agent_not_installed`, `agent_not_logged_in`) become `agent`. The message is
-/// fixed text from the backend and never carries CLI output.
-fn runtime_error_code(code: &str) -> &'static str {
-    match code {
-        protocol::CODE_VALIDATION => "validation",
-        protocol::CODE_NOT_FOUND => "not_found",
-        protocol::CODE_AUTHENTICATION => "authentication",
-        protocol::CODE_TIMEOUT => "ETIMEDOUT",
-        protocol::CODE_INTERNAL => "internal",
-        _ => "agent",
-    }
-}
-
-/// Map a model-list failure onto the Tauri error vocabulary. The contract's
-/// `error.codes` carries every target code; errors without one (policy denials,
-/// a missing CLI, a missing login) are `agent` failures here, and the fixed
-/// message says which without echoing CLI output.
-fn model_error(error: runtime_models::ModelError) -> AppError {
-    AppError::new(runtime_error_code(error.code), error.message)
-}
-
-/// Map a shared runtime probe failure onto the Tauri error vocabulary; see
-/// [`runtime_error_code`]. The message is fixed text from the backend.
-fn probe_error(error: crate::agent::CheckedError) -> AppError {
-    AppError::new(runtime_error_code(error.code), error.message)
-}
-
-/// Recent agent tasks, newest first. Only `agent.run` records are listed: the
-/// page is the Agents page, and a plain `task.run` has no adapter to show.
-///
-/// The agent filter is applied before the sort/cap inside
-/// [`tasks::list_agent_task_records`], so newer ordinary tasks can never push
-/// agent tasks out of the answer. The scan reads every task record on disk (no
-/// index or cache); `limit` bounds the response, not the I/O, which is why the
-/// scan runs on a blocking thread instead of the IPC thread.
-#[tauri::command]
-pub async fn agent_tasks_list(
-    app: AppHandle,
-    limit: Option<usize>,
-) -> Result<Vec<TaskRecord>, AppError> {
-    let limit = limit.unwrap_or(50).clamp(1, tasks::MAX_LIST_LIMIT);
-    let root = agent_data_dir(&app)?.join(crate::agent::TASKS_DIR);
-    tauri::async_runtime::spawn_blocking(move || tasks::list_agent_task_records(&root, limit))
-        .await
-        .map_err(|error| agent_error(format!("Could not list agent tasks: {error}")))?
-        .map_err(agent_error)
-}
-
-/// The tail of one task's log plus whether anything was cut off.
-///
-/// An ordinary task's log is a local file tail; a detached task's output belongs
-/// to its remote runner, so it is one bounded `task.logs` snapshot through the
-/// bridge (M2-2c1). Either way `truncated` says the page is looking at a tail.
-#[tauri::command]
-pub async fn agent_task_log(
-    app: AppHandle,
-    task_id: String,
-    max_bytes: Option<usize>,
-) -> Result<TaskLogView, AppError> {
-    let root = agent_data_dir(&app)?.join(crate::agent::TASKS_DIR);
-    let endpoint_path = agent_endpoint_path(&app)?;
-    let max_bytes = max_bytes.unwrap_or(65536);
-    // The record read is a file read and the detached branch waits on a loopback
-    // socket; neither belongs on the IPC thread.
-    tauri::async_runtime::spawn_blocking(move || {
-        task_log_view(&root, &endpoint_path, &task_id, max_bytes)
-    })
-    .await
-    .map_err(|error| agent_error(format!("Could not read the agent task log: {error}")))?
-    .map_err(task_log_error)
-}
-
-/// One page of a task's structured events (stage 2). The renderer polls this
-/// with the `next` value it got last time; `truncated` says events inside the
-/// requested range were not returned, and `available: false` means the task has
-/// no structured timeline (an ordinary or custom task, a detached run, or one
-/// that predates the event log).
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskEventsView {
-    pub events: Vec<serde_json::Value>,
-    pub next: u64,
-    pub truncated: bool,
-    pub available: bool,
-}
-
-/// Read the structured events of one task after `since`.
-///
-/// The file is local (the bridge writes it beside the record), so this is a
-/// bounded tail read, not a bridge call: at most the last 512 KiB are parsed,
-/// `limit` defaults to 200 and is clamped to 1000. The read happens on a
-/// blocking thread because it touches the disk.
-#[tauri::command]
-pub async fn agent_task_events(
-    app: AppHandle,
-    task_id: String,
-    since: Option<u64>,
-    limit: Option<usize>,
-) -> Result<TaskEventsView, AppError> {
-    let root = agent_data_dir(&app)?.join(crate::agent::TASKS_DIR);
-    let since = since.unwrap_or(0);
-    let limit = limit.unwrap_or(crate::agent::stream_events::DEFAULT_EVENTS_LIMIT);
-    tauri::async_runtime::spawn_blocking(move || {
-        // Only a structured agent run writes events.jsonl. An ordinary task, a
-        // custom agent and a detached run have no timeline even though the
-        // repository pre-creates the file for every task; answering
-        // `available: false` keeps the drawer from showing a permanent empty
-        // section for them.
-        let record = crate::agent::tasks::read_task_record(&root, &task_id)?;
-        if record.detached || record.agent.as_deref().map_or(true, |agent| agent == "custom") {
-            return Ok(TaskEventsView {
-                events: Vec::new(),
-                next: since,
-                truncated: false,
-                available: false,
-            });
-        }
-        let page = crate::agent::stream_events::read_task_events(&root, &task_id, since, limit)?;
-        let events = page
-            .events
-            .iter()
-            .map(|event| {
-                serde_json::to_value(event).map_err(|error| {
-                    format!("Could not serialize a task event: {error}")
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(TaskEventsView {
-            events,
-            next: page.next,
-            truncated: page.truncated,
-            available: page.available,
-        })
-    })
-    .await
-    .map_err(|error| agent_error(format!("Could not read the agent task events: {error}")))?
-    .map_err(agent_error)
-}
-
-/// The log answer for one task: the record decides where the log lives.
-///
-/// * An ordinary record keeps its `output.log` beside the record and is read
-///   exactly like before (bounded tail, invalid UTF-8 replaced).
-/// * A detached record's output is the remote runner's `output.log`, so the
-///   bridge is asked for one `task.logs` snapshot. The bridge reconciles the
-///   record first (best effort) and answers with a base64 stdout event, an
-///   optional notice and an `exit`.
-///
-/// A record that cannot be read is reported in the repository's own words
-/// ("Task not found: ..."), which the caller maps to `not_found`.
-fn task_log_view(
-    root: &std::path::Path,
-    endpoint_path: &std::path::Path,
-    task_id: &str,
-    max_bytes: usize,
-) -> Result<TaskLogView, String> {
-    let record = tasks::read_task_record(root, task_id)?;
-    if record.detached {
-        read_detached_task_log(endpoint_path, task_id, max_bytes)
-    } else {
-        let (text, truncated) = tasks::read_task_log(root, task_id, max_bytes)?;
-        Ok(TaskLogView { text, truncated })
-    }
-}
-
-/// One `task.logs` snapshot of a detached task's log, read through the bridge.
-///
-/// The bridge caps its snapshot at its own byte budget, so the whole answer is
-/// bounded; it is still tailed to the caller's `max_bytes` here, because the page
-/// asks for 64 KiB and an unbounded IPC payload would undo the local reader's
-/// limit. The returned text is the *last* `max_bytes` of the snapshot, exactly
-/// what a local tail would be, and invalid UTF-8 is replaced rather than refused.
-///
-/// A notice is how the bridge announces a tail (`task.logs` has no structured
-/// truncation flag on the wire), so a snapshot that was already truncated by the
-/// bridge stays truncated even when it fits the caller's budget. Bridge failures
-/// keep their message and code; the endpoint token is never part of either.
-fn read_detached_task_log(
-    endpoint_path: &std::path::Path,
-    task_id: &str,
-    max_bytes: usize,
-) -> Result<TaskLogView, String> {
-    let max_bytes = max_bytes.clamp(tasks::MIN_LOG_TAIL, tasks::MAX_LOG_TAIL);
-    let mut client = AgentClient::connect_at(endpoint_path)?;
-    let request_id = client.request(
-        protocol::METHOD_TASK_LOGS,
-        serde_json::json!({ "id": task_id }),
-    )?;
-    let mut output: Vec<u8> = Vec::new();
-    let mut total = 0usize;
-    let mut truncated = false;
-    loop {
-        let envelope = client.read_for(&request_id)?;
-        match envelope.event {
-            Event::Stdout { data } => {
-                let chunk = crate::agent::client::decode_output(&data)?;
-                total += chunk.len();
-                output.extend_from_slice(&chunk);
-                // Keep only the tail, so a chatty runner cannot grow the buffer
-                // past the caller's budget during the read.
-                if output.len() > max_bytes {
-                    let excess = output.len() - max_bytes;
-                    output.drain(..excess);
-                }
-            }
-            Event::Notice { message } => truncated |= is_detached_tail_notice(&message),
-            Event::Exit { .. } => break,
-            Event::Error { code, message } => {
-                return Err(bridge_error_message(&code, &message));
-            }
-            Event::Closed { reason } => {
-                return Err(format!("The agent bridge closed the request: {reason}"))
-            }
-            // A task/record snapshot belongs to another method's stream; it must
-            // not be read as log text or end the wait early.
-            _ => continue,
-        }
-    }
-    Ok(TaskLogView {
-        text: String::from_utf8_lossy(&output).into_owned(),
-        truncated: truncated || total > output.len(),
-    })
-}
-
-/// True when a bridge notice says the detached snapshot is a tail. The bridge
-/// words it as `showing the last N bytes of the M byte remote task log`; the
-/// missing-log notice (the runner has not written its log yet) is not a tail.
-fn is_detached_tail_notice(message: &str) -> bool {
-    message.trim_start().starts_with("showing the last ")
-}
-
-/// Keep a bridge error readable: its own message, plus the code when the message
-/// does not name it.
-fn bridge_error_message(code: &str, message: &str) -> String {
-    if message.contains(code) {
-        message.to_string()
-    } else {
-        format!("{message} ({code})")
-    }
-}
-
-/// Map a log-read failure onto the renderer's codes: a missing task (or a task
-/// whose record cannot be used) is `not_found` in the repository's wording, and
-/// every other problem is reported under the bridge `agent` code like the other
-/// task commands.
-fn task_log_error(message: String) -> AppError {
-    if message.starts_with("Task not found") {
-        AppError::new("not_found", message)
-    } else {
-        agent_error(message)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::HostAiPolicy;
+    use crate::store::Store;
+    use std::sync::{Arc, Mutex as StdMutex};
 
-    fn start_input(profile_id: Option<&str>) -> AgentStartInput {
-        AgentStartInput {
-            host: "conn-1".into(),
-            agent: "pi".into(),
-            prompt: "do the thing".into(),
-            cwd: None,
-            model: None,
-            sandbox: None,
-            shell: None,
-            custom_command: None,
-            timeout_sec: Some(180),
-            profile_id: profile_id.map(str::to_string),
-            delegates: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn agent_run_params_forward_the_profile_id() {
-        let params = agent_run_params(&start_input(Some("ap-0123456789ab")));
-        assert_eq!(params["profileId"], "ap-0123456789ab");
-        assert_eq!(params["timeoutSec"], 180);
-        assert_eq!(params["agent"], "pi");
-    }
-
-    #[test]
-    fn agent_run_params_leave_the_profile_absent_without_one() {
-        let params = agent_run_params(&start_input(None));
-        assert!(params["profileId"].is_null());
-        assert_eq!(params["prompt"], "do the thing");
-    }
-
-    #[test]
-    fn agent_run_params_forward_delegates_only_when_non_empty() {
-        // No members: the key is absent, so a plain dispatch stays the request
-        // it always was and the bridge defaults the list to empty.
-        let plain = agent_run_params(&start_input(None));
-        assert!(plain.get("delegates").is_none(), "{plain}");
-
-        // A local leader dispatch names every selected member in order.
-        let mut request = start_input(Some("ap-leader"));
-        request.host = "local".into();
-        request.delegates = vec!["ap-member-a".into(), "ap-member-b".into()];
-        let params = agent_run_params(&request);
-        assert_eq!(
-            params["delegates"],
-            serde_json::json!(["ap-member-a", "ap-member-b"])
-        );
-        assert_eq!(params["profileId"], "ap-leader");
-        assert_eq!(params["host"], "local");
-    }
-
-    #[test]
-    fn stable_mcp_copy_keeps_the_sidecar_bytes() {
-        // Restricted Windows sandboxes can point the system temp directory at an
-    // admin-only location; the cargo target directory is always writable.
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!(
-            "srs-mcp-copy-{}-{}",
+    fn ai_test_state(label: &str) -> (std::path::PathBuf, AppState) {
+        let dir = std::env::temp_dir().join(format!(
+            "srs-ai-api-test-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&root).expect("temp root");
-        let source = root.join("source-srs-mcp");
-        std::fs::write(&source, b"#!/bin/sh\nexit 0\n").expect("source");
-        let destination = stable_mcp_copy(&root.join("data"), &source).expect("copy");
-        assert_eq!(
-            std::fs::read(&destination).expect("read copy"),
-            b"#!/bin/sh\nexit 0\n"
-        );
-        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&dir).expect("store must initialize");
+        let state = AppState {
+            store: StdMutex::new(Some(Arc::new(store))),
+            ..Default::default()
+        };
+        (dir, state)
+    }
+
+    fn ai_test_cleanup(label: &str, dir: std::path::PathBuf) {
+        let _ = label;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn mcp_config_points_at_the_sidecar_and_data_dir() {
-        let config = agent_mcp_config(
-            std::path::Path::new("startup-data"),
-            std::path::Path::new("bin/srs-mcp"),
+    fn ai_providers_missing_or_empty_keeps_default_but_corruption_errors() {
+        let (dir, state) = ai_test_state("providers-parse");
+        assert!(load_ai_providers(&state).unwrap().is_empty());
+        for raw in [serde_json::Value::Null, serde_json::json!([]), serde_json::json!({})] {
+            assert!(parse_ai_providers_value(raw).unwrap().is_empty());
+        }
+        for bad in [serde_json::json!("bad"), serde_json::json!([{ "id": 42 }]), serde_json::json!(["x"])] {
+            let err = parse_ai_providers_value(bad).unwrap_err();
+            assert_eq!(err.code, "ai_config");
+        }
+        // Corrupted on-disk value must propagate through load_ai_providers.
+        commands::settings_set(
+            &state,
+            "ai.providers".into(),
+            serde_json::json!("not-an-array"),
+        )
+        .unwrap();
+        assert_eq!(load_ai_providers(&state).unwrap_err().code, "ai_config");
+        ai_test_cleanup("providers-parse", dir);
+    }
+
+    #[test]
+    fn ai_providers_read_failure_propagates_instead_of_empty_list() {
+        let state = AppState {
+            store: StdMutex::new(None),
+            ..Default::default()
+        };
+        let err = load_ai_providers(&state).unwrap_err();
+        assert_eq!(err.code, "ai_config");
+    }
+
+    #[test]
+    fn host_ai_policy_fails_closed_on_read_error_or_corruption() {
+        assert_eq!(
+            policy_from_map_value(Err("poisoned".into()), "host-a"),
+            HostAiPolicy::Disabled
         );
-        let server = &config["mcpServers"]["srs"];
-        assert_eq!(server["command"], "bin/srs-mcp");
-        assert_eq!(server["args"][0], "--allow-exec");
-        assert_eq!(server["env"]["SRS_DATA_DIR"], "startup-data");
-        assert!(
-            !config.to_string().contains("token"),
-            "the snippet must never carry the endpoint token"
+        assert_eq!(
+            policy_from_map_value(Ok(serde_json::json!("broken")), "host-a"),
+            HostAiPolicy::Disabled
         );
+        assert_eq!(
+            policy_from_map_value(Ok(serde_json::json!({ "host-a": "future-mode" })), "host-a"),
+            HostAiPolicy::Disabled
+        );
+        assert_eq!(
+            policy_from_map_value(Ok(serde_json::json!({ "host-a": "local_only" })), "host-a"),
+            HostAiPolicy::LocalOnly
+        );
+        assert_eq!(
+            policy_from_map_value(Ok(serde_json::json!({})), "host-a"),
+            HostAiPolicy::AllowCloud
+        );
+
+        let (dir, state) = ai_test_state("policy-closed");
+        assert_eq!(load_host_ai_policy(&state, Some("host-a")), HostAiPolicy::AllowCloud);
+        commands::settings_set(
+            &state,
+            "ai.hostPolicies".into(),
+            serde_json::json!({ "host-a": "bogus-value" }),
+        )
+        .unwrap();
+        assert_eq!(load_host_ai_policy(&state, Some("host-a")), HostAiPolicy::Disabled);
+        commands::settings_set(&state, "ai.hostPolicies".into(), serde_json::json!(42)).unwrap();
+        assert_eq!(load_host_ai_policy(&state, Some("host-a")), HostAiPolicy::Disabled);
+
+        let broken_store_state = AppState {
+            store: StdMutex::new(None),
+            ..Default::default()
+        };
+        assert_eq!(
+            load_host_ai_policy(&broken_store_state, Some("host-a")),
+            HostAiPolicy::Disabled
+        );
+        // set_host_policy must never overwrite an existing policy map with {} on failure.
+        assert!(merge_host_policy_map(serde_json::json!([1]), "host-a".into(), HostAiPolicy::Disabled).is_err());
+        let merged = merge_host_policy_map(
+            serde_json::json!({ "host-b": "local_only" }),
+            "host-a".into(),
+            HostAiPolicy::Disabled,
+        )
+        .unwrap();
+        assert_eq!(merged["host-b"], serde_json::json!("local_only"));
+        assert_eq!(merged["host-a"], serde_json::json!("disabled"));
+        ai_test_cleanup("policy-closed", dir);
     }
 
     #[test]
@@ -2258,341 +1589,6 @@ mod tests {
             "the marker belongs in the code, not the message"
         );
         assert!(error.message.contains("1000 ms"));
-    }
-
-    #[test]
-    fn a_cancel_on_an_old_bridge_explains_how_to_replace_it() {
-        let message =
-            cancel_bridge_error(protocol::CODE_INVALID_METHOD, "Unknown method: task.cancel");
-        assert!(message.contains("older app version"), "{message}");
-        assert!(message.contains("srsd --stop"), "{message}");
-        assert!(!message.contains("invalid_method"), "{message}");
-        assert!(
-            !message.contains("Unknown method"),
-            "the wire code must not be the user-facing explanation: {message}"
-        );
-    }
-
-    #[test]
-    fn other_cancel_errors_keep_their_bridge_code() {
-        assert_eq!(
-            cancel_bridge_error(protocol::CODE_NOT_FOUND, "task missing"),
-            "task missing (not_found)"
-        );
-        assert_eq!(
-            cancel_bridge_error(protocol::CODE_TASK_NOT_RUNNING, "task is not running"),
-            "task is not running (task_not_running)"
-        );
-        assert_eq!(
-            cancel_bridge_error(protocol::CODE_TASK_NOT_RUNNING, "task_not_running: gone"),
-            "task_not_running: gone"
-        );
-    }
-
-    // ------------------------------------------- agent task log routing (M2-2c1)
-    //
-    // The record decides whether the log is a local file tail or a bridge
-    // snapshot. The bridge side is exercised against a fake bridge on loopback:
-    // it answers exactly the events `task.logs` for a detached record sends, so
-    // the parsing (stdout, notice, exit, error) is what is under test.
-
-    use std::io::{BufRead, BufReader, Write};
-
-    /// A writable scratch directory under the cargo target directory: a
-    /// restricted Windows sandbox can point the system temp directory at an
-    /// admin-only location.
-    fn log_test_root(label: &str) -> std::path::PathBuf {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!(
-                "srs-task-log-{label}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("clock")
-                    .as_nanos()
-            ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("scratch root");
-        root
-    }
-
-    /// One task record written by hand, so the test controls `detached` and the
-    /// log path instead of racing the clock.
-    fn write_log_task_record(root: &std::path::Path, id: &str, detached: bool) {
-        let dir = root.join(id);
-        std::fs::create_dir_all(&dir).expect("task dir");
-        let record = TaskRecord {
-            id: id.into(),
-            host_id: "conn-1".into(),
-            host: "web".into(),
-            command: "make test".into(),
-            cwd: None,
-            agent: None,
-            shell: Some("posix".into()),
-            timeout_sec: None,
-            model: None,
-            sandbox: None,
-            custom_command: None,
-            profile_id: None,
-            profile_revision: None,
-            profile_name: None,
-            retry_of: None,
-            detached,
-            runtime: detached.then(|| "remote-detached".to_string()),
-            remote_pid: detached.then_some(4321),
-            remote_dir: detached.then(|| format!("~/.srs/tasks/{id}")),
-            last_checked_at: None,
-            parent_task_id: None,
-            root_task_id: None,
-            delegation_depth: None,
-            delegates: None,
-            child_summary: None,
-            status: "running".into(),
-            exit_code: None,
-            signal: None,
-            started_at: 1,
-            finished_at: None,
-            stdout_path: dir.join("stdout.log").to_string_lossy().into_owned(),
-            stderr_path: dir.join("stderr.log").to_string_lossy().into_owned(),
-            log_path: dir.join("output.log").to_string_lossy().into_owned(),
-            error: None,
-        };
-        std::fs::write(
-            dir.join("meta.json"),
-            serde_json::to_vec(&record).expect("record must encode"),
-        )
-        .expect("meta file");
-    }
-
-    fn base64_text(text: &str) -> String {
-        use base64::Engine as _;
-        base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
-    }
-
-    /// A loopback bridge that greets, answers the one request it receives with
-    /// `events`, and closes. `events` gets the request id so every event is
-    /// addressed like the real bridge's are.
-    struct FakeBridge {
-        root: std::path::PathBuf,
-        endpoint: std::path::PathBuf,
-        request: std::sync::mpsc::Receiver<String>,
-    }
-
-    impl FakeBridge {
-        fn start(
-            label: &str,
-            events: impl FnOnce(&str) -> Vec<serde_json::Value> + Send + 'static,
-        ) -> Self {
-            let root = log_test_root(label);
-            let agent_dir = root.join(crate::agent::AGENT_DIR);
-            std::fs::create_dir_all(&agent_dir).expect("agent dir");
-            std::fs::write(agent_dir.join(crate::agent::TOKEN_FILE), "test-token\n")
-                .expect("token file");
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-            let address = listener.local_addr().expect("loopback address");
-            let endpoint = agent_dir.join(crate::agent::ENDPOINT_FILE);
-            std::fs::write(
-                &endpoint,
-                serde_json::to_vec(&serde_json::json!({
-                    "transport": "tcp",
-                    "address": address.to_string(),
-                    "protocol": protocol::PROTOCOL_VERSION,
-                    "tokenFile": crate::agent::TOKEN_FILE,
-                }))
-                .expect("endpoint must encode"),
-            )
-            .expect("endpoint file");
-            let (sender, request) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().expect("client must connect");
-                let hello = serde_json::json!({
-                    "id": "",
-                    "event": "hello",
-                    "protocol": protocol::PROTOCOL_VERSION,
-                    "app": "test",
-                    "transport": "tcp",
-                });
-                stream
-                    .write_all(format!("{hello}\n").as_bytes())
-                    .expect("hello must be written");
-                let mut reader =
-                    BufReader::new(stream.try_clone().expect("the stream must clone"));
-                let mut line = String::new();
-                reader.read_line(&mut line).expect("request must arrive");
-                let request: serde_json::Value =
-                    serde_json::from_str(line.trim_end()).expect("request must be JSON");
-                let id = request["id"].as_str().expect("request id").to_string();
-                for event in events(&id) {
-                    stream
-                        .write_all(format!("{event}\n").as_bytes())
-                        .expect("event must be written");
-                }
-                let _ = sender.send(line);
-            });
-            Self {
-                root,
-                endpoint,
-                request,
-            }
-        }
-
-        fn request_line(&self) -> String {
-            self.request
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .expect("the bridge must have received the request")
-        }
-    }
-
-    impl Drop for FakeBridge {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
-
-    /// M2-2c1: a detached record's log comes from the bridge's `task.logs`
-    /// snapshot, and a bridge that says it sent a tail stays truncated even when
-    /// the text fits the caller's budget.
-    #[test]
-    fn a_detached_log_is_read_from_the_bridge_snapshot() {
-        let bridge = FakeBridge::start("detached", |id| {
-            vec![
-                serde_json::json!({
-                    "id": id,
-                    "event": "notice",
-                    "message": "showing the last 1048576 bytes of the 2097152 byte remote task log",
-                }),
-                serde_json::json!({
-                    "id": id,
-                    "event": "stdout",
-                    "data": base64_text("detached output\n"),
-                }),
-                serde_json::json!({
-                    "id": id,
-                    "event": "exit",
-                    "code": 0,
-                    "signal": null,
-                    "timedOut": false,
-                    "cancelled": false,
-                }),
-            ]
-        });
-        let root = log_test_root("detached-record");
-        write_log_task_record(&root, "task-det-1", true);
-
-        let view = task_log_view(&root, &bridge.endpoint, "task-det-1", 65536)
-            .expect("the detached log must read");
-        assert_eq!(view.text, "detached output\n");
-        assert!(view.truncated, "the bridge's own tail notice must survive");
-
-        let request: serde_json::Value =
-            serde_json::from_str(bridge.request_line().trim_end()).expect("request JSON");
-        assert_eq!(request["method"], protocol::METHOD_TASK_LOGS);
-        assert_eq!(request["params"]["id"], "task-det-1");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// M2-2c1: the bridge snapshot is bounded but larger than the page's 64 KiB,
-    /// so the answer is tailed to the requested budget and reported as truncated.
-    #[test]
-    fn a_detached_log_is_tailed_to_the_requested_budget() {
-        let body = format!("{}TAIL", "x".repeat(tasks::MIN_LOG_TAIL + 10));
-        let (head, tail) = body.split_at(body.len() - tasks::MIN_LOG_TAIL);
-        let (head, tail) = (head.to_string(), tail.to_string());
-        let bridge = FakeBridge::start("detached-tail", move |id| {
-            vec![
-                serde_json::json!({"id": id, "event": "stdout", "data": base64_text(&head)}),
-                serde_json::json!({"id": id, "event": "stdout", "data": base64_text(&tail)}),
-                serde_json::json!({
-                    "id": id,
-                    "event": "exit",
-                    "code": 0,
-                    "signal": null,
-                    "timedOut": false,
-                    "cancelled": false,
-                }),
-            ]
-        });
-        let root = log_test_root("detached-tail-record");
-        write_log_task_record(&root, "task-det-2", true);
-
-        let view = task_log_view(&root, &bridge.endpoint, "task-det-2", tasks::MIN_LOG_TAIL)
-            .expect("the detached log must read");
-        assert_eq!(view.text.len(), tasks::MIN_LOG_TAIL);
-        assert!(view.text.ends_with("TAIL"), "the tail must be kept");
-        assert!(view.truncated);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// M2-2c1: a bridge error keeps its own message and code, and never carries
-    /// the endpoint token.
-    #[test]
-    fn a_detached_log_error_keeps_the_bridge_message_without_the_token() {
-        let bridge = FakeBridge::start("detached-error", |id| {
-            vec![serde_json::json!({
-                "id": id,
-                "event": "error",
-                "code": "internal",
-                "message": "Could not reach host web to read the log of detached task task-det-3: SSH connection failed",
-            })]
-        });
-        let root = log_test_root("detached-error-record");
-        write_log_task_record(&root, "task-det-3", true);
-
-        let error = task_log_view(&root, &bridge.endpoint, "task-det-3", 65536)
-            .expect_err("a bridge error must fail the read");
-        assert!(error.contains("Could not reach host web"), "{error}");
-        assert!(error.contains("(internal)"), "{error}");
-        assert!(!error.contains("test-token"), "{error}");
-        assert_eq!(task_log_error(error).code, "agent");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// M2-2c1: an ordinary task keeps the local `output.log` path, so its log does
-    /// not depend on a bridge being up.
-    #[test]
-    fn an_ordinary_task_log_still_comes_from_its_local_file() {
-        let root = log_test_root("local-record");
-        write_log_task_record(&root, "task-plain", false);
-        std::fs::write(root.join("task-plain").join("output.log"), "local output\n")
-            .expect("log file");
-
-        let missing_endpoint = root.join("no-endpoint.json");
-        let view = task_log_view(&root, &missing_endpoint, "task-plain", 65536)
-            .expect("a local log must read without a bridge");
-        assert_eq!(view.text, "local output\n");
-        assert!(!view.truncated);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// M2-2c1: a missing record is the repository's `not_found` wording, and a
-    /// corrupt one is refused instead of being guessed from its log file.
-    #[test]
-    fn a_missing_or_unreadable_task_record_is_reported() {
-        let root = log_test_root("missing-record");
-        let endpoint = root.join("no-endpoint.json");
-        let error = task_log_view(&root, &endpoint, "task-404", 65536)
-            .expect_err("an unknown task must fail");
-        assert!(error.contains("Task not found: task-404"), "{error}");
-        assert_eq!(task_log_error(error).code, "not_found");
-
-        std::fs::create_dir_all(root.join("task-broken")).expect("task dir");
-        std::fs::write(root.join("task-broken").join("meta.json"), b"{ not json")
-            .expect("broken record");
-        let error = task_log_view(&root, &endpoint, "task-broken", 65536)
-            .expect_err("a corrupt record must fail");
-        assert!(error.contains("is not readable"), "{error}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn only_a_tail_notice_marks_a_detached_snapshot_truncated() {
-        assert!(is_detached_tail_notice(
-            "showing the last 1048576 bytes of the 2097152 byte remote task log"
-        ));
-        assert!(!is_detached_tail_notice(
-            "the detached runner has not written output.log yet; the task has produced no output"
-        ));
     }
 
     #[test]
@@ -2776,48 +1772,6 @@ mod tests {
     }
 
     #[test]
-    fn approval_errors_map_to_validation_and_not_found() {
-        let invalid =
-            approvals_error("EINVAL: Invalid approval id (expected the apr-… file name)".into());
-        assert_eq!(invalid.code, "validation");
-        assert!(!invalid.message.contains("EINVAL"));
-
-        let missing = approvals_error("ENOENT: Approval apr-1 is no longer pending".into());
-        assert_eq!(missing.code, "not_found");
-        assert!(!missing.message.contains("ENOENT"));
-
-        let io = approvals_error("Could not read approvals approvals/pending: denied".into());
-        assert_eq!(io.code, "internal");
-    }
-
-    #[test]
-    fn agent_prompts_are_checked_raw_and_escaped_before_the_bridge() {
-        assert!(validate_agent_prompt("fix the failing test").is_ok());
-        // Landing exactly on each cap is allowed.
-        assert!(validate_agent_prompt(&"x".repeat(cli::MAX_AGENT_PROMPT_BYTES)).is_ok());
-        assert!(validate_agent_prompt(&"\"".repeat(cli::MAX_AGENT_PROMPT_ESCAPED_BYTES / 2)).is_ok());
-
-        let raw = "x".repeat(cli::MAX_AGENT_PROMPT_BYTES + 1);
-        let error = validate_agent_prompt(&raw).expect_err("an oversized prompt is refused");
-        assert_eq!(error.code, "validation");
-        assert!(error.message.contains("49153"), "{}", error.message);
-
-        // Quotes fit the raw cap but double once escaped: the bridge's request
-        // line would carry 49154 bytes, so this must be a local validation
-        // error, not a failed request.
-        let quotes = "\"".repeat(cli::MAX_AGENT_PROMPT_ESCAPED_BYTES / 2 + 1);
-        assert!(quotes.len() < cli::MAX_AGENT_PROMPT_BYTES);
-        let error = validate_agent_prompt(&quotes).expect_err("an over-escaped prompt is refused");
-        assert_eq!(error.code, "validation");
-        assert!(error.message.contains("49154"), "{}", error.message);
-        assert!(
-            !error.message.contains("\""),
-            "the message carries sizes, never prompt text: {}",
-            error.message
-        );
-    }
-
-    #[test]
     fn exec_errors_map_to_their_contract_codes() {
         let timeout = exec_error(format!(
             "{}: command timed out after 30000 ms",
@@ -2841,54 +1795,6 @@ mod tests {
             exec_error("Could not open SSH channel: connection lost".into()).code,
             "exec"
         );
-    }
-
-    #[test]
-    fn runtime_errors_map_to_their_contract_codes() {
-        // The model list and both probes share one mapping: contract codes keep
-        // their meaning and the fixed backend message passes through untouched.
-        for (protocol_code, contract_code) in [
-            (protocol::CODE_VALIDATION, "validation"),
-            (protocol::CODE_NOT_FOUND, "not_found"),
-            (protocol::CODE_AUTHENTICATION, "authentication"),
-            (protocol::CODE_TIMEOUT, "ETIMEDOUT"),
-            (protocol::CODE_INTERNAL, "internal"),
-            (crate::agent::policy::CODE_POLICY_DENIED, "agent"),
-            (crate::agent::policy::CODE_POLICY_ERROR, "agent"),
-            (protocol::CODE_NOT_READY, "agent"),
-            (protocol::CODE_AGENT_NOT_INSTALLED, "agent"),
-            (protocol::CODE_AGENT_NOT_LOGGED_IN, "agent"),
-        ] {
-            let model = model_error(runtime_models::ModelError {
-                code: protocol_code,
-                message: "fixed message".into(),
-            });
-            assert_eq!(model.code, contract_code, "model {protocol_code}");
-            assert_eq!(model.message, "fixed message");
-            let probe = probe_error(crate::agent::CheckedError {
-                code: protocol_code,
-                message: "fixed message".into(),
-            });
-            assert_eq!(probe.code, contract_code, "probe {protocol_code}");
-            assert_eq!(probe.message, "fixed message");
-        }
-        // Every mapped code is one the contract's `error.codes` names.
-        let contract = crate::contract::contract_info().expect("embedded contract must parse");
-        for protocol_code in [
-            protocol::CODE_VALIDATION,
-            protocol::CODE_NOT_FOUND,
-            protocol::CODE_AUTHENTICATION,
-            protocol::CODE_TIMEOUT,
-            protocol::CODE_INTERNAL,
-            crate::agent::policy::CODE_POLICY_DENIED,
-            protocol::CODE_AGENT_NOT_INSTALLED,
-        ] {
-            let code = runtime_error_code(protocol_code);
-            assert!(
-                contract.error_codes.iter().any(|entry| entry == code),
-                "{protocol_code} maps to `{code}`, which the contract does not name"
-            );
-        }
     }
 }
 

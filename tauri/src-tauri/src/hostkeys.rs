@@ -106,6 +106,22 @@ pub(crate) fn verify_with_policy(
     }
 }
 
+/// Explicitly remove a pinned host key fingerprint under the same TOFU lock
+/// used by `verify_with_policy`. Returns `true` if a stored key was removed.
+/// Intended strictly for explicit user-confirmed resets after verifying that
+/// the server was rebuilt or legitimately rotated its host key.
+pub(crate) fn reset_host_key(host: &str, port: u16) -> Result<bool, String> {
+    let _guard = tofu_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let target = entry(host, port)?;
+    let existed = credential_store::get_optional(&target)?.is_some();
+    if existed {
+        credential_store::delete(&target)?;
+    }
+    Ok(existed)
+}
+
 #[cfg(feature = "smoke-bin")]
 pub fn smoke_exists(host: &str, port: u16) -> Result<bool, String> {
     Ok(credential_store::get_optional(&entry(host, port)?)?.is_some())
@@ -204,5 +220,24 @@ mod tests {
             stored,
             Some(format!("SHA256:concurrent-key-{}", accepted[0]))
         );
+    }
+
+    #[test]
+    fn reset_host_key_removes_existing_pin_and_allows_repin() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let host = format!("tofu-reset-{}-{nonce}", std::process::id());
+        let port = 2222;
+
+        verify_or_pin(&host, port, "SHA256:old-key").unwrap();
+        assert!(verify_or_pin(&host, port, "SHA256:new-key").is_err());
+
+        assert!(reset_host_key(&host, port).unwrap());
+        assert!(!reset_host_key(&host, port).unwrap());
+
+        verify_or_pin(&host, port, "SHA256:new-key").unwrap();
+        assert!(reset_host_key(&host, port).unwrap());
     }
 }

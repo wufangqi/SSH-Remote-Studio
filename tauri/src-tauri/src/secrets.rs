@@ -2,6 +2,7 @@ use crate::credential_store;
 
 pub(crate) const LEGACY_HOSTKEY_PREFIX: &str = "srs-tauri-poc:hostkey:";
 pub(crate) const INTERNAL_HOSTKEY_PREFIX: &str = "srs-tauri-internal:hostkey:v1:";
+pub(crate) const INTERNAL_AI_PROVIDER_PREFIX: &str = "srs-tauri-internal:ai-provider:v1:";
 
 fn validated_name(name: &str) -> Result<&str, String> {
     let trimmed = name.trim();
@@ -11,9 +12,10 @@ fn validated_name(name: &str) -> Result<&str, String> {
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with(&LEGACY_HOSTKEY_PREFIX.to_ascii_lowercase())
         || lower.starts_with(&INTERNAL_HOSTKEY_PREFIX.to_ascii_lowercase())
+        || lower.starts_with(&INTERNAL_AI_PROVIDER_PREFIX.to_ascii_lowercase())
     {
         return Err(
-            "Reserved host-key credential names cannot be accessed through secret commands".into(),
+            "Reserved internal credential names cannot be accessed through secret commands".into(),
         );
     }
     Ok(trimmed)

@@ -191,6 +191,23 @@
     if (!isDrawerMode()) writePref(COLLAPSED_KEY, state.collapsed ? '1' : '0');
     applyPanelState();
     closeMenu();
+    if (App.ai && typeof App.ai.notifyTransferManualToggle === 'function') {
+      App.ai.notifyTransferManualToggle();
+    }
+  }
+
+  // Programmatic collapse/restore (used by AI drawer space budgeting). Does
+  // not persist user preference unless persist is explicitly requested.
+  function setCollapsed(next, opts) {
+    const persist = !opts || opts.persist !== false;
+    const collapsed = !!next;
+    if (isDrawerMode()) {
+      state.drawerOpen = !collapsed;
+    } else {
+      state.collapsed = collapsed;
+      if (persist) writePref(COLLAPSED_KEY, state.collapsed ? '1' : '0');
+    }
+    applyPanelState();
   }
 
   function closeDrawer() {
@@ -1464,6 +1481,7 @@
   App.transfer = {
     state,
     init,
+    setCollapsed,
     addSelectedFromFiles,
     addFromFiles,
     addNative,

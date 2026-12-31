@@ -1225,19 +1225,15 @@ fn validate_setting_key(key: &str) -> Result<(), String> {
         "activeSessions",
         "restoreForwards",
         "autoStart",
-        // Agent service (M1b): start the local bridge with the app. `autoStart`
-        // above is the OS login item, not this.
-        "agentAutoStart",
-        // The synthetic local host (P0.2): a dispatch target is only offered
-        // once the user turned it on here. Off by default, so an untouched
-        // install never lists or runs anything on this machine.
-        "localHost",
         "miniPinned",
         // Follow-terminal state (M0) and the per-document Markdown mode map
         // reserved for the deferred M3 work. Both stay narrow booleans/maps;
         // no other preference keys are opened here.
         "followTerminal",
         "mdModeByPath",
+        // AI provider metadata (never key material) and per-host AI policy.
+        "ai.providers",
+        "ai.hostPolicies",
     ];
     if ALLOWED.contains(&key) {
         Ok(())
@@ -1298,8 +1294,20 @@ mod tests {
 
     #[test]
     fn sensitive_setting_keys_are_rejected() {
-        for key in ["password", "privateKey", "credentialValue", "apiSecret"] {
-            assert!(validate_setting_key(key).is_err());
+        for key in [
+            "password",
+            "privateKey",
+            "credentialValue",
+            "apiSecret",
+            "ai.apiKey",
+            "ai.apiKeys",
+            "ai.privateKey",
+            "ai.password",
+            "ai.token",
+            "ai.providersKey",
+            "ai.unknownSetting",
+        ] {
+            assert!(validate_setting_key(key).is_err(), "{key} must stay rejected");
         }
         for key in [
             "theme",
@@ -1309,9 +1317,50 @@ mod tests {
             "activeSessions",
             "followTerminal",
             "mdModeByPath",
+            "ai.providers",
+            "ai.hostPolicies",
         ] {
-            assert!(validate_setting_key(key).is_ok());
+            assert!(validate_setting_key(key).is_ok(), "{key} must be allowed");
         }
+    }
+
+    #[test]
+    fn ai_settings_round_trip_and_reject_credential_keys() {
+        let dir = test_dir("ai-settings");
+        let store = Store::new(&dir).expect("store must initialize");
+        let providers = serde_json::json!([{
+            "id": "local-llm",
+            "displayName": "Local LLM",
+            "baseUrl": "http://127.0.0.1:11434/v1",
+            "model": "qwen-test",
+            "timeoutMs": 30000,
+            "hasApiKey": false
+        }]);
+        store
+            .set_setting("ai.providers", providers.clone())
+            .expect("ai.providers must be allowed");
+        assert_eq!(
+            store.get_setting("ai.providers", Value::Null).unwrap(),
+            providers
+        );
+        store
+            .set_setting("ai.hostPolicies", serde_json::json!({ "host-a": "disabled" }))
+            .expect("ai.hostPolicies must be allowed");
+        assert_eq!(
+            store.get_setting("ai.hostPolicies", Value::Null).unwrap(),
+            serde_json::json!({ "host-a": "disabled" })
+        );
+        for key in [
+            "ai.apiKey",
+            "apiKey",
+            "privateKey",
+            "password",
+            "ai.hostPolicySecrets",
+        ] {
+            assert!(store.set_setting(key, Value::String("secret".into())).is_err());
+            assert!(store.get_setting(key, Value::Null).is_err());
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

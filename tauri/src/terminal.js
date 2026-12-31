@@ -16,10 +16,17 @@ App.terminal = {
   _observer: null,
   _resizeTimer: null,
   _homeCache: new Map(),
-  // Read-only cwd observers used by the dispatch dialog. Follow-terminal is a
-  // separate, file-page concern; these listeners never write to the PTY.
-  _cwdListeners: new Set(),
   SCROLLBACK: 5000,
+  // Clipboard image formats that coding CLIs (Claude Code, Codex, Antigravity
+  // CLI) attach when a path is pasted as media. Chromium exposes screenshots
+  // as PNG; the rest cover copied image files on other WebViews.
+  PASTE_IMAGE_EXTENSIONS: {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/gif': '.gif',
+    'image/webp': '.webp',
+  },
+  PASTE_IMAGE_MAX: 20 * 1024 * 1024,
 
   // ---------- library / theme ----------
   ensureLibrary() {
@@ -29,7 +36,7 @@ App.terminal = {
       const script = document.createElement('script');
       script.src = src;
       script.async = false;
-      script.onload = () => resolve();
+      script.onload = () => resolve(undefined);
       script.onerror = () => reject(new Error(src));
       (document.head || document.body).append(script);
     });
@@ -308,7 +315,6 @@ App.terminal = {
     // the active host (NEW-2).
     if (host.connectionId === this.currentHostId()) this.showActivePane(host);
     else this.syncActive();
-    this.notifyCwd(host.connectionId);
     this.render();
   },
 
@@ -345,7 +351,6 @@ App.terminal = {
     if (activate && this.visible() && connectionId === this.currentHostId()) {
       this.openPane(pane);
     }
-    this.notifyCwd(connectionId);
     return pane;
   },
 
@@ -361,7 +366,6 @@ App.terminal = {
     if (!this.isLocal(pane.hostId) && App.files && App.files.followTerminal) {
       this.ensureIntegration(pane);
     }
-    this.notifyCwd(pane.hostId);
     this.render();
   },
 
@@ -384,7 +388,6 @@ App.terminal = {
     host.lastActiveIndex = activeIndex >= 0 ? activeIndex : 0;
     this.showActivePane(host);
     this.openActive(host);
-    this.notifyCwd(host.connectionId);
     this.render();
   },
 
@@ -485,17 +488,14 @@ App.terminal = {
       // The Windows backend installs its OSC7 hook before the first prompt;
       // this also covers reopening an existing local pane.
       if (this.isLocal(host.connectionId) && pane.shell === 'powershell') pane.integration = true;
-      if (pane.status === 'opening') {
-        pane.status = 'ready';
-        this.notifyCwd(pane.hostId);
-      }
+      if (pane.status === 'opening') pane.status = 'ready';
       pane.cols = result.cols || pane.cols;
       pane.rows = result.rows || pane.rows;
       this.flushInput(pane);
       this.render();
       this.fit(pane);
       this.focus(pane);
-      if ((App.files && App.files.followTerminal) || pane.forceIntegration) {
+      if (App.files && App.files.followTerminal) {
         this.ensureIntegration(pane);
       }
     } catch (error) {
@@ -520,10 +520,7 @@ App.terminal = {
         // revive a pane that already reached a terminal state.
         if (pane.status === 'closed' || pane.status === 'error') break;
         pane.backendId = event.terminalId;
-        if (pane.status === 'opening') {
-          pane.status = 'ready';
-          this.notifyCwd(pane.hostId);
-        }
+        if (pane.status === 'opening') pane.status = 'ready';
         this.flushInput(pane);
         this.render();
         break;
@@ -606,6 +603,10 @@ App.terminal = {
       linkDisposable: null,
       writeParsedDisposable: null,
       bufferDisposable: null,
+      // Remote temp files uploaded for pasted clipboard images; removed when
+      // the pane closes.
+      clipboardFiles: [],
+      pastePending: false,
     };
     const root = el('div', { class: 'terminal-pane', 'data-terminal-id': localId });
     root.hidden = true;
@@ -651,6 +652,7 @@ App.terminal = {
     this.bindOsc7(pane);
     this.bindFileLinks(pane);
     this.bindIntegrationRetry(pane);
+    this.bindContextMenu(pane);
     if (this.isLocal(pane.hostId)) {
       const platform = (App.state.appInfo && App.state.appInfo.platform) || '';
       if (platform && /^win/i.test(platform)) {
@@ -670,19 +672,24 @@ App.terminal = {
     // xterm calls this for keydown, keyup and keypress; acting on all three
     // would copy or paste twice for one keystroke.
     if (event.type && event.type !== 'keydown') return true;
+    if (this.handleTerminalCopyKey(pane, event) === false) return false;
+    const key = String(event.key || '').toLowerCase();
+    // Ctrl+V / Ctrl+Shift+V / Cmd+V / Shift+Insert paste from the local
+    // clipboard. xterm would otherwise encode Ctrl+V as ^V (0x16) and the
+    // remote shell would print it instead of pasting. AltGr arrives as
+    // Ctrl+Alt on Windows layouts, so keep Alt out.
+    const pasteShortcut = (key === 'v' && (event.ctrlKey || event.metaKey) && !event.altKey)
+      || (key === 'insert' && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey);
+    if (!pasteShortcut) return true;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    this.pasteFromClipboard(pane).catch(() => {});
+    return false;
+  },
+
+  handleTerminalCopyKey(pane, event) {
+    if (!pane || !pane.term || !event) return true;
     const key = String(event.key || '').toLowerCase();
     const hasSelection = typeof pane.term.hasSelection === 'function' && pane.term.hasSelection();
-    // Ctrl+V / Ctrl+Shift+V / Shift+Insert paste from the system clipboard.
-    // xterm would otherwise encode Ctrl+V as ^V (0x16) and the remote shell
-    // would print it instead of pasting (e.g. `^V^V` at a bash prompt).
-    // AltGr arrives as Ctrl+Alt on Windows layouts, so keep Alt out.
-    const pasteShortcut = (key === 'v' && event.ctrlKey && !event.altKey)
-      || (key === 'insert' && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey);
-    if (pasteShortcut) {
-      if (typeof event.preventDefault === 'function') event.preventDefault();
-      this.pasteFromClipboard(pane);
-      return false;
-    }
     const ctrlC = event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey && key === 'c';
     if (ctrlC && !hasSelection) return true; // plain Ctrl+C stays SIGINT
     const copyShortcut = (event.ctrlKey && event.shiftKey && key === 'c')
@@ -693,30 +700,6 @@ App.terminal = {
     if (typeof event.preventDefault === 'function') event.preventDefault();
     if (hasSelection) this.copyTerminalSelection(pane);
     return false;
-  },
-
-  // Clipboard reads are async and need the key press's user activation, so the
-  // read starts inside the key handler. `term.paste` is used instead of a raw
-  // write so bracketed-paste mode and newline handling stay xterm's job.
-  async pasteFromClipboard(pane) {
-    if (!pane || !pane.term || typeof pane.term.paste !== 'function') return;
-    let text = '';
-    let failed = false;
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard
-        && typeof navigator.clipboard.readText === 'function') {
-        text = await navigator.clipboard.readText();
-      } else {
-        failed = true;
-      }
-    } catch { failed = true; }
-    if (this.panes.get(pane.localId) !== pane) return; // pane closed while reading
-    if (failed) {
-      if (App.toast) App.toast(t('terminal.pasteFailed'), { type: 'error', timeout: 3200 });
-      return;
-    }
-    if (typeof text !== 'string' || !text) return;
-    try { pane.term.paste(text); } catch { /* xterm refused the text */ }
   },
 
   // CSP-safe fallback: select the offscreen container with a Range instead of
@@ -749,10 +732,16 @@ App.terminal = {
     }
   },
 
-  copyTerminalSelection(pane) {
+  copyTerminalSelection(pane, textOverride) {
+    // The context menu passes the selection captured when it opened, so a
+    // click on the menu cannot lose the text to a focus/selection change.
     let text = '';
-    try { text = pane.term && pane.term.getSelection ? pane.term.getSelection() : ''; }
-    catch { text = ''; }
+    if (typeof textOverride === 'string') {
+      text = textOverride;
+    } else {
+      try { text = pane && pane.term && pane.term.getSelection ? pane.term.getSelection() : ''; }
+      catch { text = ''; }
+    }
     if (!text) return;
     const failed = () => {
       if (App.toast) App.toast(t('terminal.copyFailed'), { type: 'error', timeout: 3200 });
@@ -768,6 +757,134 @@ App.terminal = {
       }
     } catch { /* fall through to execCommand */ }
     fallback();
+  },
+
+  pasteTarget(pane) {
+    return !!pane && this.panes.get(pane.localId) === pane && !!pane.term
+      && (pane.status === 'ready' || pane.status === 'opening');
+  },
+
+  pasteText(pane, text) {
+    if (!pane || !pane.term || typeof pane.term.paste !== 'function') return;
+    try { pane.term.paste(text); } catch { /* xterm refused the text */ }
+  },
+
+  async pasteFromClipboard(pane) {
+    if (!pane || !pane.term || pane.pastePending) return;
+    pane.pastePending = true;
+    try {
+      await this.pasteClipboardToPane(pane);
+    } catch {
+      if (this.panes.get(pane.localId) === pane && App.toast) {
+        App.toast(t('terminal.pasteFailed'), { type: 'error', timeout: 3200 });
+      }
+    } finally {
+      pane.pastePending = false;
+    }
+  },
+
+  async pasteClipboardToPane(pane) {
+    if (!this.pasteTarget(pane)) return;
+    const clipboard = typeof navigator !== 'undefined' && navigator ? navigator.clipboard : null;
+    if (!clipboard) throw new Error('clipboard unavailable');
+    let text = '';
+    let textReadable = false;
+    if (typeof clipboard.readText === 'function') {
+      try {
+        const value = await clipboard.readText();
+        if (typeof value === 'string') { text = value; textReadable = true; }
+      } catch { /* read() may still expose an image */ }
+    }
+    if (!this.pasteTarget(pane)) return;
+    // Text wins when a clipboard carries both, matching native copy/paste.
+    if (text) {
+      this.pasteText(pane, text);
+      return;
+    }
+    if (typeof clipboard.read !== 'function') {
+      if (!textReadable) throw new Error('clipboard unavailable');
+      return;
+    }
+    let items;
+    try {
+      items = await clipboard.read();
+    } catch {
+      throw new Error('clipboard read failed');
+    }
+    if (!this.pasteTarget(pane)) return;
+    const image = await this.clipboardImage(items);
+    if (!image || !this.pasteTarget(pane)) return;
+    if (image.tooLarge) {
+      if (App.toast) {
+        const max = Math.round(this.PASTE_IMAGE_MAX / (1024 * 1024));
+        App.toast(t('terminal.pasteImageTooLarge', { max }), { type: 'error', timeout: 3600 });
+      }
+      return;
+    }
+    if (this.isLocal(pane.hostId)) {
+      // A local CLI reads this machine's clipboard itself on Ctrl+V (0x16);
+      // keep that native path instead of uploading a file it does not need.
+      if (this.pasteTarget(pane)) this.write(pane, '\u0016');
+      return;
+    }
+    await this.pasteRemoteImage(pane, image);
+  },
+
+  async clipboardImage(items) {
+    const extensions = this.PASTE_IMAGE_EXTENSIONS;
+    for (const item of items || []) {
+      if (!item || typeof item.getType !== 'function') continue;
+      const types = Array.from(item.types || []);
+      const type = Object.keys(extensions).find((candidate) => types.includes(candidate));
+      if (!type) continue;
+      let blob = null;
+      try { blob = await item.getType(type); } catch { continue; }
+      if (!blob || !(blob.size > 0)) continue;
+      if (blob.size > this.PASTE_IMAGE_MAX) return { tooLarge: true };
+      return { blob, type, ext: extensions[type] };
+    }
+    return null;
+  },
+
+  clipboardRemotePath(ext) {
+    let id = '';
+    try {
+      if (typeof crypto !== 'undefined' && crypto && typeof crypto.getRandomValues === 'function') {
+        const bytes = new Uint8Array(8);
+        crypto.getRandomValues(bytes);
+        id = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+      }
+    } catch { id = ''; }
+    if (!id) id = Math.random().toString(16).slice(2, 10) + Date.now().toString(16);
+    return `/tmp/srs-clip-${Date.now().toString(36)}-${id}${ext}`;
+  },
+
+  async pasteRemoteImage(pane, image) {
+    // The remote CLI cannot read this machine's clipboard, so upload the
+    // image through SFTP and paste its absolute path inside bracketed paste
+    // (xterm adds the brackets when the program enabled bracketed paste).
+    // Antigravity CLI, Claude Code and Codex attach the file as media.
+    const connectionId = pane.hostId;
+    const path = this.clipboardRemotePath(image.ext);
+    try {
+      await window.api.fs.upload(connectionId, path, image.blob, { overwrite: false });
+    } catch (error) {
+      if (this.panes.get(pane.localId) === pane && App.toast) {
+        const detail = App.errMsg ? App.errMsg(error) : String(error || '');
+        App.toast(t('terminal.pasteImageFailed', { error: detail }), { type: 'error', timeout: 4200 });
+      }
+      return;
+    }
+    // The pane may have closed while the upload was in flight; never leave
+    // the temporary file behind or paste into a disposed terminal.
+    if (!this.pasteTarget(pane)) {
+      try { window.api.fs.remove(connectionId, path).catch(() => {}); } catch { /* best-effort cleanup */ }
+      return;
+    }
+    if (!Array.isArray(pane.clipboardFiles)) pane.clipboardFiles = [];
+    pane.clipboardFiles.push(path);
+    this.pasteText(pane, path);
+    if (App.toast) App.toast(t('terminal.imagePasted'), { type: 'info', timeout: 1800 });
   },
 
   // ---------- M0: shell integration / OSC 7 ----------
@@ -796,14 +913,9 @@ App.terminal = {
     return null;
   },
 
-  // `force` lets the dispatch dialog ask for the OSC 7 hook once even while
-  // the file page's follow-terminal setting is off. It leaves that setting
-  // alone; the hook only prints cwd and the dialog consumes it.
-  async ensureIntegration(pane, { force = false } = {}) {
+  async ensureIntegration(pane) {
     if (!pane) return;
-    if (force) pane.forceIntegration = true;
-    const wanted = () => Boolean((App.files && App.files.followTerminal) || pane.forceIntegration);
-    if (!wanted()) return;
+    if (!App.files || !App.files.followTerminal) return;
     if (pane.status !== 'ready' || !pane.backendId) return;
     if (pane.integration || pane.integrationPending) return;
     if (this.panes.get(pane.localId) !== pane) return;
@@ -814,8 +926,6 @@ App.terminal = {
         // The backend reports the fixed local shell; never exec a local probe.
         pane.followError = t('follow.unsupported');
         pane.followDeferred = '';
-        pane.cwdError = 'unsupported';
-        pane.forceIntegration = false;
         this.renderFollow();
         return;
       }
@@ -824,21 +934,17 @@ App.terminal = {
       if (pane.shell !== 'bash' && pane.shell !== 'zsh') {
         pane.followError = t('follow.unsupported');
         pane.followDeferred = '';
-        pane.cwdError = 'unsupported';
-        pane.forceIntegration = false;
         this.renderFollow();
         return;
       }
+      if (!App.files.followTerminal) return;
       const script = this.integrationScript(pane.shell);
       if (!script) {
         pane.followError = t('follow.unsupported');
         pane.followDeferred = '';
-        pane.cwdError = 'unsupported';
-        pane.forceIntegration = false;
         this.renderFollow();
         return;
       }
-      if (!wanted()) return;
       // Never submit a half-typed command or write into a full-screen app.
       // The gate either proves a clean prompt, clears the line with Ctrl-U
       // (only when a prompt boundary is visible), or defers until the shell
@@ -847,7 +953,6 @@ App.terminal = {
       if (!gate.ok) {
         pane.followError = '';
         pane.followDeferred = gate.reason;
-        pane.cwdError = '';
         this.renderFollow();
         return;
       }
@@ -855,16 +960,12 @@ App.terminal = {
       await window.api.terminal.write(pane.backendId, (gate.clearInput ? '\x15' : '') + script + '\r');
       pane.integration = true;
       pane.followError = '';
-      pane.cwdError = '';
-      pane.forceIntegration = false;
       if (gate.clearInput && gate.hadInput && App.toast) {
         App.toast(t('follow.clearedInput'), { type: 'info', timeout: 2600 });
       }
     } catch {
       pane.followError = t('follow.failed');
       pane.followDeferred = '';
-      pane.cwdError = 'failed';
-      pane.forceIntegration = false;
     } finally {
       pane.integrationPending = false;
       this.renderFollow();
@@ -968,8 +1069,7 @@ App.terminal = {
   },
 
   maybeRetryIntegration(pane) {
-    if (!pane) return;
-    if (!((App.files && App.files.followTerminal) || pane.forceIntegration)) return;
+    if (!pane || !App.files || !App.files.followTerminal) return;
     if (pane.integration || pane.integrationPending || pane.status !== 'ready') return;
     if (!pane.followDeferred) return;
     const now = Date.now();
@@ -1015,67 +1115,12 @@ App.terminal = {
   onOscCwd(pane, path) {
     if (!path || this.panes.get(pane.localId) !== pane) return;
     pane.remoteCwd = path;
-    pane.cwdError = '';
-    const host = this.hosts.get(pane.hostId);
-    if (host && host.activeId === pane.localId) this.notifyCwd(pane.hostId, path);
     if (!App.files || !App.files.followTerminal) { this.renderFollow(); return; }
     // Sync only while the terminal is the visible view; opening the files tab
     // applies the latest cwd through Files.applyFollowCwd().
     if (!this.visible() || this.activePane() !== pane) { this.renderFollow(); return; }
     App.files.followCwd(path);
     this.renderFollow();
-  },
-
-  // ---------- read-only cwd for dispatch ----------
-  // Resolve the cwd of the host's selected terminal tab. This is deliberately
-  // independent of the file page's follow-terminal switch: the dispatch dialog
-  // only needs an observation, never a follow action.
-  cwdStateFor(connectionId) {
-    const host = this.hosts.get(connectionId);
-    const localId = host && host.activeId;
-    const pane = localId ? this.panes.get(localId) : null;
-    if (!pane) return { ok: false, cwd: null, reason: 'noTerminal' };
-    if (pane.status !== 'ready') return { ok: false, cwd: null, reason: 'notReady' };
-    if (pane.cwdError === 'unsupported') return { ok: false, cwd: null, reason: 'unsupported' };
-    if (pane.cwdError === 'failed') return { ok: false, cwd: null, reason: 'failed' };
-    if (pane.remoteCwd) return { ok: true, cwd: pane.remoteCwd, reason: '' };
-    return { ok: false, cwd: null, reason: 'waiting' };
-  },
-
-  cwdFor(connectionId) {
-    return this.cwdStateFor(connectionId).cwd;
-  },
-
-  // Ask the active pane for its cwd. When the hook was never installed, inject
-  // it once (without touching Files.followTerminal) and wait for OSC 7.
-  async requestCwd(connectionId) {
-    let state = this.cwdStateFor(connectionId);
-    if (state.ok || state.reason !== 'waiting') return state;
-    const host = this.hosts.get(connectionId);
-    const pane = host && this.panes.get(host.activeId);
-    if (!pane) return state;
-    pane.forceIntegration = true;
-    await this.ensureIntegration(pane, { force: true });
-    state = this.cwdStateFor(connectionId);
-    return state;
-  },
-
-  onCwdChange(callback) {
-    if (typeof callback !== 'function') return () => {};
-    this._cwdListeners.add(callback);
-    return () => this._cwdListeners.delete(callback);
-  },
-
-  notifyCwd(connectionId, cwdOverride) {
-    if (!this._cwdListeners.size) return;
-    const host = this.hosts.get(connectionId);
-    const localId = host && host.activeId;
-    const pane = localId ? this.panes.get(localId) : null;
-    const cwd = cwdOverride !== undefined ? cwdOverride : ((pane && pane.remoteCwd) || null);
-    const event = { hostId: connectionId, localId: localId || null, cwd, state: this.cwdStateFor(connectionId) };
-    for (const callback of [...this._cwdListeners]) {
-      try { callback(event); } catch { /* observers must not break the terminal */ }
-    }
   },
 
   // ---------- M1: clickable remote paths ----------
@@ -1237,10 +1282,18 @@ App.terminal = {
     const connId = pane && pane.hostId;
     if (!App.files || !this.hostActive(pane)) return;
     let abs;
-    try { abs = await this.resolveRemotePath(pane, raw); } catch { return; }
+    try { abs = await this.resolveRemotePath(pane, raw); }
+    catch (e) {
+      if (App.toast) App.toast(`${raw}: ${App.errMsg(e)}`, { type: 'error', timeout: 3200 });
+      return;
+    }
     if (!abs || !this.hostActive(pane)) return;
     let info;
-    try { info = await this.statCached(pane, abs); } catch { return; }
+    try { info = await this.statCached(pane, abs); }
+    catch (e) {
+      if (App.toast) App.toast(`${abs}: ${App.errMsg(e)}`, { type: 'error', timeout: 3200 });
+      return;
+    }
     if (!info || !this.hostActive(pane)) return;
     if (this.isLocal(pane.hostId) && App.files.ensureLocal) {
       await App.files.ensureLocal();
@@ -1297,6 +1350,17 @@ App.terminal = {
   removePane(pane, closeBackend) {
     pane.token += 1;
     this.panes.delete(pane.localId);
+    if (Array.isArray(pane.clipboardFiles) && pane.clipboardFiles.length) {
+      const hostId = pane.hostId;
+      for (const path of pane.clipboardFiles) {
+        try {
+          if (window.api && window.api.fs && typeof window.api.fs.remove === 'function') {
+            window.api.fs.remove(hostId, path).catch(() => {});
+          }
+        } catch { /* ignore */ }
+      }
+      pane.clipboardFiles = [];
+    }
     if (pane.channels) {
       try { pane.channels.onData.cleanup(); } catch { /* ignore */ }
       try { pane.channels.onControl.cleanup(); } catch { /* ignore */ }
@@ -1351,6 +1415,121 @@ App.terminal = {
   focus(pane) {
     if (!pane || !pane.term || pane.el.hidden) return;
     try { pane.term.focus(); } catch { /* hidden terminal */ }
+  },
+
+  // Read up to the last `maxLines` lines from the active xterm buffer for AI
+  // troubleshooting context. Never executes anything on the remote host.
+  getRecentLines(pane, maxLines = 80) {
+    if (!pane || !pane.term || !pane.term.buffer || !pane.term.buffer.active) return '';
+    const buf = pane.term.buffer.active;
+    const end = Math.max(0, (buf.baseY || 0) + (buf.cursorY || 0) + 1);
+    const total = Math.max(end, buf.length || 0);
+    const start = Math.max(0, total - maxLines);
+    const lines = [];
+    for (let i = start; i < total; i += 1) {
+      const line = buf.getLine(i);
+      if (line && typeof line.translateToString === 'function') {
+        lines.push(line.translateToString(true));
+      }
+    }
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    return lines.join('\n');
+  },
+
+  // Safely insert text into the active terminal input buffer WITHOUT CR/LF.
+  // The user MUST review the command and press Enter manually.
+  insertSafe(text) {
+    const pane = this.activePane();
+    if (!pane || pane.status !== 'ready' || !pane.backendId) {
+      App.toast(t('ai.emptyTerminal'), { type: 'warn', title: t('ai.title') });
+      return false;
+    }
+    const safe = String(text == null ? '' : text).replace(/[\r\n]+/g, ' ').trim();
+    if (!safe) return false;
+    this.write(pane, safe);
+    this.focus(pane);
+    App.toast(t('ai.insertedSafe'), { type: 'info', title: t('ai.title'), timeout: 1800 });
+    return true;
+  },
+
+  bindContextMenu(pane) {
+    if (!pane || !pane.el || typeof pane.el.addEventListener !== 'function') return;
+    pane.el.addEventListener('contextmenu', (e) => {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      const menu = $('#terminal-context-menu');
+      if (!menu) return;
+      // Reopening replaces the previous menu and releases its listener instead
+      // of stacking a second document pointerdown handler.
+      if (typeof pane._closeContextMenu === 'function') pane._closeContextMenu();
+      const rawSel = (pane.term && typeof pane.term.getSelection === 'function')
+        ? String(pane.term.getSelection() || '')
+        : '';
+      const sel = rawSel.trim();
+      menu.innerHTML = '';
+      let closed = false;
+      let timer = null;
+      const onOutside = (ev) => {
+        if (!ev || typeof menu.contains !== 'function' || !menu.contains(ev.target)) close();
+      };
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        if (typeof document.removeEventListener === 'function') {
+          document.removeEventListener('pointerdown', onOutside);
+        }
+        menu.hidden = true;
+        if (pane._closeContextMenu === close) pane._closeContextMenu = null;
+      };
+      pane._closeContextMenu = close;
+      const copyBtn = el('button', {
+        type: 'button',
+        role: 'menuitem',
+        disabled: rawSel ? null : 'disabled',
+        onclick: () => {
+          close();
+          this.copyTerminalSelection(pane, rawSel);
+          this.focus(pane);
+        },
+      }, t('terminal.copy'));
+      const pasteBtn = el('button', {
+        type: 'button',
+        role: 'menuitem',
+        disabled: this.pasteTarget(pane) ? null : 'disabled',
+        onclick: () => {
+          close();
+          this.pasteFromClipboard(pane).catch(() => {});
+          this.focus(pane);
+        },
+      }, t('terminal.paste'));
+      menu.append(copyBtn, pasteBtn);
+      const hasExplain = !!(App.ai && typeof App.ai.explainSelection === 'function');
+      const hasDiagnose = !!(App.ai && typeof App.ai.diagnoseRecent === 'function');
+      if (hasExplain || hasDiagnose) {
+        menu.append(el('div', { class: 'term-ctx-sep', role: 'separator' }));
+      }
+      if (hasExplain) {
+        menu.append(el('button', {
+          type: 'button',
+          role: 'menuitem',
+          disabled: sel ? null : 'disabled',
+          onclick: () => { close(); App.ai.explainSelection(sel); },
+        }, t('ai.explainSelection')));
+      }
+      if (hasDiagnose) {
+        menu.append(el('button', {
+          type: 'button',
+          role: 'menuitem',
+          onclick: () => { close(); App.ai.diagnoseRecent(this.getRecentLines(pane, 80)); },
+        }, t('ai.diagnoseRecent')));
+      }
+      menu.hidden = false;
+      timer = setTimeout(() => {
+        timer = null;
+        if (closed || typeof document.addEventListener !== 'function') return;
+        document.addEventListener('pointerdown', onOutside);
+      }, 0);
+    });
   },
 
   // ---------- sizing ----------
@@ -1523,15 +1702,9 @@ App.terminal = {
     this.renderTabs();
     if (!pane) {
       this.showEmpty(true);
-      if (App.terminalComposer && typeof App.terminalComposer.sync === 'function') {
-        App.terminalComposer.sync();
-      }
       return;
     }
     this.showEmpty(false);
     this.renderNotice(pane);
-    if (App.terminalComposer && typeof App.terminalComposer.sync === 'function') {
-      App.terminalComposer.sync();
-    }
   },
 };
