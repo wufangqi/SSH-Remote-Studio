@@ -13,23 +13,13 @@
 
   // ---------- tabs ----------
   function switchTab(name) {
-    // Local has a terminal, a file page and the runtimes page; port forwards
-    // need an SSH host.
-    if (App.state.localActive && name !== 'terminal' && name !== 'files' && name !== 'agents') return;
-    const runtimesView = $('#view-agents');
-    const wasRuntimes = !!(runtimesView && !runtimesView.hidden);
-    const filesView = $('#view-files');
-    const wasFiles = !!(filesView && filesView.hidden === false);
+    // Local has a terminal and a file page; port forwards need an SSH host.
+    if (App.state.localActive && name !== 'terminal' && name !== 'files') return;
     $all('.tab').forEach((tb) => tb.classList.toggle('active', tb.dataset.tab === name));
-    if (filesView) filesView.hidden = name !== 'files';
-    if (wasFiles && name !== 'files') hideFilesOverlays();
+    $('#view-files').hidden = name !== 'files';
     $('#view-ports').hidden = name !== 'ports';
     $('#view-terminal').hidden = name !== 'terminal';
-    // The runtimes page is optional markup: an older harness may not load it.
-    if (runtimesView) runtimesView.hidden = name !== 'agents';
-    if (wasRuntimes && name !== 'agents') callRuntimes('onHide');
     if (name === 'ports') App.ports.refresh();
-    if (name === 'files') showFilesView();
     if (name === 'files' && App.files) {
       if (App.state.localActive && typeof App.files.ensureLocal === 'function') {
         // First switch loads the local home; a later one keeps the live tree.
@@ -41,31 +31,6 @@
       }
     }
     if (name === 'terminal' && App.terminal) App.terminal.onShow();
-    // Probing belongs to the visible page: onShow may probe, onHide closes the
-    // runtime dialogs. Task polling is global and lives in the statusbar.
-    if (name === 'agents') callRuntimes('onShow');
-  }
-  // runtimes.js loads before this file, but a browser test harness may not load
-  // it at all: every call is optional and must never break tab switching.
-  function callRuntimes(method) {
-    if (!App.runtimes || typeof App.runtimes[method] !== 'function') return;
-    try {
-      const result = App.runtimes[method]();
-      if (result && typeof result.catch === 'function') result.catch(() => {});
-    } catch { /* the page must not break on a runtime error */ }
-  }
-  // The Files page owns layers that outlive a hidden view (diagram/picture
-  // lightboxes, find bar, outline). Tab switches and mini mode ask it to drop
-  // them without moving focus or resetting the reader's position.
-  function hideFilesOverlays() {
-    if (!App.files || typeof App.files.onViewHidden !== 'function') return;
-    try { App.files.onViewHidden(); } catch { /* the page must not break */ }
-  }
-  // Coming back asks Files to repaint anything that was deferred while hidden
-  // (a PDF staged or cancelled mid-frame); it schedules at most one frame.
-  function showFilesView() {
-    if (!App.files || typeof App.files.onViewShown !== 'function') return;
-    try { App.files.onViewShown(); } catch { /* the page must not break */ }
   }
   // The terminal link provider needs a reliable entry point; simulating a tab
   // click would re-enter this closure from a different call stack.
@@ -139,9 +104,7 @@
   editor.addEventListener('scroll', () => App.files.syncGutter());
   window.addEventListener('resize', () => App.files.syncGutter());
   editor.addEventListener('keydown', (e) => {
-    // Read-only keeps selection/copy; Tab must still move focus rather than
-    // inserting indentation into a document that cannot be saved.
-    if (e.key === 'Tab' && !editor.readOnly) {
+    if (e.key === 'Tab') {
       e.preventDefault();
       editor.setRangeText('  ', editor.selectionStart, editor.selectionEnd, 'end');
       App.files.onEditorInput();
@@ -163,21 +126,6 @@
     });
   }
   $('#btn-md-mode').addEventListener('click', () => App.files.toggleMdMode());
-  const encodingSelect = $('#editor-encoding');
-  if (encodingSelect) {
-    encodingSelect.addEventListener('change', async (event) => {
-      try {
-        // May await a discard confirmation; setting select.value never fires
-        // another change event, so this cannot recurse.
-        await App.files.setEditorEncoding(event.target.value);
-      } catch (error) {
-        App.toast(App.errMsg(error), { type: 'error' });
-      }
-    });
-    // Probe decoder availability once at startup; openFile refreshes it again
-    // for every document because unsupported choices stay disabled.
-    if (typeof App.files.syncEncodingOptions === 'function') App.files.syncEncodingOptions();
-  }
   $('#btn-recent-clear').addEventListener('click', () => App.files.clearRecent());
   $('#btn-close-file').addEventListener('click', async () => {
     const f = App.state.openFile;
@@ -186,6 +134,23 @@
       if (!ok) return;
     }
     App.files.closeEditor();
+  });
+  const onImgCmd = (fn) => () => {
+    if (App.files && typeof App.files[fn] === 'function') App.files[fn]();
+  };
+  $('#btn-img-fit').addEventListener('click', onImgCmd('fitImagePreview'));
+  $('#btn-img-1x').addEventListener('click', onImgCmd('actualImagePreview'));
+  $('#btn-img-zoom-out').addEventListener('click', () => {
+    if (App.files && App.files.stepImageZoom) App.files.stepImageZoom(-1);
+  });
+  $('#btn-img-zoom-in').addEventListener('click', () => {
+    if (App.files && App.files.stepImageZoom) App.files.stepImageZoom(1);
+  });
+  $('#btn-img-retry').addEventListener('click', () => {
+    if (App.files && typeof App.files.retryImagePreview === 'function') App.files.retryImagePreview();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (App.files && typeof App.files.onImagePreviewKey === 'function') App.files.onImagePreviewKey(e);
   });
 
   // ---------- ports ----------
@@ -378,7 +343,7 @@
     else closeThemeMenu();
   });
 
-  // ---------- application menu (titlebar) ----------
+  // ---------- application menu (sidebar footer / rail) ----------
   function triggerVisible(el) {
     if (!el) return false;
     // display:none (mini mode / hidden rail footer) has no client rects.
@@ -390,8 +355,10 @@
     const active = document.activeElement;
     const focusInside = !!(menu && active && menu.contains && menu.contains(active));
     if (menu) menu.hidden = true;
-    const btn = $('#app-menu-btn');
-    if (btn) btn.setAttribute('aria-expanded', 'false');
+    for (const id of ['app-menu-btn', 'app-menu-btn-rail']) {
+      const btn = $('#' + id);
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
     // Escape/trigger/mini return focus to the opener; an outside click keeps
     // the focus it just moved to the clicked element.
     if (restoreFocus && focusInside && menuTrigger && triggerVisible(menuTrigger)
@@ -421,8 +388,10 @@
     menuTrigger = trigger;
     menu.hidden = false;
     openThemeMenu();
-    const btn = $('#app-menu-btn');
-    if (btn) btn.setAttribute('aria-expanded', String(btn === trigger));
+    for (const id of ['app-menu-btn', 'app-menu-btn-rail']) {
+      const btn = $('#' + id);
+      if (btn) btn.setAttribute('aria-expanded', String(btn === trigger));
+    }
     positionAppMenu(trigger);
     // Keyboard entry point: the first actionable control inside the popup.
     const first = $('#theme-btn');
@@ -434,8 +403,10 @@
     if (menu.hidden || menuTrigger !== trigger) openAppMenu(trigger);
     else closeAppMenu();
   }
-  const menuBtn = $('#app-menu-btn');
-  if (menuBtn) menuBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleAppMenu(menuBtn); });
+  for (const id of ['app-menu-btn', 'app-menu-btn-rail']) {
+    const btn = $('#' + id);
+    if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); toggleAppMenu(btn); });
+  }
   document.addEventListener('click', (e) => {
     const menu = $('#app-menu');
     const inMenu = !!(menu && !menu.hidden && menu.contains && menu.contains(e.target));
@@ -447,56 +418,6 @@
     if (picker && picker.contains && !picker.contains(e.target)) closeThemeMenu();
   });
   window.addEventListener('resize', () => closeAppMenu({ restoreFocus: false }));
-
-  // ---------- custom titlebar ----------
-  function renderTitlebarConn() {
-    const wrap = $('#tb-conn');
-    const name = $('#tb-conn-name');
-    if (!wrap || !name) return;
-    let label = '';
-    let tone = '';
-    if (App.state.localActive) {
-      label = t('local.name');
-    } else if (App.state.activeId) {
-      const conn = (App.state.connections || []).find((c) => c.id === App.state.activeId);
-      if (conn) {
-        label = conn.username ? `${conn.name} · ${conn.username}@${conn.host}` : conn.name;
-        wrap.title = label;
-      }
-      const session = App.state.sessions && App.state.sessions[App.state.activeId];
-      const state = session && session.state;
-      if (state === 'connecting') tone = 'busy';
-      else if (state && state !== 'connected') tone = 'err';
-    }
-    name.textContent = label;
-    wrap.hidden = !label;
-    const dot = $('#tb-conn .tb-dot');
-    if (dot) dot.className = 'tb-dot' + (tone ? ' ' + tone : '');
-  }
-  // Every existing connection/local transition already reports through
-  // setStatus, so mirroring it here keeps the titlebar in sync without adding
-  // hooks to each call site.
-  const baseSetStatus = App.setStatus;
-  App.setStatus = (text) => {
-    baseSetStatus(text);
-    renderTitlebarConn();
-  };
-
-  function wireTitlebar() {
-    const guard = (fn) => (event) => {
-      if (event) event.stopPropagation();
-      Promise.resolve(fn()).catch((error) => {
-        App.toast(App.errMsg(error), { type: 'error', title: t('window.controlFailed') });
-      });
-    };
-    const min = $('#win-min');
-    if (min) min.addEventListener('click', guard(() => api.window.minimize()));
-    const max = $('#win-max');
-    if (max) max.addEventListener('click', guard(() => api.window.toggleMaximize()));
-    const close = $('#win-close');
-    if (close) close.addEventListener('click', guard(() => api.window.close()));
-    renderTitlebarConn();
-  }
 
   App.setTheme = async (id) => {
     if (!THEMES.some((x) => x.id === id)) return;
@@ -531,11 +452,11 @@
     setLang(l);
     applyI18n();
     if (App.transfer && App.transfer.onLocaleChanged) App.transfer.onLocaleChanged();
-    if (App.approvals && App.approvals.onLocaleChanged) App.approvals.onLocaleChanged();
-    if (App.tasks && App.tasks.onLocaleChanged) App.tasks.onLocaleChanged();
-    if (App.runtimes && App.runtimes.onLocaleChanged) App.runtimes.onLocaleChanged();
-    if (App.files && App.files.onLocaleChanged) App.files.onLocaleChanged();
     if (App.files && App.files.syncTargetChrome) App.files.syncTargetChrome();
+    if (App.files && typeof App.files.refreshImagePreviewLocale === 'function') App.files.refreshImagePreviewLocale();
+    if (App.ai && typeof App.ai.refreshLocale === 'function') {
+      try { await App.ai.refreshLocale(); } catch { /* locale switch must still complete */ }
+    }
     renderLangSeg();
     renderThemeButton();
     buildThemeMenu();
@@ -567,22 +488,12 @@
     closeAppMenu();
     closeThemeMenu();
     if (App.ui.mini) {
-      // Mini mode has no statusbar: close the task center and the runtime
-      // dialogs instead of leaving them over the compact panel.
-      if (App.tasks && typeof App.tasks.closePopover === 'function') App.tasks.closePopover();
-      if (App.tasks && typeof App.tasks.closeDrawer === 'function') App.tasks.closeDrawer();
-      if (App.runtimes && typeof App.runtimes.closeAdd === 'function') App.runtimes.closeAdd();
-      if (App.runtimes && typeof App.runtimes.closeDispatch === 'function') App.runtimes.closeDispatch();
-      hideFilesOverlays();
       // Seed fresh counters before the first render so a just-added forward
       // never shows an empty panel while waiting for the next monitor tick.
       try { await App.monitor.tick(); } catch { /* non-fatal */ }
       App.mini.enter();
       renderPinBtn();
-    } else {
-      showFilesView();
-      App.ports.updateLive();
-    }
+    } else App.ports.updateLive();
   };
   $('#btn-mini').addEventListener('click', () => App.setMini(true));
   $('#mini-expand').addEventListener('click', () => App.setMini(false));
@@ -615,24 +526,13 @@
   document.addEventListener('keydown', (e) => {
     // A focused terminal owns every key, including Ctrl+C; only the app-wide
     // shortcuts are withheld while xterm has focus.
-    // The task composer is part of the terminal workspace: typing in its
-    // textarea must keep normal editing shortcuts (Ctrl+N/M, Ctrl+Shift+F)
-    // instead of firing the app-wide ones.
     const inTerminal = e.target && typeof e.target.closest === 'function'
-      && e.target.closest('#terminal-host, #terminal-composer');
-    // The image/diagram viewers are modal: they own the keyboard while they
-    // are up, so the three app-wide shortcuts must not fire behind them.
-    // Escape still reaches their capture handler; other keys pass through.
-    const inZoomLayer = (() => {
-      const image = $('#md-lightbox');
-      const diagram = $('#md-mermaid-dialog');
-      return !!((image && image.hidden === false) || (diagram && diagram.hidden === false));
-    })();
-    if (!inTerminal && !inZoomLayer && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); App.connections.openForm(); }
-    if (!inTerminal && !inZoomLayer && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') { e.preventDefault(); App.setMini(!App.ui.mini); }
+      && e.target.closest('#terminal-host');
+    if (!inTerminal && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); App.connections.openForm(); }
+    if (!inTerminal && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') { e.preventDefault(); App.setMini(!App.ui.mini); }
     // Follow-terminal shortcut stays outside the terminal: while xterm has
     // focus, Ctrl/Cmd+Shift+F belongs to the remote shell.
-    if (!inTerminal && !inZoomLayer && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+    if (!inTerminal && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
       e.preventDefault();
       App.files.setFollowTerminal(!App.files.followTerminal);
     }
@@ -640,14 +540,10 @@
   });
 
   // ---------- main-process events ----------
-  api.on('state', ({ id, state }) => {
-    App.connections.setState(id, state);
-    if (App.runtimes && typeof App.runtimes.onSessionChange === 'function') App.runtimes.onSessionChange(id);
-  });
+  api.on('state', ({ id, state }) => App.connections.setState(id, state));
   api.on('ready', async ({ id }) => {
     App.connections.setState(id, 'connected');
     if (App.terminal) App.terminal.onSessionReady(id);
-    if (App.runtimes && typeof App.runtimes.onSessionChange === 'function') App.runtimes.onSessionChange(id);
     if (App.state.activeId === id) {
       // Keep unsaved editor content; only refresh the remote tree and tunnels.
       try { await App.files.loadRoot(); } catch { /* reconnect banner carries session diagnostics */ }
@@ -657,7 +553,6 @@
   api.on('close', ({ id }) => {
     App.connections.setState(id, 'disconnected');
     if (App.terminal) App.terminal.drop(id);
-    if (App.runtimes && typeof App.runtimes.onSessionChange === 'function') App.runtimes.onSessionChange(id);
     if (App.state.activeId === id) {
       // The reconnect event follows close; defer so an expected automatic retry
       // is reported as recovery rather than a terminal disconnection.
@@ -676,8 +571,12 @@
   api.on('hostkey-new', ({ host, port, fingerprint }) => {
     App.toast(t('toast.hostkeyNew', { host: `${host}:${port}`, fp: fingerprint }), { type: 'info', title: t('toast.hostkeyNew.title'), timeout: 6000 });
   });
-  api.on('hostkey-mismatch', ({ host, port }) => {
-    App.toast(t('toast.hostkeyMismatch', { host: `${host}:${port}` }), { type: 'error', title: t('toast.hostkeyMismatch.title'), timeout: 12000 });
+  api.on('hostkey-mismatch', ({ id, host, port }) => {
+    if (App.connections && App.connections.promptHostkeyReset && host && port) {
+      App.connections.promptHostkeyReset({ id, host, port: Number(port) || 22 });
+    } else {
+      App.toast(t('toast.hostkeyMismatch', { host: `${host}:${port}` }), { type: 'error', title: t('toast.hostkeyMismatch.title'), timeout: 12000 });
+    }
   });
   api.on('forward-added', () => App.ports.refresh());
   api.on('forward-removed', () => App.ports.refresh());
@@ -747,15 +646,6 @@
       // run. This happens before any session restores so panes inherit it.
       await App.files.loadFollowTerminal();
 
-      // P0.2: the local machine is an execution host only when Settings says
-      // so. Read before the runtimes page or a dispatch form can look at it;
-      // a failed read keeps it off, which is also the default.
-      try {
-        App.state.localHostEnabled = (await api.settings.get('localHost', false)) === true;
-      } catch {
-        App.state.localHostEnabled = false;
-      }
-
       await App.files.ensureRecent();
       App.files.renderRecent();
       await App.connections.refresh();
@@ -765,6 +655,9 @@
         catch (error) {
           App.toast(App.errMsg(error), { type: 'error', title: t('transfer.init.failed'), timeout: 6000 });
         }
+      }
+      if (App.ai && typeof App.ai.init === 'function') {
+        App.ai.init();
       }
 
       // Restore mini state if the window was reloaded while compact.
@@ -783,21 +676,10 @@
 
       App.monitor.start();
 
-      // M1b-4b: poll the bridge's pending approvals once a second. No-op when
-      // the bridge exposes no approvals API (older backend / browser harness).
-      if (App.approvals) App.approvals.start();
-
-      // Single global task poller feeding the statusbar task center, the
-      // notification list and the approvals panel (no per-view polling).
-      if (App.tasks) App.tasks.start();
-
-      // Launch lands on the local shell by default. Saved SSH sessions still
-      // reconnect in the background, but they no longer take the workspace at
-      // startup; startupWorkspace() stops waiting as soon as local is active.
+      // Restore the SSH workspace first. Only when no SSH session claims the
+      // workspace do we open the local shell, so recovery cannot steal focus
+      // from a local terminal the user already started typing into.
       const resumeIds = await api.settings.get('activeSessions', []);
-      if (!App.ui.mini && !App.state.localActive && !App.state.activeId) {
-        try { await App.connections.activateLocal({ force: true }); } catch { /* non-fatal */ }
-      }
       await App.startupWorkspace({ resumeIds });
       App.state.legacyRestoreForwards = (await api.settings.get('restoreForwards', true)) !== false;
       App.syncRestoreForwards();
@@ -806,6 +688,5 @@
       App.toast(App.errMsg(e), { type: 'error', title: t('init.failed') });
     }
   }
-  wireTitlebar();
   boot();
 })();

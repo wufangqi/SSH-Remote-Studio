@@ -6,10 +6,8 @@
 //! credentials, forwards and task records. stdout carries protocol JSON only;
 //! diagnostics go to stderr.
 //!
-//! Read-only tools (`srs_hosts_list`, `srs_profiles_list`,
-//! `srs_runtimes_list` without `probe`, `srs_task_status`, `srs_task_list`,
-//! `srs_task_logs`) work out of the box.
-//! Tools that change a remote host (`srs_ssh_exec`,
+//! Read-only tools (`srs_hosts_list`, `srs_task_status`, `srs_task_logs`) work
+//! out of the box. Tools that change a remote host (`srs_ssh_exec`,
 //! `srs_net_open`, `srs_task_run`, `srs_agent_run`, `srs_task_cancel`,
 //! `srs_task_retry`) require the server to be started with `--allow-exec`;
 //! without it they stay listed (so a client can explain why) but every call
@@ -48,12 +46,9 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::agent::approvals;
 use crate::agent::cli::{json_escaped_len, MAX_AGENT_PROMPT_BYTES, MAX_AGENT_PROMPT_ESCAPED_BYTES};
 use crate::agent::client::{self, AgentClient};
-use crate::agent::profiles;
 use crate::agent::protocol::{self, Event};
-use crate::agent::tasks;
 
 /// MCP revision this server answers. A client asking for another revision
 /// (older or newer) is told which one the server speaks instead of having its
@@ -108,9 +103,7 @@ Options:
                  srs_task_retry.
                  Without it they are still listed by tools/list but every
                  tools/call fails with an MCP tool error. srs_hosts_list,
-                 srs_profiles_list, srs_runtimes_list (without probe),
-                 srs_task_status, srs_task_list and srs_task_logs are always
-                 available.
+                 srs_task_status and srs_task_logs are always available.
   --help         Print this help.
   --version      Print the version.
 
@@ -123,8 +116,7 @@ Policy:
   The target app's agent-policy.json is enforced on the bridge. mode
   \"read-only\" refuses srs_ssh_exec, srs_net_open, srs_task_run, srs_agent_run,
   srs_task_cancel and srs_task_retry; the read-only methods (srs_hosts_list,
-  srs_profiles_list, srs_runtimes_list without probe, srs_task_status,
-  srs_task_list, srs_task_logs) and the bridge's own ping stay available.
+  srs_task_status, srs_task_logs) and the bridge's own ping stay available.
   mode \"ask\" runs the same host, command and destination rules and then parks
   a write call in agent/approvals/pending/ until a human answers it in the
   app's Approvals panel (approvalTimeoutSec, default 300 seconds): the call can
@@ -150,12 +142,7 @@ Policy:
   isolation has to happen on the remote host.
 
 srs_task_run returns as soon as the task starts; poll srs_task_status and
-srs_task_logs for progress and output. With detached true the command runs in a
-detached runner on the remote host (command.sh/run.sh under
-~/.srs/tasks/<task-id>, started with nohup), so it survives the app exiting and
-the record names its remotePid and remoteDir; that form supports only a POSIX
-shell on a Linux/macOS remote, and shell cmd or powershell is refused as
-validation. srs_agent_run dispatches an Agent task
+srs_task_logs for progress and output. srs_agent_run dispatches an Agent task
 (pi, codex or a custom command) the same way: the answer carries the task id
 only, stdout/stderr stay in the task log, and an ask-mode dispatch waits for a
 person before the task exists. That policy gates only the start: the remote
@@ -177,17 +164,6 @@ JSON-escapes the text). srs_net_open keeps at most 4 forwards per process;
 when ttlSec is omitted the bridge applies its default (600 seconds, or the
 policy's maxTtlSec, which may also refuse a TTL that is too long).
 
-srs_profiles_list lists the stored Agent Profiles (agent-profiles.json in the
-app data directory) as { \"profiles\": [...], \"error\": ... }, the same payload
-the app's profile page reads. It is read-only and local: no --allow-exec, no
-bridge connection and no policy; a file that cannot be parsed is answered as an
-empty list plus error and is never rewritten. A profile names an agent and
-default model, sandbox, shell, cwd, timeout and customCommand, and carries
-instructions. srs_agent_run accepts its id as profileId: the profile fills only
-what the call left out, its instructions are put in front of the prompt as a
-<profile instructions: name> block, explicit arguments win, and an omitted agent
-is filled by the profile.
-
 srs_task_cancel asks the app to stop a task that is still running in its
 bridge; it answers cancel_requested at once, the task closes its SSH channel,
 and its record ends as cancelled with no exit code. Only a task that is
@@ -204,17 +180,6 @@ never persisted, so there is nothing to re-run). A retry is not a policy
 bypass: the record's host and command go through the same host/command rules,
 the same mode \"ask\" approval and the same audit trail as the original run, and
 it answers at once like srs_task_run.
-
-srs_task_list lists the persisted task records, newest first, as
-{ \"tasks\": [...] } — the same payload `srs task list --json` prints. It is
-read-only: the bridge scans its own task directory, so it works in mode
-\"read-only\", never loads a profile and never opens SSH. Records of a host the
-policy refuses are omitted before the limit. limit defaults to 50
-and accepts 1..=200 (an out-of-range limit is an argument error, not a clamp);
-host matches the record's saved host id or its recorded host text exactly and
-case-sensitively; status accepts running, succeeded, failed, timeout, error,
-cancelled and interrupted (leading and trailing whitespace is trimmed first).
-Use srs_task_status for one record's detail and srs_task_logs for its output.
 ";
 
 /// Run one `srs-mcp` invocation. `input` is stdin, `out` is stdout (protocol
@@ -460,7 +425,7 @@ fn initialize_result() -> Value {
         "protocolVersion": DEFAULT_PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Tools drive the running SSH Remote Studio app. srs_hosts_list, srs_profiles_list, srs_runtimes_list (without probe), srs_task_status, srs_task_list and srs_task_logs are read-only; srs_ssh_exec, srs_net_open, srs_task_run, srs_agent_run, srs_task_cancel and srs_task_retry change a remote host and only work when srs-mcp was started with --allow-exec. The app's agent-policy.json can refuse any of these calls (mode \"read-only\" refuses the changing tools but keeps srs_hosts_list, srs_profiles_list, srs_runtimes_list (without probe), srs_task_status, srs_task_list, srs_task_logs and ping available); a refusal is reported as a tool error naming the rule. mode \"ask\" instead parks a changing call until a human answers it in the app's Approvals panel (approvalTimeoutSec, default 300s): the call can block until then, a refusal arrives as code policy_denied with reason approval_denied, and an unanswered call fails with approval_timeout. srs_task_cancel is never parked, even in ask mode: stopping a runaway task must not wait for a person, though the task's host rules still apply. Give the host's tool timeout enough room for that wait. An approval is a guard against accidental writes and an audit trail, not a security sandbox: the queue is plain files the local user can write, and srs-mcp cannot approve its own call. The policy is advisory string matching inside the app, not a sandbox. srs_task_run returns as soon as the task starts; poll srs_task_status/srs_task_logs for its output. With detached true the app starts the command in a detached runner on the remote host instead (command.sh and run.sh below ~/.srs/tasks/<task-id>, started with nohup), so it also survives the app exiting; the record then carries remotePid and remoteDir, and only a POSIX shell on a Linux/macOS remote is supported (shell cmd or powershell is refused as validation). srs_agent_run dispatches an Agent task to a remote host (agent pi, codex, claude, cursor-agent, qoderclicn or custom): it likewise returns the task id and status at once, its stdout/stderr are read back with srs_task_logs, and in ask mode the dispatch waits for a human before the remote agent starts. profileId names a stored Agent Profile from srs_profiles_list: the profile fills only the fields the call left out (agent included), its instructions are put in front of the prompt as a <profile instructions: name> block, and explicit arguments win; a profile problem is answered before any SSH dial. The policy gates only that start: what the remote agent does afterwards on that host is outside the app's policy, and with agent custom, customCommand is exactly a command line the remote host runs as given and reads the uploaded prompt from SRS_AGENT_PROMPT_FILE ($SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, \"%SRS_AGENT_PROMPT_FILE%\" for cmd, where the path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call wrapper.bat` or `cmd /c wrapper.bat` to return). With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group. A parked srs_agent_run shows the approver the agent, host, a bounded prompt preview, then cwd, model and sandbox, because the bridge writes that summary into the pending request's display text. The prompt is capped at 49152 UTF-8 bytes, and at 49152 bytes again once JSON-escaped (the request line is capped at 64 KiB); the schema states the raw bound as 12288 characters because JSON Schema counts characters while the bridge validates bytes. srs_net_open uses 600 seconds when ttlSec is omitted, unless the policy caps it with maxTtlSec. srs_task_cancel stops a task that is still running in the app's bridge: it answers cancel_requested at once, the task closes its SSH channel and its record ends as cancelled with no exit code, and the log written so far is kept. Only a running task can be stopped; one that finished, or a running record left by a bridge that is gone, answers task_not_running. Stopping is best effort by closing the channel; there is no process-tree kill. A detached task is read and stopped through its remote runner: srs_task_status reconciles a running record with the runner's state files (a still-running or missing state keeps it running and only refreshes lastCheckedAt while the runner pid answers kill -0, a pid the host no longer has closes the record as interrupted without an exit code, and an unreachable host or a failed check is an error that leaves the record untouched), a terminal state closes the record with the runner's own exit code and finish time (timeout and cancelled have none), srs_task_logs returns a bounded tail of the remote log and never follows it (a detached log can be followed with `srs task logs --follow`), and srs_task_cancel reconciles first and writes the runner's cancel file only while the run is still open (a run that already ended answers task_not_running, a failed reconcile is an error and writes nothing), so the record ends cancelled only once the runner's own state is read back. srs_task_retry re-runs one finished ordinary task from its own record and answers at once like srs_task_run: only a task that ended failed, cancelled, timeout, error or interrupted can be retried, while a running or succeeded task, an unknown id and an agent task are refused because an agent prompt is never persisted; the new task carries retryOf, the original record is left unchanged, and the retry goes through the same host/command rules, ask-mode approval and audit trail as the first run. srs_task_list lists persisted task records newest first as { tasks: [...] }, the same payload `srs task list --json` prints: it is read-only (mode \"read-only\" allows it), never resolves a profile or opens SSH, defaults to 50 records and accepts limit 1..=200, matches host against the record's saved id or recorded text exactly, and accepts the documented status words only. srs_runtimes_list lists the built-in Codex/Pi dispatchers, the structured CLIs it can dispatch once detected on a host, and the stored custom definitions; without probe it is read-only and never connects, while probe true with host runs the fixed detection scripts there (command -v plus --version for codex, pi, claude, cursor-agent, qoderclicn, gemini, then a login-shell pass through $SHELL -ilc for any candidate the non-interactive PATH missed, skipped for shells other than bash/zsh/sh/dash/ksh), which needs --allow-exec and follows the policy's host rules. srs_profiles_list lists the stored Agent Profiles as { profiles: [...], error? }: a local file read that needs no --allow-exec, never connects and never reads the policy, and a file that cannot be parsed is answered as an empty list plus error without rewriting it."
+        "instructions": "Tools drive the running SSH Remote Studio app. srs_hosts_list, srs_task_status and srs_task_logs are read-only; srs_ssh_exec, srs_net_open, srs_task_run, srs_agent_run, srs_task_cancel and srs_task_retry change a remote host and only work when srs-mcp was started with --allow-exec. The app's agent-policy.json can refuse any of these calls (mode \"read-only\" refuses the changing tools but keeps srs_hosts_list, srs_task_status, srs_task_logs and ping available); a refusal is reported as a tool error naming the rule. mode \"ask\" instead parks a changing call until a human answers it in the app's Approvals panel (approvalTimeoutSec, default 300s): the call can block until then, a refusal arrives as code policy_denied with reason approval_denied, and an unanswered call fails with approval_timeout. srs_task_cancel is never parked, even in ask mode: stopping a runaway task must not wait for a person, though the task's host rules still apply. Give the host's tool timeout enough room for that wait. An approval is a guard against accidental writes and an audit trail, not a security sandbox: the queue is plain files the local user can write, and srs-mcp cannot approve its own call. The policy is advisory string matching inside the app, not a sandbox. srs_task_run returns as soon as the task starts; poll srs_task_status/srs_task_logs for its output. srs_agent_run dispatches an Agent task to a remote host (agent pi, codex or custom): it likewise returns the task id and status at once, its stdout/stderr are read back with srs_task_logs, and in ask mode the dispatch waits for a human before the remote agent starts. The policy gates only that start: what the remote agent does afterwards on that host is outside the app's policy, and with agent custom, customCommand is exactly a command line the remote host runs as given and reads the uploaded prompt from SRS_AGENT_PROMPT_FILE ($SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, \"%SRS_AGENT_PROMPT_FILE%\" for cmd, where the path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call wrapper.bat` or `cmd /c wrapper.bat` to return). With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group. A parked srs_agent_run shows the approver the agent, host, a bounded prompt preview, then cwd, model and sandbox, because the bridge writes that summary into the pending request's display text. The prompt is capped at 49152 UTF-8 bytes, and at 49152 bytes again once JSON-escaped (the request line is capped at 64 KiB); the schema states the raw bound as 12288 characters because JSON Schema counts characters while the bridge validates bytes. srs_net_open uses 600 seconds when ttlSec is omitted, unless the policy caps it with maxTtlSec. srs_task_cancel stops a task that is still running in the app's bridge: it answers cancel_requested at once, the task closes its SSH channel and its record ends as cancelled with no exit code, and the log written so far is kept. Only a running task can be stopped; one that finished, or a running record left by a bridge that is gone, answers task_not_running. Stopping is best effort by closing the channel; there is no process-tree kill. srs_task_retry re-runs one finished ordinary task from its own record and answers at once like srs_task_run: only a task that ended failed, cancelled, timeout, error or interrupted can be retried, while a running or succeeded task, an unknown id and an agent task are refused because an agent prompt is never persisted; the new task carries retryOf, the original record is left unchanged, and the retry goes through the same host/command rules, ask-mode approval and audit trail as the first run."
     })
 }
 
@@ -583,23 +548,6 @@ fn call_tool(
     }
     match name {
         "srs_hosts_list" => Ok(finish(hosts_list())),
-        "srs_runtimes_list" => {
-            let host = optional_string(args, "host")?
-                .map(|host| host.trim().to_string())
-                .filter(|host| !host.is_empty());
-            let probe = optional_bool(args, "probe")?.unwrap_or(false);
-            if probe && !context.allow_exec {
-                return Ok(ToolResult::error(format!(
-                    "{SERVER_NAME}: `srs_runtimes_list` with probe is disabled because the server was started without --allow-exec. \
-                     Restart srs-mcp with --allow-exec to detect CLIs on a remote host."
-                )));
-            }
-            if probe && host.is_none() {
-                return Err(invalid("`probe` needs `host`"));
-            }
-            Ok(finish(runtimes_list(host.as_deref(), probe)))
-        }
-        "srs_profiles_list" => Ok(finish(profiles_list())),
         "srs_ssh_exec" => {
             let host = required_string(args, "host")?;
             let command = required_string(args, "command")?;
@@ -618,31 +566,18 @@ fn call_tool(
             let cwd = optional_string(args, "cwd")?;
             let shell = optional_shell(args)?;
             let timeout = optional_u64(args, "timeoutSec")?;
-            let detached = optional_bool(args, "detached")?;
             Ok(finish(task_run(
                 host,
                 command,
                 cwd.as_deref(),
                 shell.as_deref(),
                 timeout,
-                detached,
                 err,
             )))
         }
         "srs_agent_run" => {
             let host = required_string(args, "host")?;
-            let agent = optional_agent(args)?;
-            // Neither field is required on its own: a stored profile names the
-            // agent. At least one has to be there, or the request could never
-            // become a run.
-            let profile_id = optional_string(args, "profileId")?
-                .map(|profile_id| profile_id.trim().to_string())
-                .filter(|profile_id| !profile_id.is_empty());
-            if agent.is_none() && profile_id.is_none() {
-                return Err(invalid(
-                    "`agent` or `profileId` is required: name the agent to dispatch, or a stored profile that names one",
-                ));
-            }
+            let agent = required_agent(args)?;
             let prompt = required_string(args, "prompt")?;
             // The schema says maxLength, but a client is free to ignore it: the
             // bound is enforced here so an oversized prompt never reaches the
@@ -670,32 +605,25 @@ fn call_tool(
             let sandbox = optional_sandbox(args)?;
             let shell = optional_shell(args)?;
             let custom_command = optional_string(args, "customCommand")?;
-            // The pairing is the shared contract, checked locally when the
-            // caller named the agent. With only `profileId` the effective agent
-            // is the profile's, so the bridge checks the pairing after it
-            // resolves the profile and the explicit arguments.
-            if let Some(agent) = agent {
-                match (agent, custom_command.is_some()) {
-                    ("custom", false) => {
-                        return Err(invalid(
-                            "`customCommand` is required when `agent` is custom",
-                        ))
-                    }
-                    ("custom", true) => {}
-                    (_, true) => {
-                        return Err(invalid(
-                            "`customCommand` is only valid when `agent` is custom; the built-in agents run their own command",
-                        ))
-                    }
-                    (_, false) => {}
+            match (agent, custom_command.is_some()) {
+                ("custom", false) => {
+                    return Err(invalid(
+                        "`customCommand` is required when `agent` is custom",
+                    ))
                 }
+                ("custom", true) => {}
+                (_, true) => {
+                    return Err(invalid(
+                        "`customCommand` is only valid when `agent` is custom; pi and codex run their own command",
+                    ))
+                }
+                (_, false) => {}
             }
             let timeout = optional_u64(args, "timeoutSec")?;
             Ok(finish(agent_run(
                 host,
-                agent.unwrap_or(""),
+                agent,
                 prompt,
-                profile_id.as_deref(),
                 cwd.as_deref(),
                 model.as_deref(),
                 sandbox.as_deref(),
@@ -709,34 +637,9 @@ fn call_tool(
             let task_id = required_string(args, "taskId")?;
             Ok(finish(task_status(task_id)))
         }
-        "srs_task_list" => {
-            // Validated here as well as on the bridge: an out-of-range limit or
-            // a misspelled status is a protocol-level argument error, not a
-            // tool result that looks like an empty list. The filters are
-            // trimmed first, so `" running "` is accepted exactly like the CLI
-            // and the bridge accept it instead of failing as a typo.
-            let limit = optional_u64(args, "limit")?;
-            if let Some(limit) = limit {
-                tasks::validate_list_limit(limit).map_err(invalid)?;
-            }
-            let host = optional_string(args, "host")?
-                .map(|host| host.trim().to_string())
-                .filter(|host| !host.is_empty());
-            let status = optional_string(args, "status")?
-                .map(|status| status.trim().to_string())
-                .filter(|status| !status.is_empty());
-            if let Some(status) = status.as_deref() {
-                tasks::validate_list_status(status).map_err(invalid)?;
-            }
-            Ok(finish(task_list(
-                limit,
-                host.as_deref(),
-                status.as_deref(),
-            )))
-        }
         "srs_task_logs" => {
             let task_id = required_string(args, "taskId")?;
-            Ok(finish(task_logs(task_id, err)))
+            Ok(finish(task_logs(task_id)))
         }
         "srs_task_cancel" => {
             let task_id = required_string(args, "taskId")?;
@@ -789,14 +692,6 @@ fn optional_u64(args: &Value, name: &str) -> Result<Option<u64>, ToolError> {
     }
 }
 
-fn optional_bool(args: &Value, name: &str) -> Result<Option<bool>, ToolError> {
-    match args.get(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(invalid(format!("`{name}` must be a boolean"))),
-    }
-}
-
 fn optional_shell(args: &Value) -> Result<Option<String>, ToolError> {
     match args.get("shell") {
         None | Some(Value::Null) => Ok(None),
@@ -825,22 +720,14 @@ fn optional_sandbox(args: &Value) -> Result<Option<String>, ToolError> {
     }
 }
 
-/// `agent` is optional now: a stored profile may name it. An absent, `null` or
-/// blank value is "not provided"; any other value must be one of the shared
-/// protocol ids, so a typo fails here instead of as a remote error.
-fn optional_agent(args: &Value) -> Result<Option<&str>, ToolError> {
-    match args.get("agent") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
-        Some(Value::String(value)) => match value.as_str() {
-            value @ ("pi" | "codex" | "claude" | "cursor-agent" | "qoderclicn" | "custom") => {
-                Ok(Some(value))
-            }
-            _ => Err(invalid(format!(
-                "`agent` must be pi, codex, claude, cursor-agent, qoderclicn or custom, got `{value}`"
-            ))),
-        },
-        Some(_) => Err(invalid("`agent` must be a string")),
+fn required_agent(args: &Value) -> Result<&str, ToolError> {
+    match args.get("agent").and_then(Value::as_str) {
+        Some(value @ ("pi" | "codex" | "custom")) => Ok(value),
+        Some(value) if !value.trim().is_empty() => Err(invalid(format!(
+            "`agent` must be pi, codex or custom, got `{value}`"
+        ))),
+        Some(_) => Err(invalid("`agent` must not be empty")),
+        None => Err(invalid("missing required string argument `agent`")),
     }
 }
 
@@ -851,25 +738,6 @@ fn tools_json() -> Value {
         {
             "name": "srs_hosts_list",
             "description": "List the saved SSH hosts of the running SSH Remote Studio app. Read-only: returns id, name, address, username, auth type, host-key policy and credential presence flags; passwords, passphrases and key material are never exposed.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
-        },
-        {
-            "name": "srs_runtimes_list",
-            "description": "List the agent runtimes the app knows: the built-in Codex/Pi dispatchers, the runtime inventory (the structured CLIs it can dispatch once probe detects them on a host) and the custom definitions, as { builtins: [{kind, name, command}], runtimes: [{id, name, command, family, source, dispatchable, structured, capabilities, minVersion, envPrefix}], custom: [...agent-runtimes.json entries], customError? }. Without probe it is read-only and never connects. With probe true and host set, fixed detection scripts run on that host (command -v plus the first --version line for codex, pi, claude, cursor-agent, qoderclicn and gemini; when a candidate is missing, a second pass through the remote login shell $SHELL -ilc reads the profile-only PATH, and is skipped for shells other than bash/zsh/sh/dash/ksh) and the answer is added as { probe: { hostId, entries: [{cmd, path, version, source}] } }, where source is path or loginShell: that requires srs-mcp to be started with --allow-exec, and agent-policy.json host rules apply. A runtime listed here is inventory, not permission: dispatching still goes through srs_agent_run.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "host": { "type": "string", "description": "Saved host id or name to detect CLIs on; required when probe is true." },
-                    "probe": { "type": "boolean", "description": "Detect installed CLIs on host. Requires --allow-exec." }
-                },
-                "additionalProperties": false
-            },
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
-        },
-        {
-            "name": "srs_profiles_list",
-            "description": "List the stored Agent Profiles as { profiles: [...], error? }. Read-only and local: it reads agent-profiles.json in the app data directory, needs no --allow-exec, never connects and never reads the policy. Each profile carries id, name, description?, agent, model?, sandbox, shell, cwd?, timeoutSec?, customCommand?, instructions and revision. Pass an id as profileId to srs_agent_run to let it fill that dispatch's missing fields. A file that cannot be parsed answers an empty list plus error and is never rewritten.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
         },
@@ -905,16 +773,15 @@ fn tools_json() -> Value {
         },
         {
             "name": "srs_task_run",
-            "description": "Start a persistent task on a saved host and return immediately with its task id and status. Poll srs_task_status for progress and srs_task_logs for the output; this call does not wait for the command and does not return its stdout/stderr. The task keeps running in the app after the call returns (and after srs-mcp exits), so the record and logs stay reachable. With detached true the app starts the command in a detached runner on the remote host instead: it uploads command.sh/run.sh below the remote user's ~/.srs/tasks/<task-id> (0700) and starts it with nohup, so the command also survives the app exiting, and the returned record carries detached, runtime \"remote-detached\", remotePid and remoteDir. Detached runs support only a POSIX shell on a Linux/macOS remote: shell cmd or powershell is refused as validation. host may also be `local` (this machine): no SSH session is opened, the command line goes to the shell named by shell, an omitted cwd is ~/.srs/sessions (created on demand), an explicit one must be absolute and already exist, detached is refused as validation, and the gate adds localMode (agent-policy.json, default read-only) to the host/command rules. Either way the answer is the first task record; a failure to start arrives as a tool error and leaves no id. Requires srs-mcp to be started with --allow-exec.",
+            "description": "Start a persistent task on a saved host and return immediately with its task id and status. Poll srs_task_status for progress and srs_task_logs for the output; this call does not wait for the command and does not return its stdout/stderr. The task keeps running in the app after the call returns (and after srs-mcp exits), so the record and logs stay reachable. Requires srs-mcp to be started with --allow-exec.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "host": { "type": "string", "description": "Saved host id or name." },
                     "command": { "type": "string", "description": "Command text handed to the remote shell verbatim." },
                     "cwd": { "type": "string", "description": "Remote directory the command runs from." },
-                    "shell": { "type": "string", "enum": ["posix", "cmd", "powershell"], "description": "Shell that runs the cwd prefix: posix (default), cmd or powershell for a Windows remote. detached only accepts posix." },
-                    "timeoutSec": { "type": "integer", "minimum": 0, "description": "Wall-clock limit in seconds; 0 means no limit, omitted uses the app default (300)." },
-                    "detached": { "type": "boolean", "description": "Start the command in a detached remote runner that outlives the app. POSIX shell only (Linux/macOS); cmd and powershell are refused. The record then carries remotePid/remoteDir, timeoutSec is enforced by the runner itself (default 300, 0 = no limit), and srs_task_run returns as soon as the runner is up." }
+                    "shell": { "type": "string", "enum": ["posix", "cmd", "powershell"], "description": "Shell that runs the cwd prefix: posix (default), cmd or powershell for a Windows remote." },
+                    "timeoutSec": { "type": "integer", "minimum": 0, "description": "Wall-clock limit in seconds; 0 means no limit, omitted uses the app default (300)." }
                 },
                 "required": ["host", "command"],
                 "additionalProperties": false
@@ -923,22 +790,21 @@ fn tools_json() -> Value {
         },
         {
             "name": "srs_agent_run",
-            "description": "Dispatch an Agent task to a saved host, or to `local` (this machine), and return immediately with its task id and status. The prompt is handed to the agent there: agent pi, codex, claude, cursor-agent or qoderclicn run their own fixed command, agent custom runs the command given in customCommand (required for custom, refused for the built-in agents). Set profileId to a stored Agent Profile from srs_profiles_list instead of repeating its fields: the profile fills only what the call left out (agent included), its instructions are put in front of the prompt as a <profile instructions: name> block, explicit arguments win, and a profile problem is answered before any SSH dial. The task record keeps the profile id, name and revision it ran with. This is remote dispatch when host is a saved host, not a local agent: a local Pi/Codex session uses this tool to hand work to a remote host. host may also be `local`, this machine: then no SSH session is opened, a built-in agent is started directly (the same argv the remote template uses, no shell, so shell matters only for custom), the host exists only while the app's settings.localHost is on, and the gate is the host/command rules plus the stricter of the global mode and localMode (default read-only), so a dispatch the global mode allows can be refused here. A local run without cwd uses ~/.srs/sessions (created on demand) and an explicit local cwd must be absolute and already exist; a local custom command reads the prompt from a private file below <data dir>/agent/prompts through SRS_AGENT_PROMPT_FILE, and the bridge removes it when the run ends. Poll srs_task_status for progress and srs_task_logs for the output; this call does not wait for the run and does not return its stdout/stderr. A policy in ask mode parks the dispatch until a human answers it in the app's Approvals panel (approvalTimeoutSec, default 300s), so the call can block before the task exists; srs-mcp has no command to approve its own request, and the approver sees the agent, host, a bounded prompt preview, then cwd, model and sandbox because the bridge writes that summary as the pending request's display text. The prompt is at most 49152 UTF-8 bytes, and at most 49152 bytes once JSON-escaped: the schema states the raw bound as 12288 characters because JSON Schema counts characters while the bridge validates bytes, and an escape-heavy prompt is refused locally instead of being sent as a request line the bridge answers with bad_request and closes. pi reads a message whose first token starts with `@` as a file reference, so avoid a leading `@` in the prompt or prefix it with a space. The policy gates only whether the dispatch may start: the remote agent's own behaviour on that host is outside it, and customCommand is exactly a command line run on the remote host as given; it reads the uploaded prompt from SRS_AGENT_PROMPT_FILE ($SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, \"%SRS_AGENT_PROMPT_FILE%\" for cmd, where the path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call` or `cmd /c` to return). With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group. The task channel's stdin stays open, so a custom command must not wait on stdin; a command that would read stdin should add `</dev/null` itself. Sandbox read-only or workspace-write, forwarded to agents that support a level; codex always runs `codex exec --json --sandbox <level> --skip-git-repo-check`, where that flag only skips codex's trusted-directory/git-repo check (so a plain home directory works) and does not weaken the sandbox. A policy may also refuse the dispatch. With profileId only, the bridge checks the customCommand pairing against the agent the profile names after it resolves the profile. Requires srs-mcp to be started with --allow-exec.",
+            "description": "Dispatch an Agent task to a saved host and return immediately with its task id and status. The prompt is handed to the remote agent there: agent pi or codex run their own command, agent custom runs the command given in customCommand (required for custom, refused for pi/codex). This is remote dispatch, not a local agent: a local Pi/Codex session uses this tool to hand work to a remote host. Poll srs_task_status for progress and srs_task_logs for the output; this call does not wait for the run and does not return its stdout/stderr. A policy in ask mode parks the dispatch until a human answers it in the app's Approvals panel (approvalTimeoutSec, default 300s), so the call can block before the task exists; srs-mcp has no command to approve its own request, and the approver sees the agent, host, a bounded prompt preview, then cwd, model and sandbox because the bridge writes that summary as the pending request's display text. The prompt is at most 49152 UTF-8 bytes, and at most 49152 bytes once JSON-escaped: the schema states the raw bound as 12288 characters because JSON Schema counts characters while the bridge validates bytes, and an escape-heavy prompt is refused locally instead of being sent as a request line the bridge answers with bad_request and closes. pi reads a message whose first token starts with `@` as a file reference, so avoid a leading `@` in the prompt or prefix it with a space. The policy gates only whether the dispatch may start: the remote agent's own behaviour on that host is outside it, and customCommand is exactly a command line run on the remote host as given; it reads the uploaded prompt from SRS_AGENT_PROMPT_FILE ($SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, \"%SRS_AGENT_PROMPT_FILE%\" for cmd, where the path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call` or `cmd /c` to return). With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group. Sandbox read-only or workspace-write, forwarded to agents that support a level; codex always runs `codex exec --sandbox <level> --skip-git-repo-check`, where that flag only skips codex's trusted-directory/git-repo check (so a plain home directory works) and does not weaken the sandbox. A policy may also refuse the dispatch. Requires srs-mcp to be started with --allow-exec.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "host": { "type": "string", "description": "Saved host id or name the agent runs on, or `local` to run it on this machine when the app's local host is enabled." },
-                    "agent": { "type": "string", "enum": ["pi", "codex", "claude", "cursor-agent", "qoderclicn", "custom"], "description": "Agent to dispatch: pi, codex, claude, cursor-agent, qoderclicn or custom (a command you name). Optional when profileId names a stored profile that has one; an explicit agent wins over the profile." },
-                    "profileId": { "type": "string", "description": "Stored Agent Profile id from srs_profiles_list. It fills only the fields this call left out (agent included), prepends its instructions to the prompt and is recorded on the task with its name and revision. An unknown id, an unreadable agent-profiles.json or an invalid combination is answered before any SSH dial." },
-                    "prompt": { "type": "string", "maxLength": MAX_AGENT_PROMPT_CHARS, "description": "Prompt handed to the remote agent, at most 12288 characters. The bridge validates UTF-8 bytes (49152) and JSON-escapes the text on the wire, so a prompt made of multi-byte characters may be refused below that character count; a prompt whose escaped form would exceed 49152 bytes is refused too. With a profile that has instructions, the composed instructions-plus-prompt text shares the same bounds." },
-                    "cwd": { "type": "string", "description": "Remote directory the agent runs from; with host `local` it is a path on this machine and must be absolute and already exist. Omitted means the host default (~/.srs/sessions locally)." },
+                    "host": { "type": "string", "description": "Saved host id or name the agent runs on." },
+                    "agent": { "type": "string", "enum": ["pi", "codex", "custom"], "description": "Agent to dispatch: pi, codex or custom (a command you name)." },
+                    "prompt": { "type": "string", "maxLength": MAX_AGENT_PROMPT_CHARS, "description": "Prompt handed to the remote agent, at most 12288 characters. The bridge validates UTF-8 bytes (49152) and JSON-escapes the text on the wire, so a prompt made of multi-byte characters may be refused below that character count; a prompt whose escaped form would exceed 49152 bytes is refused too." },
+                    "cwd": { "type": "string", "description": "Remote directory the agent runs from." },
                     "model": { "type": "string", "description": "Optional model name for the remote agent." },
-                    "sandbox": { "type": "string", "enum": ["read-only", "workspace-write"], "description": "Sandbox level forwarded to the agent; omitted leaves the bridge default (workspace-write) unless a profile fills its own level." },
-                    "shell": { "type": "string", "enum": ["posix", "cmd", "powershell"], "description": "Shell that runs the cwd prefix: posix (default), cmd or powershell for a Windows remote. With host `local` it only picks the interpreter for agent custom (the built-in agents never use a shell), cmd being the default on Windows." },
-                    "customCommand": { "type": "string", "description": "Command the remote host runs for agent custom; required with custom, refused for the built-in agents. It reads the uploaded prompt from SRS_AGENT_PROMPT_FILE: $SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, and \"%SRS_AGENT_PROMPT_FILE%\" for cmd, whose path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call` or `cmd /c` to return. With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group. The task channel's stdin stays open, so a custom command must not wait on stdin; a command that would read stdin should add `</dev/null` itself." },
+                    "sandbox": { "type": "string", "enum": ["read-only", "workspace-write"], "description": "Sandbox level forwarded to the agent; omitted uses the bridge default (workspace-write), as `srs agent run` does." },
+                    "shell": { "type": "string", "enum": ["posix", "cmd", "powershell"], "description": "Shell that runs the cwd prefix: posix (default), cmd or powershell for a Windows remote." },
+                    "customCommand": { "type": "string", "description": "Command the remote host runs for agent custom; required with custom, refused for pi and codex. It reads the uploaded prompt from SRS_AGENT_PROMPT_FILE: $SRS_AGENT_PROMPT_FILE for shell posix, $env:SRS_AGENT_PROMPT_FILE for powershell, and \"%SRS_AGENT_PROMPT_FILE%\" for cmd, whose path is substituted into the command that runs; a wrapper .bat also sees the variable but needs `call` or `cmd /c` to return. With a cwd, shell cmd runs `cd /d <dir> || exit /b 1 & set ... & <command>`, so a failed cd ends the script before the command and the command is not wrapped in a `( ... )` group." },
                     "timeoutSec": { "type": "integer", "minimum": 0, "description": "Wall-clock limit in seconds; 0 means no limit, omitted uses the app default (300)." }
                 },
-                "required": ["host", "prompt"],
+                "required": ["host", "agent", "prompt"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true }
@@ -957,22 +823,8 @@ fn tools_json() -> Value {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
         },
         {
-            "name": "srs_task_list",
-            "description": "List the persisted task records of the app, newest first (startedAt descending), as { tasks: [...] }. Read-only: the bridge scans its own task directory, so no profile is loaded and no SSH connection is opened, and a still-running task stays running. Records of a host the policy refuses are omitted before the limit, so a denied host never consumes the window. Every filter is optional: limit defaults to 50 and accepts 1..=200 (out of range is an argument error, never a silent clamp); host keeps only records whose saved host id or recorded host text matches exactly (a renamed or deleted host's older tasks still match their own text, and the match is case-sensitive); status is one of running, succeeded, failed, timeout, error, cancelled or interrupted, and any other word is refused (leading and trailing whitespace is trimmed first). The answer is the same JSON payload `srs task list --json` prints; read one record's full detail with srs_task_status and its output with srs_task_logs.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": tasks::MAX_LIST_LIMIT, "description": "Maximum number of records to return, newest first; omitted uses 50." },
-                    "host": { "type": "string", "description": "Saved host id or the host text recorded with the task. Matched exactly; no profile is resolved." },
-                    "status": { "type": "string", "enum": ["running", "succeeded", "failed", "timeout", "error", "cancelled", "interrupted"], "description": "Keep only records in this status." }
-                },
-                "additionalProperties": false
-            },
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
-        },
-        {
             "name": "srs_task_logs",
-            "description": "Read the combined stdout+stderr log of one persisted task. At most 1 MiB is returned; a longer log ends with an explicit truncation marker. A detached task (started with detached true) keeps its log on the remote host: the answer is a bounded tail of that output.log, a missing log is reported with a notice on stderr, and following this tool's call is not supported (a detached log is followed with `srs task logs --follow`). Read-only.",
+            "description": "Read the combined stdout+stderr log of one persisted task. At most 1 MiB is returned; a longer log ends with an explicit truncation marker. Read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -985,7 +837,7 @@ fn tools_json() -> Value {
         },
         {
             "name": "srs_task_cancel",
-            "description": "Stop a task that is still running and return at once with its id and status (cancel_requested). A task streaming in the app's bridge closes its SSH channel and its record ends as cancelled with no exit code; the log written so far is kept. A detached task is stopped through the cancel file of its remote runner instead, but only after the runner's state is checked: an already finished run (or a runner whose pid is gone) fails with task_not_running, a failed check is an error and nothing is written, and only a still-open run answers cancel_requested, so its record ends cancelled once the runner reports that itself (read it back with srs_task_status); a detached record that is not running, or that has no recorded remote directory, fails with code task_not_running, exactly like a task this bridge does not own. An unknown id fails with not_found. A detached stop is a best-effort process-tree kill (the command's process group where setsid exists, the visible children otherwise), while a streamed task is stopped by closing its channel (no process-tree kill), and it is never parked for approval, even in the app's ask mode, because a stop must not wait for a person. Requires srs-mcp to be started with --allow-exec.",
+            "description": "Stop a task that is still running in the app's agent bridge and return at once with its id and status (cancel_requested). The task then closes its SSH channel and its record ends as cancelled with no exit code; the log written so far is kept. Only a task actively running in that bridge process can be stopped: a task that already finished, or a running record left by a bridge that is gone, fails with code task_not_running, and an unknown id fails with not_found. Stopping is best effort by closing the channel (no process-tree kill), and it is never parked for approval, even in the app's ask mode, because a stop must not wait for a person. Requires srs-mcp to be started with --allow-exec.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1068,35 +920,6 @@ fn hosts_list() -> Result<ToolResult, String> {
         Event::Error { code, message } => Err(format!("{message} ({code})")),
         other => Err(format!("unexpected agent response: {other:?}")),
     }
-}
-
-/// The runtime inventory: the bridge's `runtimes.list` payload. Listing alone
-/// never connects; `probe` runs one fixed detection script on the named host
-/// (gated by `--allow-exec` in `call_tool`).
-fn runtimes_list(host: Option<&str>, probe: bool) -> Result<ToolResult, String> {
-    let params = protocol::RuntimesListParams {
-        host: host.map(str::to_string),
-        probe,
-    };
-    let mut client = AgentClient::connect()?;
-    let id = client.request(protocol::METHOD_RUNTIMES_LIST, params.to_params())?;
-    match client.read_for(&id)?.event {
-        Event::Result { data } => Ok(ToolResult::json(&data)),
-        Event::Error { code, message } => Err(format!("{message} ({code})")),
-        other => Err(format!("unexpected agent response: {other:?}")),
-    }
-}
-
-/// The stored Agent Profiles: a local file read, like `srs profiles --json`.
-/// It needs neither the bridge nor `--allow-exec`; a file that cannot be parsed
-/// answers an empty list plus its error, exactly as the page sees it.
-fn profiles_list() -> Result<ToolResult, String> {
-    let dir = approvals::resolve_data_dir().map_err(|error| {
-        format!("could not locate the agent data directory to read the profiles: {error}")
-    })?;
-    let listed = serde_json::to_value(profiles::list(&dir))
-        .map_err(|error| format!("could not encode the profile list: {error}"))?;
-    Ok(ToolResult::json(&listed))
 }
 
 /// Relay a bridge `notice` (approval request, output-limit warning) to stderr.
@@ -1286,23 +1109,19 @@ fn task_run(
     cwd: Option<&str>,
     shell: Option<&str>,
     timeout_sec: Option<u64>,
-    detached: Option<bool>,
     err: &mut dyn Write,
 ) -> Result<ToolResult, String> {
     let mut client = AgentClient::connect()?;
-    let mut params = json!({
-        "host": host,
-        "command": command,
-        "cwd": cwd,
-        "shell": shell,
-        "timeoutSec": timeout_sec,
-    });
-    // Only a caller that named `detached` puts it on the wire: the bridge field
-    // is a plain bool, which an explicit null would fail to parse.
-    if let Some(detached) = detached {
-        params["detached"] = json!(detached);
-    }
-    let id = client.request(protocol::METHOD_TASK_RUN, params)?;
+    let id = client.request(
+        protocol::METHOD_TASK_RUN,
+        json!({
+            "host": host,
+            "command": command,
+            "cwd": cwd,
+            "shell": shell,
+            "timeoutSec": timeout_sec,
+        }),
+    )?;
     // The first `task` event carries the created record. Answer with it and
     // drop the connection: the app runs a task independently of its viewer
     // (`run_task` never cancels on a client disconnect), so waiting here would
@@ -1340,7 +1159,6 @@ fn agent_run(
     host: &str,
     agent: &str,
     prompt: &str,
-    profile_id: Option<&str>,
     cwd: Option<&str>,
     model: Option<&str>,
     sandbox: Option<&str>,
@@ -1355,7 +1173,6 @@ fn agent_run(
         json!({
             "host": host,
             "agent": agent,
-            "profileId": profile_id,
             "prompt": prompt,
             "cwd": cwd,
             "model": model,
@@ -1397,42 +1214,13 @@ fn task_status(task_id: &str) -> Result<ToolResult, String> {
     }
 }
 
-/// List persisted task records (M2-2a). Read-only: it answers the bridge's own
-/// `{ "tasks": [...] }` payload (the same JSON `srs task list --json` prints),
-/// newest first, without resolving a profile or opening a connection. The
-/// filters are forwarded only when the caller named them, so the bridge default
-/// window (50) applies.
-fn task_list(
-    limit: Option<u64>,
-    host: Option<&str>,
-    status: Option<&str>,
-) -> Result<ToolResult, String> {
-    let params = protocol::TaskListParams {
-        limit,
-        host: host.map(str::to_string),
-        status: status.map(str::to_string),
-    };
-    let mut client = AgentClient::connect()?;
-    let id = client.request(protocol::METHOD_TASK_LIST, params.to_params())?;
-    match client.read_for(&id)?.event {
-        Event::Result { data } => Ok(ToolResult::json(&data)),
-        Event::Error { code, message } => Err(format!("{message} ({code})")),
-        other => Err(format!("unexpected agent response: {other:?}")),
-    }
-}
-
-fn task_logs(task_id: &str, err: &mut dyn Write) -> Result<ToolResult, String> {
+fn task_logs(task_id: &str) -> Result<ToolResult, String> {
     let mut client = AgentClient::connect()?;
     let id = client.request(protocol::METHOD_TASK_LOGS, json!({ "id": task_id }))?;
     let mut log = Output::new();
     loop {
         match client.read_for(&id)?.event {
             Event::Stdout { data } => log.push_base64(&data)?,
-            // A detached task answers a bounded tail of its remote log and
-            // says so with a notice (missing log, truncated tail). A tool
-            // result has no place for that, so it goes to stderr instead of
-            // being dropped.
-            Event::Notice { message } => relay_notice(err, &message),
             Event::Exit { .. } => {
                 let mut text = log.text();
                 if log.truncated {
@@ -1676,14 +1464,11 @@ mod tests {
             names,
             [
                 "srs_hosts_list",
-                "srs_runtimes_list",
-                "srs_profiles_list",
                 "srs_ssh_exec",
                 "srs_net_open",
                 "srs_task_run",
                 "srs_agent_run",
                 "srs_task_status",
-                "srs_task_list",
                 "srs_task_logs",
                 "srs_task_cancel",
                 "srs_task_retry"
@@ -1718,37 +1503,6 @@ mod tests {
             find_tool(tools, "srs_task_logs")["annotations"]["readOnlyHint"],
             true
         );
-        // Profiles are configuration, not a host change: listing them is a
-        // local file read that must stay available without --allow-exec.
-        let profiles = find_tool(tools, "srs_profiles_list");
-        assert_eq!(
-            profiles["annotations"],
-            json!({ "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false })
-        );
-        assert_eq!(profiles["inputSchema"]["properties"], json!({}));
-        assert_eq!(profiles["inputSchema"]["required"], Value::Null);
-        // M2-2a: the listing tool is read-only, takes only optional filters and
-        // names the status vocabulary and the limit bound it enforces.
-        let task_list = find_tool(tools, "srs_task_list");
-        assert_eq!(
-            task_list["annotations"],
-            json!({ "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false })
-        );
-        assert_eq!(task_list["inputSchema"]["required"], Value::Null);
-        assert_eq!(
-            task_list["inputSchema"]["properties"]["status"]["enum"],
-            json!(["running", "succeeded", "failed", "timeout", "error", "cancelled", "interrupted"])
-        );
-        assert_eq!(
-            task_list["inputSchema"]["properties"]["limit"]["maximum"],
-            json!(tasks::MAX_LIST_LIMIT)
-        );
-        let list_description = task_list["description"]
-            .as_str()
-            .expect("task list description");
-        assert!(list_description.contains("newest first"), "{list_description}");
-        assert!(list_description.contains("1..=200"), "{list_description}");
-        assert!(list_description.contains("case-sensitive"), "{list_description}");
         // The resource rules a caller has to know are part of the contract.
         let net_open = find_tool(tools, "srs_net_open")["description"]
             .as_str()
@@ -1842,7 +1596,7 @@ mod tests {
         let schema = &agent_run["inputSchema"];
         assert_eq!(
             schema["properties"]["agent"]["enum"],
-            json!(["pi", "codex", "claude", "cursor-agent", "qoderclicn", "custom"])
+            json!(["pi", "codex", "custom"])
         );
         assert_eq!(
             schema["properties"]["sandbox"]["enum"],
@@ -1861,14 +1615,8 @@ mod tests {
         assert!(MAX_AGENT_PROMPT_CHARS * 4 <= MAX_AGENT_PROMPT_BYTES);
         assert_eq!(
             schema["required"],
-            json!(["host", "prompt"]),
-            "the agent may come from the named profile; only host and prompt are always required"
-        );
-        assert!(
-            schema["properties"]["profileId"]["description"]
-                .as_str()
-                .is_some_and(|text| text.contains("srs_profiles_list")),
-            "the profile field must name the listing tool: {schema}"
+            json!(["host", "agent", "prompt"]),
+            "only the three positional facts are required"
         );
         // A custom caller must know how its command reaches the prompt.
         let custom = schema["properties"]["customCommand"]["description"]
@@ -1884,8 +1632,6 @@ mod tests {
         assert!(description.contains("--allow-exec"), "{description}");
         assert!(description.contains("49152"), "{description}");
         assert!(description.contains("srs_task_logs"), "{description}");
-        assert!(description.contains("profileId"), "{description}");
-        assert!(description.contains("srs_profiles_list"), "{description}");
         assert!(description.contains("does not wait"), "{description}");
         assert!(description.contains("Approvals panel"), "{description}");
         assert!(
@@ -1977,22 +1723,6 @@ mod tests {
                 tool_text(&replies[0])
             );
         }
-        // Probing executes a fixed script on the remote host, so it is gated
-        // even though the tool itself is read-only.
-        let replies = serve_calls(
-            &[tool_call(
-                8,
-                "srs_runtimes_list",
-                json!({ "host": "Fixture", "probe": true }),
-            )],
-            false,
-        );
-        assert!(tool_is_error(&replies[0]), "{replies:?}");
-        assert!(
-            tool_text(&replies[0]).contains("--allow-exec"),
-            "{}",
-            tool_text(&replies[0])
-        );
         // The read-only tools are not gated: they reach the bridge instead of being
         // refused here. Point the lookup at a descriptor that does not exist so
         // the test cannot talk to a real installed app.
@@ -2033,12 +1763,10 @@ mod tests {
                 ),
                 tool_call(8, "srs_task_retry", json!({})),
                 tool_call(9, "srs_task_retry", json!({ "taskId": "  " })),
-                // Probing needs a host; the refusal happens before any connect.
-                tool_call(10, "srs_runtimes_list", json!({ "probe": true })),
             ],
             true,
         );
-        assert_eq!(replies.len(), 10);
+        assert_eq!(replies.len(), 9);
         for reply in &replies {
             assert_eq!(reply["error"]["code"], INVALID_PARAMS, "{reply}");
         }
@@ -2112,10 +1840,7 @@ mod tests {
         assert_eq!(exec["truncated"], false);
 
         assert!(tool_is_error(&replies[4]), "{replies:?}");
-        assert!(
-            tool_text(&replies[4]).contains("Host not found"),
-            "{replies:?}"
-        );
+        assert!(tool_text(&replies[4]).contains("Host not found"));
 
         assert!(!tool_is_error(&replies[5]), "{replies:?}");
         let forward: Value = serde_json::from_str(&tool_text(&replies[5])).expect("forward JSON");
@@ -2723,7 +2448,6 @@ mod tests {
                     json!({
                         "host": "conn-fixture",
                         "agent": "custom",
-                        "profileId": "ap-0123456789ab",
                         "prompt": "fix the failing test\n",
                         "cwd": "/srv/app",
                         "model": "gpt-5",
@@ -2763,7 +2487,6 @@ mod tests {
         let params = &requests[0]["params"];
         assert_eq!(params["host"], "conn-fixture");
         assert_eq!(params["agent"], "custom");
-        assert_eq!(params["profileId"], "ap-0123456789ab");
         assert_eq!(params["prompt"], "fix the failing test\n");
         assert_eq!(params["cwd"], "/srv/app");
         assert_eq!(params["model"], "gpt-5");
@@ -2800,7 +2523,6 @@ mod tests {
         let requests = server.join().expect("fake bridge must end");
         let params = &requests[0]["params"];
         for key in [
-            "profileId",
             "cwd",
             "model",
             "sandbox",
@@ -2811,195 +2533,6 @@ mod tests {
             assert!(params[key].is_null(), "{key}: {params}");
         }
         assert_eq!(params["agent"], "pi");
-    }
-
-    #[test]
-    fn srs_agent_run_lets_a_profile_name_the_agent() {
-        let _env = env_guard();
-        let (address, server) = fake_bridge(vec![vec![json!({
-            "event": "task",
-            "task": agent_task("task-11")
-        })]]);
-        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
-        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
-
-        // No `agent`: the profile names it. The wire carries an empty agent,
-        // which the bridge replaces after resolving the profile, exactly as
-        // `srs agent run --profile` does.
-        let replies = serve_calls(
-            &[tool_call(
-                63,
-                "srs_agent_run",
-                json!({
-                    "host": "Fixture",
-                    "profileId": "  ap-0123456789ab  ",
-                    "prompt": "review the diff"
-                }),
-            )],
-            true,
-        );
-        assert!(!tool_is_error(&replies[0]), "{replies:?}");
-        let result: Value = serde_json::from_str(&tool_text(&replies[0])).expect("agent run JSON");
-        assert_eq!(result["taskId"], "task-11", "{result}");
-
-        let requests = server.join().expect("fake bridge must end");
-        let params = &requests[0]["params"];
-        assert_eq!(params["agent"], "", "{params}");
-        assert_eq!(params["profileId"], "ap-0123456789ab", "{params}");
-        assert!(params["sandbox"].is_null(), "{params}");
-    }
-
-    #[test]
-    fn srs_profiles_list_reads_the_local_store_without_allow_exec() {
-        let _env = env_guard();
-        let dir = crate::agent::tests::test_dir("mcp-profiles");
-        let _data = EnvGuard::set(
-            "SRS_DATA_DIR",
-            dir.to_str().expect("test dir must be UTF-8"),
-        );
-        let saved = profiles::save(
-            &dir,
-            profiles::ProfileInput {
-                name: "Reviewer".into(),
-                agent: "claude".into(),
-                instructions: "Review the diff".into(),
-                ..profiles::ProfileInput::default()
-            },
-        )
-        .expect("a profile must save");
-
-        // No --allow-exec: the profile list is a local file read, like the
-        // policy-free part of the runtime inventory.
-        let replies = serve_calls(&[tool_call(64, "srs_profiles_list", json!({}))], false);
-        assert!(!tool_is_error(&replies[0]), "{replies:?}");
-        let listed: Value =
-            serde_json::from_str(&tool_text(&replies[0])).expect("profile list JSON");
-        assert_eq!(listed["profiles"][0]["id"], saved.id, "{listed}");
-        assert_eq!(listed["profiles"][0]["name"], "Reviewer", "{listed}");
-        assert_eq!(listed["profiles"][0]["revision"], 1, "{listed}");
-        assert!(listed.get("error").is_none(), "{listed}");
-
-        // A broken file is the page's answer too: an empty list plus the error,
-        // not a tool error that hides the entries a user could still recover.
-        fs::write(dir.join(profiles::PROFILES_FILE), "{not json").expect("broken file");
-        let replies = serve_calls(&[tool_call(65, "srs_profiles_list", json!({}))], false);
-        assert!(!tool_is_error(&replies[0]), "{replies:?}");
-        let listed: Value =
-            serde_json::from_str(&tool_text(&replies[0])).expect("profile list JSON");
-        assert_eq!(listed["profiles"], json!([]), "{listed}");
-        assert!(
-            listed["error"]
-                .as_str()
-                .is_some_and(|error| error.contains(profiles::PROFILES_FILE)),
-            "{listed}"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // ------------------------------------------------------------- task list
-
-    #[test]
-    fn srs_task_list_trims_its_filters_and_forwards_them() {
-        let _env = env_guard();
-        let (address, server) = fake_bridge(vec![vec![json!({
-            "event": "result",
-            "data": { "tasks": [{ "id": "task-1", "status": "running" }] }
-        })]]);
-        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
-        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
-
-        let replies = serve_calls(
-            &[tool_call(
-                70,
-                "srs_task_list",
-                json!({ "limit": 5, "host": "  Fixture  ", "status": " running " }),
-            )],
-            true,
-        );
-        assert_eq!(replies.len(), 1, "{replies:?}");
-        assert!(!tool_is_error(&replies[0]), "{replies:?}");
-        let result: Value = serde_json::from_str(&tool_text(&replies[0])).expect("task list JSON");
-        assert_eq!(result["tasks"][0]["id"], "task-1", "{result}");
-
-        let requests = server.join().expect("fake bridge must end");
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        assert_eq!(requests[0]["method"], protocol::METHOD_TASK_LIST);
-        assert_eq!(requests[0]["method"], "task.list");
-        let params = &requests[0]["params"];
-        assert_eq!(params["limit"], 5);
-        // A padded host and status are sent trimmed, exactly as the CLI and the
-        // bridge accept them (" running" must not read as a typo).
-        assert_eq!(params["host"], "Fixture");
-        assert_eq!(params["status"], "running");
-    }
-
-    #[test]
-    fn srs_task_list_leaves_omitted_filters_off_the_wire() {
-        let _env = env_guard();
-        let (address, server) = fake_bridge(vec![
-            vec![json!({ "event": "result", "data": { "tasks": [] } })],
-            vec![json!({ "event": "result", "data": { "tasks": [] } })],
-        ]);
-        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
-        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
-
-        let replies = serve_calls(
-            &[
-                tool_call(71, "srs_task_list", json!({})),
-                // A blank filter is omitted too: sending it would match nothing.
-                tool_call(
-                    72,
-                    "srs_task_list",
-                    json!({ "host": "   ", "status": "  " }),
-                ),
-            ],
-            true,
-        );
-        assert_eq!(replies.len(), 2, "{replies:?}");
-        for reply in &replies {
-            assert!(!tool_is_error(reply), "{reply}");
-            let result: Value = serde_json::from_str(&tool_text(reply)).expect("task list JSON");
-            assert_eq!(result["tasks"], json!([]), "{result}");
-        }
-
-        let requests = server.join().expect("fake bridge must end");
-        assert_eq!(requests.len(), 2, "{requests:?}");
-        for request in &requests {
-            assert_eq!(request["method"], protocol::METHOD_TASK_LIST);
-            assert_eq!(
-                request["params"],
-                json!({}),
-                "the bridge default applies when no filter was named"
-            );
-        }
-    }
-
-    #[test]
-    fn srs_task_list_refuses_a_bad_limit_and_status_locally() {
-        let replies = serve_calls(
-            &[
-                tool_call(73, "srs_task_list", json!({ "status": "bogus" })),
-                tool_call(74, "srs_task_list", json!({ "status": "RUNNING" })),
-                tool_call(75, "srs_task_list", json!({ "limit": 0 })),
-                tool_call(
-                    76,
-                    "srs_task_list",
-                    json!({ "limit": tasks::MAX_LIST_LIMIT + 1 }),
-                ),
-                tool_call(77, "srs_task_list", json!({ "limit": -1 })),
-            ],
-            true,
-        );
-        assert_eq!(replies.len(), 5, "{replies:?}");
-        for reply in &replies {
-            assert_eq!(
-                reply["error"]["code"],
-                INVALID_PARAMS,
-                "{}",
-                tool_text(reply)
-            );
-        }
     }
 
     // ------------------------------------------------------------- task retry
@@ -3097,106 +2630,8 @@ mod tests {
         assert_eq!(requests[1]["params"], json!({ "id": "task-0" }));
     }
 
-    // -------------------------------------------------- detached task (M2-2b1)
-
-    /// `detached` is forwarded only when the caller named it (`null` would not
-    /// parse as the bridge's bool), and the tool still answers at the first task
-    /// record: a detached start is not waited for either.
-    #[test]
-    fn srs_task_run_forwards_detached_and_answers_at_the_first_task() {
-        let _env = env_guard();
-        let mut detached = agent_task("task-20");
-        detached["detached"] = json!(true);
-        detached["runtime"] = json!("remote-detached");
-        detached["remotePid"] = json!(4321);
-        detached["remoteDir"] = json!("/home/deploy/.srs/tasks/task-20");
-        let (address, server) = fake_bridge(vec![
-            vec![json!({ "event": "task", "task": detached })],
-            vec![json!({ "event": "task", "task": agent_task("task-21") })],
-        ]);
-        let _endpoint = EnvGuard::set("SRS_AGENT_ENDPOINT", &address);
-        let _token = EnvGuard::set("SRS_AGENT_TOKEN", "test-token");
-
-        let replies = serve_calls(
-            &[
-                tool_call(
-                    100,
-                    "srs_task_run",
-                    json!({
-                        "host": "Fixture",
-                        "command": "sleep 600",
-                        "cwd": "/srv/app",
-                        "timeoutSec": 600,
-                        "detached": true
-                    }),
-                ),
-                // An attached call keeps the pre-M2-2b1 request shape.
-                tool_call(
-                    101,
-                    "srs_task_run",
-                    json!({ "host": "Fixture", "command": "echo ok" }),
-                ),
-            ],
-            true,
-        );
-        assert_eq!(replies.len(), 2, "{replies:?}");
-        for reply in &replies {
-            assert!(!tool_is_error(reply), "{replies:?}");
-            let started: Value =
-                serde_json::from_str(&tool_text(reply)).expect("task run JSON");
-            assert!(
-                started["note"]
-                    .as_str()
-                    .is_some_and(|note| note.contains("srs_task_status")),
-                "{started}"
-            );
-        }
-        let detached_start: Value =
-            serde_json::from_str(&tool_text(&replies[0])).expect("task run JSON");
-        assert_eq!(detached_start["taskId"], "task-20", "{detached_start}");
-
-        let requests = server.join().expect("fake bridge must end");
-        assert_eq!(requests.len(), 2, "{requests:?}");
-        assert_eq!(requests[0]["method"], protocol::METHOD_TASK_RUN);
-        assert_eq!(requests[0]["params"]["detached"], true);
-        assert_eq!(requests[0]["params"]["command"], "sleep 600");
-        assert_eq!(requests[0]["params"]["cwd"], "/srv/app");
-        assert_eq!(requests[0]["params"]["timeoutSec"], 600);
-        assert!(
-            requests[1]["params"].get("detached").is_none(),
-            "an omitted `detached` must stay off the wire: {:?}",
-            requests[1]
-        );
-    }
-
-    /// A `detached` that is not a boolean is invalid params, not a request the
-    /// bridge has to refuse.
-    #[test]
-    fn srs_task_run_refuses_a_non_boolean_detached() {
-        let replies = serve_calls(
-            &[tool_call(
-                102,
-                "srs_task_run",
-                json!({ "host": "h", "command": "c", "detached": "yes" }),
-            )],
-            true,
-        );
-        assert_eq!(replies.len(), 1, "{replies:?}");
-        assert_eq!(replies[0]["error"]["code"], INVALID_PARAMS, "{replies:?}");
-        assert!(
-            replies[0]["error"]["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("`detached` must be a boolean")),
-            "{replies:?}"
-        );
-    }
-
     #[test]
     fn agent_run_arguments_are_validated_as_invalid_params() {
-        // The tail of this test points SRS_AGENT_ENDPOINT at a missing
-        // descriptor, so it must hold the env lock: otherwise it can clobber
-        // the endpoint of a parallel test and starve it of the bridge.
-        let _env = env_guard();
         // Argument problems never reach the bridge: they are JSON-RPC invalid
         // params, exactly like the other tools, so the session stays usable.
         let long_prompt = "x".repeat(MAX_AGENT_PROMPT_BYTES + 1);
@@ -3206,18 +2641,12 @@ mod tests {
                 "missing required string argument `host`",
             ),
             (
-                // Neither the agent nor a profile: the request could never
-                // become a run, so it is refused before reaching the bridge.
                 json!({ "host": "h", "prompt": "p" }),
-                "`agent` or `profileId` is required",
+                "missing required string argument `agent`",
             ),
             (
-                json!({ "host": "h", "profileId": "  ", "prompt": "p" }),
-                "`agent` or `profileId` is required",
-            ),
-            (
-                json!({ "host": "h", "agent": "bogus", "prompt": "p" }),
-                "`agent` must be pi, codex, claude, cursor-agent, qoderclicn or custom",
+                json!({ "host": "h", "agent": "claude", "prompt": "p" }),
+                "`agent` must be pi, codex or custom",
             ),
             (
                 json!({ "host": "h", "agent": "pi" }),

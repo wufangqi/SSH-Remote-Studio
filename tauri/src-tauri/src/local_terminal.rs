@@ -108,10 +108,9 @@ fn pty_size(cols: u32, rows: u32) -> PtySize {
 }
 
 /// Resolve PowerShell from %SystemRoot% first so a planted `powershell.exe`
-/// next to the app (or on PATH) cannot hijack the local shell. Shared with the
-/// local runtime probe so both spawn the same binary.
+/// next to the app (or on PATH) cannot hijack the local shell.
 #[cfg(windows)]
-pub(crate) fn powershell_path() -> std::ffi::OsString {
+fn powershell_path() -> std::ffi::OsString {
     use std::path::PathBuf;
     if let Some(root) = std::env::var_os("SystemRoot") {
         let candidate = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");

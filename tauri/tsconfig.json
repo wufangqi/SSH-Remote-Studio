@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "preserve",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": false,
+    "noImplicitThis": false,
+    "skipLibCheck": true,
+    "resolveJsonModule": false,
+    "allowSyntheticDefaultImports": true
+  },
+  "include": [
+    "src/types.d.ts",
+    "src/*.js"
+  ],
+  "exclude": [
+    "src/vendor/**",
+    "src/contract.generated.js",
+    "src/main.js",
+    "node_modules/**"
+  ]
+}

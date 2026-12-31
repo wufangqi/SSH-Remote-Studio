@@ -23,19 +23,6 @@
     return btoa(binary);
   };
   const encodeText = (text) => encodeBytes(new TextEncoder().encode(String(text || '')));
-  // Base64 -> bytes. `Uint8Array.from(atob(s), mapper)` invokes a JS callback
-  // per byte, which costs ~1s for a 7 MB file in WebView2; the native path or
-  // a plain assignment loop is an order of magnitude faster.
-  const decodeBase64 = (text) => {
-    const raw = String(text || '');
-    if (typeof Uint8Array.fromBase64 === 'function') {
-      try { return Uint8Array.fromBase64(raw); } catch { /* fall through */ }
-    }
-    const binary = atob(raw);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-    return bytes;
-  };
   const mapEntries = (entries) => entries.map((entry) => ({
     name: entry.name,
     path: entry.path,
@@ -86,63 +73,17 @@
 
   async function readFile(id, path, options = {}) {
     const result = isLocal(id)
-      ? await invoke('local_fs_read', { path, maxBytes: options.maxBytes, truncate: options.truncate })
-      : await invoke('sftp_read', {
-        connectionId: id,
-        path,
-        maxBytes: options.maxBytes,
-        truncate: options.truncate,
-      });
-    // The backend snapshots the full size before the bounded read. Older
-    // backends only return bytes, so every totalSize consumer must fall back.
-    const totalSize = result.totalSize ?? result.total_size ?? result.bytes;
-    const metadata = {
-      size: totalSize,
-      totalSize,
-      bytes: result.bytes,
-      truncated: result.truncated === true,
-      mtime: result.mtime,
-      mode: result.mode,
-    };
+      ? await invoke('local_fs_read', { path, maxBytes: options.maxBytes })
+      : await invoke('sftp_read', { connectionId: id, path, maxBytes: options.maxBytes });
+    const metadata = { size: result.bytes, mtime: result.mtime, mode: result.mode };
     if (options.encoding === 'base64') {
-      return {
-        ...metadata,
-        content: result.base64,
-        encoding: 'base64',
-        binary: false,
-        bom: false,
-        truncatedChar: false,
-      };
+      return { ...metadata, content: result.base64, encoding: 'base64', binary: false };
     }
-    const bytes = decodeBase64(result.base64);
+    const bytes = Uint8Array.from(atob(result.base64), (character) => character.charCodeAt(0));
     if (bytes.includes(0)) return { ...metadata, binary: true };
-    const bom = bytes.length >= 3
-      && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
     try {
-      return {
-        ...metadata,
-        content: new TextDecoder('utf-8', { fatal: true }).decode(bytes),
-        binary: false,
-        bom,
-        truncatedChar: false,
-      };
+      return { ...metadata, content: new TextDecoder('utf-8', { fatal: true }).decode(bytes), binary: false };
     } catch {
-      // A bounded read can cut a multi-byte UTF-8 character in half. Only then
-      // retry without the 1-3 trailing bytes; arbitrary corruption stays binary.
-      if (result.truncated === true) {
-        for (let cut = 1; cut <= 3 && cut < bytes.length; cut += 1) {
-          try {
-            return {
-              ...metadata,
-              content: new TextDecoder('utf-8', { fatal: true })
-                .decode(bytes.subarray(0, bytes.length - cut)),
-              binary: false,
-              bom,
-              truncatedChar: true,
-            };
-          } catch { /* try a shorter tail */ }
-        }
-      }
       return { ...metadata, binary: true };
     }
   }
@@ -473,6 +414,9 @@
       },
       status: () => invoke('session_status'),
     },
+    hostkey: {
+      reset: (host, port) => invoke('hostkey_reset', { host, port }),
+    },
     fs: {
       home: (id) => (isLocal(id)
         ? invoke('local_fs_home')
@@ -580,84 +524,6 @@
       clear: (cancelRunning) => invoke('transfer_clear', { cancelRunning: !!cancelRunning }),
     },
     exec: (id, command, opts = {}) => invoke('exec', { connectionId: id, command, timeoutMs: opts.timeoutMs, maxBytes: opts.maxBytes }),
-    // M1b-4b: the bridge/CLI owns the approval files; the renderer only lists
-    // what is pending and answers one. A decision never deletes the pending
-    // request — the bridge does that after it observes the decision.
-    approvals: {
-      list: () => invoke('approvals_list'),
-      decide: (id, allow, reason) => invoke('approvals_decide', {
-        id,
-        allow: !!allow,
-        reason: reason == null ? null : String(reason),
-      }),
-    },
-    // M1b-5b/M1b-6: agent tasks run on the bridge host, which keeps the policy
-    // gate and the approval queue. Starting a task is mutating, and so is
-    // cancelling one, but a cancel is not an approval decision: the bridge
-    // applies the policy itself (read-only refuses, ask does not park it).
-    // The page never decides an approval and never opens its own SSH channel.
-    agents: {
-      start: (request) => invoke('agent_start', { request }),
-      cancel: (taskId) => invoke('agent_task_cancel', { taskId: String(taskId) }),
-      tasks: (limit) => invoke('agent_tasks_list', { limit: limit ?? 50 }),
-      log: (taskId, maxBytes) => invoke('agent_task_log', {
-        taskId,
-        maxBytes: maxBytes ?? 65536,
-      }),
-      // Structured events (stage 2) live in the task's events.jsonl. `since` is
-      // the `next` of the previous page; the first poll omits it. The answer is
-      // { events, next, truncated, available }. Older backends lack the command,
-      // so the caller treats an unknown-command rejection as "unsupported".
-      events: (taskId, since) => invoke('agent_task_events', {
-        taskId: String(taskId),
-        since: since == null ? null : Number(since),
-      }),
-      // Local-only record delete (terminal states); the remote detached dir is
-      // cleaned by the backend retention policy. Older backends lack the
-      // command, so the caller treats an unknown-command rejection as
-      // "unsupported" and keeps the list intact.
-      deleteTask: (taskId) => invoke('agent_task_delete', { taskId: String(taskId) }),
-    },
-    // Agent Profiles live in <data>/agent-profiles.json: a stored identity and
-    // default configuration a dispatch can name instead of repeating every
-    // field. `save` answers the stored profile (with its generated id and new
-    // revision); `remove` answers `false` for an id that is already gone, which
-    // is not an error.
-    profiles: {
-      list: () => invoke('agent_profiles_list'),
-      save: (profile) => invoke('agent_profile_save', { profile }),
-      remove: (profileId) => invoke('agent_profile_delete', { profileId: String(profileId) }),
-    },
-    // Custom runtimes live in <data>/agent-runtimes.json. Only the custom list
-    // is persisted here; the known CLIs and their capabilities are the backend's
-    // descriptor table (`inventory`), and a probe is a backend detection run on
-    // the host id. `probeLocal` detects this machine from the same fixed table
-    // (no caller command, no general local exec).
-    runtimes: {
-      list: () => invoke('agent_runtimes_list'),
-      // The descriptor table (`builtins` + `runtimes`) is backend-owned: the page
-      // renders whatever the backend knows about instead of keeping its own copy.
-      inventory: () => invoke('agent_runtimes_inventory'),
-      // Detect one host's CLIs. `hostId` is a saved host id/name; the backend
-      // resolves a name to its profile id, applies the host/policy gates and
-      // audit, then runs its fixed detection scripts. Answers
-      // `{hostId, entries}` with `hostId` being the resolved profile id.
-      probe: (hostId) => invoke('agent_runtimes_probe', { hostId: String(hostId) }),
-      // Detects this machine from the same fixed table; answers `{hostId:
-      // "local", entries}`. Gated by the local host switch and policy audit.
-      probeLocal: () => invoke('agent_runtimes_probe_local'),
-      // Real model list of one runtime on one host (`hostId` is a saved host
-      // id/name or `local`; `agent` is `codex`/`pi`/`cursor-agent`/
-      // `qoderclicn`). A host name resolves to its profile id; the answer is
-      // `{hostId, agent, models: [{id, label, provider?}]}` where `hostId` is
-      // that resolved profile id (or `local`). The backend applies the host
-      // policy gates and audit, then runs one fixed command and caches
-      // nothing; the page owns the 30-minute cache keyed by `host|agent`.
-      models: (hostId, agent) =>
-        invoke('agent_runtime_models', { hostId: String(hostId), agent: String(agent) }),
-      save: (runtime) => invoke('agent_runtime_save', { runtime }),
-      remove: (id) => invoke('agent_runtime_delete', { runtimeId: String(id) }),
-    },
     terminal: {
       open: openTerminal,
       write: (terminalId, data) => invoke('terminal_write', { terminalId, data }),
@@ -743,18 +609,33 @@
     window: {
       setMini: (mini, pinned) => invoke('window_set_mini', { mini, pinned }),
       state: () => invoke('window_state'),
-      minimize: () => invoke('window_minimize'),
-      toggleMaximize: () => invoke('window_toggle_maximize'),
-      close: () => invoke('window_close'),
     },
-    agentService: {
-      status: () => invoke('agent_service_status'),
-      start: () => invoke('agent_service_start'),
-      stop: () => invoke('agent_service_stop'),
+    ai: {
+      saveProvider: (input) => invoke('ai_save_provider', { input }),
+      setHostPolicy: (hostId, policy) => invoke('ai_set_host_policy', { hostId, policy }),
+      checkCommandRisk: (command) => invoke('ai_check_command_risk', { command }),
+      generateForward: (input) => invoke('ai_generate_forward', { input }),
+      deleteProvider: (providerId) => invoke('ai_delete_provider', { providerId }),
+      testProvider: (providerId) => invoke('ai_test_provider', { providerId }),
+      previewRedact: (input) => invoke('ai_preview_redact', { input }),
+      cancel: (requestId) => invoke('ai_cancel', { requestId }),
+      diagnose: (request, onEvent) => {
+        const channel = new IpcChannel(onEvent);
+        return invoke('ai_diagnose', { request, onEvent: channel })
+          .then(
+            () => ({
+              requestId: request.requestId,
+              channel,
+              cancel: () => invoke('ai_cancel', { requestId: request.requestId }),
+            }),
+            (error) => {
+              channel.cleanup();
+              throw error;
+            },
+          );
+      },
     },
     on: (event, handler) => listenEvent(event, handler),
   };
   window.api = Object.freeze(api);
-  // Shared by files.js for base64 reads; the api facade stays frozen.
-  window.SrsBase64 = Object.freeze({ decode: decodeBase64 });
 })();

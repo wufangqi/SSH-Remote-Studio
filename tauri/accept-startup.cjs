@@ -924,8 +924,7 @@ async function main() {
       && localStartup.workspaceLocal === true && localStartup.entryVisible === true
       && localStartup.entryActive === true && localStartup.entryCurrent === 'true'
       && localStartup.filesDisplay !== 'none' && localStartup.portsDisplay === 'none'
-      // The Agents tab has shipped since ec8396f, so four tabs are expected.
-      && localStartup.tabOrder.join(',') === 'terminal,files,ports,agents'
+      && localStartup.tabOrder.join(',') === 'terminal,files,ports'
       && localStartup.activeTab === 'terminal' && localStartup.paneStatus === 'ready'
       && !!localStartup.paneBackend && localStartup.paneHost === 'local'
       && localStartup.sshSessions === 0 && localStartup.sshPanes === 0

@@ -1,6 +1,4 @@
 node_modules/
-# Local agent skill installs; canonical skills live in skills/
-.qoder/skills/
 release/
 release-local/
 release-build/
@@ -20,8 +18,7 @@ tauri/logs/
 tauri/evidence/
 tauri/dist/
 prototype/
-
-# Local build, acceptance and test scratch output (never tracked)
-/build/
-/test/_md-d1d2-probe.js
-/tauri/.test-tmp/
+build/
+tauri/.test-tmp/
+tauri/Microsoft/
+.qoder/

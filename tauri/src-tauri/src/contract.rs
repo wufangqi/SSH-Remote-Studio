@@ -161,9 +161,6 @@ mod tests {
                 "contract_info",
                 "window_state",
                 "window_set_mini",
-                "window_minimize",
-                "window_toggle_maximize",
-                "window_close",
                 "ssh_connect",
                 "session_connect",
                 "session_status",
@@ -237,27 +234,16 @@ mod tests {
                 "credential_set",
                 "credential_delete",
                 "credential_exists",
-                "approvals_list",
-                "approvals_decide",
-                "agent_start",
-                "agent_service_status",
-                "agent_service_start",
-                "agent_service_stop",
-                "agent_tasks_list",
-                "agent_task_log",
-                "agent_task_events",
-                "agent_task_cancel",
-                "agent_task_delete",
-                "agent_runtimes_list",
-                "agent_runtimes_inventory",
-                "agent_runtimes_probe",
-                "agent_runtimes_probe_local",
-                "agent_runtime_models",
-                "agent_runtime_save",
-                "agent_runtime_delete",
-                "agent_profiles_list",
-                "agent_profile_save",
-                "agent_profile_delete",
+                "hostkey_reset",
+                "ai_save_provider",
+                "ai_diagnose",
+                "ai_cancel",
+                "ai_set_host_policy",
+                "ai_check_command_risk",
+                "ai_generate_forward",
+                "ai_delete_provider",
+                "ai_test_provider",
+                "ai_preview_redact",
             ]
         );
         assert!(info.events.iter().all(|event| event.status == "reserved"));
@@ -283,9 +269,6 @@ mod tests {
         ] {
             assert!(info.error_codes.contains(&code.to_owned()), "{code}");
         }
-        // M1b-5b: bridge call failures (unreachable endpoint, precheck refusal,
-        // policy denial) reach the renderer under their own code.
-        assert!(info.error_codes.contains(&"agent".to_owned()));
     }
 
     #[test]
