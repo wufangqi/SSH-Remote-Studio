@@ -1424,13 +1424,14 @@ App.files = {
       try {
         const { svg } = await api.render(id, src);
         if (token !== this._mdToken || !view.isConnected) return;
-        // render() also stamps this id onto the <svg>. Drop any scratch node
-        // mermaid left in <body> first, then clear the id so the picture we
-        // insert is not removed along with that scratch node.
+        // render() also stamps this id onto the <svg> and scopes its generated
+        // stylesheet to it (e.g. `#mmd... .node rect { ... }`). Drop any
+        // scratch node mermaid left in <body>, but keep the id on the adopted
+        // SVG: stripping it makes the theme rules miss and paints every shape
+        // in the SVG default black.
         const scratch = document.getElementById(id);
         if (scratch && !view.contains(scratch)) scratch.remove();
         const node = this.adoptMermaidSvg(svg);
-        node.removeAttribute('id');
         view.replaceChildren(node);
         view.hidden = false;
         const pre = block.querySelector('pre');
