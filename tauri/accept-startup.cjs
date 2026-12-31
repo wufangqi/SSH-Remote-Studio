@@ -1170,12 +1170,16 @@ async function main() {
       await wait(() => document.querySelector('.tree-node[data-path="/ui.md"]'), 'markdown tree entry');
       document.querySelector('.tree-node[data-path="/ui.md"]').click();
       await wait(() => App.state.openFile?.path === '/ui.md' && !document.getElementById('markdown-preview').hidden
-        && document.querySelector('#markdown-preview svg'), 'Mermaid preview');
+        && document.querySelector('#markdown-preview .md-mermaid-view svg'), 'Mermaid preview');
       const previewHeading = document.querySelector('#markdown-preview h1')?.cloneNode(true);
       previewHeading?.querySelector('.md-anchor')?.remove();
+      const previewSvg = document.querySelector('#markdown-preview .md-mermaid-view svg');
+      const previewNode = previewSvg?.querySelector('.node rect');
       const preview = { heading: previewHeading?.textContent || null,
         svgCount: document.querySelectorAll('#markdown-preview svg').length,
-        rawHtml: /<script|<iframe|onerror=/i.test(document.getElementById('markdown-preview').innerHTML) };
+        rawHtml: /<script|<iframe|onerror=/i.test(document.getElementById('markdown-preview').innerHTML),
+        mermaidId: previewSvg?.id || null,
+        mermaidNodeFill: previewNode ? getComputedStyle(previewNode).fill : null };
       return { connectionId, profile, preview, initialHome, tildeNavigation, relativeNavigation,
         statBeforeSave, statAfterSave, metadataBeforeSave, metadataAfterSave, toastsDuringSave };
     })()`);
@@ -1190,7 +1194,10 @@ async function main() {
       && !JSON.stringify(connectionInteraction.profile).includes('testpass');
     result.checks.sftpTreeEditSave = connectionInteraction.preview.heading === 'Tauri UI';
     result.checks.markdownMermaidSafePreview = connectionInteraction.preview.svgCount > 0
-      && connectionInteraction.preview.rawHtml === false;
+      && connectionInteraction.preview.rawHtml === false
+      && !!connectionInteraction.preview.mermaidId
+      && !!connectionInteraction.preview.mermaidNodeFill
+      && connectionInteraction.preview.mermaidNodeFill !== 'rgb(0, 0, 0)';
     result.savedHello = fs.readFileSync(path.join(fixture.endpoint.root, 'hello.txt'), 'utf8');
     result.checks.sftpWriteReachedServer = result.savedHello === 'hello from Tauri UI expanded acceptance\n';
     const home = connectionInteraction.initialHome;

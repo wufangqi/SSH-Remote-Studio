@@ -2917,6 +2917,63 @@ test('markdown preview receives focus after switching to preview mode', () => {
   assert.equal(node('markdown-preview').hidden, false);
 });
 
+test('mermaid preview keeps the svg id that scopes mermaid theme styles', async () => {
+  const { files, sandbox } = filesSandbox();
+  const view = {
+    hidden: true, isConnected: true, children: [],
+    replaceChildren(node) { this.children = [node]; },
+    contains() { return false; },
+  };
+  const pre = { hidden: false };
+  const err = { hidden: true, textContent: '' };
+  const code = { textContent: 'flowchart LR\n  A --> B' };
+  const block = {
+    querySelector(selector) {
+      return selector === 'code' ? code
+        : selector === '.md-mermaid-view' ? view
+          : selector === 'pre' ? pre
+            : selector === '.md-mermaid-error' ? err : null;
+    },
+  };
+  const box = { querySelectorAll(selector) { return selector === '.md-mermaid' ? [block] : []; } };
+  const rendered = [];
+  sandbox.window.mermaid = {
+    initialize() {},
+    async render(id, src) {
+      rendered.push([id, src]);
+      return {
+        svg: `<svg id="${id}" xmlns="http://www.w3.org/2000/svg">`
+          + `<style>#${id} .node rect { fill: #ffffff; }</style>`
+          + `<g class="node"><rect/></g></svg>`,
+      };
+    },
+  };
+  sandbox.document = { getElementById: () => null };
+  files._mdToken = 7;
+  files.mermaidConfig = () => ({ startOnLoad: false });
+  files.adoptMermaidSvg = (svg) => {
+    const match = String(svg).match(/\bid="([^"]+)"/);
+    const node = { id: match ? match[1] : '', attributes: {} };
+    if (node.id) node.attributes.id = node.id;
+    node.removeAttribute = (name) => {
+      delete node.attributes[name];
+      if (name === 'id') delete node.id;
+    };
+    return node;
+  };
+
+  await files.renderMermaid(box, 7);
+
+  assert.deepEqual(plain(rendered), [['mmd7x0', 'flowchart LR\n  A --> B']]);
+  assert.equal(view.hidden, false);
+  assert.equal(pre.hidden, true);
+  assert.equal(err.hidden, true);
+  assert.equal(view.children.length, 1);
+  assert.equal(view.children[0].id, 'mmd7x0');
+  assert.equal(view.children[0].attributes.id, 'mmd7x0',
+    'Mermaid scopes its stylesheet by SVG id; stripping it turns the diagram black');
+});
+
 test('image files open through base64 read with preview state and release on close', async () => {
   const { files, App, api, node } = filesSandbox();
   const reads = [];
